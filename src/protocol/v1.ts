@@ -333,7 +333,7 @@ export const METHODS = {
   // 协议与鉴权（网关自身）
   'auth.hello': m(
     Type.Object({ token: Opt(Str), client: Opt(Str), name: Opt(Str) }),
-    Type.Object({ api: Int, client: Lits(['local-ui', 'remote-device'] as const), hub: OpenObject }),
+    Type.Object({ api: Int, client: Lits(['local-ui', 'remote-device'] as const), hub: Type.Object({ version: Opt(Str), host: Opt(Str), origin: Opt(Str), pid: Opt(Int) }) }),
     '首条消息；未在 Authorization 头里带令牌时必须带 token',
   ),
   'api.describe': m(Empty, Type.Object({ api: Int, methods: StrList, schemaHash: Str })),
