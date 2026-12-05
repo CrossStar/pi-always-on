@@ -28,8 +28,11 @@
 #
 # Environment: PI_AO_RUN_DIR, PI_AO_RUN_ID, NO_COLOR, AO_LOG_DEBUG (show debug lines).
 
-if [[ -z ${BASH_VERSINFO-} ]] || ((BASH_VERSINFO[0] < 4)); then
-  echo "ao_log.sh: bash >= 4 required" >&2
+# bash >= 4.2 is required (associative/indexed arrays, printf -v with array targets, printf %(...)T).
+# macOS ships bash 3.2 as /bin/bash: install a newer one (brew install bash) and run the script with it.
+if [[ -z ${BASH_VERSINFO-} ]] || ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 2))); then
+  echo "ao_log.sh: bash >= 4.2 required, but this is bash ${BASH_VERSION-unknown} ($BASH)." \
+    "On macOS run the script with a newer bash (brew install bash; #!/usr/bin/env bash)." >&2
   return 1 2>/dev/null || exit 1
 fi
 
@@ -57,8 +60,7 @@ _AO_P_TOTAL=""
 _AO_P_DONE=0
 _AO_P_LAST_EV_DONE=-1
 _AO_NUM_RE='^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$'
-_AO_HAS_PRINTF_T=0
-if ((BASH_VERSINFO[0] > 4 || BASH_VERSINFO[1] >= 2)); then _AO_HAS_PRINTF_T=1; fi
+_AO_HAS_PRINTF_T=1 # bash >= 4.2 (checked above)
 
 # control characters 0x01..0x1f, for JSON escaping without forks
 _AO_CTRL=()

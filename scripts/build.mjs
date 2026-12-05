@@ -4,7 +4,7 @@
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, renameSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -12,6 +12,19 @@ const quiet = process.argv.includes('--quiet');
 const t0 = Date.now();
 const log = (msg) => {
   if (!quiet) console.log(`${new Date().toTimeString().slice(0, 8)} [build] ${msg}`);
+};
+
+// Windows：目标文件正被其他进程打开（并发构建、正在加载它的 node、杀毒软件）时 rename 会短暂报 EPERM/EBUSY/EACCES
+const renameRetry = (from, to) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      if (process.platform !== 'win32' || attempt >= 8 || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * 2 ** attempt);
+    }
+  }
 };
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
@@ -59,7 +72,7 @@ try {
         mkdirSync(dst, { recursive: true });
         place(src, dst);
       } else {
-        renameSync(src, dst);
+        renameRetry(src, dst);
         produced.add(dst);
       }
     }
@@ -90,7 +103,7 @@ const walk = (dir) => {
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p);
     else if (!name.startsWith('BUNDLE_SHA256')) {
-      hash.update(relative(join(root, 'dist'), p));
+      hash.update(relative(join(root, 'dist'), p).split(sep).join('/')); // 与平台无关的指纹
       hash.update(readFileSync(p));
     }
   }
@@ -98,6 +111,6 @@ const walk = (dir) => {
 walk(join(root, 'dist'));
 const sha = hash.digest('hex');
 writeFileSync(join(dist, `BUNDLE_SHA256.tmp-${process.pid}`), `${sha}\n`);
-renameSync(join(dist, `BUNDLE_SHA256.tmp-${process.pid}`), join(dist, 'BUNDLE_SHA256'));
+renameRetry(join(dist, `BUNDLE_SHA256.tmp-${process.pid}`), join(dist, 'BUNDLE_SHA256'));
 log(`bundle sha256 ${sha.slice(0, 16)}…`);
 log(`=== build SUCCEEDED | total ${((Date.now() - t0) / 1000).toFixed(1)}s ===`);

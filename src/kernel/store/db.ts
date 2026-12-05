@@ -2,8 +2,9 @@
 // 每个角色只由自己的进程打开自己的数据库；这里不做跨进程协调，单写者由 lock.ts 保证。
 
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { mkdirSync, statfsSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, realpathSync, statfsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 
 export type FsKind = 'local' | 'network';
 
@@ -31,11 +32,70 @@ export interface FsInfo {
   name: string;
 }
 
-/** 检测目录所在文件系统。Windows 上 UNC 路径按网络处理。 */
+/** macOS `mount` 输出中的网络 / 用户态文件系统名。 */
+const DARWIN_NETWORK_FS = new Set(['nfs', 'smbfs', 'afpfs', 'webdav', 'cifs', 'ftp', 'osxfuse', 'osxfusefs', 'macfuse', 'fusefs', 'sshfs']);
+
+export interface MountEntry {
+  mountPoint: string;
+  fsType: string;
+}
+
+/** 解析 BSD/macOS `mount` 输出：`<device> on <mountpoint> (<fstype>, <options…>)`。 */
+export function parseMountOutput(text: string): MountEntry[] {
+  const out: MountEntry[] = [];
+  for (const line of text.split('\n')) {
+    const m = /^.+? on (.+) \(([^,)]+)[,)]/.exec(line.trim());
+    if (m?.[1] !== undefined && m[2] !== undefined) out.push({ mountPoint: m[1], fsType: m[2].trim() });
+  }
+  return out;
+}
+
+/** 在挂载表中找覆盖 path 的最长挂载点，并按文件系统名判定类别。 */
+export function classifyByMounts(path: string, mounts: readonly MountEntry[]): FsInfo {
+  let best: MountEntry | undefined;
+  for (const m of mounts) {
+    const mp = m.mountPoint.replace(/\/+$/, '');
+    const covers = mp === '' ? path.startsWith('/') : path === mp || path.startsWith(`${mp}/`);
+    if (covers && (best === undefined || mp.length > best.mountPoint.replace(/\/+$/, '').length)) best = m;
+  }
+  if (best === undefined) return { kind: 'local', name: 'unknown' };
+  const type = best.fsType.toLowerCase();
+  const network = DARWIN_NETWORK_FS.has(type) || type.includes('fuse');
+  return { kind: network ? 'network' : 'local', name: type };
+}
+
+function detectFsDarwin(dir: string): FsInfo {
+  let path: string;
+  try {
+    path = realpathSync(dir); // /tmp → /private/tmp，/var → /private/var
+  } catch {
+    path = resolve(dir);
+  }
+  try {
+    const text = execFileSync('/sbin/mount', [], { encoding: 'utf8', timeout: 5_000, stdio: ['ignore', 'pipe', 'ignore'] });
+    return classifyByMounts(path, parseMountOutput(text));
+  } catch {
+    return { kind: 'local', name: 'unknown' };
+  }
+}
+
+/**
+ * 检测目录所在文件系统。
+ * - Linux：statfs f_type 魔数。
+ * - macOS：f_type 是内核动态分配的序号（与 Linux 魔数无关），改为解析 `mount` 输出，按最长挂载点前缀取文件系统名。
+ * - Windows：UNC 路径（\\server\share、\\?\UNC\…）按网络处理；映射到盘符的网络驱动器无法识别，按本地处理
+ *   （需要时用 forceFs 覆盖）。
+ * - 其他平台：按本地处理。
+ */
 export function detectFs(dir: string): FsInfo {
   if (process.platform === 'win32') {
-    return dir.startsWith('\\\\') ? { kind: 'network', name: 'unc' } : { kind: 'local', name: 'ntfs' };
+    const abs = resolve(dir);
+    if (/^\\\\[?.]\\UNC\\/i.test(abs)) return { kind: 'network', name: 'unc' };
+    if (/^\\\\[?.]\\/.test(abs)) return { kind: 'local', name: 'ntfs' };
+    return abs.startsWith('\\\\') ? { kind: 'network', name: 'unc' } : { kind: 'local', name: 'ntfs' };
   }
+  if (process.platform === 'darwin') return detectFsDarwin(dir);
+  if (process.platform !== 'linux') return { kind: 'local', name: 'unknown' };
   try {
     const type = statfsSync(dir).type >>> 0;
     const name = NETWORK_FS_MAGIC.get(type);

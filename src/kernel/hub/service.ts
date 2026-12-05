@@ -172,7 +172,7 @@ export class HubService {
     const info = this.store.session(owner);
     const name = st?.name ?? info?.name;
     const cwd = st?.cwd ?? info?.cwd;
-    return [name, cwd === undefined ? undefined : cwd.split('/').filter((x) => x.length > 0).pop()].filter((x) => x !== undefined).join(' · ') || owner.slice(0, 8);
+    return [name, cwd === undefined ? undefined : cwd.split(/[\\/]/).filter((x) => x.length > 0).pop()].filter((x) => x !== undefined).join(' · ') || owner.slice(0, 8);
   }
 
   #consumersFor(sessionId: string): string[] {

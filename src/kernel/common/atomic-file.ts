@@ -50,6 +50,54 @@ function fsyncDirSync(dir: string): void {
   }
 }
 
+/**
+ * Windows 上目标文件正被别的进程打开（读端、杀毒软件、索引服务）时，rename 覆盖会短暂失败（EPERM/EBUSY/EACCES）。
+ * 这些错误在 Windows 上重试一小段时间；POSIX 的 rename 是原子替换，不重试。
+ */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const RENAME_RETRY_DELAYS_MS = [10, 20, 40, 80, 160, 320, 640, 1_000, 1_000];
+
+/** 带 ±50% 抖动：多个写者同时替换同一目标时错开重试时刻。 */
+function retryDelay(attempt: number): number {
+  const base = RENAME_RETRY_DELAYS_MS[attempt] ?? 0;
+  return Math.round(base * (0.5 + Math.random()));
+}
+
+function shouldRetryRename(error: unknown, attempt: number): boolean {
+  if (process.platform !== 'win32' || attempt >= RENAME_RETRY_DELAYS_MS.length) return false;
+  const code = errorCode(error);
+  return code !== undefined && RENAME_RETRY_CODES.has(code);
+}
+
+/** 同步睡眠（不占 CPU）。只用于极短的重试等待。 */
+export function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+export function renameWithRetrySync(from: string, to: string): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (!shouldRetryRename(error, attempt)) throw error;
+      sleepSync(retryDelay(attempt));
+    }
+  }
+}
+
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fsp.rename(from, to);
+      return;
+    } catch (error) {
+      if (!shouldRetryRename(error, attempt)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, retryDelay(attempt)));
+    }
+  }
+}
+
 async function fsyncDirAsync(dir: string): Promise<void> {
   if (process.platform === 'win32') return;
   let handle: fsp.FileHandle | undefined;
@@ -86,7 +134,7 @@ export function writeFileAtomic(
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
-    fs.renameSync(tmp, target);
+    renameWithRetrySync(tmp, target);
   } catch (error) {
     if (fd !== undefined) {
       try {
@@ -120,7 +168,7 @@ export async function writeFileAtomicAsync(
     await handle.sync();
     await handle.close();
     handle = undefined;
-    await fsp.rename(tmp, target);
+    await renameWithRetry(tmp, target);
   } catch (error) {
     if (handle !== undefined) {
       try {

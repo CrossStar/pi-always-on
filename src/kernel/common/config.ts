@@ -75,6 +75,11 @@ export function defaultHome(): string {
   return resolve(process.env['PI_AO_HOME'] ?? join(homedir(), '.pi', 'always-on'));
 }
 
+/** 本机路径里开头的 `~` 展开为用户目录（接受 `~/x` 与 Windows 的 `~\x`）。 */
+export function expandHome(path: string): string {
+  return /^~(?=[\\/]|$)/.test(path) ? join(homedir(), path.slice(1)) : path;
+}
+
 export function loadConfig(home: string = defaultHome()): AoConfig {
   const file = join(home, 'config.json');
   let raw: Partial2<AoConfig> & { hub?: Partial<AoConfig['hub']>; exec?: Partial<AoConfig['exec']>; client?: AoConfig['client'] } = {};

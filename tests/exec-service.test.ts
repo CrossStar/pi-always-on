@@ -12,11 +12,17 @@ import { ExecService, type ExecConfig } from '../src/packs/research/exec/service
 import { Slurm } from '../src/packs/research/exec/slurm.ts';
 import type { StoredJob } from '../src/packs/research/exec/store.ts';
 import type { RunExitFile } from '../src/packs/research/run-contract.ts';
+import { findModernBash } from './fixtures/tools.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const NODE_SHIM = join(ROOT, 'tests', 'fixtures', 'node-tsx');
 const AO_EXEC = join(ROOT, 'src', 'runtime', 'ao-exec.ts');
 const posixOnly = { skip: process.platform === 'win32' ? 'POSIX only' : false } as const;
+const slurmOnly = { skip: process.platform === 'win32' ? 'sbatch / template launchers are POSIX-only (design.md §17)' : false } as const;
+const MODERN_BASH = findModernBash();
+const needsModernBash = {
+  skip: process.platform === 'win32' ? 'POSIX only' : MODERN_BASH === undefined ? 'ao_log.sh needs bash >= 4.2 (macOS: brew install bash)' : false,
+} as const;
 
 chmodSync(NODE_SHIM, 0o755);
 process.env['PI_AO_TEST_NODE'] = process.execPath;
@@ -122,12 +128,12 @@ test('local job exit 3 with traceback -> failed/code with evidence; readLog stde
   }
 });
 
-test('ao_log.sh result failed with exit 0 -> self_reported_failure / numeric', posixOnly, async () => {
+test('ao_log.sh result failed with exit 0 -> self_reported_failure / numeric', needsModernBash, async () => {
   const { service, cwd } = makeService();
   try {
     // --shell 用 /bin/sh；ao_log.sh 需要 bash，所以用 argv 形式
     const script = 'source "$PI_AO_LOG_LIB/ao_log.sh"; ao_start nanrun; ao_phase train; ao_metric step=1 loss=0.5; ao_result failed "loss=nan"; exit 0';
-    const job = await service.submit({ name: 'nan', category: 'smoke', spec: { command: ['bash', '-c', script], cwd, launcher: 'local' }, owner: 's1' });
+    const job = await service.submit({ name: 'nan', category: 'smoke', spec: { command: [MODERN_BASH ?? 'bash', '-c', script], cwd, launcher: 'local' }, owner: 's1' });
     const done = await terminal(service, job.id);
     assert.equal(done.exitCode, 0);
     assert.equal(done.state, 'failed');
@@ -268,7 +274,7 @@ function fakeSlurm(): FakeSlurm {
   return f;
 }
 
-test('sbatch: job script content, sbatch args, NODE_FAIL without exit.json -> scheduler_only/infra', async () => {
+test('sbatch: job script content, sbatch args, NODE_FAIL without exit.json -> scheduler_only/infra', slurmOnly, async () => {
   const f = fakeSlurm();
   f.userJobs = ['999|RUNNING|1:00:00|n1|p'];
   const { service, cwd } = makeService({ slurm: f.slurm, maxActiveSchedulerJobs: 8 });
@@ -323,7 +329,7 @@ test('sbatch: job script content, sbatch args, NODE_FAIL without exit.json -> sc
   }
 });
 
-test('template launcher: transient squeue failure keeps the task; allocation gone -> lost/infra', async () => {
+test('template launcher: transient squeue failure keeps the task; allocation gone -> lost/infra', slurmOnly, async () => {
   const f = fakeSlurm();
   // argv 前缀是 `true`：它忽略后面的 ao-exec 命令，什么也不执行
   const { service, cwd } = makeService({ slurm: f.slurm, launchers: { rs: { argv: ['true', '{jobId}', '--cwd', '{cwd}', '--'], handle: { slurmJobId: '{jobId}' }, stop: null } } });
@@ -351,7 +357,7 @@ test('template launcher: transient squeue failure keeps the task; allocation gon
   }
 });
 
-test('sbatch: job cap rejects submit with conflict', async () => {
+test('sbatch: job cap rejects submit with conflict', slurmOnly, async () => {
   const f = fakeSlurm();
   f.userJobs = ['777|RUNNING|1:00:00|n1|p'];
   const { service, cwd } = makeService({ slurm: f.slurm, maxActiveSchedulerJobs: 1 });
@@ -371,7 +377,7 @@ test('sbatch: job cap rejects submit with conflict', async () => {
   }
 });
 
-test('sbatch: stop requires approval, then scancel through the Slurm runner', async () => {
+test('sbatch: stop requires approval, then scancel through the Slurm runner', slurmOnly, async () => {
   const f = fakeSlurm();
   const { service, cwd } = makeService({ slurm: f.slurm });
   try {

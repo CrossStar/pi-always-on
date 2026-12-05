@@ -162,7 +162,7 @@ export function projectRelativePath(path: string, root: string | undefined): str
   const absolute = isAbsolute(rel) || rel.startsWith('/') || rel.startsWith('\\') || /^[A-Za-z]:/.test(rel) || rel.startsWith('~');
   if (absolute) {
     const base = root?.replace(/[\\/]+$/, '');
-    if (base === undefined || base === '' || !(rel === base || rel.startsWith(`${base}/`))) {
+    if (base === undefined || base === '' || !(rel === base || rel.startsWith(`${base}/`) || rel.startsWith(`${base}\\`))) {
       throw new Error(`path ${path} is outside the project root${root === undefined ? '' : ` ${root}`}`);
     }
     rel = rel.slice(base.length);

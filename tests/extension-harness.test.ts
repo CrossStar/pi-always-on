@@ -247,7 +247,7 @@ test('session_start connects and says hello', async () => {
 test('ao_run submits; nothing is claimed while busy; one followUp batch when idle; receipt → ack', async () => {
   const tool = h.tools.get('ao_run');
   assert.ok(tool);
-  const r = await tool.execute('call1', { name: 'harness-bad', command: ['sh', '-c', 'echo boom >&2; exit 3'], category: 'analysis' }, undefined, undefined, fc.ctx);
+  const r = await tool.execute('call1', { name: 'harness-bad', command: [process.execPath, '-e', 'console.error("boom"); process.exit(3)'], category: 'analysis' }, undefined, undefined, fc.ctx);
   const m = /Submitted (\S+) \(analysis\)/.exec(textOf(r));
   assert.ok(m, textOf(r));
   jobId = m[1] ?? '';

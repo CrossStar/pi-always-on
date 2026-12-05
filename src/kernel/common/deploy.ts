@@ -53,14 +53,22 @@ export async function ensureRemoteBundle(remote: RemoteSpec, distDir: string, lo
   if (check.code !== 0) throw new Error(`ssh ${remote.host} failed: ${check.stderr.trim().slice(-300)}`);
   if (check.stdout.trim() !== 'present') {
     log(`[deploy] ${remote.host}: installing bundle ${sha.slice(0, 12)} → ${dir}`);
-    const tar = spawn('tar', ['-C', distDir, '-czf', '-', '.'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    // 本地侧只用 tar（Windows 10+ 自带 System32\tar.exe），不依赖 POSIX shell；远端解包由远端 bash 完成
+    const tar = spawn('tar', ['-C', distDir, '-czf', '-', '.'], { stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true });
+    let tarError: Error | undefined;
+    tar.once('error', (error) => {
+      tarError = error; // 例如本机没有 tar；stdout 会结束，远端解包随之失败
+    });
     const tmp = `${dir}.tmp-$$`;
     const install = await runSsh(
       remote.host,
       loginShell(`umask 077 && mkdir -p ${tmp} && tar -xzf - -C ${tmp} && test "$(cat ${tmp}/BUNDLE_SHA256)" = ${sha} && mv ${tmp} ${dir} || { rm -rf ${tmp}; exit 1; }`),
       tar.stdout,
     );
-    if (install.code !== 0) throw new Error(`bundle install on ${remote.host} failed: ${install.stderr.trim().slice(-300)}`);
+    if (install.code !== 0 || tarError !== undefined) {
+      const why = tarError !== undefined ? `local tar failed: ${tarError.message}` : install.stderr.trim().slice(-300);
+      throw new Error(`bundle install on ${remote.host} failed: ${why}`);
+    }
     log(`[deploy] ${remote.host}: bundle ${sha.slice(0, 12)} installed`);
     // 只保留最近 3 个版本（正在运行的旧版本进程已把代码载入内存，删除目录不影响它）
     await runSsh(remote.host, loginShell(`cd ${remotePath(remote.home, 'runtime')} && ls -1dt */ 2>/dev/null | tail -n +4 | xargs -r rm -rf`));

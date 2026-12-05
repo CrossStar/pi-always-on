@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, utimesSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { BatchWriter, detectFs, migrate, openDatabase, transaction } from '../src/kernel/store/db.ts';
+import { BatchWriter, classifyByMounts, detectFs, migrate, openDatabase, parseMountOutput, transaction } from '../src/kernel/store/db.ts';
+import { expandHome } from '../src/kernel/common/config.ts';
+import { currentUser } from '../src/kernel/common/os-user.ts';
 import { InstanceLock, LockHeldError } from '../src/kernel/common/lock.ts';
-import { RpcPeer, RpcError, listen, connectLocal, socketAddress, type Handler } from '../src/kernel/rpc/peer.ts';
+import { RpcPeer, RpcError, listen, connectLocal, socketAddress, MAX_SOCKET_PATH_BYTES, type Handler } from '../src/kernel/rpc/peer.ts';
 import { newId, resolveId, shortId } from '../src/kernel/common/ids.ts';
 
 const tmp = (): string => mkdtempSync(join(tmpdir(), 'ao-core-'));
@@ -141,3 +143,53 @@ function makeDuplex(readFrom: PassThrough, writeTo: PassThrough): Duplex {
   readFrom.on('data', (chunk) => d.push(chunk));
   return d;
 }
+
+test('socketAddress: named pipe on Windows; short /tmp fallback for long POSIX paths', () => {
+  const short = socketAddress('/srv/ao', 'hub');
+  const long = socketAddress(`/var/folders/${'x'.repeat(120)}/T/ao`, 'hub');
+  if (process.platform === 'win32') {
+    assert.match(short, /^\\\\\.\\pipe\\pi-ao-[0-9a-f]{12}-hub$/);
+    return;
+  }
+  assert.equal(short, '/srv/ao/hub.sock');
+  assert.match(long, /^\/tmp\/pi-ao-\d+-[0-9a-f]{12}-hub\.sock$/);
+  assert.ok(Buffer.byteLength(long) <= MAX_SOCKET_PATH_BYTES);
+  assert.notEqual(long, socketAddress(`/var/folders/${'y'.repeat(120)}/T/ao`, 'hub'), 'different roots get different sockets');
+});
+
+test('listen/connectLocal work through the short-path fallback', { skip: process.platform === 'win32' && 'named pipes have no length limit' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), `ao-long-${'d'.repeat(110)}-`));
+  const address = socketAddress(dir, 'exec');
+  assert.ok(address.startsWith('/tmp/pi-ao-'));
+  const srv = await listen(address, new Map<string, Handler>([['echo', (p) => p]]));
+  const peer = await connectLocal(address);
+  assert.deepEqual(await peer.call('echo', 7), 7);
+  peer.close();
+  await srv.close();
+});
+
+test('macOS mount parsing: longest mount point wins; network types by name', () => {
+  const mounts = parseMountOutput(
+    [
+      '/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)',
+      '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)',
+      '//user@nas/share on /Volumes/share (smbfs, nodev, nosuid, mounted by user)',
+      'nas:/export on /Volumes/nfs dir (nfs, nodev)',
+    ].join('\n'),
+  );
+  assert.equal(mounts.length, 4);
+  assert.deepEqual(classifyByMounts('/System/Volumes/Data/Users/me', mounts), { kind: 'local', name: 'apfs' });
+  assert.deepEqual(classifyByMounts('/Volumes/share/proj', mounts), { kind: 'network', name: 'smbfs' });
+  assert.deepEqual(classifyByMounts('/Volumes/nfs dir/x', mounts), { kind: 'network', name: 'nfs' });
+  assert.deepEqual(classifyByMounts('/Volumes/sharex', mounts), { kind: 'local', name: 'apfs' });
+});
+
+test('expandHome and currentUser', () => {
+  assert.equal(expandHome('~'), homedir());
+  assert.equal(expandHome('~/a'), join(homedir(), 'a'));
+  assert.equal(expandHome('~x/a'), '~x/a');
+  assert.equal(expandHome('/abs'), '/abs');
+  assert.equal(currentUser({ USERNAME: 'win' }), 'win');
+  assert.equal(currentUser({ USER: 'posix', USERNAME: 'win' }), 'posix');
+  assert.ok(currentUser({}).length > 0);
+});

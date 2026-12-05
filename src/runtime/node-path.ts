@@ -8,7 +8,8 @@ export function findNode(): string {
   if (override !== undefined && override.length > 0) return override;
   const versions = process.versions as Record<string, string | undefined>;
   if (versions['bun'] === undefined && versions['deno'] === undefined) return process.execPath;
-  const names = process.platform === 'win32' ? ['node.exe', 'node.cmd'] : ['node'];
+  // 只找 node.exe：spawn 不经 shell 无法启动 .cmd/.bat（Node 自 CVE-2024-27980 起直接报 EINVAL）
+  const names = process.platform === 'win32' ? ['node.exe'] : ['node'];
   for (const dir of (process.env['PATH'] ?? '').split(delimiter)) {
     for (const name of names) {
       const candidate = join(dir, name);

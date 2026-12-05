@@ -350,8 +350,9 @@ class Run:
         start = _now()
         self._t0 = time.monotonic()
         self.dir = self._make_dir(start)
-        self._log_f = open(self.dir / "run.log", "a", encoding="utf-8", buffering=1)
-        self._ev_f = open(self.dir / "events.jsonl", "a", encoding="utf-8", buffering=1)
+        # newline="\n": keep LF on Windows too (text mode would write CRLF; readers expect LF)
+        self._log_f = open(self.dir / "run.log", "a", encoding="utf-8", buffering=1, newline="\n")
+        self._ev_f = open(self.dir / "events.jsonl", "a", encoding="utf-8", buffering=1, newline="\n")
         self._last_date = start.strftime("%Y-%m-%d")
         cwd = os.getcwd()
         data: Dict[str, Any] = {

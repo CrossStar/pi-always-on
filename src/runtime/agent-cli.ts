@@ -1,7 +1,7 @@
 // `pi-always-on agent doctor | install`（design.md §16.4）。
 
 import { dirname, join } from 'node:path';
-import { loadConfig } from '../kernel/common/config.ts';
+import { expandHome, loadConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { sshOpener } from '../kernel/hub/peers.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
@@ -35,7 +35,7 @@ export async function agentCommand(sub: string | undefined, flags: Record<string
   if (sub === 'doctor') {
     const { runDoctor, formatDoctorReport } = await import('../agent-host/doctor.ts');
     const config = loadConfig(home);
-    const storageDir = (flags['storage'] ?? config.agent?.storageDir ?? config.hub.agent?.storageDir ?? join(home, 'agent')).replace(/^~(?=\/|$)/, process.env['HOME'] ?? '~');
+    const storageDir = expandHome(flags['storage'] ?? config.agent?.storageDir ?? config.hub.agent?.storageDir ?? join(home, 'agent'));
     const models = new Set<string>();
     const local = config.hub.agent?.models;
     if (local !== undefined) {

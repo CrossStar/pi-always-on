@@ -4,6 +4,7 @@
 // 规则全部确定性；不因等级放宽底线（作业数上限、不碰非自主创建的作业、不取消分配、正式实验必须过 gate）。
 
 import { createHash } from 'node:crypto';
+import { posix, win32 } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import type { PackContext } from '../../kernel/hub/interfaces.ts';
@@ -64,6 +65,9 @@ CREATE TABLE IF NOT EXISTS research_autonomy_log(id INTEGER PRIMARY KEY AUTOINCR
 const LEVELS: Level[] = ['L0', 'L1', 'L2', 'L3'];
 export const levelAtLeast = (l: Level, min: Level): boolean => LEVELS.indexOf(l) >= LEVELS.indexOf(min);
 
+/** 项目路径在执行节点上解释，执行节点未必与 hub 同一平台：POSIX 与 Windows 绝对路径都接受。 */
+const isAbsolutePath = (p: string): boolean => posix.isAbsolute(p) || win32.isAbsolute(p);
+
 /** 校验配置；返回错误列表。 */
 export function validateProfile(p: AutonomyProfile): string[] {
   const errors: string[] = [];
@@ -72,7 +76,7 @@ export function validateProfile(p: AutonomyProfile): string[] {
   if (!(p.budget?.gpuHours > 0)) errors.push('budget.gpuHours must be > 0');
   if (p.level === 'L3' && p.explore === undefined) errors.push('L3 needs an explore space');
   if (p.explore !== undefined) {
-    if (!p.explore.project.startsWith('/')) errors.push('explore.project must be absolute');
+    if (!isAbsolutePath(p.explore.project)) errors.push('explore.project must be absolute');
     if (Object.keys(p.explore.space ?? {}).length === 0) errors.push('explore.space is empty');
     if (!(p.explore.maxRuns > 0)) errors.push('explore.maxRuns must be > 0');
   }

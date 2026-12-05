@@ -1,0 +1,4 @@
+# 统一 LF：Windows 检出时 lib/bash/ao_log.sh 等脚本若变成 CRLF，bash 会执行失败，bundle 指纹也会随平台变化。
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf

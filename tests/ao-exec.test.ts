@@ -61,7 +61,7 @@ function alive(pid: number): boolean {
 
 test('parseArgs validates arguments', () => {
   assert.deepEqual(parseArgs(['--run', '/tmp/x/r9', '--', 'echo', 'a']), {
-    runDir: '/tmp/x/r9',
+    runDir: path.resolve('/tmp/x/r9'), // Windows 上解析为当前盘符下的绝对路径
     runId: 'r9',
     shell: false,
     command: ['echo', 'a'],

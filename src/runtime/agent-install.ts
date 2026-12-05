@@ -5,7 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, win32 } from 'node:path';
 
 export const SERVICE_NAME = 'pi-always-on-agent';
 export const LAUNCHD_LABEL = 'dev.pi.always-on.agent';
@@ -81,10 +81,34 @@ function winQuote(s: string): string {
   return /[\s"]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
 }
 
-/** schtasks 参数：登录时启动（不需要管理员权限）。 */
-export function schtasksArgs(spec: ServiceSpec): string[] {
-  const command = [spec.node, '--disable-warning=ExperimentalWarning', spec.cli, 'daemon', '--home', spec.home].map(winQuote).join(' ');
+/**
+ * schtasks 参数：登录时启动（不需要管理员权限）。
+ * 给出 script 时 /TR 指向该 .cmd 启动脚本（见 windowsStartScript）：/TR 有 261 字符上限，而且直接跑 node 会留下
+ * 一个可见的控制台窗口、stdout 日志也会丢失。
+ */
+export function schtasksArgs(spec: ServiceSpec, script?: string): string[] {
+  const command =
+    script !== undefined ? winQuote(script) : [spec.node, '--disable-warning=ExperimentalWarning', spec.cli, 'daemon', '--home', spec.home].map(winQuote).join(' ');
   return ['/Create', '/F', '/SC', 'ONLOGON', '/RL', 'LIMITED', '/TN', SERVICE_NAME, '/TR', command];
+}
+
+function cmdArg(s: string): string {
+  if (/["\r\n]/.test(s)) throw new Error(`cannot place ${JSON.stringify(s)} in a .cmd script`);
+  return `"${s.replace(/%/g, '%%')}"`;
+}
+
+/**
+ * Windows 登录启动脚本：用 `cli start` 拉起分离且隐藏窗口的 daemon（日志写 <home>/logs/daemon.log），
+ * 脚本自身随即退出，只在登录时短暂闪现一个控制台窗口。
+ */
+export function windowsStartScript(spec: ServiceSpec): string {
+  const env = Object.entries(spec.env ?? {}).map(([k, v]) => {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`invalid environment variable name ${JSON.stringify(k)}`);
+    return `set ${cmdArg(`${k}=${v}`)}`;
+  });
+  const log = win32.join(spec.home, 'logs', 'agent-start.log');
+  const run = [spec.node, '--disable-warning=ExperimentalWarning', spec.cli, 'start', '--home', spec.home].map(cmdArg).join(' ');
+  return ['@echo off', 'rem pi-always-on agent: started at logon by Task Scheduler', 'setlocal', ...env, `${run} >> ${cmdArg(log)} 2>&1`, ''].join('\r\n');
 }
 
 /** 合并写入 agent 角色配置：roles=['agent']，client.hub.ssh=<hub>；保留其他字段。 */
@@ -161,7 +185,10 @@ export function installAgent(o: InstallOptions): InstallResult {
       ['launchctl', 'load', '-w', path],
     ];
   } else if (platform === 'win32') {
-    result.commands = [['schtasks', ...schtasksArgs(spec)], ['schtasks', '/Run', '/TN', SERVICE_NAME]];
+    const script = join(o.home, 'agent-start.cmd');
+    writeFileSync(script, windowsStartScript(spec));
+    result.servicePath = script;
+    result.commands = [['schtasks', ...schtasksArgs(spec, script)], ['schtasks', '/Run', '/TN', SERVICE_NAME]];
   } else {
     result.errors.push(`unsupported platform ${platform}; start "pi-always-on daemon --home ${o.home}" yourself`);
   }

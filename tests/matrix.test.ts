@@ -46,7 +46,7 @@ test('matrix respects concurrency and completes all cells', async () => {
   const created = (await client.call('research.matrix.create', {
     name: 'sweep',
     category: 'analysis',
-    spec: { command: ['sh', '-c', 'sleep 0.4; echo cell=$AO_CELL'], cwd, launcher: 'local' },
+    spec: { command: [process.execPath, '-e', 'setTimeout(() => console.log("cell=" + process.env.AO_CELL), 400)'], cwd, launcher: 'local' },
     cells: ['a', 'b', 'c', 'd', 'e'].map((key) => ({ key })),
     concurrency: 2,
   })) as { id: string };
@@ -81,8 +81,8 @@ test('pipeline: eval stage starts only after train stage completes', async () =>
     title: 'pipeline',
     fields: {
       stages: [
-        { name: 'train', category: 'analysis', spec: { command: ['sh', '-c', `sleep 0.3; echo train-$AO_CELL >> ${marker}`], cwd, launcher: 'local' }, cells: [{ key: 's0' }, { key: 's1' }] },
-        { name: 'eval', after: ['train'], category: 'analysis', spec: { command: ['sh', '-c', `echo eval >> ${marker}`], cwd, launcher: 'local' } },
+        { name: 'train', category: 'analysis', spec: { command: [process.execPath, '-e', `setTimeout(() => require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'train-' + process.env.AO_CELL + '\\n'), 300)`], cwd, launcher: 'local' }, cells: [{ key: 's0' }, { key: 's1' }] },
+        { name: 'eval', after: ['train'], category: 'analysis', spec: { command: [process.execPath, '-e', `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'eval\\n')`], cwd, launcher: 'local' } },
       ],
     },
   })) as { id: string };
@@ -104,8 +104,8 @@ test('failed stage blocks dependents and reports', async () => {
     title: 'pipeline-fail',
     fields: {
       stages: [
-        { name: 'train', category: 'analysis', spec: { command: ['sh', '-c', 'exit 2'], cwd, launcher: 'local' } },
-        { name: 'eval', after: ['train'], category: 'analysis', spec: { command: ['true'], cwd, launcher: 'local' } },
+        { name: 'train', category: 'analysis', spec: { command: [process.execPath, '-e', 'process.exit(2)'], cwd, launcher: 'local' } },
+        { name: 'eval', after: ['train'], category: 'analysis', spec: { command: [process.execPath, '-e', ''], cwd, launcher: 'local' } },
       ],
     },
   })) as { id: string };

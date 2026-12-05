@@ -2,7 +2,7 @@
 // 断线自动重连，并重新 session.hello。
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, openSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
@@ -156,4 +156,5 @@ export function startLocalDaemon(home: string): void {
     windowsHide: true,
   });
   child.unref();
+  closeSync(out); // 子进程已持有自己的副本
 }

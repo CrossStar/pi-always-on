@@ -2,6 +2,7 @@
 // 只依赖 node:fs；按 statfs 的 f_type 魔数识别常见网络 / 并行 / 用户态文件系统。
 
 import { statfs } from 'node:fs/promises';
+import { detectFs } from '../kernel/store/db.ts';
 
 /** 已知的非本地文件系统魔数（Linux statfs f_type）。 */
 export const NETWORK_FS_MAGIC: Readonly<Record<string, number>> = {
@@ -11,12 +12,18 @@ export const NETWORK_FS_MAGIC: Readonly<Record<string, number>> = {
   cifs: 0xff534d42,
   smb2: 0xfe534d42,
   fuse: 0x65735546,
+  /** 非 Linux 平台上由 detectFs（macOS 解析 mount、Windows 识别 UNC）判定为网络盘时使用的内部标记，不是真实魔数。 */
+  remote: 0x524d5446,
 };
 
 /** 读取目录所在文件系统的类型号；测试可替换。 */
 export type FsTypeProbe = (dir: string) => Promise<number | bigint>;
 
-export const defaultFsTypeProbe: FsTypeProbe = async (dir) => (await statfs(dir)).type;
+/** Linux 用 statfs f_type；其他平台 f_type 不是这些魔数，改用 detectFs 的判定。 */
+export const defaultFsTypeProbe: FsTypeProbe = async (dir) => {
+  if (process.platform !== 'linux') return detectFs(dir).kind === 'network' ? NETWORK_FS_MAGIC['remote']! : 0;
+  return (await statfs(dir)).type;
+};
 
 /** 返回网络文件系统的名字；本地盘或无法识别时返回 undefined。 */
 export function networkFsName(type: number | bigint): string | undefined {
@@ -27,7 +34,7 @@ export function networkFsName(type: number | bigint): string | undefined {
   return undefined;
 }
 
-/** 目录在网络文件系统上时抛错。Windows / macOS 上 statfs 不报这些魔数，视为本地。 */
+/** 目录在网络文件系统上时抛错。 */
 export async function assertLocalDisk(dir: string, probe: FsTypeProbe = defaultFsTypeProbe): Promise<void> {
   const type = await probe(dir);
   const name = networkFsName(type);

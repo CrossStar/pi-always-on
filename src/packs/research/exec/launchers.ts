@@ -8,6 +8,7 @@ import type { RunSpec, SchedulerEvidence } from '../domain/job.ts';
 import { RUN_ENV } from '../run-contract.ts';
 import type { Slurm } from './slurm.ts';
 import { jobOutcome } from './slurm.ts';
+import { terminateTree } from '../../../runtime/windows-tree.ts';
 
 export interface AoExecCommand {
   /** 执行节点上可用的 node 可执行文件。 */
@@ -53,6 +54,11 @@ function childEnv(req: LaunchRequest): NodeJS.ProcessEnv {
   return { ...process.env, ...(req.spec.env ?? {}), [RUN_ENV.logLib]: join(req.logLibDir) };
 }
 
+/** sbatch 与模板 launcher 只在 POSIX 执行节点上可用（design.md §17）；Windows 上明确拒绝。 */
+function assertPosixLauncher(name: string, platform: NodeJS.Platform = process.platform): void {
+  if (platform === 'win32') throw new Error(`launcher ${name} is POSIX-only (Slurm); use launcher "local" on Windows`);
+}
+
 export function pidAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -92,6 +98,12 @@ export class LocalLauncher implements Launcher {
   async stop(handle: Handle): Promise<void> {
     const pid = handle['pid'];
     if (typeof pid !== 'number') return;
+    if (process.platform === 'win32') {
+      // Windows 上 process.kill(pid, 'SIGTERM') 等同 TerminateProcess：只杀 ao-exec，子进程成为孤儿。
+      // 改用 taskkill /T 终止整棵进程树；ao-exec 来不及写 exit.json，判定走“stopRequested + 无退出记录 → killed/stopped”。
+      if (pidAlive(pid)) await terminateTree(pid, { graceMs: 2_000 });
+      return;
+    }
     try {
       process.kill(pid, 'SIGTERM'); // ao-exec 自己转发给子进程组，并在期限内写 exit.json
     } catch {
@@ -113,6 +125,7 @@ export class SbatchLauncher implements Launcher {
   }
 
   async launch(req: LaunchRequest): Promise<Handle> {
+    assertPosixLauncher(this.name);
     const script = join(req.runDir, 'job.sbatch');
     const vars = { ...(req.spec.env ?? {}), [RUN_ENV.logLib]: req.logLibDir, PI_AO_EXEC_ECHO: '0' };
     for (const k of Object.keys(vars)) {
@@ -203,6 +216,7 @@ export class TemplateLauncher implements Launcher {
   }
 
   async launch(req: LaunchRequest): Promise<Handle> {
+    assertPosixLauncher(this.name);
     const vars = this.#vars(req);
     const prefix = this.#config.argv.map((a) => fill(a, vars));
     const [file, ...rest] = prefix;

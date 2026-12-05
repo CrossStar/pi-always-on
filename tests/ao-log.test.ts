@@ -6,10 +6,20 @@ import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findModernBash, findPython } from "./fixtures/tools.ts";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const PY_LIB = join(ROOT, "lib", "python");
 const SH_LIB = join(ROOT, "lib", "bash", "ao_log.sh");
+const PYTHON = findPython();
+const BASH = findModernBash();
+const skipPython = PYTHON === undefined ? "no Python 3 interpreter (python3 / python / py -3) found" : false;
+const skipBash =
+  process.platform === "win32"
+    ? "ao_log.sh needs a POSIX bash >= 4.2 (not supported on Windows)"
+    : BASH === undefined
+      ? "no bash >= 4.2 found (macOS: brew install bash)"
+      : false;
 
 interface AoEvent {
   v: number;
@@ -49,14 +59,15 @@ function baseEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
 function runPython(cwd: string, code: string, env: Record<string, string>, args: string[] = []): RunOutcome {
   const script = join(cwd, "script.py");
   writeFileSync(script, `import sys\nsys.path.insert(0, ${JSON.stringify(PY_LIB)})\n${code}`);
-  const r = spawnSync("python3", [script, ...args], { cwd, env: baseEnv(env), encoding: "utf8", timeout: 60_000 });
+  const [py = "python3", ...pre] = PYTHON ?? [];
+  const r = spawnSync(py, [...pre, script, ...args], { cwd, env: baseEnv(env), encoding: "utf8", timeout: 60_000, windowsHide: true });
   return { code: r.status, stderr: r.stderr };
 }
 
 function runBash(cwd: string, code: string, env: Record<string, string>, args: string[] = []): RunOutcome {
   const script = join(cwd, "script.sh");
   writeFileSync(script, `set -euo pipefail\nsource ${JSON.stringify(SH_LIB)}\n${code}`);
-  const r = spawnSync("bash", [script, ...args], { cwd, env: baseEnv(env), encoding: "utf8", timeout: 60_000 });
+  const r = spawnSync(BASH ?? "bash", [script, ...args], { cwd, env: baseEnv(env), encoding: "utf8", timeout: 60_000 });
   return { code: r.status, stderr: r.stderr };
 }
 
@@ -172,7 +183,7 @@ ao_result succeeded "acc=0.81" acc=0.81
 ao_end
 `;
 
-describe("ao_log.py", () => {
+describe("ao_log.py", { skip: skipPython }, () => {
   it("writes run.log and events.jsonl into PI_AO_RUN_DIR", () => {
     const cwd = tempDir();
     try {
@@ -290,7 +301,7 @@ describe("ao_log.py", () => {
   });
 });
 
-describe("ao_log.sh", () => {
+describe("ao_log.sh", { skip: skipBash }, () => {
   it("writes run.log and events.jsonl into PI_AO_RUN_DIR", () => {
     const cwd = tempDir();
     try {
@@ -423,7 +434,7 @@ describe("ao_log.sh", () => {
   });
 });
 
-describe("Python/Bash consistency", () => {
+describe("Python/Bash consistency", { skip: skipPython || skipBash }, () => {
   it("same top-level keys per event type", () => {
     const cwd = tempDir();
     try {

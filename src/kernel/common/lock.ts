@@ -5,6 +5,7 @@
 import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { randomBytes } from 'node:crypto';
+import { sleepSync } from './atomic-file.ts';
 
 export interface LockOwner {
   host: string;
@@ -84,7 +85,13 @@ export class InstanceLock {
         }
         return new InstanceLock(path, owner, options.heartbeatMs ?? 10_000);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        // Windows：删除待完成（delete pending）的文件上 O_EXCL 创建会报 EPERM，等同于仍被占用，重试
+        if (process.platform === 'win32' && code === 'EPERM') {
+          sleepSync(50);
+          continue;
+        }
+        if (code !== 'EEXIST') throw error;
       }
       const current = readOwner(path);
       let stale: boolean;
@@ -101,7 +108,10 @@ export class InstanceLock {
       try {
         renameSync(path, `${path}.stale-${process.pid}-${randomBytes(3).toString('hex')}`);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        const code = (error as NodeJS.ErrnoException).code;
+        // Windows 上目标正被另一进程打开（例如另一个接管者正在读）时 rename 会短暂失败：下一轮再试
+        const transient = process.platform === 'win32' && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES');
+        if (code !== 'ENOENT' && !transient) throw error;
       }
     }
     throw new LockHeldError(path, readOwner(path));

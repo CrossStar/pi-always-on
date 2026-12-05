@@ -95,7 +95,7 @@ test('offline task: failure is diagnosed by the background agent and recorded in
     name: 'train',
     category: 'analysis',
     brief: brief.id,
-    spec: { command: ['sh', '-c', 'echo "KeyError: lr" >&2; exit 1'], cwd: project, launcher: 'local' },
+    spec: { command: [process.execPath, '-e', 'process.stderr.write("KeyError: lr\\n"); process.exit(1)'], cwd: project, launcher: 'local' },
   })) as { job: { id: string; owner: string } };
   jobId = sub.job.id;
   assert.equal(sub.job.owner, task.id);

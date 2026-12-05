@@ -1,11 +1,11 @@
 // pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { connect } from 'node:net';
-import { defaultHome, loadConfig } from '../kernel/common/config.ts';
+import { defaultHome, expandHome, loadConfig } from '../kernel/common/config.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
 import { hhmmss, makeLogger, startDaemon } from './daemon.ts';
 import { runtimePaths } from './paths.ts';
@@ -48,6 +48,7 @@ export async function ensureDaemon(home: string, role: string, timeoutMs = 15_00
     env: process.env,
   });
   child.unref();
+  closeSync(out); // 子进程已持有自己的副本
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     await new Promise((r) => setTimeout(r, 200));
@@ -60,7 +61,7 @@ export async function ensureDaemon(home: string, role: string, timeoutMs = 15_00
 async function main(argv: string[]): Promise<number> {
   const { positional, flags } = parseFlags(argv);
   const command = positional[0] ?? 'help';
-  const home = flags['home'] !== undefined ? flags['home'].replace(/^~(?=\/|$)/, process.env['HOME'] ?? '~') : defaultHome();
+  const home = flags['home'] !== undefined ? resolve(expandHome(flags['home'])) : defaultHome();
   switch (command) {
     case 'daemon': {
       const log = makeLogger();

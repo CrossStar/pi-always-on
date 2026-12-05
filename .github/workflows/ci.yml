@@ -24,6 +24,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: modern bash (macOS ships bash 3.2; lib/bash/ao_log.sh needs >= 4.2)
+        if: runner.os == 'macOS'
+        run: brew install bash coreutils
       - run: npm ci --no-audit --no-fund
       - run: npm run typecheck
       - run: npm run build

@@ -3,7 +3,7 @@
 
 import { createServer, connect, type Server, type Socket } from 'node:net';
 import { createHash } from 'node:crypto';
-import { existsSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, unlinkSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import type { Duplex } from 'node:stream';
 
@@ -223,13 +223,36 @@ export class RpcPeer extends EventEmitter {
   }
 }
 
-/** 角色进程的本地监听地址：POSIX 为 service root 下的 socket，Windows 为命名管道。 */
+/**
+ * 角色进程的本地监听地址：POSIX 为 service root 下的 socket，Windows 为命名管道。
+ * sockaddr_un 的路径上限在 Linux 为 108 字节、macOS 为 104 字节；service root 很深时（例如 macOS 的
+ * /var/folders/…/T/ 临时目录）退回到 /tmp 下由 uid + service root 哈希命名的短路径。
+ */
 export function socketAddress(serviceRoot: string, role: string): string {
+  const hash = createHash('sha256').update(serviceRoot).digest('hex').slice(0, 12);
   if (process.platform === 'win32') {
-    const hash = createHash('sha256').update(serviceRoot).digest('hex').slice(0, 12);
     return `\\\\.\\pipe\\pi-ao-${hash}-${role}`;
   }
-  return `${serviceRoot}/${role}.sock`;
+  const preferred = `${serviceRoot}/${role}.sock`;
+  if (Buffer.byteLength(preferred) <= MAX_SOCKET_PATH_BYTES) return preferred;
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+  return `${SHORT_SOCKET_PREFIX}${uid}-${hash}-${role}.sock`;
+}
+
+/** 留出余量：macOS 的 sun_path 为 104 字节（含结尾 NUL）。 */
+export const MAX_SOCKET_PATH_BYTES = 100;
+const SHORT_SOCKET_PREFIX = '/tmp/pi-ao-';
+
+/** /tmp 下的短 socket 是共享目录：只接受属于当前用户的 socket，避免连到他人抢先创建的监听者。 */
+function checkSharedSocketOwner(address: string): void {
+  if (process.platform === 'win32' || !address.startsWith(SHORT_SOCKET_PREFIX) || typeof process.getuid !== 'function') return;
+  let uid: number;
+  try {
+    uid = lstatSync(address).uid;
+  } catch {
+    return; // 不存在：交给 connect/listen 报错或创建
+  }
+  if (uid !== process.getuid()) throw new Error(`refusing socket ${address}: owned by uid ${uid}, not ${process.getuid()}`);
 }
 
 export interface RpcServer {
@@ -240,7 +263,10 @@ export interface RpcServer {
 
 /** 在本地地址上监听。调用前应已持有单实例锁，因此可以安全删除残留的 socket 文件。 */
 export function listen(address: string, handlers: ReadonlyMap<string, Handler>, onPeer?: (peer: RpcPeer) => void): Promise<RpcServer> {
-  if (process.platform !== 'win32' && existsSync(address)) unlinkSync(address);
+  if (process.platform !== 'win32' && existsSync(address)) {
+    checkSharedSocketOwner(address);
+    unlinkSync(address);
+  }
   const peers = new Set<RpcPeer>();
   const server = createServer((socket: Socket) => {
     const peer = new RpcPeer(socket, handlers, 'client');
@@ -252,6 +278,13 @@ export function listen(address: string, handlers: ReadonlyMap<string, Handler>, 
     server.once('error', reject);
     server.listen(address, () => {
       server.off('error', reject);
+      if (process.platform !== 'win32' && address.startsWith(SHORT_SOCKET_PREFIX)) {
+        try {
+          chmodSync(address, 0o600);
+        } catch {
+          // 尽力而为
+        }
+      }
       resolve({
         server,
         peers,
@@ -268,6 +301,12 @@ export function listen(address: string, handlers: ReadonlyMap<string, Handler>, 
 /** 连接本地角色进程。 */
 export function connectLocal(address: string, handlers: ReadonlyMap<string, Handler> = new Map(), name = 'local'): Promise<RpcPeer> {
   return new Promise((resolve, reject) => {
+    try {
+      checkSharedSocketOwner(address);
+    } catch (error) {
+      reject(error);
+      return;
+    }
     const socket = connect(address);
     socket.once('error', reject);
     socket.once('connect', () => {

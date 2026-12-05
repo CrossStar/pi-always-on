@@ -5,6 +5,7 @@ import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { newId } from '../../../kernel/common/ids.ts';
+import { currentUser } from '../../../kernel/common/os-user.ts';
 import { readJsonIfComplete, writeFileAtomic } from '../../../kernel/common/atomic-file.ts';
 import { EventTypes, type AoEvent, type NewEvent, type Severity } from '../../../kernel/domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../../../kernel/rpc/peer.ts';
@@ -186,7 +187,7 @@ export class ExecService {
     if (req.matrix !== undefined) specFile.matrix = req.matrix;
     if (req.spec.resumedFrom !== undefined) specFile.resumedFrom = req.spec.resumedFrom;
     writeFileAtomic(join(runDir, RUN_FILES.spec), JSON.stringify(specFile, null, 2));
-    const user = req.user ?? process.env['USER'] ?? 'user';
+    const user = req.user ?? currentUser();
     this.store.insertJob({
       id: jobId,
       name: req.name,
@@ -220,7 +221,7 @@ export class ExecService {
     if (launcher.name === 'sbatch') this.store.setSource(jobId, 'slurm', join(runDir, 'slurm.out'), 'file');
     for (const extra of req.spec.logs ?? []) {
       const path = isAbsolute(extra) ? extra : resolve(req.spec.cwd, extra);
-      this.store.setSource(jobId, extra.split('/').pop() ?? extra, path, 'file');
+      this.store.setSource(jobId, extra.split(/[\\/]/).pop() || extra, path, 'file');
     }
     try {
       const handle = await launcher.launch({
@@ -262,7 +263,7 @@ export class ExecService {
       handle,
       attempt: 1,
       owner: req.owner,
-      user: req.user ?? process.env['USER'] ?? 'user',
+      user: req.user ?? currentUser(),
       brief: req.brief,
       matrix: undefined,
       createdAt: this.#now(),
@@ -271,7 +272,7 @@ export class ExecService {
       exitCode: undefined,
       summary: undefined,
     });
-    for (const f of req.watch.files ?? []) this.store.setSource(jobId, f.split('/').pop() ?? f, f, 'file');
+    for (const f of req.watch.files ?? []) this.store.setSource(jobId, f.split(/[\\/]/).pop() || f, f, 'file');
     return this.store.getJob(jobId)!;
   }
 
@@ -346,7 +347,7 @@ export class ExecService {
             emit: (job, type, severity, dedupeKey, payload) => {
               const ev: NewEvent =
                 job === undefined
-                  ? { type, severity, dedupeKey, subject: {}, payload, owner: 'system', user: process.env['USER'] ?? 'user' }
+                  ? { type, severity, dedupeKey, subject: {}, payload, owner: 'system', user: currentUser() }
                   : this.#event(job, type, severity, dedupeKey, payload);
               this.store.publish(this.store.appendEvent(ev));
             },

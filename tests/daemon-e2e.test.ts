@@ -48,8 +48,8 @@ test('submit → terminal events delivered to the session as one batch, then ack
   assert.equal(hello.pending, 0);
   const notified = new Promise((resolve) => client.onNotification('events.available', resolve));
   const cwd = mkdtempSync(join(tmpdir(), 'ao-e2e-cwd-'));
-  const a = (await client.call('run.submit', { name: 'ok', category: 'analysis', spec: { command: ['sh', '-c', 'echo hello; exit 0'], cwd, launcher: 'local' } })) as { job: { id: string } };
-  const b = (await client.call('run.submit', { name: 'bad', category: 'analysis', spec: { command: ['sh', '-c', 'echo boom >&2; exit 3'], cwd, launcher: 'local' } })) as { job: { id: string } };
+  const a = (await client.call('run.submit', { name: 'ok', category: 'analysis', spec: { command: [process.execPath, '-e', 'console.log("hello")'], cwd, launcher: 'local' } })) as { job: { id: string } };
+  const b = (await client.call('run.submit', { name: 'bad', category: 'analysis', spec: { command: [process.execPath, '-e', 'console.error("boom"); process.exit(3)'], cwd, launcher: 'local' } })) as { job: { id: string } };
   await notified;
   const terminal = await waitFor(async () => {
     const list = (await client.call('jobs.list', { limit: 10 })) as { jobs: { id: string; state: string }[] }[];

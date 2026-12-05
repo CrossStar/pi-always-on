@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxProvider } from '@earendil-works/pi-ai/providers/faux';
-import { agentRoleConfig, installAgent, launchdPlist, schtasksArgs, systemdUnit, SERVICE_NAME } from '../src/runtime/agent-install.ts';
+import { agentRoleConfig, installAgent, launchdPlist, schtasksArgs, systemdUnit, windowsStartScript, SERVICE_NAME } from '../src/runtime/agent-install.ts';
 import { formatDoctorReport, PINNED_DURABLE_VERSION, runDoctor, versionAtLeast, type DoctorProbes } from '../src/agent-host/doctor.ts';
 import { NETWORK_FS_MAGIC } from '../src/agent-host/fs-check.ts';
 import { sha256File, snapshotStorage } from '../src/agent-host/snapshot.ts';
@@ -164,4 +164,20 @@ test('snapshotStorage: VACUUM INTO gives a consistent copy that includes WAL con
   copy.close();
   db.close();
   assert.throws(() => snapshotStorage(join(dir, 'missing.sqlite'), join(dir, 'x.sqlite')), /no database/);
+});
+
+test('Windows: schtasks runs a .cmd start script (short /TR, hidden detached daemon, CRLF, %% escaped)', () => {
+  const win = { node: 'C:\\Program Files\\nodejs\\node.exe', cli: 'C:\\Users\\me\\AppData\\pi\\cli.mjs', home: 'C:\\Users\\me\\.pi\\always-on', env: { HTTPS_PROXY: 'http://p:3128/100%' } };
+  const script = windowsStartScript(win);
+  assert.ok(script.startsWith('@echo off\r\n'));
+  assert.match(script, /^set "HTTPS_PROXY=http:\/\/p:3128\/100%%"\r$/m);
+  assert.match(script, /^"C:\\Program Files\\nodejs\\node\.exe" "--disable-warning=ExperimentalWarning" "C:\\Users\\me\\AppData\\pi\\cli\.mjs" "start" "--home" "C:\\Users\\me\\\.pi\\always-on" >> "C:\\Users\\me\\\.pi\\always-on\\logs\\agent-start\.log" 2>&1\r$/m);
+  assert.throws(() => windowsStartScript({ ...win, home: 'C:\\a"b' }), /cannot place/);
+  const args = schtasksArgs(win, 'C:\\Users\\me\\.pi\\always-on\\agent-start.cmd');
+  assert.equal(args[9], 'C:\\Users\\me\\.pi\\always-on\\agent-start.cmd');
+  const home = mkdtempSync(join(tmpdir(), 'ao-install-win-'));
+  const r = installAgent({ home, hub: 'lab', node: win.node, cli: win.cli, platform: 'win32', apply: false });
+  assert.equal(r.servicePath, join(home, 'agent-start.cmd'));
+  assert.equal(r.commands[0]?.at(-1), join(home, 'agent-start.cmd'));
+  assert.deepEqual(r.commands[1], ['schtasks', '/Run', '/TN', SERVICE_NAME]);
 });
