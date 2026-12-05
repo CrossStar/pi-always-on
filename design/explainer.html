@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Always-on 助理是怎么工作的</title>
+<style>
+  :root {
+    --bg: #eef1f5; --panel: #fff; --ink: #2c3e50; --dim: #8a97a6; --soft: #f4f6f9; --rule: #e6eaef;
+    --blue: #3498db; --green: #27ae60; --red: #e74c3c; --yellow: #f39c12; --purple: #8e44ad; --teal: #16a085; --navy: #34495e; --pink: #e84393;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.55 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; transition: background .8s; }
+  body.night { background: #d5dbe6; }
+
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; background: var(--navy); color: #fff; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 700; }
+  .legend { display: flex; gap: 6px; }
+  .lg { padding: 3px 10px; border-radius: 999px; background: #435d78; color: #b8c6d4; font-size: 12.5px; font-weight: 600; transition: all .25s; }
+  .lg.on { background: #f1c40f; color: var(--navy); }
+  .controls { margin-left: auto; display: flex; gap: 6px; }
+  button, select { background: #435d78; color: #fff; border: 0; border-radius: 4px; padding: 6px 12px; cursor: pointer; font: 600 12.5px system-ui, sans-serif; }
+  button:hover, select:hover { background: #50708f; }
+  #btnPlay { background: var(--green); min-width: 84px; }
+
+  #world { display: grid; grid-template-columns: repeat(3, 1fr) 180px; gap: 12px; padding: 12px 18px 0; }
+  .src { background: var(--panel); border-radius: 8px; padding: 8px 12px; display: flex; align-items: center; gap: 10px; transition: background .3s; }
+  .src .ic { font-size: 26px; }
+  .src .nm { font-weight: 700; font-size: 13px; }
+  .src .st { font-size: 12px; color: var(--dim); }
+  .src.ping { background: #fdf2e0; }
+  #clock { background: var(--navy); color: #fff; border-radius: 8px; display: flex; align-items: center; justify-content: center; gap: 10px; font-weight: 700; }
+  #clock .t { font-size: 26px; font-variant-numeric: tabular-nums; }
+  #clock .d { font-size: 12px; opacity: .8; font-weight: 600; }
+
+  #stage { display: grid; grid-template-columns: 0.85fr 1.7fr 1fr; gap: 12px; padding: 12px 18px; height: calc(100vh - 222px); min-height: 470px; }
+  .panel { background: var(--panel); border-radius: 8px; overflow: hidden; display: flex; flex-direction: column; min-height: 0; }
+  .panel h2 { margin: 0; padding: 9px 14px; font-size: 13.5px; color: #fff; display: flex; align-items: center; gap: 8px; }
+  .panel h2 small { font-weight: 600; opacity: .85; font-size: 11.5px; }
+  .body { padding: 12px 14px; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; overflow: hidden; }
+  #p-you h2 { background: var(--blue); }
+  #p-desk h2 { background: var(--navy); }
+  #p-bot h2 { background: var(--purple); }
+
+  /* 你：手机 */
+  .where { font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .where .ic { font-size: 22px; }
+  .phone { flex: 1; min-height: 0; border-radius: 18px; background: #2c3e50; padding: 22px 8px 14px; display: flex; flex-direction: column; gap: 6px; overflow: hidden; position: relative; }
+  .phone::before { content: ""; position: absolute; top: 8px; left: 50%; width: 46px; height: 5px; margin-left: -23px; border-radius: 3px; background: #4b6278; }
+  .noti { background: #fff; border-radius: 10px; padding: 7px 9px; font-size: 12.5px; animation: drop .4s; }
+  .noti .h { font-size: 11px; font-weight: 700; color: var(--dim); }
+  .noti.ask { background: #fff7e6; }
+  .noti .btns { display: flex; gap: 6px; margin-top: 5px; }
+  .noti .btns span { flex: 1; text-align: center; border-radius: 6px; padding: 2px 0; font-weight: 700; font-size: 12px; color: #fff; background: var(--green); }
+  .noti .btns span.no { background: #bdc3c7; }
+  .noti .btns span.picked { outline: 3px solid #f1c40f; }
+  .phone .none { color: #7f93a8; font-size: 12px; text-align: center; margin-top: 20px; }
+  @keyframes drop { from { transform: translateY(-14px); opacity: 0; } }
+
+  /* 前台 */
+  .desk { display: grid; grid-template-columns: 1.25fr 1fr; grid-template-rows: auto auto auto; gap: 10px; flex: 1; min-height: 0; }
+  .tile { background: var(--soft); border-radius: 8px; padding: 8px 10px; transition: background .3s; min-height: 0; overflow: hidden; }
+  .tile.hl { background: #fdf2e0; }
+  .tile .tt { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; margin-bottom: 4px; }
+  .tile .tt .ic { font-size: 18px; }
+  .tile .tt small { color: var(--dim); font-weight: 600; font-size: 11px; }
+  #desk-inbox { grid-row: span 3; }
+  .item { display: flex; align-items: center; gap: 6px; padding: 5px 6px; border-radius: 6px; background: #fff; margin-top: 5px; font-size: 12.5px; animation: drop .35s; }
+  .item .ic { font-size: 16px; }
+  .item .tx { flex: 1; }
+  .tag { font-size: 11px; font-weight: 700; color: #fff; padding: 1px 8px; border-radius: 999px; white-space: nowrap; }
+  .t-new { background: var(--yellow); } .t-doing { background: var(--purple); } .t-done { background: var(--green); }
+  .t-wait { background: var(--blue); } .t-held { background: #95a5a6; } .t-no { background: var(--red); }
+  .empty { color: #b3bcc6; font-size: 12px; margin-top: 4px; }
+  .duty { font-size: 12px; color: var(--green); font-weight: 700; }
+
+  /* 助理 */
+  .avatar { display: flex; align-items: center; gap: 12px; }
+  .avatar .face { font-size: 46px; line-height: 1; transition: transform .3s; }
+  .avatar .face.bump { animation: bump .5s; }
+  @keyframes bump { 50% { transform: scale(1.25); } }
+  .avatar .st { font-weight: 700; font-size: 15px; }
+  .avatar .wk { font-size: 12px; color: var(--dim); }
+  .thought { background: #f3ecf8; color: #6c3483; border-radius: 8px; padding: 8px 10px; font-size: 13px; min-height: 40px; }
+  .thought:empty { display: none; }
+  .logs { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .say { padding: 6px 9px; border-radius: 8px; font-size: 12.5px; white-space: pre-wrap; }
+  .say.you { background: #e3effa; }
+  .say.bot { background: #e5f5ec; }
+  .say.sys { color: var(--dim); text-align: center; font-size: 11.5px; padding: 0; }
+
+  #caption { margin: 0 18px; padding: 10px 14px; border-radius: 8px; background: var(--panel); min-height: 54px; display: flex; gap: 14px; align-items: center; }
+  #scene { font-weight: 700; color: #fff; background: var(--yellow); padding: 3px 12px; border-radius: 999px; white-space: nowrap; }
+  #scene:empty { display: none; }
+  #text { flex: 1; font-size: 14.5px; }
+  #progress { color: var(--dim); font-size: 12px; white-space: nowrap; }
+
+  .token { position: fixed; z-index: 50; padding: 5px 12px; border-radius: 999px; font: 700 12.5px system-ui, sans-serif; color: #fff; pointer-events: none; white-space: nowrap; transition: transform var(--dur) cubic-bezier(.5,0,.3,1), opacity .2s; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Always-on 助理：你不在的时候，它是怎么工作的</h1>
+  <div class="legend">
+    <span class="lg" data-p="信箱">📬 信箱</span>
+    <span class="lg" data-p="闹钟">⏰ 闹钟</span>
+    <span class="lg" data-p="便签">📝 便签</span>
+    <span class="lg" data-p="钥匙">🔑 先问你</span>
+    <span class="lg" data-p="发件箱">📤 发件箱</span>
+  </div>
+  <div class="controls">
+    <select id="sceneSel"></select>
+    <button id="btnPrev">◀</button>
+    <button id="btnPlay">▶ 播放</button>
+    <button id="btnNext">▶|</button>
+    <select id="speed"><option value="0.7">慢</option><option value="1" selected>正常</option><option value="1.6">快</option></select>
+    <button id="btnReset">↺</button>
+  </div>
+</header>
+
+<div id="world">
+  <div class="src" id="src-parcel"><span class="ic">📦</span><div><div class="nm">快递公司</div><div class="st" id="st-parcel"></div></div></div>
+  <div class="src" id="src-flight"><span class="ic">✈️</span><div><div class="nm">机票网站</div><div class="st" id="st-flight"></div></div></div>
+  <div class="src" id="src-mail"><span class="ic">📧</span><div><div class="nm">电子邮箱</div><div class="st" id="st-mail"></div></div></div>
+  <div id="clock"><span id="clk-ic">☀️</span><div><div class="t" id="clk-t">09:00</div><div class="d" id="clk-d">第 1 天</div></div></div>
+</div>
+
+<div id="stage">
+  <div class="panel" id="p-you"><h2>🙋 你</h2><div class="body" id="you"></div></div>
+  <div class="panel" id="p-desk"><h2>🛎️ 前台 <small>24 小时值班 · 什么都记在本子上，不会忘</small></h2><div class="body" id="desk"></div></div>
+  <div class="panel" id="p-bot"><h2>🤖 助理 <small>需要时才被叫醒</small></h2><div class="body" id="bot"></div></div>
+</div>
+<div id="caption"><span id="scene"></span><span id="text"></span><span id="progress"></span></div>
+
+<script>
+"use strict";
+const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function init() {
+  return {
+    clock: "09:00", day: 1, night: false,
+    src: { parcel: "运输中", flight: "成都 1/25：1,380 元", mail: "—" }, ping: null,
+    you: { ic: "💻", where: "在电脑前", phone: [] },
+    inbox: [], alarms: [], notes: [], keys: [], outbox: [], quiet: false,
+    bot: { mode: "awake", thought: "", wakes: 0, logs: [] },
+    hl: [],
+  };
+}
+const steps = [];
+const st = (scene, text, prims, fn, fly) => steps.push({ scene, text, prims, fn, fly });
+const say = (S, who, t) => S.bot.logs.push({ who, t });
+const letter = (S, id) => S.inbox.find((l) => l.id === id);
+const wake = (S) => { S.bot.mode = "working"; S.bot.wakes += 1; };
+const sleep_ = (S) => { S.bot.mode = "asleep"; S.bot.thought = ""; };
+
+// ------------------------------------------------------------ 剧本
+st("早上", "你在电脑前，把几件事交代给助理。", [], (S) => {
+  say(S, "you", "帮我盯着 1 月 25 日去成都的机票，低于 1,200 元就买；\n快递到了告诉我；\n明早 8 点提醒我交房租。");
+});
+st("早上", "助理先把要点写在便签上，交给前台保管。以后每次被叫醒，它都会先看便签，所以不会忘记“为什么要做这件事”。", ["便签"], (S) => {
+  S.notes.push("机票：1/25 去成都，预算 ≤ 1,200 元，付款前先问我");
+  S.notes.push("快递：到了就告诉我");
+  say(S, "bot", "好的，已记下。");
+}, ["bot", "desk-notes", "📝 便签", "#8e44ad"]);
+st("早上", "再定一个闹钟。闹钟由前台看着，到点就把助理叫醒。", ["闹钟"], (S) => {
+  S.alarms.push({ t: "第 2 天 08:00", tx: "提醒交房租", tag: "等待" });
+}, ["bot", "desk-alarm", "⏰ 明早 8:00", "#16a085"]);
+st("早上", "交代完，助理就去睡了。它不用一直盯着屏幕，前台会替它值班：外面有消息，先放进信箱。", [], (S) => {
+  sleep_(S);
+  say(S, "sys", "— 助理去休息了 —");
+});
+st("上午", "你去开会，看不到电脑，只带着手机。", [], (S) => {
+  S.clock = "10:30"; S.you = { ...S.you, ic: "👥", where: "开会中，只能看手机" };
+});
+
+st("下午", "14:02 快递到了驿站。消息先进信箱，标成“新”。", ["信箱"], (S) => {
+  S.clock = "14:02"; S.src.parcel = "已到驿站"; S.ping = "parcel";
+  S.inbox.push({ id: "L1", ic: "📦", tx: "快递已到驿站，取件码 3-2-1108", tag: "新" });
+}, ["src-parcel", "desk-inbox", "📦 快递到了", "#f39c12"]);
+st("下午", "一分钟后，机票降到 1,150 元。也先进信箱。两封信都在，一封也不会丢。", ["信箱"], (S) => {
+  S.clock = "14:03"; S.src.flight = "成都 1/25：1,150 元 ↓"; S.ping = "flight";
+  S.inbox.push({ id: "L2", ic: "✈️", tx: "机票降到 1,150 元", tag: "新" });
+}, ["src-flight", "desk-inbox", "✈️ 降价了", "#f39c12"]);
+st("下午", "前台只叫醒助理一次，把两封信一起交给它。不会为每条消息单独把它吵醒。", ["信箱"], (S) => {
+  S.ping = null; wake(S);
+  letter(S, "L1").tag = "处理中"; letter(S, "L2").tag = "处理中";
+  S.bot.thought = "有 2 封新信：快递、机票。";
+}, ["desk-inbox", "bot", "📬 2 封信，一次送到", "#3498db"]);
+st("下午", "助理先看便签：预算 1,200 元，1,150 元符合条件；但便签上写着“付款前先问我”。", ["便签"], (S) => {
+  S.hl = ["desk-notes"];
+  S.bot.thought = "便签：预算 ≤ 1,200 → 1,150 符合。\n但付款前要先问你。";
+});
+st("意外", "就在这时，助理的电脑突然没电了。", [], (S) => {
+  S.hl = []; S.bot.mode = "crashed"; S.bot.thought = "";
+  say(S, "sys", "⚡ 助理掉线了");
+});
+st("意外", "前台迟迟收不到“处理完了”的回执，就把两封信重新标成“新”。信还在信箱里，不会因为出了意外就被当成已处理。", ["信箱"], (S) => {
+  letter(S, "L1").tag = "新"; letter(S, "L2").tag = "新";
+});
+st("意外", "电脑恢复后，前台再叫醒助理，两封信重新交给它。不会漏，也不会重复处理。", ["信箱"], (S) => {
+  wake(S); letter(S, "L1").tag = "处理中"; letter(S, "L2").tag = "处理中";
+  S.bot.thought = "重新处理这 2 封信。";
+  say(S, "sys", "— 助理恢复 —");
+}, ["desk-inbox", "bot", "📬 再送一次", "#3498db"]);
+st("下午", "快递只需要告诉你。助理把消息放进发件箱，发件箱推送到你的手机。", ["发件箱"], (S) => {
+  S.outbox.push({ tx: "快递到驿站，取件码 3-2-1108", tag: "已发" });
+  S.you.phone.push({ h: "助理 · 14:04", b: "📦 快递到驿站了，取件码 3-2-1108" });
+  letter(S, "L1").tag = "完成";
+}, ["bot", "phone", "📤 快递提醒", "#27ae60"]);
+st("下午", "买机票要花钱，助理没有直接下单，而是发一条审批请求到你手机，然后继续去睡。", ["钥匙", "发件箱"], (S) => {
+  S.keys.push({ tx: "买 1/25 成都机票 1,150 元", tag: "等你决定" });
+  S.you.phone.push({ h: "助理 · 14:04 · 需要你确认", b: "✈️ 1/25 去成都的机票降到 1,150 元，要买吗？", ask: true });
+  letter(S, "L2").tag = "完成";
+  say(S, "bot", "快递已提醒；机票已发给你确认。");
+  sleep_(S);
+}, ["bot", "phone", "🔑 买不买？", "#f39c12"]);
+st("下午", "会议间隙，你在手机上点了“买”。你的回复也作为一封信进入信箱。", ["钥匙", "信箱"], (S) => {
+  S.clock = "14:30";
+  const n = S.you.phone.find((x) => x.ask); n.picked = "yes";
+  S.keys[0].tag = "已同意";
+  S.inbox.push({ id: "L3", ic: "🔑", tx: "你同意了：买机票", tag: "新" });
+}, ["phone", "desk-inbox", "✅ 买", "#27ae60"]);
+st("下午", "助理被叫醒，完成下单，然后告诉你结果。", ["信箱", "发件箱"], (S) => {
+  wake(S); letter(S, "L3").tag = "完成";
+  S.bot.thought = "你同意了 → 下单。";
+  S.src.flight = "已出票";
+  S.outbox.push({ tx: "已购票 1,150 元", tag: "已发" });
+  S.you.phone.push({ h: "助理 · 14:31", b: "🎫 已买好 1/25 去成都的机票，1,150 元。" });
+  say(S, "bot", "机票已买好。");
+}, ["bot", "phone", "🎫 出票了", "#27ae60"]);
+st("下午", "事情办完，助理回去休息。", [], (S) => { sleep_(S); });
+
+st("夜里", "23:40 你已经睡了，邮箱里来了一封月度账单。前台照样把它放进信箱，再叫醒助理。", ["信箱"], (S) => {
+  S.clock = "23:40"; S.night = true; S.you = { ...S.you, ic: "😴", where: "睡觉中" }; S.quiet = true;
+  S.src.mail = "新邮件：12 月信用卡账单"; S.ping = "mail";
+  S.inbox.push({ id: "L4", ic: "📧", tx: "12 月信用卡账单", tag: "新" });
+}, ["src-mail", "desk-inbox", "📧 账单", "#f39c12"]);
+st("夜里", "助理判断账单不紧急。现在是夜间免打扰时段，所以发件箱先把这条消息压住，不在半夜吵醒你。", ["发件箱"], (S) => {
+  S.ping = null; wake(S); letter(S, "L4").tag = "完成";
+  S.bot.thought = "账单：本月 2,340 元，不紧急。";
+  S.outbox.push({ tx: "账单摘要：2,340 元", tag: "夜间暂缓" });
+  sleep_(S);
+}, ["desk-inbox", "bot", "📬 1 封信", "#3498db"]);
+
+st("第二天", "早上 8:00，闹钟响了。前台把“该提醒交房租”作为一封信放进信箱。", ["闹钟", "信箱"], (S) => {
+  S.clock = "08:00"; S.day = 2; S.night = false; S.quiet = false;
+  S.you = { ...S.you, ic: "☕", where: "刚起床" };
+  S.alarms[0].tag = "响了";
+  S.inbox.push({ id: "L5", ic: "⏰", tx: "闹钟：提醒交房租", tag: "新" });
+}, ["desk-alarm", "desk-inbox", "⏰ 8:00", "#16a085"]);
+st("第二天", "助理把房租提醒和夜里压住的账单合在一起，早上只发你一条消息。", ["闹钟", "发件箱"], (S) => {
+  wake(S); letter(S, "L5").tag = "完成"; S.alarms[0].tag = "完成";
+  S.outbox.forEach((o) => { if (o.tag === "夜间暂缓") o.tag = "已发"; });
+  S.outbox.push({ tx: "早安汇总", tag: "已发" });
+  S.you.phone.push({ h: "助理 · 08:00", b: "☀️ 早上好：\n· 今天交房租 3,500 元\n· 昨晚收到 12 月信用卡账单，共 2,340 元" });
+  say(S, "bot", "已发早安汇总。");
+}, ["bot", "phone", "☀️ 早安汇总", "#27ae60"]);
+st("总结", "前台一直值班：📬 信箱让消息不丢、不重复，还能合并处理；⏰ 闹钟让事情到点自动开始；📝 便签让助理记得初衷；🔑 花钱之类的事先问你；📤 发件箱在你不在电脑前时也能找到你，夜里也不打扰。", ["信箱", "闹钟", "便签", "钥匙", "发件箱"], (S) => { sleep_(S); });
+
+// ------------------------------------------------------------ 渲染
+const tagCls = (t) => ({ "新": "t-new", "处理中": "t-doing", "完成": "t-done", "已发": "t-done", "等待": "t-wait", "等你决定": "t-new", "已同意": "t-done", "响了": "t-new", "夜间暂缓": "t-held" }[t] || "t-wait");
+const tag = (t) => `<span class="tag ${tagCls(t)}">${esc(t)}</span>`;
+const empty = (t) => `<div class="empty">${t}</div>`;
+
+function render(S) {
+  document.body.classList.toggle("night", S.night);
+  document.getElementById("clk-t").textContent = S.clock;
+  document.getElementById("clk-d").textContent = `第 ${S.day} 天`;
+  document.getElementById("clk-ic").textContent = S.night ? "🌙" : "☀️";
+  for (const k of ["parcel", "flight", "mail"]) {
+    document.getElementById("st-" + k).textContent = S.src[k];
+    document.getElementById("src-" + k).classList.toggle("ping", S.ping === k);
+  }
+
+  document.getElementById("you").innerHTML = `
+    <div class="where"><span class="ic">${S.you.ic}</span>${esc(S.you.where)}</div>
+    <div class="phone" id="phone">${S.you.phone.length ? S.you.phone.slice(-4).map((n) => `
+      <div class="noti ${n.ask ? "ask" : ""}"><div class="h">${esc(n.h)}</div><div style="white-space:pre-wrap">${esc(n.b)}</div>
+      ${n.ask ? `<div class="btns"><span class="${n.picked === "yes" ? "picked" : ""}">买</span><span class="no">不买</span></div>` : ""}</div>`).join("")
+      : '<div class="none">暂无通知</div>'}</div>`;
+
+  const hl = (id) => (S.hl.includes(id) ? " hl" : "");
+  document.getElementById("desk").innerHTML = `
+    <div class="duty">● 前台在岗</div>
+    <div class="desk">
+      <div class="tile${hl("desk-inbox")}" id="desk-inbox"><div class="tt"><span class="ic">📬</span>信箱 <small>先收下，再叫醒助理</small></div>
+        ${S.inbox.length ? S.inbox.slice(-6).map((l) => `<div class="item"><span class="ic">${l.ic}</span><span class="tx">${esc(l.tx)}</span>${tag(l.tag)}</div>`).join("") : empty("空")}</div>
+      <div class="tile${hl("desk-alarm")}" id="desk-alarm"><div class="tt"><span class="ic">⏰</span>闹钟</div>
+        ${S.alarms.length ? S.alarms.map((a) => `<div class="item"><span class="tx">${esc(a.t)} · ${esc(a.tx)}</span>${tag(a.tag)}</div>`).join("") : empty("无")}</div>
+      <div class="tile${hl("desk-notes")}" id="desk-notes"><div class="tt"><span class="ic">📝</span>便签</div>
+        ${S.notes.length ? S.notes.map((n) => `<div class="item"><span class="tx">${esc(n)}</span></div>`).join("") : empty("无")}</div>
+      <div class="tile${hl("desk-keys")}" id="desk-keys"><div class="tt"><span class="ic">🔑</span>先问你 <small>花钱、删东西要你点头</small></div>
+        ${S.keys.length ? S.keys.map((k) => `<div class="item"><span class="tx">${esc(k.tx)}</span>${tag(k.tag)}</div>`).join("") : empty("无")}</div>
+    </div>
+    <div class="tile" id="desk-outbox"><div class="tt"><span class="ic">📤</span>发件箱 ${S.quiet ? "<small>🌙 免打扰 23:00–08:00</small>" : "<small>推送到你的手机</small>"}</div>
+      ${S.outbox.length ? S.outbox.slice(-3).map((o) => `<div class="item"><span class="tx">${esc(o.tx)}</span>${tag(o.tag)}</div>`).join("") : empty("无")}</div>`;
+
+  const face = { awake: "🙂", asleep: "😴", working: "🧐", crashed: "😵" }[S.bot.mode];
+  const label = { awake: "醒着", asleep: "休息中", working: "工作中", crashed: "掉线了" }[S.bot.mode];
+  document.getElementById("bot").innerHTML = `
+    <div class="avatar" id="bot-av"><span class="face" id="bot-face">${face}</span>
+      <div><div class="st">${label}</div><div class="wk">累计被叫醒 ${S.bot.wakes} 次</div></div></div>
+    <div class="thought">${esc(S.bot.thought).replace(/\n/g, "<br>")}</div>
+    <div class="logs" id="logs">${S.bot.logs.map((l) => `<div class="say ${l.who}">${l.who === "you" ? "你：" : l.who === "bot" ? "助理：" : ""}${esc(l.t)}</div>`).join("")}</div>`;
+  const lg = document.getElementById("logs"); lg.scrollTop = lg.scrollHeight;
+}
+
+// ------------------------------------------------------------ 引擎
+let S = init(), idx = -1, busy = false, playing = false;
+const speed = () => Number(document.getElementById("speed").value);
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+const target = (id) => (id === "bot" ? "bot-av" : id);
+
+function center(id) {
+  const el = document.getElementById(target(id)); const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 70) };
+}
+async function fly(from, to, label, color) {
+  const a = center(from), b = center(to);
+  const t = document.createElement("div");
+  t.className = "token"; t.textContent = label; t.style.background = color;
+  const dur = Math.round(1000 / speed()); t.style.setProperty("--dur", dur + "ms");
+  document.body.appendChild(t);
+  const w = t.offsetWidth, h = t.offsetHeight;
+  t.style.left = "0px"; t.style.top = "0px";
+  t.style.transform = `translate(${a.x - w / 2}px, ${a.y - h / 2}px)`;
+  await pause(30);
+  t.style.transform = `translate(${b.x - w / 2}px, ${b.y - h / 2}px)`;
+  await pause(dur + 60);
+  t.style.opacity = "0"; await pause(200); t.remove();
+}
+function caption(i) {
+  const s = steps[i];
+  document.getElementById("scene").textContent = s ? s.scene : "";
+  document.getElementById("text").textContent = s ? s.text : "按 ▶ 播放（空格），或用 ← → 一步一步看。";
+  document.getElementById("progress").textContent = `${i + 1} / ${steps.length}`;
+  document.querySelectorAll(".lg").forEach((p) => p.classList.toggle("on", !!s && s.prims.includes(p.dataset.p)));
+  if (s) document.getElementById("sceneSel").value = s.scene;
+}
+async function next(animate = true) {
+  if (busy || idx >= steps.length - 1) return false;
+  busy = true;
+  try {
+    idx += 1; const s = steps[idx]; caption(idx);
+    if (animate && s.fly) await fly(...s.fly);
+    const before = S.bot.wakes;
+    S.hl = []; s.fn(S); render(S);
+    if (S.bot.wakes > before) document.getElementById("bot-face").classList.add("bump");
+  } finally { busy = false; }
+  return true;
+}
+function jumpTo(i) {
+  S = init(); idx = -1;
+  for (let k = 0; k <= i; k++) { idx = k; S.hl = []; steps[k].fn(S); }
+  render(S); caption(idx);
+}
+async function loop() {
+  while (playing) {
+    if (!(await next(true))) { setPlaying(false); break; }
+    await pause(Math.round((1400 + steps[idx].text.length * 45) / speed()));
+  }
+}
+function setPlaying(on) {
+  playing = on;
+  document.getElementById("btnPlay").textContent = on ? "⏸ 暂停" : "▶ 播放";
+  if (on) loop();
+}
+const resetAll = () => { S = init(); idx = -1; render(S); caption(-1); };
+const scenes = [...new Set(steps.map((s) => s.scene))];
+const sel = document.getElementById("sceneSel");
+sel.innerHTML = scenes.map((s) => `<option value="${s}">${s}</option>`).join("");
+sel.onchange = () => { setPlaying(false); jumpTo(steps.findIndex((s) => s.scene === sel.value)); };
+document.getElementById("btnPlay").onclick = () => setPlaying(!playing);
+document.getElementById("btnNext").onclick = () => { setPlaying(false); next(true); };
+document.getElementById("btnPrev").onclick = () => { setPlaying(false); if (busy) return; if (idx <= 0) resetAll(); else jumpTo(idx - 1); };
+document.getElementById("btnReset").onclick = () => { setPlaying(false); resetAll(); };
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") document.getElementById("btnNext").click();
+  else if (e.key === "ArrowLeft") document.getElementById("btnPrev").click();
+  else if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
+});
+resetAll();
+</script>
+</body>
+</html>

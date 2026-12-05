@@ -11,5 +11,9 @@ pi 的 always-on 底座：一个常驻 daemon，在本地或 SSH 远端承接 jo
 | 路径 | 内容 |
 |---|---|
 | `design/decisions.md` | 决策记录（已定 / 待定） |
-| `design/initial-draft.md` | 在 pi-background-tasks 中写的初稿（含 3.0 兼容与迁移内容，待改写） |
+| `design/design.md` | 设计方案（按 D1–D22 改写：exec / hub / agent 三角色，后台 agent 由 pi-durable 托管） |
+| `design/research-needs.md` | 面向科研的需求分析 |
+| `design/checks/` | 风险核查脚本（BeeGFS 上的 SQLite 实测） |
+| `design/explainer.html` | 面向非专业人员的科普动画（私人助理比喻，同样直接打开） |
+| `design/demo.html` | 科研场景演示：复现一篇 GRPO 论文（终端输入框模拟打字、飞书手机通知、后台值班状态） |
 | `src/` `extensions/` `tests/` | 实现（尚未开始） |

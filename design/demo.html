@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pi-always-on · 科研场景演示：复现一篇 GRPO 论文</title>
+<style>
+  :root {
+    --bg: #16181d; --panel: #1d2026; --panel2: #23272f; --line: #2c313a; --text: #d6dae0; --dim: #7f8794; --faint: #4b525e;
+    --cyan: #56b6c2; --blue: #61afef; --green: #98c379; --yellow: #e5c07b; --red: #e06c75; --purple: #c678dd; --orange: #d19a66;
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; display: flex; flex-direction: column; overflow: hidden; }
+
+  /* 顶栏 */
+  header { display: flex; align-items: center; gap: 14px; padding: 8px 16px; background: #111317; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0; font-size: 14px; font-weight: 700; }
+  header h1 small { color: var(--dim); font-weight: 500; margin-left: 6px; }
+  #clock { display: flex; align-items: center; gap: 8px; font: 700 13px var(--mono); background: var(--panel2); padding: 3px 10px; border-radius: 4px; }
+  #clock .ic { font-size: 14px; }
+  #scene { background: var(--yellow); color: #111; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: 12px; white-space: nowrap; }
+  #scene:empty { display: none; }
+  .controls { margin-left: auto; display: flex; gap: 6px; }
+  button, select { background: var(--panel2); color: var(--text); border: 0; border-radius: 4px; padding: 5px 10px; cursor: pointer; font: 600 12px system-ui, sans-serif; }
+  button:hover, select:hover { background: #2d323c; }
+  #btnPlay { background: var(--green); color: #111; min-width: 78px; }
+  #caption { padding: 6px 16px; background: #1a1d22; border-bottom: 1px solid var(--line); color: #b9c0ca; font-size: 13px; min-height: 32px; }
+  #caption b { color: var(--yellow); }
+
+  /* 主体三栏 */
+  #main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.35fr 1.15fr 340px; gap: 12px; padding: 12px 16px 8px; }
+  .col { min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  .pane { background: var(--panel); border-radius: 6px; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .pane > .hd { padding: 7px 12px; font-size: 12px; font-weight: 700; color: var(--dim); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 8px; letter-spacing: .3px; }
+  .pane > .bd { padding: 10px 12px; flex: 1; min-height: 0; overflow-y: auto; }
+
+  /* 终端会话 */
+  #term .bd { font: 12.5px/1.6 var(--mono); display: flex; flex-direction: column; gap: 8px; }
+  .e-user { background: #262a33; border-radius: 4px; padding: 6px 10px; white-space: pre-wrap; }
+  .e-user::before { content: "❯ "; color: var(--cyan); font-weight: 700; }
+  .e-text { white-space: pre-wrap; padding: 0 2px; }
+  .e-tool { padding: 0 2px; }
+  .e-tool .nm { color: var(--purple); font-weight: 700; }
+  .e-tool .nm::before { content: "● "; color: var(--green); }
+  .e-tool .ar { color: var(--dim); white-space: pre-wrap; }
+  .e-tool .rs { color: #aab2bd; padding-left: 14px; white-space: pre-wrap; }
+  .e-tool .rs::before { content: "⎿ "; color: var(--faint); }
+  .e-events { border-left: 3px solid var(--yellow); background: #2a2618; color: #e9d49c; padding: 5px 10px; border-radius: 0 4px 4px 0; white-space: pre-wrap; font-size: 12px; }
+  .e-sys { color: var(--dim); text-align: center; font-size: 11.5px; }
+  .e-digest { border: 1px solid var(--cyan); border-radius: 6px; padding: 8px 10px; background: #18262a; white-space: pre-wrap; }
+  .e-digest .t { color: var(--cyan); font-weight: 700; margin-bottom: 4px; }
+  .anim-in { animation: fadein .35s; }
+  @keyframes fadein { from { opacity: 0; transform: translateY(4px); } }
+
+  /* 后台 */
+  .roles { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+  .role { font: 600 11px var(--mono); padding: 2px 8px; border-radius: 999px; background: var(--panel2); color: var(--dim); }
+  .role .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 5px; background: var(--green); }
+  .role.sleep .dot { background: var(--faint); }
+  .role.work .dot { background: var(--purple); animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  .sec { font-size: 10.5px; font-weight: 700; color: var(--dim); letter-spacing: .6px; margin: 10px 0 5px; text-transform: uppercase; }
+  .stages { display: flex; align-items: center; gap: 4px; font-size: 11.5px; }
+  .stg { padding: 2px 9px; border-radius: 4px; background: var(--panel2); color: var(--dim); }
+  .stg.run { background: #1f3346; color: var(--blue); }
+  .stg.done { background: #23331f; color: var(--green); }
+  .arrow { color: var(--faint); }
+  .mx { display: grid; grid-template-columns: 70px repeat(3, 1fr); gap: 5px; font-size: 11.5px; }
+  .mx .h { color: var(--dim); text-align: center; font-size: 11px; }
+  .mx .rh { color: var(--dim); display: flex; align-items: center; font-size: 11px; }
+  .cell { background: var(--panel2); border-radius: 4px; padding: 5px 7px; min-height: 52px; transition: background .3s; }
+  .cell .st { font-weight: 700; font-size: 11px; }
+  .cell .meta { color: var(--dim); font-size: 10.5px; }
+  .cell.queued .st { color: var(--dim); } .cell.running .st { color: var(--blue); }
+  .cell.done .st { color: var(--green); } .cell.failed .st { color: var(--red); } .cell.wait .st { color: var(--yellow); }
+  .cell.failed { background: #3a2226; } .cell.wait { background: #39321e; } .cell.alert { box-shadow: inset 0 0 0 2px var(--orange); }
+  .bar { height: 4px; background: #2e333d; border-radius: 2px; margin-top: 4px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; background: var(--blue); transition: width .6s; }
+  .bar.ev > i { background: var(--purple); }
+  .jobs .j { display: flex; gap: 8px; align-items: center; font-size: 11.5px; padding: 3px 0; }
+  .tag { font: 700 10px var(--mono); padding: 1px 6px; border-radius: 3px; background: var(--panel2); color: var(--dim); white-space: nowrap; }
+  .tag.prep { color: var(--orange); } .tag.smoke { color: var(--cyan); } .tag.formal { color: var(--blue); } .tag.analysis { color: var(--purple); }
+  .ev { display: grid; grid-template-columns: 44px 1fr auto; gap: 6px; align-items: start; font-size: 11.5px; padding: 4px 0; border-bottom: 1px solid #262a31; animation: fadein .35s; }
+  .ev:last-child { border-bottom: 0; }
+  .ev .tm { font: 11px var(--mono); color: var(--dim); }
+  .ev .rt { font: 700 10px var(--mono); padding: 1px 6px; border-radius: 3px; white-space: nowrap; }
+  .rt.session { background: #1f3346; color: var(--blue); } .rt.agent { background: #33243a; color: var(--purple); }
+  .rt.feishu { background: #1d3530; color: #4fd1b5; } .rt.digest { background: var(--panel2); color: var(--dim); } .rt.rule { background: #3a301d; color: var(--yellow); }
+  .spark { display: block; margin-top: 3px; }
+  .agentbox { display: flex; gap: 10px; align-items: flex-start; background: var(--panel2); border-radius: 6px; padding: 8px 10px; }
+  .agentbox .face { font-size: 26px; line-height: 1; }
+  .agentbox .s { font-weight: 700; font-size: 12px; }
+  .agentbox .d { color: #b9c0ca; font-size: 11.5px; white-space: pre-wrap; }
+
+  /* 手机 */
+  .phone { flex: 1; min-height: 0; background: #0d0f12; border-radius: 28px; padding: 10px; border: 2px solid #2c313a; display: flex; flex-direction: column; }
+  .screen { flex: 1; min-height: 0; background: #f2f3f5; border-radius: 20px; overflow: hidden; display: flex; flex-direction: column; color: #1f2329; }
+  .sbar { display: flex; justify-content: space-between; padding: 6px 16px 2px; font: 600 11.5px system-ui; color: #1f2329; }
+  .fs-hd { background: #fff; padding: 8px 12px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid #e4e5e7; }
+  .fs-hd .av { width: 28px; height: 28px; border-radius: 6px; background: #3370ff; color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 13px; }
+  .fs-hd .nm { font-weight: 700; font-size: 13px; }
+  .fs-hd .sub { font-size: 11px; color: #8f959e; }
+  .fs-hd .dnd { margin-left: auto; font-size: 10.5px; color: #8f959e; }
+  .msgs { flex: 1; min-height: 0; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .card { background: #fff; border-radius: 8px; overflow: hidden; font-size: 12px; animation: fadein .35s; }
+  .card .ch { padding: 6px 10px; color: #fff; font-weight: 700; font-size: 12px; display: flex; justify-content: space-between; }
+  .card .ch small { font-weight: 500; opacity: .85; }
+  .card.info .ch { background: #3370ff; } .card.warn .ch { background: #ff8800; } .card.error .ch { background: #f54a45; }
+  .card.approval .ch { background: #f5a623; } .card.report .ch { background: #34c724; } .card.research .ch { background: #7f3bf5; }
+  .card .cb { padding: 7px 10px; white-space: pre-wrap; line-height: 1.5; }
+  .card .btns { display: flex; gap: 6px; padding: 0 10px 8px; }
+  .card .btns span { flex: 1; text-align: center; padding: 4px 0; border-radius: 5px; font-weight: 700; font-size: 12px; border: 1px solid #dee0e3; color: #1f2329; }
+  .card .btns span.ok { background: #3370ff; color: #fff; border-color: #3370ff; }
+  .card .btns span.picked { outline: 3px solid #ffc60a; }
+  .card .btns span.tap { animation: tap .5s; }
+  @keyframes tap { 50% { transform: scale(.9); } }
+  .card .done { padding: 0 10px 8px; color: #34c724; font-weight: 700; }
+  .held { text-align: center; font-size: 11px; color: #8f959e; }
+  .lock { margin: auto; text-align: center; color: #8f959e; font-size: 12px; }
+
+  /* 底部输入框与状态栏 */
+  #bottom { padding: 0 16px 10px; }
+  #inputbox { border: 1px solid #5a6270; border-radius: 6px; padding: 8px 12px; font: 14px/1.55 var(--mono); min-height: 42px; background: var(--bg); display: flex; gap: 8px; }
+  #inputbox .pr { color: var(--cyan); font-weight: 700; }
+  #inputbox .tx { white-space: pre-wrap; flex: 1; }
+  #inputbox .tx .ph { color: var(--faint); }
+  #cursor { display: inline-block; width: 8px; height: 17px; background: var(--text); vertical-align: -3px; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  #statusbar { display: flex; gap: 22px; align-items: center; padding: 6px 4px 0; font: 12.5px var(--mono); color: #9aa3ae; }
+  #statusbar .think { color: #c9a86b; }
+  #statusbar .ctx { color: var(--blue); display: flex; align-items: center; gap: 6px; }
+  #statusbar .ctxbar { letter-spacing: -1px; }
+  #statusbar .pres { padding: 0 8px; border-radius: 3px; }
+  #statusbar .pres.here { color: var(--green); } #statusbar .pres.away { color: var(--orange); background: #33291c; }
+  #statusbar .path { margin-left: auto; color: #c9a86b; }
+  .token { position: fixed; z-index: 60; padding: 4px 11px; border-radius: 999px; font: 700 11.5px var(--mono); color: #111; pointer-events: none; white-space: nowrap; transition: transform var(--dur) cubic-bezier(.5,0,.3,1), opacity .2s; }
+</style>
+</head>
+<body>
+<header>
+  <h1>pi-always-on<small>科研场景：复现一篇 GRPO 论文（数字均为演示用）</small></h1>
+  <div id="clock"><span class="ic" id="clk-ic">☀️</span><span id="clk">第 1 天 09:30</span></div>
+  <span id="scene"></span>
+  <div class="controls">
+    <select id="sceneSel"></select>
+    <button id="btnPrev">◀</button>
+    <button id="btnPlay">▶ 播放</button>
+    <button id="btnNext">▶|</button>
+    <select id="speed"><option value="0.7">慢</option><option value="1" selected>正常</option><option value="1.7">快</option></select>
+    <button id="btnReset">↺</button>
+  </div>
+</header>
+<div id="caption"></div>
+
+<div id="main">
+  <div class="col"><div class="pane" id="term" style="flex:1"><div class="hd">pi · 终端会话 <span id="term-st"></span></div><div class="bd" id="termbd"></div></div></div>
+  <div class="col"><div class="pane" id="bg" style="flex:1"><div class="hd">后台值班 · hub / exec / agent</div><div class="bd" id="bgbd"></div></div></div>
+  <div class="col"><div class="phone" id="phone"><div class="screen" id="screen"></div></div></div>
+</div>
+
+<div id="bottom">
+  <div id="inputbox"><span class="pr">❯</span><span class="tx" id="intext"></span></div>
+  <div id="statusbar">
+    <span class="think">⚡ medium</span>
+    <span class="ctx">▤ Context <span id="ctxn">12%</span> <span class="ctxbar" id="ctxbar"></span></span>
+    <span class="pres here" id="pres">● 在场</span>
+    <span class="path">📁 ~/Workspace/Research/grpo-repro &nbsp; ᛘ main</span>
+  </div>
+</div>
+
+<script>
+"use strict";
+const esc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+// ------------------------------------------------------------------ 状态
+const SEEDS = ["seed 0", "seed 1", "seed 2"], ROWS = ["GRPO", "SFT 对照"];
+function init() {
+  return {
+    day: 1, time: "09:30", night: false,
+    term: { entries: [], open: true }, input: "", ctx: 12, presence: "here",
+    roles: { exec: "on", hub: "on", agent: "sleep" },
+    stages: { prep: "todo", smoke: "todo", train: "todo", eval: "todo", sum: "todo" },
+    jobs: [], cells: null, active: 1, events: [],
+    agent: { face: "😴", s: "休眠", d: "没有需要判断的事。规则能处理的不叫醒它。" },
+    phone: { msgs: [], held: 0, dnd: false, locked: false },
+  };
+}
+const steps = [];
+const add = (o) => steps.push(o);
+const term = (S, e) => S.term.entries.push(e);
+const ev = (S, tm, text, rt, spark) => { S.events.push({ tm, text, rt, spark }); };
+const cell = (S, r, c) => S.cells.find((x) => x.r === r && x.c === c);
+const msg = (S, m) => S.phone.msgs.push(m);
+const at = (S, day, time, night) => { S.day = day; S.time = time; S.night = !!night; };
+
+// ------------------------------------------------------------------ 剧本
+// 1 交代
+add({ scene: "交代", cap: "你在终端里给 pi 下达任务。", type: "请你复现 GRPO 论文（DeepSeekMath），目标是 Qwen2.5-Math-1.5B 在 MATH500 上的结果" });
+add({ scene: "交代", cap: "终端 pi 读论文、找官方代码，整理出<b>要复现的数字</b>和算力需求。这一阶段 always-on 还没参与。", fn: (S) => {
+  S.ctx = 21;
+  term(S, { k: "tool", nm: "read", ar: "papers/2402.03300.pdf", rs: "32 页；Table 2 含 MATH500 结果" });
+  term(S, { k: "tool", nm: "bash", ar: "git clone <官方代码> baselines/grpo", rs: "已引入官方代码（首个提交保持原样）" });
+  term(S, { k: "text", t: "论文目标：MATH500 = 51.2（Table 2）。\n官方配置 8×A100、batch 1024；moon 单作业最多 4 张 A800。\n需要你决定：\n  1. 是否把 batch 缩到 256（属于偏离论文，会写进 REPRO.md）\n  2. 种子数\n  3. 对照组" });
+} });
+add({ scene: "交代", cap: "规模、种子、对照组都会影响结论，<b>只能由你决定</b>。", type: "同意 batch 缩到 256，用 3 个种子，对照组用 SFT 基线" });
+
+// 2 准备与冒烟
+add({ scene: "准备", cap: "下载模型和数据要几十分钟。pi 用 ao_run 提交到 moon（类别 <b>prep</b>，网络失败可以自动重试），然后结束本轮，不用干等。", fly: ["termbd", "bgbd", "ao_run · prep", "#d19a66"], fn: (S) => {
+  S.ctx = 26;
+  term(S, { k: "text", t: "已把偏差写入 REPRO.md（batch 1024 → 256，已批准）。" });
+  term(S, { k: "tool", nm: "ao_run", ar: "{ category: \"prep\", exec: \"moon\", name: \"下载模型与数据\" }", rs: "j_31 已提交 · moon 登录节点" });
+  S.stages.prep = "run";
+  S.jobs.push({ id: "j_31", cat: "prep", name: "下载 Qwen2.5-Math-1.5B 与 MATH 数据", st: "运行中" });
+  ev(S, "09:52", "j_31 prep 开始", "rule");
+} });
+add({ scene: "准备", cap: "下载完成。会话在线，事件直接唤醒终端 pi（像旧插件一样），它接着提交冒烟测试（类别 <b>smoke</b>，debug 分区）。", fly: ["bgbd", "termbd", "job.terminal", "#e5c07b"], fn: (S) => {
+  at(S, 1, "10:40"); S.ctx = 30;
+  S.jobs[0].st = "完成"; S.stages.prep = "done"; S.stages.smoke = "run";
+  ev(S, "10:40", "j_31 下载完成", "session");
+  term(S, { k: "events", t: "<ao-events count=1>  j_31 prep completed · 模型与数据就绪" });
+  term(S, { k: "tool", nm: "ao_run", ar: "{ category: \"smoke\", launcher: \"sbatch\", sbatch: { partition: \"debug\" } }", rs: "j_32 · Slurm 53410" });
+  S.jobs.push({ id: "j_32", cat: "smoke", name: "冒烟：200 步，debug 分区", st: "运行中" });
+} });
+add({ scene: "准备", cap: "冒烟通过，同时得到<b>校准数据</b>：每步耗时 → 推算正式训练时长，并检查是否在分区时限内。", fly: ["bgbd", "termbd", "job.terminal", "#e5c07b"], fn: (S) => {
+  at(S, 1, "11:35"); S.ctx = 34;
+  S.jobs[1].st = "完成"; S.stages.smoke = "done";
+  ev(S, "11:35", "j_32 冒烟完成 · reward 上升", "session");
+  term(S, { k: "events", t: "<ao-events count=1>  j_32 smoke completed · runkit: complete" });
+  term(S, { k: "text", t: "冒烟通过：reward 在上升，checkpoint 写入正常。\n校准：每步 41 秒 → 训练约 1 天 20 小时，在 highend 7 天时限内。" });
+} });
+
+// 3 登记正式实验
+add({ scene: "登记", cap: "pi 写下<b>值班交代单</b>：目标数字与容差、偏差、阶段（训练 → 评测 → 汇总）、监控预设、重跑策略。", fn: (S) => {
+  S.ctx = 38;
+  term(S, { k: "tool", nm: "ao_brief", ar: "{\n  goal: \"复现 Table 2：MATH500\",\n  targets: [{ metric: \"MATH500\", value: 51.2, tolerance: 2 }],\n  deviations: [{ item: \"batch 1024→256\", approved: true }],\n  stages: [\"训练矩阵\", \"评测矩阵\", \"汇总\"],\n  watchPreset: \"rl-training\",\n  retryInfra: \"ask\"\n}", rs: "b_12 已登记" });
+} });
+add({ scene: "登记", cap: "提交 2×3 的正式矩阵。exec 先过项目 <b>gate</b>（commit 干净、无待批决定），再在作业上限内提交。", fly: ["termbd", "bgbd", "ao_run · matrix 6 格", "#61afef"], fn: (S) => {
+  S.ctx = 41;
+  term(S, { k: "tool", nm: "ao_run", ar: "{ category: \"formal\", matrix: { rows: [GRPO, SFT 对照], cols: [seed 0..2] }, brief: \"b_12\" }", rs: "gate ✓ commit a1b2c3 干净 · 6 格已提交 · 活动作业 7/8" });
+  S.stages.train = "run";
+  S.cells = [];
+  for (const r of ROWS) for (const c of SEEDS) S.cells.push({ r, c, st: "running", p: 3, ev: 0, att: 1, alert: false });
+  S.active = 7;
+  ev(S, "11:48", "矩阵 m_5 登记：6 格训练", "rule");
+} });
+add({ scene: "登记", cap: "你要下班了。<b>/ao away</b> 把会话标为离开：之后的提交按无人值守处理，紧急事项发飞书。", type: "/ao away" });
+add({ scene: "登记", cap: "然后你合上电脑。hub 在常开机器上继续值班；会话离线后，绑定了交代单的作业由后台 agent 负责。", fn: (S) => {
+  S.presence = "away";
+  term(S, { k: "sys", t: "已切换为离开 · 紧急事项发飞书 · 值班交代单 b_12 生效" });
+  term(S, { k: "text", t: "已登记：6 格训练 → 评测 → 汇总。我会按交代单处理，你可以离开了。" });
+  term(S, { k: "sys", t: "— 会话已关闭 —" });
+  S.term.open = false; S.phone.locked = true;
+} });
+
+// 4 夜里
+add({ scene: "夜里", cap: "23:40，GRPO/seed 1 遇到节点故障。exec <b>按规则</b>分类为 infra；交代单规定重跑需审批，于是发飞书审批卡片。这一步不需要 LLM。", fly: ["bgbd", "phone", "审批 · 重跑", "#f5a623"], fn: (S) => {
+  at(S, 1, "23:40", true); S.phone.dnd = true; S.phone.locked = false;
+  for (const x of S.cells) x.p = 38;
+  const c = cell(S, "GRPO", "seed 1"); c.st = "wait"; c.p = 31;
+  ev(S, "23:40", "GRPO/seed 1 NODE_FAIL → infra", "rule");
+  ev(S, "23:40", "审批 a_7：原样重跑（同 commit）", "feishu");
+  msg(S, { kind: "approval", title: "需要审批 · 运维", time: "23:40", body: "GRPO/seed 1 因节点故障失败（sacct: NODE_FAIL node40）。\n是否原样重跑？同 commit、同配置，第 2 次。", btns: ["同意", "拒绝"] });
+} });
+add({ scene: "夜里", cap: "你还没睡，在手机上点了“同意”。回复先存在 hub，再由 exec 执行重跑。", tap: true, fly: ["phone", "bgbd", "✓ 同意", "#34c724"], fn: (S) => {
+  at(S, 1, "23:52", true);
+  const m = S.phone.msgs.find((x) => x.kind === "approval"); m.picked = 0; m.done = "已同意 · 23:52";
+  const c = cell(S, "GRPO", "seed 1"); c.st = "running"; c.att = 2; c.p = 1;
+  ev(S, "23:52", "a_7 已同意 → 重跑 attempt 2", "rule");
+} });
+add({ scene: "夜里", cap: "02:10，rl-training 预设发现 GRPO/seed 2 的 KL 突增。告警是 warn 级别，需要判断，于是交给<b>后台 agent</b>（pi-durable）。", fly: ["bgbd", "agentbox", "job.alert · KL", "#d19a66"], fn: (S) => {
+  at(S, 2, "02:10", true);
+  for (const x of S.cells) if (x.att === 1) x.p = 47; else x.p = 6;
+  cell(S, "GRPO", "seed 2").alert = true;
+  ev(S, "02:10", "GRPO/seed 2 KL 突增（step 1800）", "agent", [2, 2.1, 2, 2.2, 2.1, 2.3, 2.2, 6.8, 7.4, 6.9]);
+  S.roles.agent = "work";
+  S.agent = { face: "🧐", s: "工作中", d: "读交代单 b_12 → 对比同组其他种子的 KL 与 entropy……" };
+} });
+add({ scene: "夜里", cap: "agent 只用只读工具查证据，把诊断<b>追加</b>到 EXPERIMENTS.md。它没有改配置、也没有停作业。夜间免打扰，warn 消息先压住。", fn: (S) => {
+  S.agent = { face: "📝", s: "工作中", d: "seed 2 的 KL 在 step 1800 突增，entropy 同步下降；seed 0/1 正常。\n判断：可能是该种子的数值不稳定。\n→ 已追加 EXPERIMENTS.md（带 agent 标记与证据行号）\n→ 建议：继续观察 2 小时；若不恢复再申请停止" };
+  ev(S, "02:14", "agent.report → EXPERIMENTS.md", "digest");
+  S.phone.held += 1;
+} });
+add({ scene: "夜里", cap: "04:05 KL 回落，告警解除。agent 补一条记录后回去休眠。规则能处理的事从不叫醒它。", fn: (S) => {
+  at(S, 2, "04:05", true);
+  cell(S, "GRPO", "seed 2").alert = false;
+  ev(S, "04:05", "GRPO/seed 2 KL 恢复，告警解除", "agent");
+  S.agent = { face: "😴", s: "休眠", d: "已追加：04:05 KL 恢复正常。今日唤醒 2 次，花费在预算内。" };
+  S.roles.agent = "sleep";
+} });
+
+// 5 第二天
+add({ scene: "第二天", cap: "08:30 早报：夜里被压住的消息合并进早报，一次发出。", fly: ["bgbd", "phone", "早报", "#34c724"], fn: (S) => {
+  at(S, 2, "08:30"); S.phone.dnd = false; S.phone.held = 0;
+  for (const x of S.cells) x.p = x.att === 1 ? 56 : 20;
+  ev(S, "08:30", "早报已发送", "feishu");
+  msg(S, { kind: "report", title: "早报", time: "08:30", body: "训练矩阵 m_5：6 格运行中，平均 50%\n夜间：\n· GRPO/seed 1 节点故障 → 已批准重跑\n· GRPO/seed 2 KL 突增 → 04:05 已恢复（见 EXPERIMENTS.md）\n需要你决定：无" });
+} });
+add({ scene: "第二天", cap: "第 3 天凌晨，训练格子陆续完成。最后一格完成后，按交代单里的阶段依赖，<b>自动进入评测阶段</b>，不需要再次审批。", fn: (S) => {
+  at(S, 3, "03:20", true);
+  for (const x of S.cells) { x.p = 100; x.st = "done"; }
+  S.stages.train = "done"; S.stages.eval = "run"; S.active = 7;
+  for (const x of S.cells) x.ev = 40;
+  ev(S, "03:20", "训练 6/6 完成 → 阶段推进：评测", "rule");
+} });
+add({ scene: "第二天", cap: "评测完成后运行汇总。结果数字只经过项目的 <b>results</b>（formal_runs）取得，与目标的对比是机械计算。", fn: (S) => {
+  at(S, 3, "06:10", true);
+  for (const x of S.cells) x.ev = 100;
+  S.stages.eval = "done"; S.stages.sum = "done"; S.active = 1;
+  ev(S, "06:10", "评测 6/6 完成 · 汇总：GRPO 49.6±0.7 vs 目标 51.2±2", "rule");
+  S.roles.agent = "work";
+  S.agent = { face: "📝", s: "工作中", d: "撰写对比报告：差距 1.6 点，在容差内。\n列出偏差：batch 缩小。\nprose_check ✓" };
+} });
+add({ scene: "第二天", cap: "agent 写好报告并通过措辞检查。早报发出时，报告一起推送。", fly: ["agentbox", "phone", "复现报告", "#34c724"], fn: (S) => {
+  at(S, 3, "08:30");
+  S.roles.agent = "sleep"; S.agent = { face: "😴", s: "休眠", d: "报告已写入 reports/repro-grpo.md。" };
+  msg(S, { kind: "report", title: "复现完成 · 早报", time: "08:30", body: "MATH500：GRPO 49.6 ± 0.7（3 个种子）\n论文 51.2，差 1.6，在 ±2 容差内 ✓\nSFT 对照：41.3\n偏差：batch 1024 → 256（已批准）\n报告：reports/repro-grpo.md" });
+} });
+
+// 6 你回来
+add({ scene: "你回来", cap: "你打开 pi。会话连上 hub，开头是一段<b>离线期间的摘要</b>：需要你决定的事排在最前。", fn: (S) => {
+  at(S, 3, "09:10");
+  S.term.open = true; S.presence = "here"; S.ctx = 43;
+  term(S, { k: "sys", t: "— 会话已恢复 · 已连接 hub@lab-desktop —" });
+  term(S, { k: "digest", title: "离线期间（1 天 21 小时）", t: "需要你决定：无\n结果：MATH500 49.6 ± 0.7，论文 51.2，在容差内 ✓\n事件：1 次节点故障（你已批准重跑）；1 次 KL 告警（已恢复）\n记录：EXPERIMENTS.md 新增 3 条 · reports/repro-grpo.md" });
+} });
+add({ scene: "你回来", cap: "接下来又回到需要判断的工作，继续在终端 pi 里和你一起做。", type: "把结果和训练曲线写进 REPRO.md，再准备组会幻灯片" });
+add({ scene: "你回来", cap: "<b>小结</b>：判断留给你；规则处理大部分事件；后台 agent 只在需要诊断和写作时醒来；飞书在你不在时找到你。", fn: (S) => {
+  S.ctx = 46;
+  term(S, { k: "text", t: "好的。先读取 results 生成结果表，再画 reward / KL 曲线……" });
+} });
+
+// ------------------------------------------------------------------ 渲染
+function spark(vals) {
+  const w = 140, h = 26, mx = Math.max(...vals), mn = Math.min(...vals);
+  const pts = vals.map((v, i) => `${(i / (vals.length - 1)) * w},${h - 3 - ((v - mn) / (mx - mn || 1)) * (h - 6)}`).join(" ");
+  return `<svg class="spark" width="${w}" height="${h}"><polyline points="${pts}" fill="none" stroke="#d19a66" stroke-width="1.8"/></svg>`;
+}
+const RT = { session: "→ 会话", agent: "→ agent", feishu: "→ 飞书", digest: "→ 摘要", rule: "规则" };
+
+function render(S, fresh) {
+  // 时钟
+  document.getElementById("clk").textContent = `第 ${S.day} 天 ${S.time}`;
+  document.getElementById("clk-ic").textContent = S.night ? "🌙" : "☀️";
+
+  // 终端
+  const tb = document.getElementById("termbd");
+  tb.innerHTML = S.term.entries.map((e, i) => {
+    const a = fresh && i >= fresh ? " anim-in" : "";
+    if (e.k === "user") return `<div class="e-user${a}">${esc(e.t)}</div>`;
+    if (e.k === "text") return `<div class="e-text${a}">${esc(e.t)}</div>`;
+    if (e.k === "tool") return `<div class="e-tool${a}"><span class="nm">${esc(e.nm)}</span> <span class="ar">${esc(e.ar)}</span>${e.rs ? `<div class="rs">${esc(e.rs)}</div>` : ""}</div>`;
+    if (e.k === "events") return `<div class="e-events${a}">${esc(e.t)}</div>`;
+    if (e.k === "digest") return `<div class="e-digest${a}"><div class="t">${esc(e.title)}</div>${esc(e.t)}</div>`;
+    return `<div class="e-sys${a}">${esc(e.t)}</div>`;
+  }).join("");
+  tb.scrollTop = tb.scrollHeight;
+  document.getElementById("term").style.opacity = S.term.open ? "1" : ".45";
+  document.getElementById("term-st").innerHTML = S.term.open ? '<span style="color:var(--green)">● 已连接 hub</span>' : '<span style="color:var(--faint)">○ 已关闭</span>';
+
+  // 后台
+  const st = S.stages, sname = { prep: "准备", smoke: "冒烟", train: "训练", eval: "评测", sum: "汇总" };
+  const roleCls = (v) => (v === "work" ? "work" : v === "sleep" ? "sleep" : "");
+  let h = `<div class="roles">
+      <span class="role"><span class="dot"></span>exec@moon</span>
+      <span class="role"><span class="dot"></span>hub@lab-desktop</span>
+      <span class="role ${roleCls(S.roles.agent)}"><span class="dot"></span>agent@lab-desktop · pi-durable</span>
+      <span class="role">作业 ${S.active}/8</span></div>
+    <div class="sec">阶段（交代单 b_12）</div>
+    <div class="stages">${Object.keys(sname).map((k, i) => `${i ? '<span class="arrow">▸</span>' : ""}<span class="stg ${st[k] === "run" ? "run" : st[k] === "done" ? "done" : ""}">${sname[k]}</span>`).join("")}</div>`;
+  if (S.jobs.length) {
+    h += `<div class="sec">作业</div><div class="jobs">${S.jobs.map((j) => `<div class="j"><span class="tag ${j.cat}">${j.cat}</span><span style="flex:1">${esc(j.name)}</span><span style="color:${j.st === "完成" ? "var(--green)" : "var(--blue)"}">${j.st}</span></div>`).join("")}</div>`;
+  }
+  if (S.cells) {
+    const lbl = { running: "训练中", queued: "排队", done: "完成", failed: "失败", wait: "待审批" };
+    h += `<div class="sec">正式矩阵 m_5 · 训练 / 评测</div><div class="mx"><div></div>${SEEDS.map((c) => `<div class="h">${c}</div>`).join("")}`;
+    for (const r of ROWS) {
+      h += `<div class="rh">${r}</div>`;
+      for (const c of SEEDS) {
+        const x = cell(S, r, c);
+        h += `<div class="cell ${x.st}${x.alert ? " alert" : ""}"><div class="st">${x.alert ? "⚠ KL 告警" : lbl[x.st]}</div>
+          <div class="meta">${x.att > 1 ? `第 ${x.att} 次 · ` : ""}${x.p}%</div>
+          <div class="bar"><i style="width:${x.p}%"></i></div>${x.ev ? `<div class="bar ev"><i style="width:${x.ev}%"></i></div>` : ""}</div>`;
+      }
+    }
+    h += `</div>`;
+  }
+  h += `<div class="sec">事件流（hub）</div><div>${S.events.length ? S.events.slice(-6).map((e) => `<div class="ev"><span class="tm">${e.tm}</span><span>${esc(e.text)}${e.spark ? spark(e.spark) : ""}</span><span class="rt ${e.rt}">${RT[e.rt]}</span></div>`).join("") : '<div style="color:var(--faint);font-size:12px">暂无</div>'}</div>`;
+  h += `<div class="sec">后台 agent</div><div class="agentbox" id="agentbox"><span class="face">${S.agent.face}</span><div><div class="s">${esc(S.agent.s)}</div><div class="d">${esc(S.agent.d)}</div></div></div>`;
+  document.getElementById("bgbd").innerHTML = h;
+
+  // 手机
+  const P = S.phone;
+  let p = `<div class="sbar"><span>${S.time}</span><span>${P.dnd ? "🌙 " : ""}5G ▮▮▮ 86%</span></div>
+    <div class="fs-hd"><div class="av">ao</div><div><div class="nm">值班机器人</div><div class="sub">飞书 · pi-always-on</div></div>
+    <div class="dnd">${P.dnd ? "免打扰 23:00–08:00" : ""}</div></div><div class="msgs" id="msgs">`;
+  if (!P.msgs.length) p += `<div class="lock">${P.locked ? "📱 你下班了，手机在口袋里" : "暂无消息"}</div>`;
+  for (const m of P.msgs) {
+    p += `<div class="card ${m.kind}"><div class="ch">${esc(m.title)}<small>${m.time}</small></div><div class="cb">${esc(m.body)}</div>`;
+    if (m.btns && m.done == null) p += `<div class="btns">${m.btns.map((b, i) => `<span class="${i === 0 ? "ok" : ""}" id="btn-${i}">${b}</span>`).join("")}</div>`;
+    if (m.done) p += `<div class="done">✓ ${esc(m.done)}</div>`;
+    p += `</div>`;
+  }
+  if (P.held) p += `<div class="held">🌙 ${P.held} 条非紧急消息已暂缓，将合并进早报</div>`;
+  p += `</div>`;
+  document.getElementById("screen").innerHTML = p;
+  const ms = document.getElementById("msgs"); ms.scrollTop = ms.scrollHeight;
+
+  // 输入框与状态栏
+  document.getElementById("intext").innerHTML = (S.input ? esc(S.input) : '<span class="ph"></span>') + '<span id="cursor"></span>';
+  document.getElementById("ctxn").textContent = S.ctx + "%";
+  const n = Math.round(S.ctx / 10);
+  document.getElementById("ctxbar").textContent = "▰".repeat(n) + "▱".repeat(10 - n);
+  const pr = document.getElementById("pres");
+  pr.className = "pres " + (S.presence === "here" ? "here" : "away");
+  pr.textContent = S.presence === "here" ? "● 在场" : "◌ 离开";
+}
+
+// ------------------------------------------------------------------ 引擎
+let S = init(), idx = -1, busy = false, playing = false;
+const speed = () => Number(document.getElementById("speed").value);
+const pause = (ms) => new Promise((r) => setTimeout(r, ms / speed()));
+
+function center(id) {
+  const el = document.getElementById(id); const r = el.getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 120) };
+}
+async function fly(from, to, label, color) {
+  const a = center(from), b = center(to);
+  const t = document.createElement("div");
+  t.className = "token"; t.textContent = label; t.style.background = color;
+  const dur = Math.round(900 / speed()); t.style.setProperty("--dur", dur + "ms");
+  document.body.appendChild(t);
+  const w = t.offsetWidth, h = t.offsetHeight;
+  t.style.left = "0px"; t.style.top = "0px";
+  t.style.transform = `translate(${a.x - w / 2}px, ${a.y - h / 2}px)`;
+  await new Promise((r) => setTimeout(r, 30));
+  t.style.transform = `translate(${b.x - w / 2}px, ${b.y - h / 2}px)`;
+  await new Promise((r) => setTimeout(r, dur + 60));
+  t.style.opacity = "0"; await new Promise((r) => setTimeout(r, 200)); t.remove();
+}
+function applyType(S2, text) {
+  S2.input = "";
+  S2.term.entries.push({ k: "user", t: text });
+  if (text.startsWith("/ao away")) S2.presence = "away";
+  else S2.presence = "here";
+  S2.ctx = Math.min(99, S2.ctx + 1);
+}
+function caption(i) {
+  const s = steps[i];
+  document.getElementById("scene").textContent = s ? s.scene : "";
+  document.getElementById("caption").innerHTML = s ? s.cap : "按 ▶ 播放（空格），或用 ← → 单步。下方输入框会模拟你打字，右侧手机模拟飞书通知，中间是后台值班的状态。";
+  if (s) document.getElementById("sceneSel").value = s.scene;
+}
+async function next(animate = true) {
+  if (busy || idx >= steps.length - 1) return false;
+  busy = true;
+  try {
+    idx += 1; const s = steps[idx]; caption(idx);
+    const before = S.term.entries.length;
+    if (s.type) {
+      if (animate) {
+        for (const ch of s.type) { S.input += ch; render(S); await pause(ch === "，" ? 160 : 45); }
+        await pause(450);
+      }
+      applyType(S, s.type);
+    } else {
+      if (animate && s.tap) {
+        const b = document.getElementById("btn-0");
+        if (b) { b.classList.add("tap", "picked"); await pause(550); }
+      }
+      if (animate && s.fly) await fly(...s.fly);
+      s.fn(S);
+    }
+    render(S, animate ? before : 0);
+  } finally { busy = false; }
+  return true;
+}
+function jumpTo(i) {
+  S = init(); idx = -1;
+  for (let k = 0; k <= i; k++) { idx = k; const s = steps[k]; if (s.type) applyType(S, s.type); else s.fn(S); }
+  render(S); caption(idx);
+}
+async function loop() {
+  while (playing) {
+    if (!(await next(true))) { setPlaying(false); break; }
+    const s = steps[idx];
+    await pause(1200 + s.cap.replace(/<[^>]+>/g, "").length * 38);
+  }
+}
+function setPlaying(on) {
+  playing = on;
+  document.getElementById("btnPlay").textContent = on ? "⏸ 暂停" : "▶ 播放";
+  if (on) loop();
+}
+const resetAll = () => { S = init(); idx = -1; render(S); caption(-1); };
+const scenes = [...new Set(steps.map((s) => s.scene))];
+const sel = document.getElementById("sceneSel");
+sel.innerHTML = scenes.map((s) => `<option value="${s}">${s}</option>`).join("");
+sel.onchange = () => { setPlaying(false); if (!busy) jumpTo(steps.findIndex((s) => s.scene === sel.value)); };
+document.getElementById("btnPlay").onclick = () => setPlaying(!playing);
+document.getElementById("btnNext").onclick = () => { setPlaying(false); next(true); };
+document.getElementById("btnPrev").onclick = () => { setPlaying(false); if (busy) return; if (idx <= 0) resetAll(); else jumpTo(idx - 1); };
+document.getElementById("btnReset").onclick = () => { setPlaying(false); resetAll(); };
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") document.getElementById("btnNext").click();
+  else if (e.key === "ArrowLeft") document.getElementById("btnPrev").click();
+  else if (e.key === " ") { e.preventDefault(); setPlaying(!playing); }
+});
+resetAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,1185 @@
+# pi-always-on 设计方案
+
+状态：设计稿（决策见 `decisions.md`，本文以 D 编号引用；科研需求见 `research-needs.md`）
+版本：开发期 0.x，GA 发 1.0.0（D8）
+参考：Anthropic, *Building always-on agents*（William Hu, 2026-11-13）
+
+## 1. 目标与非目标
+
+### 目标
+
+1. **面向科研的 always-on 值班系统**。你不在时（夜里、周末、开会），它替你盯住集群上的实验：合并通知、分类失败、补位提交、监控指标、提醒闲置资源、写早报和周报（`research-needs.md`）。
+2. 实现文章中的五个原语：事件收件箱（Inbox）、定时器（Timers）、记忆（Memory）、权限（Permissions）、发件箱（Outbox）。
+3. **确定性规则交给 daemon，判断和写作交给 LLM。** 补位、重试计数、矩阵统计、阈值告警都不需要模型；失败诊断、摘要、报告才交给后台 agent。
+4. **后台 agent 由 pi-durable 托管**（D21），与你终端里的 pi 分工：终端 pi 和你一起思考、改代码；后台 agent 值班、记录、汇报，不改代码、不改实验设置。
+5. 实验结果必须可复现：任何自动动作都不改变实验含义，并且留下可追溯的记录。
+6. 本地、SSH 远端、POSIX、Windows 共用同一套领域模型和 daemon 代码（D4）。
+
+### 非目标
+
+- 不兼容 pi-background-tasks，不迁移历史数据，不提供 `bg_*` 别名（D1）。
+- 机器重启后不自动重跑任务。状态无法验证时记为 `lost`，不重放。
+- 不做 attestation（D15）。
+- 不把日志正文写进数据库。
+- 不管理 SSH 凭据（D13）。
+- 后台 agent 不改代码、不改 `question.md`、`config.py`、`core/`、`conf/matrix/`，也不做研究判断。
+
+### 与旧插件的关系
+
+旧插件 2.8.0 不再开发，等在途任务结束后归档。两者并存期间，工具前缀（`ao_*` 和 `bg_*`）、命令、环境变量和 service root 都互不冲突（D9）。旧仓库里调通过的模块可以拷贝过来作为起点（§20），但不 import 旧包。
+
+## 2. 旧插件的教训（设计约束）
+
+| 问题 | 本项目的约束 |
+|---|---|
+| 事件来源直接调用 `sendMessage(triggerTurn)`：并发完成时多次唤醒，重试耗尽后事件丢失 | 唤醒只有一条路径：先写事件日志，再由消费者按游标认领 |
+| 投递和生命周期状态散落在 WeakMap/Set 和十几个标志位里 | 状态只放在 SQLite 中，由显式状态机推进 |
+| 巨型文件、概念重叠（task/monitor/schedule/managed/attested 共用一个类型） | 按角色和层拆分；job 的 kind 与 launcher 正交 |
+| 校验、退避、原子写各有多份实现 | 每样只保留一份（§4.11） |
+| 依赖外部工具的私有状态文件（`last_task.json`） | 插件定义契约，由外部工具来适配（D16） |
+| 用 headless pi 接管交互会话文件 | pi 的 session 文件没有锁，会导致会话树分叉（§23.2）；后台 agent 改用 pi-durable 自己的存储 |
+| 测试开关混进生产代码（`options.spawn`、`PI_BG_TEST_*`） | 通过构造函数注入 Clock、Spawner、Store、Transport |
+
+## 3. 总体架构：三个角色（D22）
+
+同一份代码，每台机器在配置中声明自己担任哪些角色：
+
+| 角色 | 职责 | 需要 LLM | 典型位置 |
+|---|---|---|---|
+| **exec** 执行 | 提交和跟踪作业、运行目录、ao-exec、交叉核对；项目适配器；失败分类；矩阵补位；重试策略；指标阈值；资源检查 | 否 | moon 登录节点；需要本地运行时也在常开机器上 |
+| **hub** 枢纽 | 汇总所有 exec 的事件并持久保存；路由给会话或 agent；审批；定时器；发件箱和飞书；所有 pi 会话的连接入口；值班令牌 | 否 | 常开机器（D17） |
+| **agent** 宿主 | 运行 pi-durable 后台 agent：诊断、写实验记录、写报告、回答追问 | 是 | 可配置，默认与 hub 同机，可迁移（D21） |
+
+```
+ 笔记本 pi ─┐                          ┌──────────── moon ────────────┐
+ moon 上 pi ┼──SSH──▶ hub（常开机器） ◀─SSH── exec（登录节点）          │
+ 常开机 pi ─┘         │   ▲             │   sbatch / rs-run / ao-exec  │
+                      │   │ 事件(seq)    └──────────────────────────────┘
+          事件(seq) ▼   │ 工具调用
+                 agent 宿主（pi-durable，任意配置好的机器）
+```
+
+### 3.1 原则
+
+- **每个角色各自持有自己的数据库，单写者。** 进程之间只通过 RPC 和事件流通信，不共享数据库文件。
+- **事件优先。** 作业终态、结构化日志事件、指标告警、定时器到期、审批回复、外部事件，全部先写进产生方的事件表（带单调递增的 `seq`），消费者按游标拉取。
+- **hub 一直在线，agent 可以离线。** agent 离线期间 hub 照常收事件、照常发飞书；agent 上线后按 seq 补拉。只靠规则就能完成的事（补位、限次重跑、告警）不依赖 agent。
+- **执行与投递解耦。** exec 只管执行与判定；hub 只管投递、审批、通知。
+- **证据判定。** 终态来自运行记录与调度器记录的交叉核对（§7.5）。
+
+### 3.2 连接
+
+- 所有连接都是 SSH 上的 JSON-RPC（D13），协议对称，**哪一方发起都可以**：
+  - hub 主动连 exec（moon），因为 moon 可达；
+  - 笔记本上的 pi 主动连 hub，因为笔记本经常不在线，也可能在 NAT 后面；
+  - agent 宿主和 hub 之间：配置中指定由哪一方发起。
+- 同机时用本地 IPC（Unix socket，Windows 用命名管道），不走 SSH。
+- 任何 pi 会话都连 hub，包括在 moon 上直接打开的 pi。因此不管在哪台机器上打开 pi，看到的都是同一套状态和同一个后台 agent。
+
+### 3.3 Service root 与单实例锁
+
+| 项 | 默认 | 覆盖 |
+|---|---|---|
+| service root | `~/.pi/always-on` | `PI_AO_HOME` |
+| 角色数据库 | `<serviceRoot>/<role>.db` | `PI_AO_DB_DIR` |
+| runsRoot（exec） | `<serviceRoot>/runs`，必须在执行节点可见的共享盘 | 配置 `runsRoot` 或单次 `runDir`（D12） |
+| agent 存储 | `<serviceRoot>/agent/durable.sqlite`，**必须在本地盘** | 配置 `agent.storageDir` |
+| runtime bundle | `<serviceRoot>/runtime/<sha256>/` | — |
+| 日志库 | `<serviceRoot>/lib/<version>/` | — |
+
+每个角色进程有一个单实例锁。**锁的实现不能依赖 flock/fcntl**：moon 的 BeeGFS 配置了 `tuneUseGlobalFileLocks = false`，文件锁只在本节点生效（§23.5）。具体做法：
+
+- 用 `O_CREAT|O_EXCL` 创建 `<role>.lock`，内容为 `hostname + pid + token`。这是元数据操作，由 BeeGFS 元数据服务器保证跨节点原子。
+- 进程每 10 秒更新一次锁文件的 mtime。
+- 锁已存在时：持有者在本机，就用 pid 加 token 判断它是否存活；在异机，就看锁的 mtime 是否超过 60 秒未更新，超过才视为失效。接管失效锁时，先把旧锁 rename 走，再重新 `O_EXCL` 创建。
+- SQLite 自己的 EXCLUSIVE 锁只负责屏蔽同节点的其他进程。
+
+### 3.4 内核与领域包（D31）
+
+系统分为**通用内核**和**领域包**两层。目前只实现科研包，但内核从第一天起就不含科研概念，以后可以接入面向非专业人士的生活助理等其他领域。
+
+| 层 | 内容 |
+|---|---|
+| 内核 `kernel` | 事件日志、路由、定时器、审批、发件箱、委托（Duty）、用户与在场、值班令牌、agent 宿主、模型配置，以及下面 6 个扩展接口 |
+| 科研包 `packs/research` | exec 角色、launcher、运行目录契约、项目适配器、作业、矩阵、阶段、失败分类、监控预设、科研交代单字段、科研工具、科研硬约束 |
+
+**扩展接口**
+
+```ts
+interface EventSource {          // 事件来源：exec 是科研包提供的一种
+  name: string;
+  subscribe(sinceSeq: number): AsyncIterable<AoEvent>;
+}
+interface Channel {              // 双向渠道：飞书是第一个实现
+  send(card: Card): Promise<SentRef>;
+  onAction(cb: (ref: SentRef, action: string) => void): void;     // 卡片按钮
+  onMessage(cb: (user: UserId, text: string) => void): void;      // 用户发来的话，本身就是事件
+}
+interface Client {               // 能看摘要、审批、对话的界面：pi 扩展、飞书机器人、将来的网页面板
+  user: UserId;
+  presence(): Presence;
+  deliver(batch: AoEvent[]): Promise<void>;
+}
+interface DutySchema {           // 委托的扩展字段由领域包定义；科研交代单是科研包的 DutySchema
+  pack: string; fields: JsonSchema; validate(duty: Duty): string[];
+}
+interface ToolPack {             // agent 的工具由领域包注册，每个工具声明风险等级
+  pack: string; tools: { name: string; risk: Risk; schema: JsonSchema }[];
+}
+type Risk = 'read' | 'notify' | 'reversible' | 'spend' | 'irreversible' | 'external';
+```
+
+**约定**
+
+- **事件类型带包名前缀**：例如 `research.job.terminal`、`research.matrix.done`。内核只认识 `kernel.timer.due`、`kernel.approval.answer`、`kernel.user.message` 这类通用事件。
+- **内核按风险等级判定权限**（§13.0），领域包把自己的动作映射到风险等级上。领域专有的底线由包以硬约束的形式注册，例如科研包的作业数上限、不取消分配；内核保证硬约束不能被策略放宽。
+- **用户、在场与客户端**：在场状态挂在用户上，不挂在某个 pi 会话上。pi 扩展、飞书机器人都是客户端。不用 pi 的人可以只通过飞书完成全部交互：发一句话创建委托、点卡片按钮审批、收摘要。
+- **委托可以从任何客户端创建**：agent 根据你的一句话起草委托，在同一个客户端里给你看，你确认后才生效。研究类决定仍要求在 pi 中确认，这是科研包的规则，不是内核的规则。
+- **外部服务凭据**：内核只存凭据引用，实际密钥放在操作系统钥匙串里（macOS Keychain、Linux Secret Service、Windows Credential Manager），由需要它的领域包在运行时读取。科研包目前只用到 SSH，它仍由系统 ssh 管理（D13）。
+- **用户标识**：所有表都带 `user` 字段。当前只有一个用户，但字段先留出来，避免以后修改表结构。多用户本身不在当前范围内。
+
+## 4. 领域模型（内核在 `src/kernel/domain/`，科研包在 `src/packs/research/domain/`；纯逻辑，不做 IO）
+
+### 4.1 Job
+
+```ts
+type JobKind = 'run' | 'watch';
+type JobCategory = 'prep' | 'check' | 'smoke' | 'formal' | 'analysis' | 'explore';   // §4.9（D27、D28）
+type JobState = 'admitting' | 'running' | 'exiting'
+              | 'completed' | 'failed' | 'killed' | 'lost';
+
+interface Job {
+  id: string;                     // j_<ulid>
+  exec: string;                   // exec 角色所在 peer 名
+  kind: JobKind;
+  category: JobCategory;
+  spec: RunSpec | WatchSpec;
+  state: JobState;
+  stopReason?: 'user' | 'timeout' | 'shutdown' | 'io_error';
+  verdict?: Verdict;              // §7.5
+  failure?: FailureClass;         // §8
+  runDir?: string;
+  project?: ProjectRef;           // §6：项目适配器识别结果
+  matrix?: { id: string; cell: string };   // §9
+  attempt: number;                // 重跑序号，从 1 开始
+  responsible: Responsible;       // §11.2
+  briefId?: string;               // §4.5 值班交代单
+  createdAt: number; startedAt?: number; endedAt?: number;
+}
+
+interface RunSpec {
+  command: string[] | string;     // 经 domain/shell.ts
+  cwd: string; env?: Record<string, string>;
+  launcher: 'local' | 'sbatch' | string;     // string = 已注册模板名
+  launcherArgs?: Record<string, string>;
+  sbatch?: { partition?, gres?, time?, extra?: string[] };
+  timeoutSeconds?: number;
+}
+interface WatchSpec {                         // attach 模式（D7）
+  slurm?: { jobId: string; arrayTaskId?: number };
+  runDir?: string;                            // 接管已有的运行目录（ao 或 runkit）
+  manifest?: string;                          // 接管 matrix.py 的 manifest（§9.2）
+  files?: string[];
+  keyPattern?: string;                        // 只作用于原始文本日志
+}
+```
+
+### 4.2 Job 状态机
+
+```
+admitting ──launch ok──▶ running ──证据到齐──▶ exiting ──事务落盘──▶ completed|failed|killed
+    │                       │
+    └─launch 失败─▶ failed   └─执行环境消失且没有退出记录（超过 lostAfter）──▶ lost
+```
+
+进入终态时，`jobs` 的状态更新和 `events(type='job.terminal')` 的写入放在同一个 SQLite 事务里。
+
+### 4.3 Event
+
+```ts
+type EventType =
+  | 'job.terminal' | 'job.alert'        // 终态；指标告警、停滞（§10）
+  | 'job.log'                           // 结构化日志中的 error、result 等
+  | 'matrix.progress' | 'matrix.done'   // §9
+  | 'resource.reminder'                 // §10.3
+  | 'timer.due'
+  | 'approval.request' | 'approval.answer'
+  | 'agent.report'                      // 后台 agent 产出的摘要或建议
+  | 'external';
+
+interface AoEvent {
+  seq: number;              // 产生方内单调递增
+  id: string;               // e_<ulid>；跨角色唯一，用作去重键
+  origin: string;           // 产生方 peer 名
+  dedupeKey: string;        // UNIQUE(origin, dedupeKey)
+  type: EventType;
+  severity: 'info' | 'warn' | 'error' | 'approval';
+  subject: { job?: string; matrix?: string; brief?: string; timer?: string };
+  payload: unknown;         // 只放摘要和指针，不放日志正文
+  createdAt: number;
+}
+```
+
+- 事件本身不可变。投递状态记在 hub 的投递表里，按“事件 × 消费者”记录（§11）。
+- 命名空间（§3.4）：上面的 `job.*`、`matrix.*`、`resource.*`、`agent.report` 由科研包产生，实际类型名带 `research.` 前缀；`timer.due`、`approval.*`、`external` 属于内核，实际类型名带 `kernel.` 前缀；内核另有 `kernel.user.message`，表示用户从任一渠道发来的话。本文其余部分为简洁起见省略前缀。
+
+### 4.4 Verdict 与 FailureClass
+
+```ts
+type Verdict = 'consistent' | 'self_reported_failure' | 'exit_contradicts_result'
+             | 'scheduler_only' | 'allocation_gone_without_exit' | 'exec_vanished';
+type FailureClass = 'infra' | 'resource' | 'numeric' | 'code' | 'unknown';   // §8
+```
+
+### 4.5 Brief（值班交代单，即任务记忆）
+
+```ts
+interface Brief {
+  id: string;                    // b_<ulid>
+  project: string;               // 项目根路径（exec 上）
+  goal: string;                  // 这批实验要验证什么
+  success: string;               // 怎样算成功
+  onFailure: Partial<Record<FailureClass, string>>;   // 各类失败的处理说明
+  retryInfra?: 'ask' | 'auto';   // 覆盖 D20 的默认策略
+  maxRetriesPerCell?: number;
+  allowAutoResume?: boolean;     // D26：显式允许从 checkpoint 自动续跑，默认 false
+  // 以下为结构化字段（D23），用于确定性检查
+  targets?: { metric: string; value: number; tolerance: number; source: string }[];
+                                 // source：论文表号或 question.md 假设编号
+  deviations?: { item: string; reason: string; approved: boolean }[];
+  stages?: { name: string; after?: string[]; matrix?: string; command?: string }[];  // §9.5
+  watchPreset?: string;          // 如 'rl-training'，展开为 §10.1 的规则
+  watch?: WatchRule[];           // 在预设基础上覆盖
+  notes: string[];               // agent 或你追加的进度说明
+  createdBy: 'session' | 'user';
+  status: 'active' | 'closed';
+}
+```
+
+- 终端 pi 在提交实验时通过 `ao_run` 或 `ao_brief` 写入。
+- 后台 agent 每次处理相关事件时都先读它；渲染给终端 pi 的事件也会附上它。
+- 只存指针（运行目录、作业号），不复制日志内容。
+- `targets` 让与论文或假设的对比变成确定性计算，结果数字只经项目的 `results` 能力取得（§6.4）；agent 只负责解释差距。
+- `deviations` 在所有报告中自动列出；未批准的偏差会阻止登记正式实验。
+
+### 4.6 Matrix
+
+```ts
+interface Matrix {
+  id: string;                    // m_<ulid>
+  briefId: string;
+  mode: 'ao' | 'external';       // ao：插件逐格提交；external：matrix.py 驱动（§9）
+  cells: Cell[];                 // 每格：key（如 model=Qwen,dataset=NQ,seed=0）、jobId、state、attempts
+  concurrency: number;           // 同时运行的上限（还受 §7.7 全局上限约束）
+  commit?: string;               // 正式矩阵要求的干净 commit
+  status: 'active' | 'paused' | 'done';
+}
+```
+
+### 4.7 Timer、Approval、Outgoing
+
+```ts
+interface Timer {
+  id: string; target: Target;    // 会话或 agent
+  type: 'followup' | 'schedule';
+  dueAt: number; cron?: string; tz?: string;
+  action: { wake: string } | { report: ReportKind } | { check: CheckKind };
+  status: 'active' | 'paused' | 'done' | 'deleted';
+}
+interface Approval {
+  id: string;                    // a_<ulid>
+  risk: Risk;                    // §3.4：内核按风险等级判定
+  kind: 'ops' | 'research';      // 科研包的细分（D23）：运维类可在飞书批准；研究类只通知，必须回终端处理
+  action: ApprovalAction;        // 重跑、续跑、停止、冒烟运行、无人值守提交等
+  requestedBy: 'rule' | 'agent' | 'session';
+  evidence: string[];            // 日志位置、记录行
+  status: 'pending' | 'approved' | 'denied' | 'expired';
+  answeredVia?: 'feishu' | 'pi';
+}
+interface Outgoing {
+  id: string; channel: 'feishu' | 'footer' | 'os';
+  severity: 'info' | 'warn' | 'error' | 'approval';
+  body: string; dedupeKey: string; status: 'pending' | 'sent' | 'held' | 'dropped';
+}
+```
+
+### 4.8 Responsible（谁负责处理事件）
+
+```ts
+type Responsible = { kind: 'session'; sessionId: string } | { kind: 'agent' } | { kind: 'digest' };
+```
+
+见 §11.2。
+
+### 4.9 作业类别（D23、D27）
+
+| 类别 | 例子 | 失败重试 | 失败路由 | 无人值守提交 | 计入矩阵 |
+|---|---|---|---|---|---|
+| `prep` | 下载模型或数据、建环境 | 网络类失败可以自动，默认最多 3 次 | 会话，否则进摘要 | allow | 否 |
+| `check` | `review.py`、notebook 执行、变异测试、等价测试 | 不重试 | **只交回提交它的会话** | ask | 否 |
+| `smoke` | 冷烟、校准、试参数 | 不重试 | 会话或 agent | ask | 否 |
+| `formal` | 正式实验 | 按 §8 与 `retry.infra` | 会话或 agent | 按 brief | 是 |
+| `analysis` | 汇总、评估、画图 | 不重试 | 会话或 agent | 白名单内 allow | 否 |
+| `explore` | L3 自主探索生成的实验，或基于自主分支的运行（§13.3） | 按自主等级 | agent | 仅在自主窗口和探索范围内 allow | 否；结果写入 `outputs/agent/<日期>/`，永不进入 `experiments/` |
+
+- 类别由项目适配器按命令推断，例如 `tools/matrix.py <名称>` 不带 `--smoke` 推断为 formal、`tools/review.py` 推断为 check。提交时可以用 `category` 显式覆盖。
+- 推断不出、也没有显式给出时，拒绝提交，并要求指明类别。
+- 显式覆盖为 `formal` 时，同样要过项目的 `gate`（§6.4）。
+
+### 4.10 在场状态（D24）
+
+```ts
+type Presence = 'present' | 'away';
+```
+
+- 在场状态属于用户（§3.4），由该用户的客户端汇报；对 pi 来说，每个已连接的会话都会汇报。`/ao away`、`/ao back` 手动切换；超过闲置阈值（默认 30 分钟，可配置）没有你的输入，自动变为 away；你一输入就回到 present。
+- away 时会话仍然在线、仍然接收事件并继续工作（例如 tmux 里自主写代码的 pi），但：
+  - 它发起的提交和动作按无人值守策略判定（§13.1）；
+  - error 和 approval 级别的事件同时推送飞书。
+
+### 4.11 共享工具（各只保留一份）
+
+`domain/validate.ts`、`domain/backoff.ts`、`domain/shell.ts`（全平台 shell 启动）、`domain/ids.ts`、`domain/cron.ts`、`store/atomic-file.ts`（运行目录与 sidecar 的“临时文件 → fsync → rename”写入）。
+
+## 5. 存储：`node:sqlite`（D3）
+
+### 5.1 打开方式
+
+- 每个角色只由自己的进程打开自己的数据库，单实例锁保证单写者（§3.3）。
+- 启动时检测数据库目录的文件系统：
+  - 本地文件系统：`journal_mode=WAL`，`synchronous=NORMAL`。
+  - 网络或并行文件系统（BeeGFS/NFS/Lustre/CIFS）：`journal_mode=DELETE`，`locking_mode=EXCLUSIVE`，`synchronous=FULL`。
+  - 检测方式：Linux 用 `statfs` 的 f_type，Windows 用 `GetDriveTypeW`。BeeGFS 的 magic 是 `0x19830326`，`stat -f` 显示为旧名 `fhgfs`。实现时以 magic 为准。
+- Node ≥ 22.13；agent 角色因 pi-durable 要求 ≥ 22.19。本机 v22.23.4，moon v24.16.0（D11）。
+- moon 实测（2026-12-06，`design/checks/sqlite-fs-check.mjs`，§23.1）：BeeGFS 上单事务 p50 约 16ms、p95 约 28ms，约 55 txn/s；kill -9 后能恢复。
+- **写入批量化**：
+  - 同一 tick（默认 200ms）内的写入合并为一个事务；终态与对应事件仍在同一事务里。
+  - 日志游标每 5 秒落盘一次。崩溃后最多重读 5 秒的日志，事件靠 dedupeKey 去重。
+  - 会话连接状态只放在内存中，不写数据库。
+
+### 5.2 各角色的表
+
+**exec**
+
+```sql
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE jobs(id TEXT PRIMARY KEY, kind TEXT, category TEXT, spec TEXT, state TEXT, stop_reason TEXT,
+  verdict TEXT, failure TEXT, run_dir TEXT, project TEXT, matrix_id TEXT, cell TEXT,
+  attempt INTEGER, responsible TEXT, brief_id TEXT, sched_handle TEXT,
+  supervisor_pid INTEGER, supervisor_token TEXT,
+  created_at INTEGER, started_at INTEGER, ended_at INTEGER, forgotten_at INTEGER);
+CREATE TABLE job_sources(job_id TEXT, source TEXT, path TEXT, offset INTEGER,
+  PRIMARY KEY(job_id, source));
+CREATE TABLE job_metrics(job_id TEXT PRIMARY KEY, last TEXT, updated_at INTEGER);  -- 最新进度与指标，供面板和阈值
+CREATE TABLE matrices(id TEXT PRIMARY KEY, brief_id TEXT, mode TEXT, spec TEXT,
+  concurrency INTEGER, commit_sha TEXT, status TEXT, created_at INTEGER);
+CREATE TABLE cells(matrix_id TEXT, key TEXT, job_id TEXT, state TEXT, attempts INTEGER,
+  resumed_from TEXT, PRIMARY KEY(matrix_id, key));
+CREATE TABLE stages(brief_id TEXT, name TEXT, after TEXT, target TEXT, state TEXT,
+  PRIMARY KEY(brief_id, name));                                                    -- §9.5
+CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, dedupe_key TEXT UNIQUE,
+  type TEXT, severity TEXT, subject TEXT, payload TEXT, created_at INTEGER);
+CREATE TABLE pending_actions(id TEXT PRIMARY KEY, approval_id TEXT, action TEXT, status TEXT);
+```
+
+**hub**
+
+```sql
+CREATE TABLE peers(name TEXT PRIMARY KEY, roles TEXT, transport TEXT, cursor_seq INTEGER,
+  state TEXT, last_ok_at INTEGER, last_error TEXT);
+CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE, origin TEXT,
+  type TEXT, severity TEXT, subject TEXT, payload TEXT, created_at INTEGER);  -- 汇总后的事件日志
+CREATE TABLE deliveries(event_id TEXT, consumer TEXT, status TEXT, batch_id TEXT,
+  attempts INTEGER, updated_at INTEGER, PRIMARY KEY(event_id, consumer));
+CREATE TABLE briefs(id TEXT PRIMARY KEY, data TEXT, status TEXT, updated_at INTEGER);
+CREATE TABLE timers(id TEXT PRIMARY KEY, target TEXT, type TEXT, due_at INTEGER, cron TEXT,
+  tz TEXT, action TEXT, failures INTEGER, status TEXT);
+CREATE TABLE approvals(id TEXT PRIMARY KEY, action TEXT, requested_by TEXT, evidence TEXT,
+  status TEXT, answered_via TEXT, created_at INTEGER, answered_at INTEGER);
+CREATE TABLE outbox(id TEXT PRIMARY KEY, channel TEXT, severity TEXT, body TEXT,
+  dedupe_key TEXT, status TEXT, created_at INTEGER, sent_at INTEGER, UNIQUE(channel, dedupe_key));
+CREATE TABLE agent_duty(singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+  host TEXT, token INTEGER, cursor_seq INTEGER, state TEXT, budget_day TEXT, spent TEXT);
+CREATE TABLE seen(session TEXT, event_id TEXT, PRIMARY KEY(session, event_id));
+```
+
+**agent**：pi-durable 自己的 SQLite（`openNodeSqliteStorage`），外加一张小表记录值班令牌和已消费的 hub 游标。
+
+### 5.3 留在文件里的内容
+
+运行目录（§7.1）、本地 job 的 `output.log`、`supervisor.log`。supervisor 和 ao-exec 都不写数据库；daemon 重启后，从运行目录和 `supervisor-exit.json` 对账。
+
+### 5.4 保留策略
+
+- 终态 job 元数据：默认 500 个或 30 天；仍有未投递完事件的不清理。
+- 运行目录与元数据分开（D12）：默认 90 天，可配置，可以按 job 设置 `keep: true`。只删除 runsRoot 下由 daemon 创建的目录；`runDir` 覆盖产生的目录、项目自己的 `outputs/` 和 `experiments/` 永远不删。
+- hub 事件日志：所有消费者都确认后保留 30 天。
+
+## 6. 运行记录与项目适配器
+
+研究项目已经有自己的运行记录。exec 通过**项目适配器**读取这些记录，统一转换为事件和指标，不要求研究代码改用本插件的日志库。
+
+### 6.1 适配器
+
+| 适配器 | 识别方式 | 读取内容 |
+|---|---|---|
+| `runkit` | 运行目录中有 `run_meta.json`（research-experiment-code 模板的 `engine/runkit/`） | `run_meta.json`：状态（running/complete/failed/interrupted）、commit、是否有未提交改动、配置哈希、用时、峰值内存；`records.jsonl`：指标；`run.log`：人读日志 |
+| `matrix` | 项目有 `tools/matrix.py` 和 manifest | manifest：每格状态与目录；`job-<id>.log` |
+| `ao-log` | 运行目录中有 `events.jsonl`（`ao.log.v1`） | 结构化事件 |
+| `plain` | 以上都没有 | 原始文本日志，可选 `keyPattern` |
+
+- 识别结果记在 `jobs.project`。同一个运行可以叠加使用：外层 ao-exec 的 `exit.json`，加上内层 runkit 的 `run_meta.json`。
+- runkit 的 `run_meta.json` 和 `records.jsonl` 是权威记录。适配器只读不写。
+- 适配器接口：`detect(runDir) → bool`；`poll(runDir, cursor) → { events, metrics, selfReport?, cursor }`。其中 `selfReport` 是 §7.5 的证据 B。
+- 适配器还负责推断作业类别（§4.9），并声明项目能力（§6.4）。
+
+### 6.2 `ao.log.v1`（D6、D14）：没有 runkit 时的通用日志库
+
+日志库在运行目录（或独立运行时的 `./logs/<name>-<时间>/`）写两份输出：
+
+- `run.log`：人读日志，同时 tee 到终端，格式符合 `~/.pi/agent/script-logging.md`：开头一行摘要，正文 `HH:MM:SS [阶段] 内容`，结尾 `=== <name> SUCCEEDED|FAILED | <摘要> | total <耗时> ===`。
+- `events.jsonl`：每行一条事件。
+
+```json
+{"v":1,"seq":12,"ts":"2026-12-05T19:03:16.560+08:00","elapsed":83.2,
+ "type":"phase.end","phase":"train","level":"info","msg":"train done","data":{"duration":3721.4}}
+```
+
+| type | 含义 |
+|---|---|
+| `run.start` / `run.end` | 摘要信息；总耗时与最终状态 |
+| `phase.start` / `phase.end` | 阶段开始和结束（结束时带耗时） |
+| `progress` | `done/total`、速率、ETA（只更新最新值，不进事件日志） |
+| `metric` | step 与指标 |
+| `log` | 普通日志行，level 为 debug/info/warn/error |
+| `source` | 声明子进程日志文件，daemon 自动接入（D7） |
+| `result` | 程序自报结果，即 §7.5 的证据 B |
+
+- 库：`ao_log.py`（只依赖标准库，有 `rich`/`tqdm` 时自动使用）和 `ao_log.sh`，都是单文件。随 runtime bundle 分发，安装到 `<serviceRoot>/lib/<version>/`，提交时注入 `PI_AO_LOG_LIB`。Python 项目也可以用 `uv add <本地路径>` 引入（D14）。
+- 没有 `PI_AO_RUN_DIR` 时，库独立工作，写到本地 `./logs/`。
+
+### 6.3 面板
+
+job 详情有三个视图：
+
+- **Overview**：阶段时间线、最新进度、最新指标、result、verdict、失败类别；runkit 项目额外显示 commit 和是否有未提交改动。
+- **Raw**：stdout/stderr/run.log 和声明的日志源，复用 terminal-log-view 与 log-search。
+- **Events**：结构化事件的过滤列表。
+
+矩阵另有一个视图（§9.4）。
+
+### 6.4 项目能力声明（D23）
+
+适配器除了读记录，还声明项目提供的能力。插件只调用这些声明过的命令，不自己重新实现项目规则，也不绕过它们。
+
+| 能力 | research-experiment-code 中的对应 | 用途 |
+|---|---|---|
+| `gate()` | 读 `review/status.md`（检查全绿、没有待批的 D 编号决定）；实验已列在 `question.md` 第 8 节；网格在 `conf/matrix/<名称>.yaml`；`src`、`conf`、`tools` 没有未提交改动 | 登记或补跑正式实验前强制检查，不满足就拒绝并列出原因 |
+| `results` | 调用 `formal_runs()` 的白名单脚本 | **所有结果数字的唯一来源**；后台 agent 不得自己解析 `experiments/` |
+| `reportCheck` | `uv run python -m prose_check --llm -` | 书面报告交付前的固定一步 |
+| `retryCell` | `tools/matrix.py` 的“只补跑失败或未完成格子”入口（D25，需修改模板） | external 矩阵的单格补跑 |
+| `resume` | 项目声明的续跑参数与 checkpoint 位置 | §8.3 |
+| `categorize(command)` | 如 `matrix.py` 不带 `--smoke` 为 formal、`review.py` 为 check | §4.9 |
+| `engineParams` | `engine/` 侧不影响结果的配置字段（micro-batch 与梯度累积的组合、worker 数、设备放置等），以及它们之间必须保持的等式（如等效 batch 不变） | L2 自主调度只能改这些字段（§13.3） |
+
+- 插件核心保持通用：research-experiment-code 的知识全部放在它的适配器里。换一个项目模板，只需要换适配器。
+- 没有声明某项能力时，对应的自动化动作不可用，改为报告给你。
+
+## 7. 运行（提交模式）与 launcher（D7、D16）
+
+### 7.1 运行目录契约 `ao.run.v1`
+
+```
+<runsRoot>/<runId>/            权限 700
+  spec.json      插件写：提交参数、launcher、brief、matrix/cell、attempt
+  start.json     ao-exec 写：host、pid、开始时间、SLURM_* 等环境标识
+  stdout.log     ao-exec 写（tee）
+  stderr.log     ao-exec 写（tee）
+  alive          ao-exec 每 30 秒 touch 一次（心跳）
+  exit.json      ao-exec 写：exitCode、signal、结束时间
+  （程序自己的记录：runkit 的输出目录，或 ao_log 的 run.log / events.jsonl）
+```
+
+注入的环境变量：`PI_AO_RUN_DIR`、`PI_AO_RUN_ID`、`PI_AO_LOG_LIB`。runkit 项目可以把自己的输出目录设在 `$PI_AO_RUN_DIR` 下，也可以单独声明，由适配器关联。
+
+### 7.2 `ao-exec`
+
+```
+ao-exec --run <runDir> -- <cmd...>
+```
+
+执行步骤：
+
+1. 注入环境变量，写 `start.json`。
+2. 启动子进程，tee 输出，每 30 秒 touch 一次 `alive`。收到 SIGTERM/SIGINT 时转发给子进程组；Windows 上用 windows-tree 终止进程树。
+3. 子进程结束后写 `exit.json`，再原样传回退出码。
+
+约束：
+
+- `start.json` 和 `exit.json` 都用“同目录临时文件 → fsync → rename”写入。BeeGFS 上的 rename 是元数据操作，读端要么看不到文件，要么看到完整文件。
+- 收到 SIGTERM 后，必须在 4 秒内写出 `exit.json`，因为有的调度方式会在 5 秒后补发 SIGKILL（例如 resource_session 的 stop-task）。
+- BeeGFS 配置为 `tuneFileCacheType = buffered`，并关闭了全局 append 锁。所以读端只消费到最后一个 `\n` 为止，并容忍内容延迟可见；一个日志文件只允许一个节点写入。
+- 执行节点必须能访问 Node（moon 上 `~/.local/node` 在共享盘）。不能访问时，按主机配置 `execNode`。
+
+### 7.3 launcher
+
+launcher 就是一个命令前缀：exec 执行“前缀 + ao-exec 包装后的命令”。**launcher 退出只代表命令已送出，不代表完成。** launcher 可以给出调度器句柄。
+
+| launcher | 行为 | 句柄 |
+|---|---|---|
+| `local` | 由 supervisor 直接启动 | supervisor pid/token |
+| `sbatch` | `sbatch --parsable --output=<runDir>/stdout.log --error=<runDir>/stderr.log --export=ALL,PI_AO_RUN_DIR=...`，脚本体是 ao-exec 包装后的命令 | Slurm 作业号 |
+| 模板 | 用户在 exec 配置 `launchers` 中注册的命令模板 | 模板声明的句柄 |
+
+```jsonc
+"launchers": {
+  "rs": {
+    "argv": ["rs-run", "{jobId}", "--cwd", "{cwd}", "--"],
+    "handle": { "slurmJobId": "{jobId}" },
+    "stop": null
+  }
+}
+```
+
+### 7.4 分配与任务两层
+
+- **分配（slot）**：例如 resource_session 起的 Slurm 作业，用来占住节点。不包装、不建运行目录、不收 holder 日志，只记作业号，用于判断存活和闲置提醒（§10.3）。
+- **任务（run）**：放进分配里执行的命令，用 ao-exec 包装，遵守 §7.1。
+- resource_session 只需提供一次性 CLI `rs-run <jobId> [--cwd D] -- argv`。这项改动在 tools 目录中进行，需要另行授权。可行性已只读核查（§23.4）：
+  - 可以实现为 `srun --jobid=$J --overlap -N1 -n1 python3 session.py --dir /tmp/resource-session-$UID-$J run --cwd D -- argv`。
+  - 任务由分配内的 serve 进程启动，srun 客户端 step 退出不会带走任务；serve 启动任务前会结束 holder，任务结束后再重新拉起 holder。
+  - 一个会话一次只跑一个任务；已有任务时 launch 失败，直接记为 failed，exec 不会为了让路而发 stop-task。
+- 不经过 resource_session 时，也可以注册 `srun --jobid={jobId} --overlap` 作为 launcher。
+
+### 7.5 完成判定（交叉核对）
+
+| 证据 | 来源 |
+|---|---|
+| A. `exit.json` | ao-exec |
+| B. 程序自报 | runkit `run_meta.json` 的状态，或 ao_log 的 `result` |
+| C. 调度器 | sbatch：`sacct` 的 State/ExitCode；模板：分配是否存活；local：supervisor |
+
+| 情况 | 终态与 verdict |
+|---|---|
+| A 存在，B 缺失或与 A 一致，C 不矛盾 | 按 A 记 completed 或 failed，`consistent` |
+| A 为 0，但 B 为 failed，或 runkit 状态不是 complete | failed，`self_reported_failure` |
+| A 非 0，但 B 为 succeeded/complete | failed，`exit_contradicts_result` |
+| A 缺失，C 显示作业已结束（sbatch） | 按 C 判定，`scheduler_only`，写明原因（OOM、TIMEOUT、NODE_FAIL 等） |
+| A 缺失，分配已消失（模板） | lost，`allocation_gone_without_exit` |
+| A 缺失，C 存活，但 `alive` 超过 3 分钟未更新 | lost，`exec_vanished` |
+| A 缺失，C 存活，`alive` 正常 | 继续等待 |
+
+A 出现后，再等一个落盘窗口（默认 10 秒）读完最终日志，然后才进入终态。verdict 和失败类别（§8）一并写进 `job.terminal`。
+
+### 7.6 停止
+
+- `local`：supervisor 终止进程树。
+- `sbatch` 和模板：停止会取消作业或任务，**一律审批**（对应 moon 底线），交互会话也不例外。
+- `watch`：只停止观察，不会 scancel。
+- 任何路径都不执行 shutdown，也不取消分配。
+
+### 7.7 作业数上限
+
+- 每个 exec 配置 `maxActiveSchedulerJobs`（moon 为 8）。每次 sbatch 前用 `squeue -u $USER -h` 计数，计数包含插件外的作业，作业数组计为一个。达到上限时拒绝提交，矩阵进入等待（§9）。这条规则不能被策略放宽。
+- 模板 launcher 把任务放进已有分配，不占新的作业数。
+
+## 8. 失败分类与重试策略（D20）
+
+### 8.1 规则分类（exec，确定性）
+
+| 类别 | 判定依据（按顺序匹配） |
+|---|---|
+| `infra` | sacct State 为 `NODE_FAIL`、`PREEMPTED`、`BOOT_FAIL`；分配消失且无退出记录；`exec_vanished` 并且节点已下线 |
+| `resource` | `OUT_OF_MEMORY`、`TIMEOUT`、CUDA OOM 文本特征、`No space left on device` |
+| `numeric` | 结构化指标出现 NaN/Inf；`result` 的摘要标为数值异常 |
+| `code` | 退出非零并且日志中有 Python traceback 或 bash 报错，且不属于以上类别 |
+| `unknown` | 以上都不满足 |
+
+- 文本特征表可以按项目扩展。分类结果和证据（命中的行号）都写进事件。
+- 后台 agent 可以对 `unknown` 补充诊断，写成 `agent.report`，但**不会改写规则给出的类别**。
+
+### 8.2 重跑策略
+
+- 只有 `infra` 类失败可以原样重跑：同 commit、同配置、同 launcher，`attempt + 1`。
+- `retry.infra`：
+  - `ask`（默认）：生成审批，飞书卡片上点“同意”后由 exec 执行；
+  - `auto`：在每格次数上限内（默认 2）由 exec 直接执行，事后通知。
+- 生效顺序：brief > 矩阵 > 项目 > 全局。其他类别**不能**配置为 auto，代码里写死。
+- 重跑前，exec 检查项目在 exec 机器上的工作树：commit 必须与原运行一致，并且没有未提交改动（正式运行要求）。不满足时转为审批，并说明原因。
+- external 矩阵（§9.2）的单格重跑通过项目的 `retryCell` 能力执行（D25）；项目没有声明这个能力时，失败一律报告给你。
+- `prep` 类作业的网络失败有自己的自动重试（§4.9），不受 `retry.infra` 约束。
+
+### 8.3 从 checkpoint 续跑（D26）
+
+- `resume_from_checkpoint` 是独立动作，与原样重跑分开。前提：项目声明了 `resume` 能力（§6.4），并且存在可用的 checkpoint。
+- 默认审批。即使 `retry.infra = auto`，也不会自动续跑，除非 brief 中 `allowAutoResume = true`。
+- 审批卡片上并列两个选项：“从 step N 续跑”和“从头原样重跑”，并附上已消耗的时间。
+- 续跑得到的格子在 cell 中记 `resumedFrom`，并在所有报告和结果表中标出。
+
+## 9. 矩阵与排队补位
+
+### 9.1 `ao` 模式：插件逐格提交
+
+- 适用于“每格一个 sbatch 作业”的矩阵。终端 pi 用 `ao_run({ matrix: { cells, concurrency }, ... })` 一次登记全部格子，并绑定 brief。
+- exec 按顺序提交，保证 `活动作业数 ≤ min(concurrency, 全局上限剩余量)`。有格子结束时立即补位，不需要 LLM。
+- 正式矩阵登记时记录 commit，之后每次补位前都检查工作树仍在该 commit 且干净，不满足就暂停矩阵并通知你。
+- 每格的状态：未开始 / 排队 / 运行 / 完成 / 失败 / 等待审批。
+
+### 9.2 `external` 模式：matrix.py 驱动
+
+- 适用于 research-experiment-code 的 `tools/matrix.py <名称> --jobs N`：它在一个分配或作业里自己并行跑各格，写 manifest。
+- 插件把整个 matrix.py 进程当作一个 run 提交（或 attach 到已有 manifest），由 `matrix` 适配器读取 manifest，把每格状态映射为 cells。
+- 插件不替 matrix.py 调度，也不改它的参数；补位由 matrix.py 自己负责。
+- 单格失败的补跑走 `retryCell`（D25）。依赖：在 research-experiment-code 模板的 `tools/matrix.py` 中加入“只补跑失败或未完成格子”的入口。补跑仍然要求同一 commit、工作树干净，并且不覆盖已完成的格子。
+
+### 9.3 完成与汇总
+
+- 每格状态变化时产生 `matrix.progress`（不唤醒，只进摘要）。全部格子到达终态时产生 `matrix.done`。
+- 可以配置完成后运行的只读汇总命令（例如项目的分析脚本），作为普通 run 提交。结果表路径写进事件。
+- 和基线对比、标出异常格子属于判断，交给后台 agent（§12）。
+
+### 9.4 面板
+
+矩阵视图：网格表（行列取自 cell key 的两个维度），每格显示颜色状态、attempt、用时；点击进入 job 详情。
+
+### 9.5 阶段依赖（D23）
+
+- brief 的 `stages` 描述一条简单流水线，例如：训练矩阵 → 评测矩阵 → 汇总命令。
+- 只支持一种依赖：`after` 列出的阶段全部完成后，启动本阶段。不支持条件分支和循环，不做通用工作流引擎。
+- 前一阶段有失败格子时，默认不启动下一阶段，而是产生事件等你决定；brief 可以设 `partialOk: true`，允许只对完成的格子继续。
+- 各阶段在登记 brief 时一并登记，视为你已经批准。所以无人值守时自动推进不需要再次审批；各阶段仍受作业数上限和项目 `gate` 约束。
+
+## 10. 运行中监控与资源提醒（exec，确定性）
+
+### 10.1 指标阈值
+
+规则写在 brief 或项目配置中，作用于适配器读到的指标：
+
+```jsonc
+"watch": [
+  { "metric": "loss", "rule": "nonfinite" },
+  { "metric": "loss", "rule": "plateau", "window": "2h", "minDelta": 0.001 },
+  { "metric": "throughput", "rule": "drop", "ratio": 0.5, "window": "30m" }
+]
+```
+
+触发时产生 `job.alert`。alert 只建议停止，停止仍需审批（§7.6）。
+
+**监控预设**：brief 的 `watchPreset` 展开为一组规则，再由 `watch` 局部覆盖。首个预设 `rl-training` 覆盖 GRPO 类训练的常见健康指标：
+
+| 指标 | 规则 |
+|---|---|
+| reward 均值 | nonfinite；长时间平台 |
+| KL | nonfinite；相对滑动均值突增 |
+| entropy | 跌到阈值以下（策略塌缩） |
+| 回答长度 | 突然变得极短或触及上限 |
+| 裁剪比例 | 长时间过高 |
+| rollout 吞吐 | 骤降；生成阶段超时（挂起） |
+
+指标名称由项目适配器映射到 `records.jsonl` 中的实际字段；阈值可以在实际使用中调整。
+
+### 10.2 停滞检测
+
+日志源和指标都超过 N 分钟没有更新（默认 30 分钟，可按 brief 设置），并且作业仍在运行时，产生 `job.alert(stalled)`。
+
+### 10.3 资源检查（定时，默认每小时）
+
+| 检查 | 事件 |
+|---|---|
+| 已登记的分配（launcher 句柄）连续 N 小时（默认 6）没有正在运行的任务 | `resource.reminder(idle_allocation)`，只提醒，不 scancel |
+| 磁盘配额超过阈值（BeeGFS 配额查询或 `df`） | `resource.reminder(quota)` |
+| 运行目录状态为 running，但作业已不存在 | `resource.reminder(stale_run)` |
+
+### 10.4 时限预警（D23）
+
+- exec 用最新的进度（done/total 和速率，或 runkit 进度条的估计）算出预计结束时间，与 `squeue` 给出的作业剩余时限比较。
+- 预计结束时间超过时限减去安全余量（默认 10%）时，产生 `job.alert(walltime)`，并附上两个时间。这样可以提前决定：是让它跑到头、在时限前保存 checkpoint 并续跑，还是另做安排。
+- 只在进度估计稳定后才判断（默认运行 15 分钟以后），同一个作业只告警一次，除非情况明显恶化。
+
+## 11. 事件枢纽与投递（hub）
+
+### 11.1 汇总
+
+- hub 通过各 exec 的 `events.subscribe(sinceSeq)` 拉取事件：先补发历史，再接收推送。导入到 hub 事件表与游标前移在同一个事务里，按事件 `id` 去重。
+- 断线后退避重连，从游标续传。
+
+### 11.2 路由：谁负责处理
+
+每个事件按 job 的 `responsible` 和当时的在线情况路由到一个或多个消费者：
+
+| 情况 | 投递给 |
+|---|---|
+| 作业类别是 `check` | 只交回提交它的会话；会话离线就进摘要，不交给 agent |
+| 提交它的终端会话在线（不论在场还是 away） | 该会话（像旧插件一样唤醒终端 pi） |
+| 会话离线，job 绑定了 brief，并且 agent 已启用 | 后台 agent |
+| 其他情况 | 进入摘要，下次打开 pi 时显示，或写进早报 |
+| severity 为 error 或 approval，并且负责的会话不在场或已离线 | 同时发飞书（§14） |
+
+- 会话离线超过宽限期（默认 10 分钟）后，它负责的 job 自动转为 agent 负责，并写一条交接记录。你回来后，`/ao take <brief>` 可以把责任收回终端会话。
+- 一个事件只会唤醒一个 LLM 消费者：要么终端 pi，要么后台 agent，不会两边都处理。
+
+### 11.3 终端会话的投递
+
+- 扩展连上 hub 后注册会话，在 hub 内存中保持连接状态（心跳 10 秒）。
+- 在空闲时刻按游标认领该会话的事件，合并成一条 `<ao-events>` 消息，用 `sendMessage(…, {deliverAs:'followUp', triggerTurn})` 发出；有事件要求唤醒时才触发一轮。receipt 确认会话树中出现该批次后再 ack。
+- 认领后长时间未 ack 的事件回退为待投递。
+- **开场摘要**：会话连上时，hub 把离线期间发生的事整理成一段摘要：需要你决定的事排最前，其余只给数量和指针。摘要只显示，不触发一轮。
+
+```xml
+<ao-events batch="b_..." count="2">
+  <event type="job.terminal" job="j_..." name="eval-NQ-qwen" exec="moon"
+         state="failed" verdict="scheduler_only" failure="infra" attempt="1">
+    <brief goal="在 4×4 矩阵上比较新方法与基线">节点故障：可以申请原样重跑</brief>
+    <evidence>sacct State=NODE_FAIL node42</evidence>
+  </event>
+  <event type="matrix.progress" matrix="m_..." done="11" failed="1" running="4" total="16"/>
+</ao-events>
+```
+
+### 11.4 EventBus
+
+对外提供 `ao:v1` 通道：`capabilities | run | status | logs | stop | event.publish | timer.* | brief.* | forget`。`event.publish` 必须带 dedupeKey。
+
+## 12. 后台 agent（agent 角色，pi-durable）（D21）
+
+### 12.1 边界
+
+- 只有 `src/agent-host/` 可以 import pi-durable，用 lint 规则强制；pi-durable 版本锁定，不用 `^`。
+- 对系统其余部分只暴露一个接口：
+
+```ts
+interface BackgroundAgent {
+  deliver(events: AoEvent[]): Promise<void>;          // hub 转来的事件
+  answerApproval(id: string, decision: 'approved' | 'denied'): Promise<void>;
+  ask(question: string, from: 'session' | 'feishu'): Promise<string>;   // 你的追问
+  watch(): AsyncIterable<AgentUpdate>;                // /ao agent chat 查看对话
+  checkpoint(): Promise<void>;                        // 迁移前停下
+}
+```
+
+- agent-host 单独打包成一个 bundle，只在担任 agent 角色的机器上加载。moon 上的 exec 不带它。
+
+### 12.2 对话组织
+
+- 每个项目对应一个长期存在的 pi-durable 对话。每启动一个新 brief，就 reset 一次上下文，旧内容仍保存在存储中。
+- 事件以 `submit({type:'input', requestId: event.id})` 提交：同一事件重复提交时，pi-durable 按 requestId 去重，所以“至少一次”的投递就变成了“恰好一次”的处理。
+- 对话忙时新事件自动排队，设置 `followUpMode: "all"`，让排队的事件在下一轮一起处理。
+- 系统提示只放稳定内容：项目的 `AGENTS.md` 或 `question.md` 摘要、moon 底线、本插件的权限边界、写报告的格式。brief 随事件一起提交。
+
+### 12.3 工具（agent 能用的全部能力）
+
+| 工具 | 作用 | 落点 |
+|---|---|---|
+| `ao_inspect` | 查看 job、矩阵、指标、日志片段 | 经 hub 转到 exec 的只读 RPC |
+| `ao_read` | 读项目文件（只限 brief 的项目根，只读） | exec 的只读 RPC |
+| `ao_ledger_append` | 向项目实验记录（默认 `EXPERIMENTS.md`）追加一段，带 `agent` 标记和证据指针 | exec，只能追加，只能写指定文件 |
+| `ao_report` | 产出摘要、结果表、周报草稿，写到报告目录 | exec |
+| `ao_request` | 申请需要审批的动作：重跑、停止、冒烟运行、运行白名单分析脚本 | hub 生成审批；工具调用会挂起（park），等审批结果作为信号送回后再继续 |
+| `ao_notify` | 给你发飞书消息 | hub 发件箱 |
+| `ao_note` | 在 brief 中追加进度说明 | hub |
+
+- **没有**通用的 bash、write、edit 工具。agent 只能通过上表的工具影响外部。工具层是第一道过滤，最终判定在 hub 和 exec 上（§16.4），所以宿主放在哪台机器都不改变权限边界。
+- 运行分析脚本也走 `ao_request`：脚本以普通 run 的形式在 exec 上执行，脚本路径必须在项目的白名单中。
+
+### 12.4 值班令牌与迁移
+
+- hub 的 `agent_duty` 表记录当前宿主和一个单调递增的令牌编号。agent 宿主每次连上 hub，都要用令牌换取事件；hub 只接受令牌编号最新的宿主的请求。
+- `/ao agent move <机器>` 的流程：
+  1. 旧宿主执行 `checkpoint()` 后停下，hub 令牌编号加 1；
+  2. 通过 SSH 把 pi-durable 的数据库复制到新机器，并校验；
+  3. 新宿主用新令牌启动，从记录的游标继续拉取。
+  
+  也可以选择 `--fresh`，在新机器上开一个新对话。
+- 宿主要求：Node ≥ 22.19；存储在本地盘（启动时检测，发现是 BeeGFS 等网络文件系统就拒绝）；能访问 LLM API；有凭据。放在 moon 登录节点时，访问外网要走代理，存储要放在节点本地盘。
+
+### 12.5 预算与护栏
+
+| 护栏 | 默认值 |
+|---|---|
+| 每日模型调用花费上限 | 可配置；超出后只做规则处理，事件进入摘要 |
+| 每个 brief 每日唤醒次数 | 48 |
+| 单轮运行时长 | 20 分钟 |
+| 连续失败 | 3 次后暂停 agent 并发飞书 |
+| 不唤醒 agent 的事件 | `matrix.progress`、info 级别的完成通知，只进摘要 |
+
+### 12.6 从终端 pi 使用
+
+- `/ao agent chat`：查看后台对话（订阅 pi-durable 的对话视图），也可以直接向它提问。
+- `/ao agent status`：宿主位置、在线状态、今日花费、待处理事件数。
+- 在飞书中回复机器人消息，也能向后台 agent 提问。
+
+### 12.7 LLM 参与点与模型可替换（D30）
+
+**系统中只有以下几处调用 LLM，其余全部是确定性代码：**
+
+| # | 参与点 | 谁调用 | 角色名 | 典型要求 |
+|---|---|---|---|---|
+| 1 | 终端 pi 本身（和你一起工作、away 时自主写代码） | pi coding agent | `session` | 由 pi 自己的模型选择决定 |
+| 2 | 事件诊断：unknown 失败、告警、交接后的失败处理 | 后台 agent | `triage` | 读日志、读指标、可靠地调用工具 |
+| 3 | 实验记录：向 EXPERIMENTS.md 追加诊断与进度 | 后台 agent | `ledger` | 写作简洁、准确引用证据 |
+| 4 | 报告：早报与周报润色、目标对比的差距解释、复现报告 | 后台 agent | `report` | 长文写作 |
+| 5 | 问答：`/ao agent chat`、飞书里的追问 | 后台 agent | `chat` | 响应快 |
+| 6 | L3 探索规划：从探索范围中挑选下一批组合 | 后台 agent | `explore` | 推理较强 |
+| 7 | 长对话压缩（pi-durable 的 compaction） | pi-durable | `compaction` | 便宜即可 |
+| 8 | 项目自带的 LLM 工具，例如 `prose_check --llm` | 项目 | — | 由项目自己配置 |
+
+不调用 LLM 的部分包括：执行与判定、失败分类、矩阵补位、阶段推进、阈值告警、时限预警、资源检查、路由、规则版早报和周报、飞书发送、审批。LLM 不可用时，这些照常运行；早报和周报退回规则版，需要诊断的事件进入摘要等你处理。
+
+**模型配置：按角色设置，可以随时更换**
+
+```jsonc
+// hub 配置（由 hub 下发给 agent 宿主）
+"models": {
+  "default": { "model": "anthropic/claude-sonnet-x", "thinking": "medium" },
+  "roles": {
+    "triage":     { "model": "anthropic/claude-sonnet-x", "thinking": "medium" },
+    "ledger":     { "model": "openai/gpt-x-mini" },
+    "report":     { "model": "anthropic/claude-opus-x", "thinking": "high" },
+    "chat":       { "model": "openai/gpt-x-mini" },
+    "explore":    { "model": "anthropic/claude-opus-x", "thinking": "high" },
+    "compaction": { "model": "openai/gpt-x-mini" }
+  },
+  "fallback": ["openai/gpt-x", "local/qwen-x"],      // 主模型出错或额度用完时依次尝试
+  "night": { "roles": { "triage": { "model": "openai/gpt-x-mini" } } },  // 自主窗口内的覆盖（可选）
+  "session": { "away": "anthropic/claude-sonnet-x" }  // 终端 pi 进入 away 时切换的模型（可选）
+}
+```
+
+（模型名只是占位，实际值来自 agent 宿主上 pi-ai 可用的模型列表。）
+
+- **一处配置，全部生效**：所有模型都以 `provider/model` 加 thinking 等级描述，经 pi-ai 的模型注册解析。云端 API、OpenRouter、自建的 OpenAI 兼容服务（例如 llama.cpp、vLLM）都按 provider 接入。凭据只在 agent 宿主上。
+- **在不同角色之间切换模型，不打乱值班对话**：
+  - 值班主对话（§12.2）固定使用 `triage` 角色的模型，保证上下文和提示缓存连续；
+  - `report`、`explore`、`ledger` 这类重任务作为 pi-durable 的子对话或子任务运行，各自使用自己角色的模型，结果再交回主对话；
+  - `chat` 是一个独立对话，你随时提问都不会打断值班。
+- **更换方式**：
+  - `/ao agent model <角色> <provider/model> [--thinking <等级>]`；
+  - 直接编辑 hub 配置；
+  - 在飞书中让机器人列出当前模型，但更换只能在终端进行。
+  
+  更换在**下一次运行**生效，不影响正在进行的一轮。切换前会校验三件事：该模型在宿主上可用、支持工具调用、能看图（如果该角色需要读曲线图）。任何一项不满足就拒绝切换，并说明原因。
+- **终端 pi 的模型**：仍由 pi 自己管理（`/model`、Ctrl+P）。扩展只做一件事：配置了 `session.away` 时，进入 away 用 `pi.setModel()` 切换，`/ao back` 时切回原来的模型。
+- **项目自带的 LLM 工具**：由项目配置。项目声明了模型参数（例如环境变量）时，适配器可以在 `reportCheck` 中传入 `models.roles.report`；没声明就不干预。
+- **回退**：主模型报错、超时或额度用完时，按 `fallback` 依次尝试；全部失败时，本轮放弃，事件留在队列中，并发飞书通知。回退不会绕过权限和预算。
+- **留痕**：决策日志、实验记录的 agent 标记、报告页脚，都记录“哪个模型、哪个 thinking 等级、哪一轮”做出的判断。换模型后，你仍能分清每条结论出自哪个模型，这是科研可追溯性的一部分。
+- **预算按模型计价**：用 pi-ai 提供的单价估算花费，可以按角色设置子预算，例如 `explore` 每晚最多 ¥15。
+- **提示词不依赖特定厂商**：系统提示和工具 schema 只用 pi-durable 和 pi-ai 的通用能力，不写任何厂商专有的提示技巧，保证换模型后行为一致。测试中用 faux provider 跑同一套用例；正式启用一个新模型前，可以用 `/ao agent eval <provider/model>` 回放一组历史事件，对比它的诊断与原模型的差异。
+
+## 13. Permissions
+
+### 13.0 内核的风险等级（D31）
+
+| 风险等级 | 例子 | 默认决策 |
+|---|---|---|
+| read | 查日志、查价格、读文件 | allow |
+| notify | 给用户本人发消息 | allow |
+| reversible | 写记录、提交可以撤销的作业 | 按委托 |
+| spend | 花钱、占用付费或配额资源 | ask |
+| irreversible | 停止作业、删除、不可撤销的操作 | ask |
+| external | 以用户名义对外发消息、下单 | ask |
+
+下面 §13.1 是科研包把自己的动作映射到这些等级后的结果，以及科研包注册的硬约束。
+
+### 13.1 动作与默认决策（科研包）
+
+| 动作 | 终端会话，你在场 | 无人值守（规则、agent，或 away 状态的会话） |
+|---|---|---|
+| 读日志、记录、项目文件 | allow | allow |
+| 写实验记录、报告 | allow | allow（只追加，带标记） |
+| prep 类作业 | allow | allow |
+| check 类作业 | allow | ask（away 会话提交自己的检查时为 allow） |
+| 提交新的正式实验、登记矩阵或 brief | allow（D10，仍须过 `gate`） | ask |
+| 矩阵补位、按 brief 推进阶段 | allow | allow（已登记、过 `gate`） |
+| 原样重跑 infra 失败 | allow | `retry.infra`（D20，默认 ask） |
+| 从 checkpoint 续跑 | ask | ask（除非 brief 显式允许，D26） |
+| 冒烟运行 | allow | ask |
+| 白名单分析脚本 | allow | allow |
+| 停止作业或分配内任务 | ask | ask |
+| 修改代码、实验定义、矩阵配置 | 由终端 pi 正常进行 | agent：**deny**（没有这类工具）；away 会话：可以改代码，但研究语义决定只能记为待批 |
+| scancel 分配、shutdown | deny | deny |
+
+- 策略文件 `<serviceRoot>/policy.json`，可以按项目覆盖。
+- **底线写死在代码里，策略不能放宽**：作业数上限；停止一律审批；watch 不取消作业；不执行 shutdown，不取消分配；非 infra 失败不能自动重跑。
+
+### 13.2 审批流程
+
+1. `ask` 动作写入 `approvals`，产生 `approval.request` 事件。审批分两类（D23）：
+   - **运维类**（`ops`）：重跑、续跑、停止、冒烟、无人值守提交。发一张带按钮的飞书卡片（§14）。
+   - **研究类**（`research`）：D 编号决定、`question.md` 修改、预算、偏差。飞书只发通知和证据链接，**没有批准按钮**，必须回到终端 pi 处理。
+2. 你可以在飞书卡片上点按钮，也可以在终端用 `/ao approve|deny <id>` 处理。
+3. 回答记录为 `approval.answer`：
+   - 规则发起的动作，由 exec 执行；
+   - agent 发起的动作，hub 把结果作为信号送回挂起的工具调用。
+4. 审批默认 24 小时过期，过期视为拒绝。
+
+### 13.3 自主等级（D28、D29）
+
+自主权是一份**有范围的授权**：由等级、时间窗口、预算、队列和探索范围组成，由你在终端确认后生效。它只作用于无人值守路径，窗口结束自动回到 L0。
+
+| 等级 | 名称 | 在 §13.1 的基础上自动允许 |
+|---|---|---|
+| L0 | 值守（默认） | 无 |
+| L1 | 自动运维 | infra 失败原样重跑；从 checkpoint 续跑；**夜间队列自动补位**（队列内容由你预先批准） |
+| L2 | 自主调度 | 队列优先级排序；按 `sinfo` 选择允许的分区和节点；OOM 时只改项目声明的 `engineParams` 并保持其等式；把短任务放进空闲的已登记分配 |
+| L3 | 自主探索 | 队列跑空后，在探索范围内生成 `explore` 实验；配置允许时，可以停止**自己创建的**、明显发散的探索作业，腾出资源 |
+
+配置示例：
+
+```jsonc
+"autonomy": {
+  "level": "L3",
+  "window": "23:00-08:30",
+  "budget": { "gpuHours": 120, "llmCost": "¥30", "maxConcurrent": 8 },
+  "queue": [
+    { "brief": "b_12", "matrix": "m_5", "priority": 1 },
+    { "brief": "b_13", "command": "tools/matrix.py ablation-kl", "priority": 2 }
+  ],
+  "explore": {
+    "project": "~/Workspace/Research/grpo-repro", "commit": "a1b2c3",
+    "space": { "lr": [1e-6, 3e-6, 1e-5], "kl_coef": [0.0, 0.01, 0.04], "group_size": [8, 16] },
+    "maxRuns": 12, "stopOwnIfDiverged": true
+  },
+  "partitions": ["highend", "normal"],
+  "wakeMeIf": ["budget_exhausted", "formal_failure_non_infra", "quota_90%"]
+}
+```
+
+- **预算**：GPU 小时按已提交作业的申请量乘以运行时间累计；用尽后不再主动提交，已在运行的作业不受影响。模型花费用尽后，回退到只用规则的 L1。
+- **探索范围**：agent 只能在 `space` 列出的取值里选组合，只能基于指定 commit。研究问题的定义仍然是你的，agent 只决定先试哪几组。
+- **停止授权**：`stopOwnIfDiverged` 是你对 scancel 的显式授权，仅覆盖 agent 在本窗口内创建的 `explore` 作业。其他作业的停止仍按 §7.6 审批。
+- **睡前空转预测**（确定性）：窗口开始前 10 分钟，hub 根据队列和预计时长算出“几点以后 GPU 会空闲多久”，提醒你补充队列或开启 L3。
+- **自主改代码**（D29）：只由 away 状态的终端 pi（`/ao away --autonomy L3`）在独立的 git worktree 和分支 `agent/<日期>-<主题>` 上进行；基于该分支的运行一律是 `explore`。主分支、`question.md`、`core/` 的语义保持不变，合并由你审阅决定。后台 agent 仍然没有写代码的工具。
+- **决策日志**：窗口内每个自主决定都记录动作、证据、消耗的 GPU 小时与花费。早报附上这份日志，以及“值得采纳”的清单（例如某组超参数建议加入正式矩阵）。是否采纳是研究决定，由你做。
+- **不因等级放宽的底线**：作业数上限；不碰非 agent 创建的作业；不取消分配、不 shutdown；正式实验必须过 gate；`explore` 结果永不进入 `experiments/`；不删除任何结果。
+
+## 14. Outbox 与飞书（D18）
+
+- 渠道：
+  - `feishu`：主要渠道；
+  - `footer`：终端 pi 的状态栏 badge；
+  - `os`：桌面通知，可选。
+- 飞书接入：用自建应用发消息卡片。运维类审批卡片带“同意 / 拒绝”按钮（续跑卡片另有“从头重跑”选项）；研究类只发通知。按钮回调通过飞书事件订阅的长连接接收，常开机器不需要公网地址（实现时验证）。凭据只放在 hub 所在机器。
+- 节奏：
+  - 安静时段（默认 23:00–08:00）内，只即时推送 error 和 approval，其余消息延后合并进早报；
+  - 同一个 dedupeKey 只发一次；
+  - 同一矩阵的多条进度合并为一条。
+- 默认很“安静”：成功完成只进摘要；失败、告警、审批、早报才推送飞书。
+
+## 15. Timers
+
+- 调度器在 hub 中运行，每 1 秒检查到期的定时器。在同一事务中：follow-up 置为 done；schedule 按 `cron.next(now, tz)` 推进，错过的多次触发合并为一次。
+- 定时器动作：
+  - `wake`：给会话或 agent 发 `timer.due`；
+  - `report`：生成早报或周报。数据由规则汇总；agent 在线且预算允许时由它润色，否则发送规则版本；
+  - `check`：触发 §10.3 的资源检查。
+- 内置定时器：早报（默认 08:30）、周报（默认周五 17:00）、资源检查（每小时），都可以关闭或调整时间。
+- agent 自己的“等一会儿再看”由 pi-durable 的持久 sleep 实现，不占用 hub 的定时器。
+
+## 16. 部署与连接
+
+### 16.1 配置
+
+```jsonc
+// 常开机器 ~/.pi/always-on/config.json
+{
+  "roles": ["hub", "agent"],
+  "peers": {
+    "moon": { "roles": ["exec"], "ssh": "moon", "node": "auto" }
+  },
+  "agent": { "host": "self", "storageDir": "~/.pi/always-on/agent" },
+  "feishu": { "appIdEnv": "AO_FEISHU_APP_ID", "appSecretEnv": "AO_FEISHU_APP_SECRET", "chat": "..." }
+}
+// 笔记本：只是客户端
+{ "hub": { "ssh": "lab-desktop" } }
+```
+
+### 16.2 部署
+
+- hub 连接 exec 或 agent 宿主时，先比较 bundle 的 sha256；不一致就通过同一条连接推送到 `<serviceRoot>/runtime/<sha256>/` 并校验。
+- 对端角色进程不存在时，由 bridge 以分离进程（`setsid`）启动，进程不依赖 SSH 连接存活。
+- 远端 Node 路径按 peer 配置；默认通过 `bash -lc` 解析（moon 上是 `~/.local/node/bin/node`）。
+- transport 可插拔：`{ open(peer): Duplex }`。默认用系统 ssh；sydney-kit 等可以注册替代实现。
+- 不使用 pi-env：它会在连接断开时杀掉自己启动的所有进程，和“断线后任务继续运行”的要求相反；它的 SSH 策略也和 D13 冲突。
+
+### 16.3 按需读取
+
+`logs.read`、`run.events`、`matrix.status`、`files.read` 都是对 exec 的 RPC。终端 pi 和后台 agent 都通过 hub 转发，不在本地落盘镜像。
+
+### 16.4 把 agent 宿主部署到另一台机器
+
+**目标机器需要什么**
+
+| 需要 | 说明 |
+|---|---|
+| Node ≥ 22.19 | pi-durable 的要求 |
+| 本地盘 | 存放 pi-durable 的 SQLite；启动时检测，网络文件系统拒绝启动（§12.4） |
+| LLM 凭据与网络 | 复用该机器上 pi 的认证（`pi auth login`）或环境变量中的 API key；能访问 `models` 配置中用到的 provider，需要代理时由该机器的环境提供 |
+| 与 hub 的 SSH 连通 | 至少一个方向可达（见下文两种模式） |
+| 时钟同步 | pi-durable 的定时 sleep 以本机时钟为准；与 hub 的时钟偏差超过 5 秒时拒绝接任 |
+
+**目标机器不需要**：项目代码、Slurm、moon 的访问权限、飞书凭据。agent 读日志、读项目文件、提交动作，全都是经 hub 转发到 exec 的 RPC（§16.3）。
+
+**两种连接模式**
+
+| 模式 | 适用 | 配置 | 启动与保活 |
+|---|---|---|---|
+| A：hub 连 agent | 目标机器能被 hub 用 SSH 访问，例如实验室另一台服务器、moon 登录节点 | hub 配置：`peers.<名>.roles = ["agent"]`，`agent.host = "<名>"` | hub 推送 agent bundle 并以分离进程启动；连接时发现进程不在就重新拉起 |
+| B：agent 连 hub | 目标机器在 NAT 后面或经常离线，例如笔记本 | 在目标机器上执行 `pi-always-on agent install --hub <hub 的 ssh 名>`，写入 `{ "roles": ["agent"], "hub": { "ssh": "..." } }` | 注册开机自启的用户服务（systemd --user 加 linger / launchd LaunchAgent / Windows 计划任务）；bundle 通过同一条连接从 hub 获取并校验 sha256 |
+
+两种模式的协议完全相同，区别只在于谁发起连接。hub 会拒绝协议版本不一致的宿主。
+
+**部署或迁移的步骤**
+
+1. 在目标机器上准备 Node 和凭据（`pi auth login`）。B 模式还要执行 `agent install`。
+2. 在终端 pi 中执行 `/ao agent move <机器>`（沿用原对话）或 `/ao agent move <机器> --fresh`（新开对话）。
+3. hub 先对目标运行 **`agent doctor`**，任何一项不通过就停止，旧宿主继续值班：
+   - Node 版本；
+   - 存储所在的文件系统类型与剩余空间；
+   - `models` 中每个角色的模型可用，并用一次极小的调用验证凭据和网络；
+   - 与 hub 的时钟偏差；
+   - pi-durable 版本与 bundle 锁定的版本一致。
+4. 旧宿主 `checkpoint()` 后停下。hub 用 SQLite 的一致性快照（`VACUUM INTO`）导出对话数据库，不直接复制正在写入的文件；通过 SSH 传到目标机器，并校验 sha256。
+5. hub 将值班令牌编号加 1，目标宿主用新令牌启动，从记录的游标继续拉取事件。
+6. 第 3–5 步中任何一步失败都会回滚：令牌没有递增之前，旧宿主随时可以恢复值班。
+7. 执行 `/ao agent status` 确认：宿主位置、令牌编号、游标、各角色模型状态。
+
+**宿主离线时**
+
+- hub 照常接收事件、发送飞书；需要 LLM 的事件留在队列中。
+- 离线超过 15 分钟（可配置）时，hub 发飞书提醒“后台 agent 离线”，需要诊断的事件改为进入摘要。
+- 宿主恢复后按游标补拉。pi-durable 按事件 ID 去重，不会重复处理。
+
+**安全边界**
+
+- 权限的最终判定在 hub 和 exec 上，不在 agent 宿主上。agent-host 的工具层只是第一道过滤；即使宿主配置有误或被篡改，它发出的每个动作仍然要经过 hub 的策略、审批、作业数上限和底线检查（§13）。
+- agent 宿主只持有 LLM 凭据。SSH 密钥、飞书凭据都不在它上面；B 模式下它只拥有连到 hub 的那一条 SSH 权限。
+
+## 17. Windows（D4）
+
+- 沿用旧插件已验证的行为：`cmd /d /s /c` 策略、`taskkill /T` 后接 `/F`、命名管道 IPC、pi-launch 的路径限定。
+- 所有 shell 启动都经过 `domain/shell.ts`。
+- ao-exec 在 Windows 上用 windows-tree 终止进程树。
+- Windows 机器可以担任 hub、agent 或客户端；sbatch 和模板 launcher 只在 POSIX 的 exec 上使用。
+- CI 中 `windows-latest` 跑 unit、daemon 集成和 Windows 专项测试。
+
+## 18. 工具与命令（D9）
+
+### 18.1 终端 pi 的工具
+
+| 工具 | 参数要点 |
+|---|---|
+| `ao_run` | `command`、`cwd?`、`exec?`、`category?`（覆盖推断）、`launcher?`、`launcherArgs?`、`sbatch?`、`runDir?`、`attach?`、`matrix?`（cells、concurrency、mode）、`brief?`（新建或引用）、`notify?`、`keyPattern?`、`timeoutSeconds?`、`name` |
+| `ao_brief` | 新建或更新值班交代单：goal、success、onFailure、retryInfra、watch 规则 |
+| `ao_inspect` | `id?`（job、矩阵、brief、定时器）、`view?`、`source?`、`maxBytes?`、`tail?` |
+| `ao_stop` | `id`（走审批） |
+| `ao_forget` | `id` |
+| `ao_timer` | `action`、`in`/`at`/`cron`、`tz?`、`do` |
+| `ao_handoff` | 把某个 brief 的处理责任交给后台 agent，或者收回 |
+| `ao_autonomy` | 起草自主配置（等级、窗口、预算、队列、探索范围）；只生成草稿，必须由你在终端确认才生效 |
+
+### 18.2 命令
+
+`/ao [list | logs <id> | matrix <id> | stop <id> | forget <id> | approve <id> | deny <id> | briefs | take <brief> | away [--autonomy L1|L2|L3] | back | autonomy [show|confirm|off] | queue | timers | peers | status | settings]`
+
+`/ao agent [chat | status | model [<角色> <provider/model> [--thinking <等级>]] | eval <provider/model> | move <机器> [--fresh] | pause | resume]`
+
+以及 Task Manager 浮层。
+
+## 19. 代码结构
+
+```
+src/
+  kernel/                         ← 通用内核：不出现任何科研概念（lint 强制）
+    domain/     event.ts duty.ts timer.ts approval.ts risk.ts user.ts presence.ts policy.ts
+                routing.ts validate.ts backoff.ts shell.ts ids.ts cron.ts
+    interfaces/ event-source.ts channel.ts client.ts duty-schema.ts tool-pack.ts secrets.ts
+    store/      db.ts（打开、PRAGMA、文件系统检测、批量提交）schema/hub.ts repo/ atomic-file.ts
+    hub/        main.ts ingest.ts routing.ts delivery.ts approvals.ts timers.ts reports.ts
+                outbox.ts duty.ts clients.ts packs.ts
+    channels/   feishu/
+    common/     server.ts peers.ts lock.ts bundle-deploy.ts
+  agent-host/   index.ts harness.ts tool-packs.ts duty-prompt.ts guards.ts duty-client.ts   ← 唯一 import pi-durable
+  packs/
+    research/                     ← 科研包
+      domain/   job.ts category.ts brief-schema.ts stages.ts matrix.ts failure.ts verdict.ts
+      exec/     main.ts runs.ts launchers/{local,sbatch,template}.ts slurm.ts reconcile.ts
+                adapters/{runkit,matrix,ao-log,plain,research-experiment-code}.ts
+                presets/{rl-training}.ts classify.ts matrix.ts stages.ts watch-rules.ts
+                walltime.ts resources.ts files.ts
+      store/    schema/exec.ts
+      tools/    agent 工具包（ao_inspect、ao_ledger_append、ao_request……，带风险等级）
+      policy.ts 动作到风险等级的映射与硬约束
+  runtime/      supervisor.ts ao-exec.ts bridge.ts log-sources.ts windows-tree.ts
+  client/       hub-client.ts protocol.ts transport/{ssh,local,registry}.ts
+  adapter/pi/   extension.ts session-controller.ts delivery-worker.ts receipt.ts
+                tools/*.ts commands.ts renderer.ts digest.ts eventbus.ts
+  ui/           manager/ footer/ log-view/ matrix-view/ approvals/
+lib/
+  python/ao_log.py   bash/ao_log.sh
+```
+
+- `roles/*`、`runtime/` 和 `agent-host/` 用 esbuild 分别打包：exec bundle（发到 moon）、hub bundle、agent bundle（包含 pi-durable）。
+- 依赖方向：`adapter → client →（RPC）→ kernel/hub、packs/*/exec → store/domain`；`agent-host → client`；`packs/* → kernel`，**`kernel` 不得依赖任何 pack**。用 lint 禁止依赖倒流、循环依赖、kernel 中出现 pack 的概念，以及 `agent-host` 以外的代码 import pi-durable。
+- 发布时仍是一个 npm 包，`pi install` 一次即可。
+
+## 20. 从旧仓库拷贝的起点
+
+只拷贝、改写，不 import 旧包。
+
+| 旧文件 | 新位置 | 改写要点 |
+|---|---|---|
+| `src/persistent/supervisor.mjs` | `runtime/supervisor.ts` | 状态通过 RPC 上报；去掉测试开关 |
+| `src/core/windows-taskkill.ts`、`src/persistent/windows-tree.mjs` | `runtime/windows-tree.ts` | 合并为一份 |
+| `src/core/pi-launch.ts` | `runtime/pi-launch.ts` | 用于解析 pi 可执行文件（例如启动对端时） |
+| `src/persistent/slurm-watch.mjs` | `roles/exec/slurm.ts` | 只保留 squeue/sacct 查询和解析；去掉 resource_session 分支 |
+| `src/persistent/log-sources.mjs`（SourceCursor） | `runtime/log-sources.ts` | 游标持久化到 `job_sources` |
+| `src/persistent/cron.mjs` | `domain/cron.ts` | 纯函数化 |
+| `src/core/completion-receipt.ts` | `adapter/pi/receipt.ts` | 以 batchId 为单位 |
+| `src/ui/terminal-log-view.ts`、`src/ui/log-search.ts` | `ui/log-view/` | 增加 Overview/Events 视图 |
+
+不带入：anthropic-attribution、update-check、文档门禁、managed task、attestation、headless pi 启动逻辑、`options.spawn`、`PI_BG_TEST_*`。
+
+## 21. 测试策略
+
+| 层 | 方式 |
+|---|---|
+| domain | 纯单元测试；状态机、verdict 判定表、失败分类、路由表、cron 用属性测试 |
+| store | 内存与文件 SQLite；DELETE+EXCLUSIVE 的崩溃恢复；批量提交 |
+| 适配器 | runkit、matrix.py 的真实样例目录（从模板生成）作为 golden；`ao.log.v1` 的 Python/Bash 一致性 |
+| exec | 真实进程集成测试；用假的 `sbatch`/`sacct`/`squeue` 覆盖 §7.5 与 §8 的全部情况；矩阵补位在上限下的行为 |
+| hub | 多个 exec 的事件汇总、断线续传、路由切换（会话离线、交接、收回）、审批过期 |
+| agent-host | 用 pi-durable 的 MemoryStorage 和 faux provider：requestId 去重、工具挂起等审批、令牌失效后拒写、迁移 |
+| 飞书 | 渠道接口用假实现；真实连通性做手动冒烟 |
+| adapter | scripted-provider 端到端：合并唤醒、receipt、开场摘要 |
+| 平台 | Linux、macOS、Windows 三平台 CI |
+| moon 实测 | 一次真实 sbatch、一次分配内任务、一个 3 格的小矩阵；作业数不超过上限，不执行 scancel |
+
+测试缝统一通过构造函数注入 `Clock`、`Spawner`、`Store`、`Transport`、`Notifier`，生产代码中没有测试专用的环境变量。
+
+## 22. 里程碑（按 D19 的场景顺序）
+
+| 阶段 | 内容 | 完成标准 |
+|---|---|---|
+| M0 骨架 | domain、store、角色进程与单实例锁、RPC、SSH transport、bundle 部署、扩展连 hub | hub 与 moon exec 断线重连后不丢事件 |
+| M1 作业值守（A） | 运行目录、ao-exec、local/sbatch/模板 launcher、交叉核对、runkit 与 ao-log 适配器、**作业类别与推断**、失败分类、事件汇总与路由、**在场状态**、终端投递与开场摘要、飞书通知（**审批两分**）、**brief 结构化字段**、规则版早报 | 同时完成的 N 个作业只唤醒 1 次；夜里失败时飞书收到分类后的通知；away 的会话提交正式实验时触发审批；早上收到早报 |
+| M2 矩阵（C） | Matrix、ao 模式补位、external 模式（manifest）、**阶段依赖**、**项目能力 `gate` / `results` / `retryCell`**、重跑策略、**续跑**、飞书审批卡片 | 30 格矩阵在 8 个作业上限下自动跑完；infra 失败按 `retry.infra` 处理；训练矩阵完成后自动进入评测阶段；`status.md` 有待批决定时拒绝登记正式矩阵 |
+| M3 监控与资源（B、D） | 指标阈值、**`rl-training` 预设**、停滞检测、**时限预警**、闲置分配、配额、stale 运行、规则版周报 | 人为制造的 NaN、停滞和超时风险能触发告警 |
+| M4 后台 agent | agent-host、pi-durable、工具与权限、值班令牌、交接、`/ao agent chat`、预算、**目标对比解释、偏差进报告、`reportCheck`** | 会话离线时失败事件由 agent 诊断并写入实验记录；agent 离线再上线后不漏、不重复；对比报告的数字全部来自 `results` |
+| M5 自主模式 | 自主等级 L1–L3、窗口与预算、夜间队列与空转预测、`engineParams`、探索范围与 `explore` 标记、决策日志、自主分支（D29） | 一整晚队列跑空后 GPU 继续被探索实验占满且不超预算；窗口结束自动回到 L0；早报列出全部自主决定 |
+| M6 迁移与打磨 | `/ao agent move`、`agent doctor`、`agent install`（B 模式与自启服务）、一致性快照迁移、宿主离线提醒、Windows、面板、文档 | 宿主在两台机器之间迁移，对话历史保留 |
+| 1.0 | 三平台 CI 全绿、旧插件归档 | — |
+
+M1–M3 不依赖 pi-durable，可以先做先用。
+
+## 23. 风险核查结果（2026-12-06）与剩余风险
+
+| # | 风险 | 结果 | 处理 |
+|---|---|---|---|
+| 1 | BeeGFS 上的 SQLite | **通过**：DELETE+EXCLUSIVE 单事务 p50 16ms、p95 28ms；5 轮 kill -9 后完整性检查通过，事务原子；第二个进程被正确挡住，持有者被杀后锁会释放 | 写入批量化（§5.1）；按 magic 识别 BeeGFS（显示名为 `fhgfs`） |
+| 2 | pi session 文件并发 | **确认没有任何锁**：两个进程同时写会导致会话树分叉 | 不再启动 headless pi；后台 agent 用 pi-durable 自己的存储（D21） |
+| 3 | 后台运行成本 | 无法提前验证 | 预算护栏（§12.5）；在实际使用中调整默认值 |
+| 4 | `rs-run` 可行性 | **可行**（只读核查 `session.py`、`serve.sh`、`submit.sh`） | 需要授权后在 tools 目录实现；在此之前可以用 `srun --overlap` 模板，或 attach |
+| 5 | 共享家目录下的锁 | **BeeGFS 关闭了全局文件锁和全局 append 锁**（home 和 data 两个挂载点都是） | 锁用 O_EXCL 加 mtime 心跳（§3.3）；日志读端只消费完整行；一个文件只允许一个节点写入 |
+| 6 | pi-durable 是实验性 API | 已知 | 隔离在 `agent-host/`、锁定版本、只暴露自定义接口（§12.1） |
+| 7 | 飞书长连接接收按钮回调 | 未验证 | M2 前做一次连通性冒烟；不行就改为常开机器暴露回调地址，或者只在终端审批 |
+| 8 | 仓库之外的依赖 | 待执行 | resource_session 的 `rs-run`（tools 目录）；research-experiment-code 模板 `tools/matrix.py` 的单格补跑（D25）。两者都在本仓库之外，分别在 M1、M2 前另行实施；完成前对应能力不可用，改为报告给你 |

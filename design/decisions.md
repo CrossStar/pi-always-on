@@ -9,19 +9,33 @@
 | D3 | 元数据存储使用 `node:sqlite`，只由 daemon 打开；日志正文仍为文件 | 网络/并行文件系统上用 DELETE 日志模式 + EXCLUSIVE 锁 |
 | D4 | 保留 Windows 支持 | |
 | D5 | 远端是对等 daemon：长连接 + seq 游标续传，不做本地日志镜像 | 原始日志按需读取 |
-| D6 | 日志协议 `pibg.log.v1`（名称待随项目改）+ Python/Bash 零依赖库，同时输出人读日志与结构化事件 | 对齐 `~/.pi/agent/script-logging.md` |
+| D6 | 日志协议（名称见 D9）+ Python/Bash 零依赖库，同时输出人读日志与结构化事件 | 对齐 `~/.pi/agent/script-logging.md` |
 | D7 | sbatch / resource_session 支持提交模式，由插件分配运行目录并负责日志重定向；attach 模式保留 | 退出码由调度器与程序自报交叉核对 |
+| D8（Q1） | 版本：开发期 0.x，GA 发 1.0.0；IPC 协议、DB schema、日志协议均从 v1 起 | 不沿用旧插件 3.0 版本线 |
+| D9（Q2） | 工具前缀 `ao_*`；命令 `/ao`；环境变量 `PI_AO_*`；日志协议名 `ao.log.v1` | 与旧插件 `bg_*` 并存期间不冲突 |
+| D10（Q4） | 提交审批分层：交互会话内 agent 提交直接执行；timer、headless 等无人值守路径触发的提交走 `ask` 审批 | 两种路径都受活动作业数上限（moon 默认 8）硬约束 |
+| D11（Q9） | moon 登录节点 Node v24.16.0（`~/.local/node/bin/node`），`node:sqlite` 可用；远端 bundle 不自带 Node | `~` 在 BeeGFS 上，按 D3 用 DELETE + EXCLUSIVE；2026-12-05 实测 |
+| D12（Q3） | 提交模式的运行目录默认在 daemon 的 `runsRoot`（默认 `<serviceRoot>/runs/<runId>/`），可单独配置，单次调用可用 `runDir` 覆盖 | `runsRoot` 必须在执行节点可见的共享盘；保留策略与 job 元数据分开；目录权限 700 |
+| D13（Q6） | SSH 长连接默认使用系统 `ssh`（遵循 `~/.ssh/config`、agent、ControlMaster；Windows 用自带 OpenSSH）；transport 可插拔，sydney-kit 等可注册替代实现 | 本插件不保存凭据 |
+| D14（Q7） | 日志库覆盖 Python 与 Bash，单文件零依赖，随 runtime bundle 分发并安装到 service root；Python 项目可用 `uv add <本地路径>` 引入，不发 PyPI | 提交模式注入 `PI_AO_LOG_LIB` 等变量 |
+| D15（Q8） | 不做 attestation，也不预留专用钩子 | 旧 `bg_run_pi_attested` 不带入 |
+| D16（Q5） | 集群提交模型不依赖 resource_session：插件定义运行目录契约 `ao.run.v1` 与 `ao-exec` 包装器，并通过通用 launcher 把命令送进执行环境；内置 `local`、`sbatch` 两个 launcher，其他由用户注册命令模板 | 两层分开：分配（slot）只做存活检查，不包 ao-exec，不收 holder 日志；任务（run）用 ao-exec 包装。resource_session 只需提供一次性的 `rs-run <jobId> [--cwd D] -- argv`（改动另行授权）。插件不再读取 `last_task.json` |
+| D17（Q-A） | 后台 agent 宿主（本地 daemon + agent-host）跑在一台自己的常开机器上，不放笔记本，也不放 moon 登录节点 | LLM 凭据只留在这台机器；moon 上只跑远端 daemon（执行层） |
+| D18（Q-B） | 手机通知渠道用飞书 | 审批用卡片按钮；倾向用自建应用加事件长连接，免公网回调（实现时验证） |
+| D19（Q-C） | 首批覆盖 research-needs.md §3 的 A、C、B、D 四类场景，按此顺序实现 | F（外部信息）延后 |
+| D20（Q-D） | 基础设施类失败的原样重跑做成可配置策略：`retry.infra = ask \| auto`，带每格次数上限；默认 `ask` | 可按项目或矩阵覆盖；只适用于同 commit、同配置；其他失败类别不能设为 auto |
+| D21（Q10） | 后台 agent 由 pi-durable 托管，代码在同仓库的隔离模块 `src/agent-host/`（唯一 import pi-durable 的地方，锁定版本）；**宿主机器可配置**，不固定在主 daemon 所在机器 | 宿主要求：Node ≥ 22.19（pi-durable 的 engines）、本地盘存储（不放 BeeGFS）、能访问 LLM API、持有凭据。同一时刻只允许一个宿主运行 |
+| D22（Q11） | daemon 按角色拆分为 exec（执行与确定性规则）、hub（事件枢纽、通知、审批、会话入口）、agent（pi-durable 宿主）；同一份代码按配置启用；hub 常驻常开机器，agent 可配置到任意机器并可迁移 | agent 离线时 hub 照常收事件、发飞书；agent 上线后按 seq 补拉。同一时刻只有持有最新值班令牌的 agent 宿主能写 |
+| D23 | 采纳 research-needs.md §9 的 5 项改动：作业类别、结构化交代单（目标数字、偏差、阶段、监控预设）、项目能力声明（gate / results / reportCheck / retryCell）、动作与审批细化、时限预警 | 插件核心只新增通用概念，科研知识放在适配器和预设里 |
+| D24 | 在场状态：`/ao away`、`/ao back` 手动切换，外加闲置自动切换（默认 30 分钟无输入视为离开，可配置）；离开时提交按无人值守策略，通知改发飞书 | 会话仍然接收事件并工作 |
+| D25 | external 矩阵的单格补跑：在 research-experiment-code 模板的 `tools/matrix.py` 中加入“只补跑失败或未完成格子”的能力，插件经适配器的 `retryCell` 调用 | 模板改动在本仓库之外，需另行执行；补跑仍受 `retry.infra` 约束 |
+| D26 | 从 checkpoint 续跑是独立动作，默认审批；即使 `retry.infra = auto` 也不自动，除非交代单显式允许；报告中标出续跑得到的格子 | 前提是项目声明支持续跑 |
+| D27 | 作业类别（prep / check / smoke / formal / analysis）由适配器按命令推断，提交时可以显式覆盖；推断不出时拒绝提交，并要求指明 | |
+| D28 | 自主等级 L0–L3（值守 / 自动运维 / 自主调度 / 自主探索），系统最高支持 L3；自主权只在批准的时间窗口内生效，带 GPU 小时与模型花费预算，到点自动回到 L0 | L3 只能在批准的探索范围内生成实验，标记为 `explore`，不进入正式结果；底线不因等级放宽 |
+| D29 | 夜间允许自主改代码，但只能由 away 状态的终端 pi 在独立 git worktree / 分支上进行；基于该分支的运行只算探索实验；合并由你早上审阅决定 | 后台 agent 仍然没有写代码的工具 |
+| D30 | 所有 LLM 参与点都支持更换模型：后台 agent 按角色（triage / ledger / report / chat / explore / compaction）配置 `provider/model` 加 thinking 等级，带回退链与自主窗口覆盖；终端 pi 仍由 pi 自己管理模型，可选在 away 时切换 | 更换在下一次运行生效；切换前校验可用性与能力；每个判断都记录所用模型 |
+| D31 | 设计分为通用内核与领域包；现在只实现科研包。内核预留 6 个扩展接口：EventSource、Channel、Client、DutySchema、ToolPack，以及按风险等级的权限（read / notify / reversible / spend / irreversible / external） | 事件类型带包名前缀；在场状态属于用户；外部服务凭据只存引用（系统钥匙串）；表结构预留 `user` 字段；kernel 不得依赖任何 pack |
 
 ## 待定
 
-| 编号 | 问题 | 候选 |
-|---|---|---|
-| Q1 | 版本号起点 | 1.0 / 3.0 |
-| Q2 | 工具前缀 | `ao_*` / `job_*` / 卸载旧插件后沿用 `bg_*` |
-| Q3 | 运行目录默认位置 | `<项目>/runs/bg/` / `~/Workspace/bg-runs/<项目>/` |
-| Q4 | sbatch 提交是否默认需要审批 | 直接允许（受作业数上限约束）/ 一律审批 |
-| Q5 | resource_session 适配器配置放哪 | 本包配置 / `tools/resource_session/adapter.json` |
-| Q6 | SSH 连接由谁建立 | 默认系统 `ssh`，sydney-kit 可注册 transport / 只依赖 sydney-kit |
-| Q7 | 日志库覆盖语言与分发方式 | Python+Bash，随 runtime bundle 分发 / 另发 pip 包 |
-| Q8 | attestation 是否需要 | 后续作为插件 / 不做 |
-| Q9 | moon 登录节点 Node 版本是否 ≥ 22.13 | 待查 |
+（无）
