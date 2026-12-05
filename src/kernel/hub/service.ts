@@ -331,7 +331,7 @@ export class HubService {
     const quiet = this.#inQuietHours(now);
     for (const ch of this.#channels) {
       for (const m of this.store.outbox('pending', ch.name)) {
-        if (quiet && m.severity !== 'error' && m.severity !== 'approval') {
+        if (quiet && m.severity !== 'error' && m.severity !== 'approval' && !userInitiated(m.dedupeKey)) {
           this.store.markOutgoing(m.id, 'held');
           continue;
         }
@@ -1015,4 +1015,11 @@ function approvalChoices(action: Record<string, unknown>): { value: string; labe
   const raw = action['choices'];
   if (!Array.isArray(raw)) return [];
   return raw.filter((c): c is { value: string; label: string } => typeof c === 'object' && c !== null && typeof (c as { value?: unknown }).value === 'string' && typeof (c as { label?: unknown }).label === 'string');
+}
+
+/** 用户主动触发的消息（渠道测试、对“状态”或提问的回答）不受安静时段限制。 */
+const USER_INITIATED = ['channels.test:', 'status:', 'answer:', 'answer-err:', 'agent-pause:'];
+
+function userInitiated(dedupeKey: string): boolean {
+  return USER_INITIATED.some((p) => dedupeKey.startsWith(p));
 }
