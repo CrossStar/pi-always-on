@@ -154,7 +154,9 @@ export class FeishuChannel implements Channel {
   }
 
   #topicMode(): 'thread' | 'group' | 'off' {
-    return this.topicsUnsupported ? 'off' : (this.config.topics ?? 'thread');
+    const mode = this.config.topics ?? 'thread';
+    // 230071 降级只针对单聊话题；改成 group 后不受之前的标记影响
+    return mode === 'thread' && this.topicsUnsupported ? 'off' : mode;
   }
 
   // -------------------------------------------------------------------------

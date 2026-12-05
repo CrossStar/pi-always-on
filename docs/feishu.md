@@ -133,6 +133,10 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 这个模式需要第 2 节中可选的 `im:message.group_at_msg:readonly` 权限。
 
+验证话题是否生效：执行 `ao notify-test 话题测试 --topic`（`--topic` 放在最后）。它会以同一个测试任务的名义连发两条，第二条应出现在第一条的话题里。
+
+注意：只有属于某个任务的消息才进话题群，一个任务对应一个话题。系统消息（早报、`状态` 的回答、不带 `--topic` 的 `notify-test`）仍然发在你和机器人的单聊里。
+
 ## 7. 可选项
 
 ```jsonc
