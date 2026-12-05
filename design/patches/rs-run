@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# rs-run：把一条命令放进已有 resource_session 分配里运行，立即返回（pi-always-on 的模板 launcher，design.md §7.4）。
+#
+# 用法：rs-run <JOB_ID> [--cwd DIR] -- <argv...>
+#   在登录节点上：经 `srun --jobid=JOB_ID --overlap` 进入分配，调用 session.py run。
+#   已在分配所在节点上（SLURM_JOB_ID 等于 JOB_ID），或设置 RS_RUN_DIRECT=1：直接调用 session.py。
+# 输出：session.py 的 JSON 状态（stdout）；进度与错误写 stderr。退出码：session.py 的退出码；参数错误 2。
+# 本脚本只启动任务，不停止任务、不关闭分配。
+set -euo pipefail
+
+HERE=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+CTL="$HERE/session.py"
+log() { printf '%s [rs-run] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
+usage() { printf 'usage: rs-run <JOB_ID> [--cwd DIR] -- <argv...>\n' >&2; exit 2; }
+
+[[ $# -ge 1 ]] || usage
+case "$1" in -h|--help) usage ;; esac
+JOB_ID=$1
+shift
+[[ "$JOB_ID" =~ ^[0-9]+$ ]] || { log "invalid job id: $JOB_ID"; exit 2; }
+
+CWD=$PWD
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --cwd) [[ $# -ge 2 ]] || usage; CWD=$2; shift 2 ;;
+    --) shift; break ;;
+    *) log "unexpected argument: $1"; usage ;;
+  esac
+done
+[[ $# -ge 1 ]] || { log 'missing command after --'; usage; }
+[[ "$CWD" = /* ]] || CWD=$(cd -- "$CWD" && pwd)
+
+SESSION="/tmp/resource-session-$(id -u)-$JOB_ID"
+PY=${RS_RUN_PYTHON:-python3}
+
+if [[ "${RS_RUN_DIRECT:-0}" = 1 || "${SLURM_JOB_ID:-}" = "$JOB_ID" ]]; then
+  log "direct: job=$JOB_ID cwd=$CWD"
+  exec "$PY" "$CTL" --dir "$SESSION" run --cwd "$CWD" -- "$@"
+fi
+
+command -v srun >/dev/null || { log 'srun not found; run on a Slurm login node or set RS_RUN_DIRECT=1 on the allocation node'; exit 2; }
+log "srun --overlap into job=$JOB_ID cwd=$CWD"
+set +e
+srun --jobid="$JOB_ID" --overlap --nodes=1 --ntasks=1 --quiet "$PY" "$CTL" --dir "$SESSION" run --cwd "$CWD" -- "$@"
+code=$?
+set -e
+if [[ $code -ne 0 ]]; then
+  log "FAILED: session.py run exited $code (allocation $JOB_ID running? task already active?)"
+fi
+exit "$code"
