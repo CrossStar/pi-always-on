@@ -100,6 +100,7 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
       else if (view === 'detail') void loadDetail();
       else if (view === 'logs' && logScroll === 0) void loadLogs();
     }, 2_000);
+    timer.unref();
 
     const header = (tabs: string): string => theme.fg('accent', theme.bold(`ao ─ ${tabs}`));
 
@@ -246,6 +247,9 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         rerender();
       },
       invalidate,
+      dispose(): void {
+        clearInterval(timer);
+      },
     };
   });
 }

@@ -23,10 +23,13 @@ function text(value: string): { content: { type: 'text'; text: string }[]; detai
   return { content: [{ type: 'text', text: value }], details: undefined };
 }
 
-/** 旧插件 pi-background-tasks 是否也在加载（并存期间它占用 shift+down）。 */
-function oldPluginInstalled(): boolean {
+/**
+ * 旧插件 pi-background-tasks 是否也在加载（并存期间它占用 shift+down）。
+ * pi 的配置目录可由 PI_CODING_AGENT_DIR 覆盖（docs/environment-variables.md），默认 ~/.pi/agent。
+ */
+export function oldPluginInstalled(agentDir: string = process.env['PI_CODING_AGENT_DIR'] ?? join(homedir(), '.pi', 'agent')): boolean {
   try {
-    const settings = JSON.parse(readFileSync(join(homedir(), '.pi', 'agent', 'settings.json'), 'utf8')) as { packages?: unknown[] };
+    const settings = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')) as { packages?: unknown[] };
     return (settings.packages ?? []).some((p) => JSON.stringify(p).includes('pi-background-tasks'));
   } catch {
     return false;
@@ -136,6 +139,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   pi.on('session_start', async (_event, ctx) => {
     current = ctx;
     client?.close();
+    if (pumpTimer !== undefined) clearInterval(pumpTimer);
+    if (statusTimer !== undefined) clearInterval(statusTimer);
+    awaitingReceipt.clear();
+    task = undefined;
     const c = new HubClient(home);
     client = c;
     c.on('events', () => void pump());
@@ -180,6 +187,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   pi.on('session_shutdown', async () => {
     if (pumpTimer !== undefined) clearInterval(pumpTimer);
     if (statusTimer !== undefined) clearInterval(statusTimer);
+    pumpTimer = undefined;
+    statusTimer = undefined;
     client?.close();
     client = undefined;
     current = undefined;

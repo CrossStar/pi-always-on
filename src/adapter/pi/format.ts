@@ -35,9 +35,14 @@ export function duration(ms: number): string {
   return `${Math.floor(h / 24)}d${String(h % 24).padStart(2, '0')}h`;
 }
 
+/** 事件内容来自日志等不可信文本：先截断再转义，避免伪造 </ao-events> 等结构。 */
+function esc(value: unknown, max: number): string {
+  return String(value).slice(0, max).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
 function attr(name: string, value: unknown): string {
   if (value === undefined || value === null || value === '') return '';
-  return ` ${name}="${String(value).replace(/"/g, "'").slice(0, 200)}"`;
+  return ` ${name}="${esc(String(value).replace(/"/g, "'"), 200)}"`;
 }
 
 /** 给模型的事件批次（design.md §11.3）。 */
@@ -47,13 +52,13 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
     const p = e.payload;
     const head = `  <event type="${e.type}"${attr('job', e.subject.job)}${attr('name', p['name'])}${attr('exec', e.origin)}${attr('state', p['state'])}${attr('exit', p['exitCode'])}${attr('verdict', p['verdict'])}${attr('failure', p['failure'])}${attr('attempt', p['attempt'] !== undefined && Number(p['attempt']) > 1 ? p['attempt'] : undefined)}${attr('brief', e.subject.brief)}${attr('approval', e.subject.approval)}`;
     const body: string[] = [];
-    if (p['evidence'] !== undefined) body.push(`    <evidence>${String(p['evidence']).slice(0, 300)}</evidence>`);
-    if (p['summary'] !== undefined && p['summary'] !== p['reason']) body.push(`    <summary>${String(p['summary']).slice(0, 300)}</summary>`);
-    if (p['reason'] !== undefined) body.push(`    <reason>${String(p['reason']).slice(0, 300)}</reason>`);
-    if (p['title'] !== undefined) body.push(`    <title>${String(p['title']).slice(0, 200)}</title>`);
-    if (p['status'] !== undefined && e.type.startsWith('kernel.approval')) body.push(`    <status>${String(p['status'])}</status>`);
-    if (p['msg'] !== undefined) body.push(`    <msg>${String(p['msg']).slice(0, 300)}</msg>`);
-    if (p['runDir'] !== undefined) body.push(`    <run-dir>${String(p['runDir'])}</run-dir>`);
+    if (p['evidence'] !== undefined) body.push(`    <evidence>${esc(p['evidence'], 300)}</evidence>`);
+    if (p['summary'] !== undefined && p['summary'] !== p['reason']) body.push(`    <summary>${esc(p['summary'], 300)}</summary>`);
+    if (p['reason'] !== undefined) body.push(`    <reason>${esc(p['reason'], 300)}</reason>`);
+    if (p['title'] !== undefined) body.push(`    <title>${esc(p['title'], 200)}</title>`);
+    if (p['status'] !== undefined && e.type.startsWith('kernel.approval')) body.push(`    <status>${esc(p['status'], 100)}</status>`);
+    if (p['msg'] !== undefined) body.push(`    <msg>${esc(p['msg'], 300)}</msg>`);
+    if (p['runDir'] !== undefined) body.push(`    <run-dir>${esc(p['runDir'], 500)}</run-dir>`);
     if (body.length === 0) lines.push(`${head}/>`);
     else lines.push(`${head}>`, ...body, '  </event>');
   }

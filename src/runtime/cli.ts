@@ -1,7 +1,8 @@
 // pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
 
 import { spawn } from 'node:child_process';
-import { mkdirSync, openSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:net';
 import { defaultHome, loadConfig } from '../kernel/common/config.ts';
@@ -122,6 +123,12 @@ async function main(argv: string[]): Promise<number> {
     case 'bridge': {
       // stdio ↔ 本机角色 socket；由远端 ssh 调用
       const role = flags['role'] ?? 'exec';
+      // 远端第一次被拉起时没有配置：只启用被请求的角色（避免在执行节点上也起一个 hub）
+      const configPath = join(home, 'config.json');
+      if (!existsSync(configPath)) {
+        mkdirSync(home, { recursive: true, mode: 0o700 });
+        writeFileSync(configPath, `${JSON.stringify({ roles: [role], origin: hostname().split('.')[0] }, null, 2)}\n`, { mode: 0o600 });
+      }
       const peer = await ensureDaemon(home, role);
       peer.close();
       const socket = connect(socketAddress(home, role));
