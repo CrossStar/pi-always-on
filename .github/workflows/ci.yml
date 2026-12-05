@@ -1,4 +1,3 @@
-# 移到 .github/workflows/ci.yml 即可启用（推送 workflow 需要 gh 令牌带 workflow 权限：gh auth refresh -s workflow）
 name: ci
 
 on:
