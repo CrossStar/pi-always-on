@@ -4,7 +4,7 @@ pi 的 always-on 底座：常驻 daemon 在本机或 SSH 远端承接作业、�
 
 设计参考 Anthropic 的 *Building always-on agents* 中的五个原语：event inbox、timers、memory、permissions、outbox。设计文档见 `design/`。
 
-> 状态：开发中（0.x）。已实现：exec / hub 角色、运行目录契约与 ao-exec、本地 / sbatch / 模板 launcher、交叉核对与失败分类、项目适配器（runkit、ao_log、research-experiment-code gate）、矩阵与阶段、运行中监控、定时器与规则版报告、任务（多会话）、pi 扩展与 `/ao` 面板、SSH 远端部署（已在 moon 登录节点实测）。进行中：飞书渠道、pi-durable 后台 agent。
+> 状态：开发中（0.x），151 项测试通过，远端部署已在 moon 登录节点实测。实现进度见文末“实现状态”。
 
 ## 安装
 
@@ -122,3 +122,19 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | `src/adapter/pi/` | pi 扩展、`/ao` 面板 |
 | `src/runtime/` | daemon、CLI、ao-exec |
 | `lib/` | ao_log.py / ao_log.sh |
+
+## 实现状态
+
+| 里程碑（design.md §22） | 状态 |
+|---|---|
+| M0 骨架：存储（BeeGFS 感知）、单实例锁、RPC、SSH 部署 | ✅ moon 登录节点实测 |
+| M1 作业值守：运行目录契约、ao-exec、local/sbatch/模板 launcher、交叉核对、失败分类、runkit/ao_log 适配器、合并投递、在场状态、规则版早报 | ✅ |
+| M2 矩阵：补位、阶段流水线、research-experiment-code gate、infra 重跑策略（D20） | ✅（external 模式 matrix.py manifest 适配、续跑动作未做） |
+| M3 监控：指标规则与 `rl-training` 预设、停滞、时限预警、资源检查 | ✅ |
+| M4 后台 agent：pi-durable 宿主、工具与审批挂起、预算护栏、模型回退 | ✅ 同进程宿主（远端宿主 RPC、按角色子对话未做） |
+| 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
+| 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书** |
+| M5 自主模式 L1–L3（D28、D29） | ⏳ 未做 |
+| M6 agent 迁移、`agent doctor/install`、Windows 实测 | ⏳ 未做 |
+
+需要在本仓库之外进行、尚未执行的改动（需另行授权）：resource_session 的 `rs-run`（§7.4）、research-experiment-code 模板 `tools/matrix.py` 的单格补跑（D25）。
