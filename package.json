@@ -1,0 +1,19 @@
+{
+  "name": "pi-always-on",
+  "version": "0.0.0",
+  "description": "Always-on agent substrate for pi: durable jobs, event inbox, timers, memory, permissions and outbox, local and over SSH.",
+  "type": "module",
+  "private": true,
+  "license": "ISC",
+  "keywords": ["pi-package", "pi-extension", "pi", "always-on", "background-jobs", "slurm"],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test tests/**/*.test.ts"
+  },
+  "pi": {
+    "extensions": []
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}
