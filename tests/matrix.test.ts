@@ -56,6 +56,13 @@ test('matrix respects concurrency and completes all cells', async () => {
     maxRunning = Math.max(maxRunning, m.counts['running'] ?? 0);
     return m.status === 'done' ? m : undefined;
   });
+  if (final.counts['completed'] !== 5) {
+    const detail = (await client.call('research.matrix.get', { id: created.id })) as { cells: { key: string; state: string; jobId?: string }[] };
+    for (const c of detail.cells.filter((x) => x.state !== 'completed')) {
+      const j = c.jobId === undefined ? undefined : await client.call('jobs.get', { id: c.jobId });
+      console.log('NONCOMPLETED', JSON.stringify(c), JSON.stringify((j as { job?: unknown } | undefined)?.job));
+    }
+  }
   assert.equal(final.counts['completed'], 5);
   assert.ok(maxRunning <= 2, `max running ${maxRunning}`);
   // matrix.done 事件到达会话

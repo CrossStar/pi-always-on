@@ -47,6 +47,17 @@ export interface AoConfig {
     idleAwayMinutes: number;
     handoffGraceMinutes: number;
     channels: { console?: boolean; feishu?: Record<string, unknown> };
+    /** 后台 agent（D21、D30）。host 为 "self" 表示在本 daemon 内运行。 */
+    agent?: {
+      enabled?: boolean;
+      host?: string;
+      storageDir?: string;
+      models?: { default: { model: string; thinking?: string }; roles?: Record<string, { model: string; thinking?: string }>; fallback?: string[] };
+      dailyBudgetUsd?: number;
+      maxWakesPerTaskPerDay?: number;
+      runTimeoutMinutes?: number;
+    };
+    reports?: { daily?: string | null; weekly?: string | null };
   };
   /** 作为客户端时连接的 hub：本机或 ssh。 */
   client: { hub?: { ssh: string; node?: string; home?: string } };
@@ -88,5 +99,8 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   };
   if (execRaw.maxActiveSchedulerJobs !== undefined) cfg.exec.maxActiveSchedulerJobs = execRaw.maxActiveSchedulerJobs;
   if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;
+  if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;
+  if (hubRaw.reports !== undefined) cfg.hub.reports = hubRaw.reports;
+  if (cfg.hub.agent?.enabled === true && (cfg.hub.agent.host ?? 'self') === 'self') cfg.hub.agentEnabled = true;
   return cfg;
 }

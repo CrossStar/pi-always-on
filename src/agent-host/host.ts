@@ -1,0 +1,944 @@
+// 后台 agent 宿主（design.md §12、D21、D22、D30、D35）。
+// 本目录是全仓库唯一 import pi-durable / pi-ai 的地方；其余代码只看到 api.ts 的 BackgroundAgent。
+// 宿主只通过 AgentHubApi 影响外部，权限的最终判定在 hub / exec（§16.4）。
+
+import { mkdir } from 'node:fs/promises';
+import { hostname } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+
+import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from '@earendil-works/chord/context';
+import type { JsonValue } from '@earendil-works/chord/json';
+import type { Models, ModelThinkingLevel } from '@earendil-works/pi-ai';
+import {
+  ConversationBusy,
+  type Conversation,
+  type ConversationId,
+  createRegistry,
+  defineDoc,
+  defineExtension,
+  defineSignal,
+  defineTool,
+  Harness,
+  type HarnessSettings,
+  LiveDoc,
+  MemoryStorage,
+  type ModelRef,
+  type Report,
+  type SettledSubmissionRecord,
+  type Storage,
+  type SubmissionId,
+  section,
+  type TaskId,
+  type ToolExecutionApi,
+  type ToolRegistration,
+} from '@earendil-works/pi-durable';
+import { arr, int, obj, oneOf, opt, str, unknown } from '@earendil-works/pi-schema';
+
+import { type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
+import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice } from './api.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderDutyInput, type TaskInfo } from './format.ts';
+import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
+
+// ---------------------------------------------------------------------------------------------
+// 默认值（design.md §12.5）
+
+const DEFAULT_MAX_WAKES = 48;
+const DEFAULT_RUN_TIMEOUT_MS = 20 * 60 * 1000;
+const MAX_CONSECUTIVE_FAILURES = 3;
+const APPROVAL_WAIT_MS = 24 * 60 * 60 * 1000;
+const CLAIM_LIMIT = 20;
+const DUTY_MAX_TURNS = 40;
+const CHAT_MAX_TURNS = 12;
+const SEEN_KEEP = 2000;
+const LOG_BYTES_DEFAULT = 6000;
+const LOG_BYTES_MAX = 20000;
+const FILE_BYTES_DEFAULT = 8000;
+const FILE_BYTES_MAX = 32000;
+
+// ---------------------------------------------------------------------------------------------
+// 宿主自己的持久状态（与 pi-durable 对话同库、同提交）
+
+type OwnerRec = {
+  conversationId: number;
+  title: string;
+  project?: string;
+  exec?: string;
+  duty?: string;
+  createdAt: number;
+};
+type OwnersState = { owners: Record<string, OwnerRec>; chat?: number };
+type ApprovalRec = { taskId: number; owner: string; title: string; at: number };
+type ApprovalsState = { approvals: Record<string, ApprovalRec> };
+type DailyState = { day: string; baseCost: number; wakes: Record<string, number>; runs: number; notified: string[] };
+type SeenState = { ids: string[] };
+type UsageLike = { input?: number; output?: number; cacheRead?: number; cacheWrite?: number; cost?: { total?: number } };
+
+const smallDoc = { checkpointWhen: (_v: unknown, _ops: unknown, info: { deltasSinceBase: number }) => info.deltasSinceBase >= 32 };
+
+const OwnersDoc = defineDoc<OwnersState>({ kind: 'ao.agent.owners', version: 1, scope: 'session', initial: () => ({ owners: {} }), ...smallDoc });
+const ApprovalsDoc = defineDoc<ApprovalsState>({ kind: 'ao.agent.approvals', version: 1, scope: 'session', initial: () => ({ approvals: {} }), ...smallDoc });
+const DailyDoc = defineDoc<DailyState>({
+  kind: 'ao.agent.daily',
+  version: 1,
+  scope: 'session',
+  initial: () => ({ day: '', baseCost: 0, wakes: {}, runs: 0, notified: [] }),
+  ...smallDoc,
+});
+/** 每个值班对话已提交过的事件 ID（跨重投去重；与提交同一次 commit）。 */
+const SeenDoc = defineDoc<SeenState>({
+  kind: 'ao.agent.seen',
+  version: 1,
+  scope: 'conversation',
+  history: 'latest',
+  fork: 'initial',
+  initial: () => ({ ids: [] }),
+  ...smallDoc,
+});
+
+/** 审批结果信号：ao_request 挂起在 key = 审批 ID 上。 */
+export const ApprovalSignal = defineSignal({
+  name: 'ao.approval',
+  version: 1,
+  schema: obj({ status: oneOf(['approved', 'denied', 'expired']), result: opt(unknown()) }),
+});
+
+// ---------------------------------------------------------------------------------------------
+// 小工具
+
+function parseModel(spec: string): ModelRef {
+  const i = spec.indexOf('/');
+  if (i <= 0 || i === spec.length - 1) throw new Error(`agent-host: model must be "provider/model", got "${spec}"`);
+  return { provider: spec.slice(0, i), modelId: spec.slice(i + 1) };
+}
+
+function modelName(ref: ModelRef | undefined): string {
+  return ref === undefined ? 'unknown' : `${ref.provider}/${ref.modelId}`;
+}
+
+function localDay(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function errText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function text(s: string, isError = false): { output: { type: 'text'; text: string }[]; isError?: boolean } {
+  return isError ? { output: [{ type: 'text', text: s }], isError: true } : { output: [{ type: 'text', text: s }] };
+}
+
+function toJson(value: unknown): JsonValue | undefined {
+  if (value === undefined) return undefined;
+  try {
+    return JSON.parse(JSON.stringify(value)) as JsonValue;
+  } catch {
+    return String(value);
+  }
+}
+
+function clip(s: string, max: number): string {
+  return s.length <= max ? s : `${s.slice(0, max)}…（截断，共 ${s.length} 字符）`;
+}
+
+function compactJson(value: unknown, max: number): string {
+  try {
+    return clip(JSON.stringify(value), max);
+  } catch {
+    return clip(String(value), max);
+  }
+}
+
+function isTaskOwner(owner: string): boolean {
+  return owner.startsWith('t_');
+}
+
+/**
+ * 项目内相对路径：拒绝 `..`、拒绝项目根之外的绝对路径；项目根之内的绝对路径转成相对路径。
+ */
+export function projectRelativePath(path: string, root: string | undefined): string {
+  if (path.includes('\0')) throw new Error('invalid path');
+  let rel = path.trim();
+  const absolute = isAbsolute(rel) || rel.startsWith('/') || rel.startsWith('\\') || /^[A-Za-z]:/.test(rel) || rel.startsWith('~');
+  if (absolute) {
+    const base = root?.replace(/[\\/]+$/, '');
+    if (base === undefined || base === '' || !(rel === base || rel.startsWith(`${base}/`))) {
+      throw new Error(`path ${path} is outside the project root${root === undefined ? '' : ` ${root}`}`);
+    }
+    rel = rel.slice(base.length);
+  }
+  const parts = rel.split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
+  if (parts.includes('..')) throw new Error(`path ${path} must not contain ".."`);
+  if (parts.length === 0) throw new Error('path must name a file inside the project');
+  return parts.join('/');
+}
+
+function assistantText(entry: { model?: readonly unknown[] } | undefined): string {
+  const out: string[] = [];
+  for (const m of entry?.model ?? []) {
+    const msg = m as { role?: string; content?: unknown };
+    if (msg.role !== 'assistant' || !Array.isArray(msg.content)) continue;
+    for (const block of msg.content as { type?: string; text?: string }[]) {
+      if (block.type === 'text' && typeof block.text === 'string') out.push(block.text);
+    }
+  }
+  return out.join('\n').trim();
+}
+
+// ---------------------------------------------------------------------------------------------
+
+export interface AgentHostDeps {
+  /** pi-ai Models；省略时加载 pi-ai 内置 provider（凭据来自环境变量）。测试传 faux provider。 */
+  models?: Models;
+  now?: () => number;
+  /** 'memory'：不落盘、跳过文件系统检查（测试用）。 */
+  storage?: 'memory';
+  /** 文件系统类型探针（测试模拟网络文件系统）。 */
+  fsType?: FsTypeProbe;
+  /** 生成重试策略（默认最多重试 2 次）；测试用 0 让模型错误立即触发回退。 */
+  retry?: { maxRetries: number; baseDelayMs?: number };
+}
+
+/** 宿主实现额外提供的调试能力（不在 BackgroundAgent 契约内）。 */
+export interface AgentHost extends BackgroundAgent {
+  /** 等待当前所有被跟踪的运行结束（挂起等审批的运行除外，它们要等信号）。 */
+  whenSettled(): Promise<void>;
+}
+
+export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps: AgentHostDeps = {}): AgentHost {
+  const now = deps.now ?? Date.now;
+  const maxWakes = config.maxWakesPerTaskPerDay ?? DEFAULT_MAX_WAKES;
+  const runTimeoutMs = config.runTimeoutMs ?? DEFAULT_RUN_TIMEOUT_MS;
+  const closer = new AbortController();
+  const ctx: Context = withAbortSignal(closer.signal, BACKGROUND_CONTEXT);
+
+  let harness: Harness | undefined;
+  let models: Models | undefined;
+  let started = false;
+  let closed = false;
+  let paused: string | undefined;
+  let consecutiveFailures = 0;
+
+  // 内存镜像（启动时从文档加载，变更时与文档一起写）
+  const owners = new Map<string, OwnerRec>();
+  const convOwner = new Map<number, string>();
+  const approvals = new Map<string, ApprovalRec>();
+  /** 宿主还不认识的审批答复（工具尚未登记 ID 时的竞态）；10 分钟内登记即投递，否则丢弃。 */
+  const earlyAnswers = new Map<string, { answer: ApprovalAnswer; at: number }>();
+  let daily: DailyState = { day: '', baseCost: 0, wakes: {}, runs: 0, notified: [] };
+  let todayCost = 0;
+  const supervisors = new Set<Promise<void>>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const counters = { claimed: 0, submitted: 0, duplicates: 0, digestOnly: 0, skippedBudget: 0, skippedWakes: 0, skippedPaused: 0, runsDone: 0, runsFailed: 0, timeouts: 0, fallbacks: 0 };
+  let lastError: { at: number; message: string } | undefined;
+  let lastFallback: { at: number; owner: string; from: string; to: string; ok: boolean } | undefined;
+  const reports: { at: number; kind: string; message: string }[] = [];
+
+  const roleChoice = (role: 'triage' | 'chat'): ModelChoice => config.models.roles?.[role] ?? config.models.default;
+
+  function noteError(e: unknown): void {
+    lastError = { at: now(), message: errText(e) };
+  }
+
+  function h(): Harness {
+    if (harness === undefined) throw new Error('agent-host: not started');
+    return harness;
+  }
+
+  function armTimer(ms: number, fn: () => void): void {
+    const t = setTimeout(() => {
+      timers.delete(t);
+      if (!closed) fn();
+    }, ms);
+    t.unref?.();
+    timers.add(t);
+  }
+
+  async function agentModel(api: ToolExecutionApi, context: Context): Promise<string> {
+    try {
+      return modelName((await api.agent(context)).model);
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  function ownerFor(api: ToolExecutionApi, explicit: string | undefined): string | undefined {
+    return explicit ?? convOwner.get(Number(api.conversationId));
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // 工具（design.md §12.3）：没有 bash / write / edit。
+
+  const InspectParams = obj({
+    id: opt(str({ description: '作业 ID；省略时列出本任务的作业' })),
+    log: opt(oneOf(['none', 'tail'], { description: "'tail'：同时读取日志尾部" })),
+    source: opt(str({ description: '日志源，例如 stdout、stderr、ao.log' })),
+    maxBytes: opt(int({ minimum: 200, maximum: LOG_BYTES_MAX })),
+    active: opt(oneOf(['all', 'active'])),
+    owner: opt(str({ description: '任务或会话 ID（问答对话用）；值班对话默认本任务' })),
+  });
+  const aoInspect = defineTool({
+    name: 'ao_inspect',
+    description: '只读查看作业：不带 id 列出本任务的作业；带 id 显示作业详情（状态、判定、证据、指标）；log=tail 时附带日志尾部（有字节上限）。',
+    parameters: InspectParams,
+    replay: 'safe',
+    async execute(args, api) {
+      const owner = ownerFor(api, args.owner);
+      if (args.id === undefined) {
+        const groups = await hub.jobsList({ ...(owner === undefined ? {} : { owner }), ...(args.active === 'active' ? { active: true } : {}), limit: 30 });
+        const lines: string[] = [];
+        for (const g of groups) for (const j of g.jobs.slice(0, 30)) lines.push(`[${g.exec}] ${compactJson(j, 400)}`);
+        return text(lines.length === 0 ? 'No jobs.' : lines.join('\n'));
+      }
+      const job = await hub.jobGet(args.id);
+      const parts = [compactJson(job, 4000)];
+      if (args.log === 'tail') {
+        const maxBytes = Math.min(args.maxBytes ?? LOG_BYTES_DEFAULT, LOG_BYTES_MAX);
+        const log = await hub.logsRead({ id: args.id, maxBytes, ...(args.source === undefined ? {} : { source: args.source }) });
+        parts.push(`--- log ${log.source} (size ${log.size} bytes, last ≤${maxBytes} bytes) ---`, log.text.slice(-maxBytes));
+      }
+      return text(parts.join('\n'));
+    },
+  });
+
+  const ReadParams = obj({
+    path: str({ description: '项目根内的相对路径' }),
+    maxBytes: opt(int({ minimum: 200, maximum: FILE_BYTES_MAX })),
+    owner: opt(str()),
+    exec: opt(str()),
+  });
+  const aoRead = defineTool({
+    name: 'ao_read',
+    description: '只读读取本任务项目根内的文件（例如 EXPERIMENTS.md、question.md、配置）；不能读项目根之外的路径。',
+    parameters: ReadParams,
+    replay: 'safe',
+    async execute(args, api) {
+      const owner = ownerFor(api, args.owner);
+      const rec = owner === undefined ? undefined : owners.get(owner);
+      const project = rec?.project;
+      const exec = args.exec ?? rec?.exec;
+      if (project === undefined || exec === undefined) return text('本任务没有已知的项目根或执行端（exec），无法读文件。', true);
+      const path = projectRelativePath(args.path, project);
+      const maxBytes = Math.min(args.maxBytes ?? FILE_BYTES_DEFAULT, FILE_BYTES_MAX);
+      const r = await hub.fileRead({ exec, project, path, maxBytes });
+      return text(`--- ${path} (${r.size} bytes${r.truncated ? `, truncated to ${maxBytes}` : ''}) ---\n${r.text}`);
+    },
+  });
+
+  const LedgerParams = obj({
+    text: str({ description: '要追加的记录段落（Markdown，中文，带证据指针）', minLength: 1, maxLength: 8000 }),
+    file: opt(str({ description: '默认 EXPERIMENTS.md' })),
+  });
+  const aoLedgerAppend = defineTool({
+    name: 'ao_ledger_append',
+    description: '向本任务项目的实验记录（默认 EXPERIMENTS.md）追加一段；只能追加，自动带 agent 标记与模型名。',
+    parameters: LedgerParams,
+    async execute(args, api, context) {
+      const owner = ownerFor(api, undefined);
+      const rec = owner === undefined ? undefined : owners.get(owner);
+      if (rec?.project === undefined || rec.exec === undefined) return text('本任务没有已知的项目根或执行端，无法写实验记录。', true);
+      const model = await agentModel(api, context);
+      const file = args.file === undefined ? undefined : projectRelativePath(args.file, rec.project);
+      const r = await hub.ledgerAppend({ exec: rec.exec, project: rec.project, text: args.text, model, ...(file === undefined ? {} : { file }) });
+      return text(`已追加到 ${r.path}（model ${model}）`);
+    },
+  });
+
+  const NoteParams = obj({ text: str({ minLength: 1, maxLength: 2000 }), duty: opt(str({ description: '交代单 ID；默认本任务最近的交代单' })) });
+  const aoNote = defineTool({
+    name: 'ao_note',
+    description: '在交代单中追加一条进度说明（简短）。',
+    parameters: NoteParams,
+    async execute(args, api, context) {
+      const owner = ownerFor(api, undefined);
+      const duty = args.duty ?? (owner === undefined ? undefined : owners.get(owner)?.duty);
+      if (duty === undefined) return text('没有可用的交代单。', true);
+      const model = await agentModel(api, context);
+      await hub.dutyNote(duty, `${args.text}\n— agent (${model})`);
+      return text(`已写入交代单 ${duty}`);
+    },
+  });
+
+  const NotifyParams = obj({
+    severity: oneOf(['info', 'warn', 'error']),
+    title: str({ minLength: 1, maxLength: 120 }),
+    body: str({ maxLength: 4000 }),
+  });
+  const aoNotify = defineTool({
+    name: 'ao_notify',
+    description: '给用户发通知（飞书）。只用于需要用户知道或处理的事；同一件事不要重复发。',
+    parameters: NotifyParams,
+    async execute(args, api, context) {
+      const owner = ownerFor(api, undefined) ?? 'agent';
+      const model = await agentModel(api, context);
+      await hub.notify({ owner, severity: args.severity as Severity, title: args.title, body: `${args.body}\n— agent (${model})` });
+      return text('已发送');
+    },
+  });
+
+  const RequestParams = obj({
+    title: str({ minLength: 1, maxLength: 160, description: '给用户看的一句话' }),
+    action: obj(
+      {
+        type: oneOf(['retry', 'stop', 'smoke', 'analysis', 'resume'], { description: '重跑、停止、冒烟运行、白名单分析脚本、从 checkpoint 续跑' }),
+        jobId: opt(str()),
+      },
+      { open: true },
+    ),
+    evidence: arr(str({ maxLength: 600 }), { minItems: 1, maxItems: 10, description: '证据：日志行、作业字段、记录行' }),
+    duty: opt(str()),
+  });
+  type RequestCheckpoint = { approvalId: string };
+  const aoRequest = defineTool<typeof RequestParams, JsonValue, RequestCheckpoint>({
+    name: 'ao_request',
+    description: '申请需要审批的动作（重跑、停止、冒烟运行、运行白名单分析脚本、续跑）。调用会等待用户审批（最长 24 小时），返回审批结果。',
+    parameters: RequestParams,
+    replay: 'safe',
+    async execute(args, api, context) {
+      const parked = api.checkpoint?.approvalId;
+      if (parked !== undefined) {
+        const state = await api.readSignal(ApprovalSignal, parked, context);
+        if (state?.kind === 'value') {
+          const v = state.value;
+          const result = v.result === undefined ? '' : `\nresult: ${compactJson(v.result, 2000)}`;
+          return text(`审批 ${parked}: ${v.status}${result}`, v.status !== 'approved');
+        }
+        return text(`审批 ${parked}: 24 小时内无答复（视为未批准）`, true);
+      }
+      const owner = ownerFor(api, undefined) ?? 'agent';
+      const model = await agentModel(api, context);
+      // 先查 memo：replay-safe 的重跑不重复申请。
+      let approvalId = await api.memo<string>('ao.approvalId', context);
+      if (approvalId === undefined) {
+        const duty = args.duty ?? owners.get(owner)?.duty;
+        const { id } = await hub.requestApproval({
+          owner,
+          title: args.title,
+          action: { ...(toJson(args.action) as Record<string, JsonValue>), requestedByModel: model },
+          evidence: args.evidence,
+          ...(duty === undefined ? {} : { duty }),
+        });
+        approvalId = await api.memo('ao.approvalId', id, context);
+      }
+      const rec: ApprovalRec = { taskId: Number(api.taskId), owner, title: args.title, at: now() };
+      approvals.set(approvalId, rec);
+      const id = approvalId;
+      await api.commit(async (tx) => {
+        (await tx.doc(ApprovalsDoc)).approvals[id] = rec;
+      }, context);
+      const early = earlyAnswers.get(id);
+      if (early !== undefined) {
+        earlyAnswers.delete(id);
+        armTimer(0, () => void deliverApproval(early.answer));
+      }
+      return { kind: 'sleep', signals: [ApprovalSignal.key(id)], until: api.now() + APPROVAL_WAIT_MS, checkpoint: { approvalId: id } };
+    },
+    async cancel(_args, api, context) {
+      const id = api.checkpoint?.approvalId;
+      if (id === undefined) return;
+      approvals.delete(id);
+      await api.commit(async (tx) => {
+        delete (await tx.doc(ApprovalsDoc)).approvals[id];
+      }, context);
+    },
+  });
+
+  const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
+  const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
+
+  const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
+  const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
+  const ChatExt = defineExtension({ name: 'ao-chat', sections: [section('ao-chat', () => CHAT_SYSTEM_PROMPT)] });
+
+  const settings: HarnessSettings = {
+    extensions: [ToolsExt],
+    followUpMode: 'all',
+    steeringMode: 'all',
+    afterFailedRun: 'keep',
+    toolExecution: 'sequential',
+    retry: { maxRetries: deps.retry?.maxRetries ?? 2, ...(deps.retry?.baseDelayMs === undefined ? {} : { baseDelayMs: deps.retry.baseDelayMs }) },
+  };
+
+  // -------------------------------------------------------------------------------------------
+  // 预算与唤醒计数（§12.5）
+
+  async function totalCost(): Promise<number> {
+    const usage = await h().usage(ctx);
+    let sum = 0;
+    for (const [key, u] of Object.entries(usage.models)) sum += usageCost(key, u as unknown as UsageLike);
+    for (const u of Object.values(usage.tools)) sum += Number((u as unknown as UsageLike).cost?.total ?? 0);
+    return sum;
+  }
+
+  /** provider 报告的花费；没报（为 0）但模型目录里有单价时，按 token 估算。 */
+  function usageCost(key: string, u: UsageLike): number {
+    const reported = Number(u.cost?.total ?? 0);
+    if (reported > 0) return reported;
+    let ref: ModelRef;
+    try {
+      ref = parseModel(key);
+    } catch {
+      return 0;
+    }
+    const rates = models?.getModel(ref.provider, ref.modelId)?.cost;
+    if (rates === undefined) return 0;
+    const n = (v: number | undefined): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    return (n(u.input) * n(rates.input) + n(u.output) * n(rates.output) + n(u.cacheRead) * n(rates.cacheRead) + n(u.cacheWrite) * n(rates.cacheWrite)) / 1e6;
+  }
+
+  /** 跨天时重置计数；刷新今日花费。 */
+  async function refreshDaily(): Promise<void> {
+    const total = await totalCost();
+    const today = localDay(now());
+    if (daily.day !== today) {
+      daily = await h().commit(async (tx) => {
+        const d = await tx.doc(DailyDoc);
+        if (d.day !== today) {
+          d.day = today;
+          d.baseCost = total;
+          d.wakes = {};
+          d.runs = 0;
+          d.notified = [];
+        }
+        return JSON.parse(JSON.stringify(d)) as DailyState;
+      }, ctx);
+    }
+    todayCost = Math.max(0, total - daily.baseCost);
+  }
+
+  function budgetExhausted(): boolean {
+    return config.dailyBudgetUsd !== undefined && todayCost >= config.dailyBudgetUsd;
+  }
+
+  /** 每天每个键只通知一次（键记在 DailyDoc，重启不重复）。 */
+  async function notifyOnce(key: string, params: { owner: string; severity: Severity; title: string; body: string }): Promise<void> {
+    if (daily.notified.includes(key)) return;
+    const fresh = await h().commit(async (tx) => {
+      const d = await tx.doc(DailyDoc);
+      if (d.notified.includes(key)) return false;
+      d.notified.push(key);
+      return true;
+    }, ctx);
+    daily.notified.push(key);
+    if (fresh) await hub.notify(params);
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // 对话
+
+  async function ensureDutyConversation(owner: string, task: TaskInfo | undefined): Promise<Conversation> {
+    const known = owners.get(owner);
+    if (known !== undefined) {
+      const c = await h().conversation(known.conversationId as unknown as ConversationId, ctx);
+      if (c !== undefined) return c;
+    }
+    const choice = roleChoice('triage');
+    const title = task?.title ?? owner;
+    const rec: OwnerRec = { conversationId: 0, title, createdAt: now(), ...(task?.project === undefined ? {} : { project: task.project }) };
+    const conv = await h().createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: parseModel(choice.model),
+          ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
+          extensions: [ToolsExt, DutyExt],
+          tools: dutyTools,
+          instructions: `本对话值守的${isTaskOwner(owner) ? '任务' : '会话'}：${title}（${owner}）。`,
+          maxTurns: DUTY_MAX_TURNS,
+        },
+        init: async (tx, id) => {
+          rec.conversationId = Number(id);
+          (await tx.doc(OwnersDoc)).owners[owner] = { ...rec };
+        },
+      },
+      ctx,
+    );
+    rec.conversationId = Number(conv.id);
+    owners.set(owner, rec);
+    convOwner.set(rec.conversationId, owner);
+    return conv;
+  }
+
+  async function ensureChatConversation(): Promise<Conversation> {
+    const snap = await h().snapshot(OwnersDoc, ctx);
+    if (snap?.chat !== undefined) {
+      const c = await h().conversation(snap.chat as unknown as ConversationId, ctx);
+      if (c !== undefined) return c;
+    }
+    const choice = roleChoice('chat');
+    return h().createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: parseModel(choice.model),
+          ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
+          extensions: [ToolsExt, ChatExt],
+          tools: chatTools,
+          maxTurns: CHAT_MAX_TURNS,
+        },
+        init: async (tx, id) => {
+          (await tx.doc(OwnersDoc)).chat = Number(id);
+        },
+      },
+      ctx,
+    );
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // 运行监督：超时、模型回退、连续失败（§12.5、D30）
+
+  async function checkTimeout(owner: string, conv: Conversation, subId: SubmissionId): Promise<void> {
+    try {
+      const sub = await h().submission(subId, ctx);
+      const rec = sub === undefined ? undefined : await sub.status(ctx);
+      if (rec === undefined || rec.status === 'done' || rec.status === 'unanswered') return;
+      const live = await h().snapshot(LiveDoc, conv.id, ctx);
+      const run = live?.run;
+      const parked = (live?.tools ?? []).some((t) => t.status === 'sleeping' || t.status === 'waiting');
+      if (run === undefined || parked || rec.status === 'queued') {
+        // 还在排队，或在等审批：不算运行时长，过一段时间再看。
+        armTimer(runTimeoutMs, () => void checkTimeout(owner, conv, subId));
+        return;
+      }
+      counters.timeouts++;
+      await h().abortTask(run.taskId, ctx);
+      await hub.notify({ owner, severity: 'warn', title: '后台 agent 单轮运行超时，已中止', body: `运行超过 ${Math.round(runTimeoutMs / 60000)} 分钟，已中止；相关事件请人工查看。` });
+    } catch (e) {
+      if (!closed) noteError(e);
+    }
+  }
+
+  async function tryFallback(owner: string, conv: Conversation, failed: SettledSubmissionRecord): Promise<SettledSubmissionRecord> {
+    const primary = roleChoice('triage').model;
+    let current = failed;
+    for (const spec of config.models.fallback ?? []) {
+      if (spec === primary) continue;
+      let ref: ModelRef;
+      try {
+        ref = parseModel(spec);
+      } catch {
+        continue;
+      }
+      if (models?.getModel(ref.provider, ref.modelId) === undefined) continue;
+      counters.fallbacks++;
+      await conv.configure({ model: ref }, ctx);
+      try {
+        const sub = await conv.submit({ type: 'continue' }, ctx);
+        current = await sub.wait(ctx);
+      } catch (e) {
+        if (e instanceof ConversationBusy) break;
+        throw e;
+      }
+      const ok = current.status === 'done';
+      lastFallback = { at: now(), owner, from: primary, to: spec, ok };
+      if (ok || (current.reason !== 'model_error' && current.reason !== 'no_model')) break;
+    }
+    // 值班对话固定用 triage 模型（D30）：回退只用于本轮。
+    await conv.configure({ model: parseModel(primary) }, ctx);
+    return current;
+  }
+
+  function supervise(owner: string, conv: Conversation, subId: SubmissionId): void {
+    const p = (async () => {
+      const sub = await h().submission(subId, ctx);
+      if (sub === undefined) return;
+      if (runTimeoutMs > 0) armTimer(runTimeoutMs, () => void checkTimeout(owner, conv, subId));
+      let settled = await sub.wait(ctx);
+      if (settled.status === 'unanswered' && (settled.reason === 'model_error' || settled.reason === 'no_model')) {
+        settled = await tryFallback(owner, conv, settled);
+      }
+      if (settled.status === 'done') {
+        counters.runsDone++;
+        consecutiveFailures = 0;
+        return;
+      }
+      counters.runsFailed++;
+      if (settled.reason === 'aborted' && closed) return;
+      consecutiveFailures++;
+      noteError(`run for ${owner} ended unanswered: ${settled.reason}${settled.detail === undefined ? '' : ` (${compactJson(settled.detail, 300)})`}`);
+      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES && paused === undefined) {
+        paused = `连续 ${consecutiveFailures} 次运行失败（最近：${settled.reason}）`;
+        await hub.notify({ owner, severity: 'error', title: '后台 agent 已暂停', body: `${paused}。事件将进入摘要，重启宿主后恢复。` });
+      }
+    })().catch((e: unknown) => {
+      if (!closed) noteError(e);
+    });
+    supervisors.add(p);
+    void p.finally(() => supervisors.delete(p));
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // 审批结果 → 信号
+
+  async function deliverApproval(answer: ApprovalAnswer): Promise<void> {
+    const rec = approvals.get(answer.id);
+    if (rec === undefined || harness === undefined || closed) return;
+    const result = toJson(answer.result);
+    try {
+      await h().signal(rec.taskId as unknown as TaskId, ApprovalSignal, answer.id, { status: answer.status, ...(result === undefined ? {} : { result }) }, ctx);
+      approvals.delete(answer.id);
+      await h().commit(async (tx) => {
+        delete (await tx.doc(ApprovalsDoc)).approvals[answer.id];
+      }, ctx);
+    } catch (e) {
+      if (!closed) noteError(e);
+    }
+  }
+
+  function onApprovalAnswered(answer: ApprovalAnswer): void {
+    if (closed) return;
+    if (approvals.has(answer.id)) {
+      void deliverApproval(answer);
+      return;
+    }
+    // 不认识的审批：多半不是 agent 申请的，忽略；只短暂保留以覆盖“工具尚未登记”的竞态。
+    const cutoff = now() - 10 * 60 * 1000;
+    for (const [k, v] of earlyAnswers) if (v.at < cutoff) earlyAnswers.delete(k);
+    if (earlyAnswers.size < 100) earlyAnswers.set(answer.id, { answer, at: now() });
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // 事件处理
+
+  async function handleGroup(batchId: string, owner: string, events: AoEvent[]): Promise<void> {
+    const ids = events.map((e) => e.id);
+    if (!events.some((e) => wantsWake(e))) {
+      counters.digestOnly += events.length;
+      await hub.ack(ids);
+      return;
+    }
+    await refreshDaily();
+    if (paused !== undefined) {
+      counters.skippedPaused += events.length;
+      await hub.ack(ids);
+      return;
+    }
+    if (budgetExhausted()) {
+      counters.skippedBudget += events.length;
+      await notifyOnce('budget', {
+        owner,
+        severity: 'warn',
+        title: '后台 agent 今日预算已用完',
+        body: `今日模型花费 $${todayCost.toFixed(2)} ≥ 上限 $${config.dailyBudgetUsd}；之后的事件只做规则处理并进入摘要。`,
+      });
+      await hub.ack(ids);
+      return;
+    }
+    if ((daily.wakes[owner] ?? 0) >= maxWakes) {
+      counters.skippedWakes += events.length;
+      await notifyOnce(`wakes:${owner}`, {
+        owner,
+        severity: 'warn',
+        title: '后台 agent 今日唤醒次数已达上限',
+        body: `${owner} 今日已唤醒 ${daily.wakes[owner] ?? 0} 次（上限 ${maxWakes}）；之后的事件进入摘要。`,
+      });
+      await hub.ack(ids);
+      return;
+    }
+
+    const task = isTaskOwner(owner) ? await hub.task(owner) : undefined;
+    const conv = await ensureDutyConversation(owner, task);
+    const rec = owners.get(owner)!;
+    const dutyIds = [...new Set([...events.map((e) => e.subject.brief).filter((b): b is string => b !== undefined), ...(rec.duty === undefined ? [] : [rec.duty])])];
+    const duties: DutyInfo[] = [];
+    for (const id of dutyIds.slice(0, 3)) {
+      const d = await hub.duty(id);
+      if (d !== undefined) duties.push(d);
+    }
+    const lastExec = events[events.length - 1]?.origin;
+    const lastDuty = [...events].reverse().find((e) => e.subject.brief !== undefined)?.subject.brief ?? rec.duty;
+    const project = task?.project ?? rec.project;
+    const title = task?.title ?? rec.title;
+
+    const subId = await h().commit(async (tx) => {
+      const seen = await tx.doc(SeenDoc, conv.id);
+      const fresh = events.filter((e) => !seen.ids.includes(e.id));
+      if (fresh.length === 0) return undefined;
+      const content = renderDutyInput({ owner, batchId, task: task ?? { id: owner, title, ...(project === undefined ? {} : { project }) }, duties, events: fresh });
+      const id = await conv.admit(tx, { type: 'input', content, requestId: `ao:${fresh[0]!.id}` });
+      seen.ids.push(...fresh.map((e) => e.id));
+      if (seen.ids.length > SEEN_KEEP) seen.ids.splice(0, seen.ids.length - SEEN_KEEP);
+      const d = await tx.doc(DailyDoc);
+      d.wakes[owner] = (d.wakes[owner] ?? 0) + 1;
+      d.runs++;
+      const o = (await tx.doc(OwnersDoc)).owners[owner];
+      if (o !== undefined) {
+        o.title = title;
+        if (project !== undefined) o.project = project;
+        if (lastExec !== undefined) o.exec = lastExec;
+        if (lastDuty !== undefined) o.duty = lastDuty;
+      }
+      return id;
+    }, ctx);
+
+    rec.title = title;
+    if (project !== undefined) rec.project = project;
+    if (lastExec !== undefined) rec.exec = lastExec;
+    if (lastDuty !== undefined) rec.duty = lastDuty;
+
+    if (subId === undefined) {
+      counters.duplicates += events.length;
+    } else {
+      counters.submitted++;
+      daily.wakes[owner] = (daily.wakes[owner] ?? 0) + 1;
+      daily.runs++;
+      supervise(owner, conv, subId);
+    }
+    // 已持久提交（或早已处理过）才 ack；ack 失败时 hub 重投，按 SeenDoc 去重。
+    await hub.ack(ids);
+  }
+
+  let pumpChain: Promise<void> = Promise.resolve();
+  let pumpQueued = false;
+
+  async function pumpOnce(): Promise<void> {
+    if (closed || harness === undefined) return;
+    const claim = await hub.claim(CLAIM_LIMIT);
+    if (claim.events.length === 0) return;
+    counters.claimed += claim.events.length;
+    const groups = new Map<string, AoEvent[]>();
+    for (const e of claim.events) {
+      const list = groups.get(e.owner);
+      if (list === undefined) groups.set(e.owner, [e]);
+      else list.push(e);
+    }
+    for (const [owner, events] of groups) {
+      try {
+        await handleGroup(claim.batchId, owner, events);
+      } catch (e) {
+        // 不 ack：hub 会重投；pi-durable 按事件 ID 去重。
+        noteError(e);
+      }
+    }
+  }
+
+  function pump(): Promise<void> {
+    const next = pumpChain.then(pumpOnce, pumpOnce);
+    pumpChain = next.catch((e: unknown) => noteError(e));
+    return next;
+  }
+
+  function onAvailable(): void {
+    if (closed || !started || pumpQueued) return;
+    pumpQueued = true;
+    void pumpChain.then(() => {
+      pumpQueued = false;
+      return pump();
+    }).catch((e: unknown) => noteError(e));
+  }
+
+  // -------------------------------------------------------------------------------------------
+
+  return {
+    async start() {
+      if (started) return;
+      models = deps.models ?? (await import('@earendil-works/pi-ai/providers/all')).builtinModels();
+      for (const spec of [config.models.default.model, ...Object.values(config.models.roles ?? {}).map((c) => c.model)]) {
+        const ref = parseModel(spec); // 配置错误尽早暴露
+        if (models.getModel(ref.provider, ref.modelId) === undefined) noteError(`model ${spec} is not in the pi-ai catalog`);
+      }
+      let storage: Storage;
+      if (deps.storage === 'memory') {
+        storage = new MemoryStorage();
+      } else {
+        await mkdir(config.storageDir, { recursive: true, mode: 0o700 });
+        await assertLocalDisk(config.storageDir, deps.fsType ?? defaultFsTypeProbe);
+        const { openNodeSqliteStorage } = await import('@earendil-works/pi-durable/storage/sqlite/node');
+        storage = await openNodeSqliteStorage(join(config.storageDir, 'durable.sqlite'));
+      }
+      const registry = createRegistry();
+      registry.install(ToolsExt);
+      registry.install(DutyExt);
+      registry.install(ChatExt);
+      harness = await Harness.open(
+        storage,
+        {
+          models,
+          registry,
+          settings,
+          ...(deps.now === undefined ? {} : { now: deps.now }),
+          onReport: (r: Report) => {
+            reports.push({ at: now(), kind: r.kind, message: errText(r.error) });
+            if (reports.length > 20) reports.shift();
+          },
+        },
+        ctx,
+      );
+      const o = await harness.snapshot(OwnersDoc, ctx);
+      for (const [owner, rec] of Object.entries(o?.owners ?? {})) {
+        owners.set(owner, { ...rec });
+        convOwner.set(rec.conversationId, owner);
+      }
+      const a = await harness.snapshot(ApprovalsDoc, ctx);
+      for (const [id, rec] of Object.entries(a?.approvals ?? {})) approvals.set(id, { ...rec });
+      const d = await harness.snapshot(DailyDoc, ctx);
+      if (d !== undefined) daily = JSON.parse(JSON.stringify(d)) as DailyState;
+      hub.onApprovalAnswered(onApprovalAnswered);
+      hub.onAvailable(onAvailable);
+      harness.resume();
+      started = true;
+      // 上次进程留下的未结束输入：继续监督（超时、回退、失败计数）。
+      for (const s of (await harness.inspect(ctx)).submissions) {
+        const owner = s.type === 'input' ? convOwner.get(Number(s.conversationId)) : undefined;
+        const conv = owner === undefined ? undefined : await harness.conversation(s.conversationId, ctx);
+        if (owner !== undefined && conv !== undefined) supervise(owner, conv, s.id);
+      }
+      await pump();
+    },
+
+    pump,
+
+    async ask(owner, question) {
+      if (!started) throw new Error('agent-host: not started');
+      await refreshDaily();
+      if (budgetExhausted()) return `（后台 agent 今日预算已用完：$${todayCost.toFixed(2)}，未调用模型）`;
+      const conv = await ensureChatConversation();
+      const rec = owners.get(owner);
+      const head = `[提问来自 ${isTaskOwner(owner) ? '任务' : '会话'} ${owner}${rec === undefined ? '' : `「${rec.title}」`}]`;
+      const sub = await conv.submit({ type: 'input', content: `${head}\n${question}` }, ctx);
+      const settled = await sub.wait(ctx);
+      if (settled.status !== 'done' || settled.type !== 'input') return `（未回答：${settled.reason ?? settled.status}）`;
+      const answerId = settled.answer;
+      const entry = await conv.commit((tx) => tx.entry(answerId), ctx);
+      return assistantText(entry);
+    },
+
+    status() {
+      const choice = (role: 'triage' | 'chat'): string => `${roleChoice(role).model}${roleChoice(role).thinking === undefined ? '' : ` (${roleChoice(role).thinking})`}`;
+      return {
+        host: hostname(),
+        pid: process.pid,
+        storage: deps.storage === 'memory' ? 'memory' : join(config.storageDir, 'durable.sqlite'),
+        started,
+        closed,
+        paused: paused ?? null,
+        models: { triage: choice('triage'), chat: choice('chat'), fallback: config.models.fallback ?? [] },
+        conversations: Object.fromEntries([...owners].map(([owner, r]) => [owner, { conversation: r.conversationId, title: r.title, project: r.project, exec: r.exec, duty: r.duty }])),
+        today: { day: daily.day, costUsd: Number(todayCost.toFixed(4)), runs: daily.runs, wakes: { ...daily.wakes } },
+        limits: { dailyBudgetUsd: config.dailyBudgetUsd ?? null, maxWakesPerTaskPerDay: maxWakes, runTimeoutMs },
+        pendingApprovals: [...approvals].map(([id, r]) => ({ id, owner: r.owner, title: r.title, at: r.at })),
+        runningRuns: supervisors.size,
+        counters: { ...counters },
+        lastError: lastError ?? null,
+        lastFallback: lastFallback ?? null,
+        reports: reports.slice(-5),
+      };
+    },
+
+    async whenSettled() {
+      while (supervisors.size > 0) await Promise.allSettled([...supervisors]);
+    },
+
+    async close() {
+      if (closed) return;
+      closed = true;
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+      const hs = harness;
+      // 先关 harness（运行中的任务停在检查点，下次启动续跑），再取消宿主自己的等待。
+      if (hs !== undefined) await hs.close(BACKGROUND_CONTEXT);
+      closer.abort();
+      await Promise.allSettled([...supervisors]);
+    },
+  };
+}

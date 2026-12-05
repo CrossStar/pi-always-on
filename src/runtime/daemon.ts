@@ -60,6 +60,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
 
   let exec: ExecService | undefined;
   let hub: HubService | undefined;
+  let agent: { close(): Promise<void> } | undefined;
   const common = (role: string): Map<string, Handler> =>
     new Map<string, Handler>([
       ['daemon.info', () => ({ role, version: VERSION, host: hostname(), pid: process.pid, home, roles: config.roles })],
@@ -138,10 +139,34 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         log,
       };
       if (config.hub.quietHours !== undefined) hubConfig.quietHours = config.hub.quietHours;
+      if (config.hub.reports !== undefined) hubConfig.reports = config.hub.reports;
       hub = new HubService(hubConfig);
       hubRef = hub;
       servers.push(await listen(socketAddress(home, 'hub'), new Map([...common('hub'), ...hub.handlers()])));
       await hub.start();
+      // 后台 agent（pi-durable）：按需加载，exec-only 的部署不需要它
+      const agentCfg = config.hub.agent;
+      if (agentCfg?.enabled === true && (agentCfg.host ?? 'self') === 'self') {
+        try {
+          if (agentCfg.models === undefined) throw new Error('hub.agent.models.default is required');
+          const { createAgentHost } = await import('../agent-host/host.ts');
+          const { inProcessAgentHubApi } = await import('./agent-hub-api.ts');
+          const hostConfig: Parameters<typeof createAgentHost>[0] = {
+            storageDir: agentCfg.storageDir ?? join(home, 'agent'),
+            models: agentCfg.models as Parameters<typeof createAgentHost>[0]['models'],
+          };
+          if (agentCfg.dailyBudgetUsd !== undefined) hostConfig.dailyBudgetUsd = agentCfg.dailyBudgetUsd;
+          if (agentCfg.maxWakesPerTaskPerDay !== undefined) hostConfig.maxWakesPerTaskPerDay = agentCfg.maxWakesPerTaskPerDay;
+          if (agentCfg.runTimeoutMinutes !== undefined) hostConfig.runTimeoutMs = agentCfg.runTimeoutMinutes * 60_000;
+          const host = createAgentHost(hostConfig, inProcessAgentHubApi(hub));
+          await host.start();
+          agent = host;
+          log(`[agent] ready storage=${hostConfig.storageDir} model=${agentCfg.models.default.model}`);
+        } catch (error) {
+          log(`[agent] FAILED to start: ${error instanceof Error ? error.message : String(error)} (events go to digests)`);
+          agent = undefined;
+        }
+      }
       log(`[hub] ready execs=${Object.keys(execs).join(',') || '(none)'} default=${config.hub.defaultExec}`);
     }
   } catch (error) {
@@ -158,6 +183,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       stopping = true;
       log(`[daemon] shutting down (${reason})`);
       for (const s of servers) await s.close();
+      await agent?.close();
       await hub?.close();
       exec?.close();
       for (const l of locks) l.release();

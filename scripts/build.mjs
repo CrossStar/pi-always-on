@@ -2,7 +2,7 @@
 // 打包运行时：dist/runtime/{cli,ao-exec}.mjs，并复制日志库到 dist/lib/。
 // 用法：node scripts/build.mjs [--quiet]
 import { build } from 'esbuild';
-import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync } from 'node:fs';
+import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, renameSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,8 +16,11 @@ const log = (msg) => {
 
 const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 log(`=== build start | pi-always-on ${pkg.version} | node ${process.version} ===`);
-rmSync(join(root, 'dist'), { recursive: true, force: true });
-mkdirSync(join(root, 'dist', 'runtime'), { recursive: true });
+// 先输出到临时目录，再逐个文件原子 rename 到位：正在运行的 daemon / ao-exec 不会读到缺失或半写的文件
+const dist = join(root, 'dist');
+const staging = join(dist, `.staging-${process.pid}`);
+rmSync(staging, { recursive: true, force: true });
+mkdirSync(join(staging, 'runtime'), { recursive: true });
 
 const common = {
   bundle: true,
@@ -31,17 +34,48 @@ const common = {
 };
 
 try {
-  await build({ ...common, entryPoints: [join(root, 'src/runtime/ao-exec.ts')], outfile: join(root, 'dist/runtime/ao-exec.mjs') });
-  log('ao-exec.mjs');
+  // 代码分割：agent 宿主（pi-durable）与飞书 SDK 只在需要时加载；它们作为外部依赖从包的 node_modules 解析，
+  // 因此部署到执行节点的 bundle 不依赖它们（design.md §12.1、§16.2）。
   await build({
     ...common,
-    entryPoints: [join(root, 'src/runtime/cli.ts')],
-    outfile: join(root, 'dist/runtime/cli.mjs'),
+    entryPoints: { cli: join(root, 'src/runtime/cli.ts'), 'ao-exec': join(root, 'src/runtime/ao-exec.ts') },
+    outdir: join(staging, 'runtime'),
+    splitting: true,
+    entryNames: '[name]',
+    chunkNames: 'chunks/[name]-[hash]',
+    outExtension: { '.js': '.mjs' },
+    external: ['@earendil-works/*', '@larksuiteoapi/*'],
     banner: { js: `#!/usr/bin/env node\n${common.banner.js}` },
   });
-  log('cli.mjs');
-  cpSync(join(root, 'lib'), join(root, 'dist', 'lib'), { recursive: true });
-  log('lib/ copied');
+  log('cli.mjs, ao-exec.mjs (+ chunks)');
+  cpSync(join(root, 'lib'), join(staging, 'lib'), { recursive: true });
+  // 逐个文件 rename 到 dist/（同一文件系统内原子）
+  const produced = new Set();
+  const place = (from, to) => {
+    for (const name of readdirSync(from)) {
+      const src = join(from, name);
+      const dst = join(to, name);
+      if (statSync(src).isDirectory()) {
+        mkdirSync(dst, { recursive: true });
+        place(src, dst);
+      } else {
+        renameSync(src, dst);
+        produced.add(dst);
+      }
+    }
+  };
+  mkdirSync(dist, { recursive: true });
+  place(staging, dist);
+  rmSync(staging, { recursive: true, force: true });
+  // 清理本次未产出、且超过一天的旧分块（运行中的进程可能还会懒加载较新的旧分块）
+  const chunks = join(dist, 'runtime', 'chunks');
+  if (existsSync(chunks)) {
+    for (const name of readdirSync(chunks)) {
+      const p = join(chunks, name);
+      if (!produced.has(p) && Date.now() - statSync(p).mtimeMs > 86_400_000) rmSync(p, { force: true });
+    }
+  }
+  log('placed into dist/ (atomic per file)');
 } catch (error) {
   console.error(`${new Date().toTimeString().slice(0, 8)} [build] FAILED: ${error.message}`);
   console.log('=== build FAILED ===');
@@ -52,9 +86,10 @@ try {
 const hash = createHash('sha256');
 const walk = (dir) => {
   for (const name of readdirSync(dir).sort()) {
+    if (name.startsWith('.staging-')) continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p);
-    else if (name !== 'BUNDLE_SHA256') {
+    else if (!name.startsWith('BUNDLE_SHA256')) {
       hash.update(relative(join(root, 'dist'), p));
       hash.update(readFileSync(p));
     }
@@ -62,6 +97,7 @@ const walk = (dir) => {
 };
 walk(join(root, 'dist'));
 const sha = hash.digest('hex');
-writeFileSync(join(root, 'dist', 'BUNDLE_SHA256'), `${sha}\n`);
+writeFileSync(join(dist, `BUNDLE_SHA256.tmp-${process.pid}`), `${sha}\n`);
+renameSync(join(dist, `BUNDLE_SHA256.tmp-${process.pid}`), join(dist, 'BUNDLE_SHA256'));
 log(`bundle sha256 ${sha.slice(0, 16)}…`);
 log(`=== build SUCCEEDED | total ${((Date.now() - t0) / 1000).toFixed(1)}s ===`);
