@@ -1,0 +1,259 @@
+# 本地网关与客户端协议（gateway）
+
+状态：设计稿，2026-12-06。对应新项目 `ao-desk`（跨平台桌面/移动客户端，见该仓库 `design/client.md`）。
+
+本文定义 pi-always-on 对**图形客户端**暴露的接口：怎么连、怎么鉴权、能调用什么、怎么收事件、怎么完成首次配置。客户端只通过这份协议和引擎打交道，不读写 `config.json`、数据库或运行目录。
+
+---
+
+## 1. 目标与非目标
+
+**目标**
+- 让一个不会写配置、不会用终端的用户，只靠图形界面完成：添加计算资源、填模型 API key、提交实验、看进度和日志、处理审批、和 agent 对话。
+- 图形客户端和 pi 终端看到的是**同一个 hub**：同一套任务、作业、审批。
+- 协议版本化、有机器可读的 schema。客户端和引擎可以各自发布。
+- 引擎能以**单个可执行文件**的形式被客户端内置（sidecar），用户不需要装 Node。
+
+**非目标**
+- 不对局域网或公网开放。网关只监听回环地址；远程访问（手机）走中继，见 §9。
+- 不做多用户。一个 hub 属于一个人，和现在一样。
+- 不替代 pi 的 RPC。pi 扩展继续走 Unix socket 或命名管道；网关是同一套 handler 的另一个入口。
+
+## 2. 传输
+
+| 项 | 选择 | 理由 |
+|---|---|---|
+| 地址 | `127.0.0.1:<随机端口>`，启动时选空闲端口 | 不与其他程序冲突；只接受本机连接 |
+| 协议 | WebSocket 上的 JSON-RPC 2.0（与现有 `RpcPeer` 同一帧格式）；另有 `GET /healthz` | 双向：客户端调用，hub 推送事件；直接复用 `RpcPeer` |
+| 实现 | 自写最小 WebSocket 服务端（RFC 6455：握手、文本帧、ping/pong、关闭；约 200 行），不加依赖 | 依赖最少原则；只服务本机，不需要扩展和压缩 |
+| 发现 | 启动后写 `<home>/gateway.json`（权限 600）：`{ "url": "ws://127.0.0.1:53817/v1", "token": "…", "pid": 1234, "api": 1 }` | 客户端读这个文件就能连上；文件权限即访问控制 |
+| 启用 | `config.json` 的 `gateway: { enabled: true }`；sidecar 模式（§8）默认开启 | pi 用户不需要时不监听任何端口 |
+
+## 3. 鉴权与信任等级
+
+### 3.1 连接鉴权
+
+- WebSocket 握手必须带 `Authorization: Bearer <token>`（浏览器环境不能设置头，可改用首条消息 `auth.hello { token }`，否则 5 秒内断开）。
+- token 是 32 字节随机数，每次 hub 启动时重新生成，写进 `gateway.json`。
+- **防 DNS 重绑定**：`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
+- **防网页跨站**：`Origin` 必须在白名单里，即 Tauri 的 `tauri://localhost`、`http://tauri.localhost`，以及 `config.gateway.allowedOrigins`（开发时用）。不满足就拒绝握手。
+
+### 3.2 客户端类别
+
+每条连接在 `auth.hello` 时声明类别，hub 按类别决定权限：
+
+| 类别 | 来源 | 权限 |
+|---|---|---|
+| `local-ui` | 本机桌面客户端（持有 `gateway.json` 中的 token） | 与 pi 终端相同：所有查询、提交、停止、两类审批、确认自主配置、修改配置 |
+| `remote-device` | 经中继接入的手机（§9） | 与飞书相同：查询、运维类审批、**收紧**权限（如关闭自主模式）、提问。研究类审批、放宽权限、修改配置一律拒绝 |
+
+“放宽只能在本机”的原则（D33）保持不变，只是“本机”从“pi 终端”扩展为“pi 终端或本机桌面客户端”。
+
+## 4. 会话、在场与事件
+
+### 4.1 客户端也是会话，但不消费队列
+
+- 图形客户端连接后调用 `session.hello { kind: 'ui', clientId, name }`，在 `/ao sessions` 里显示为“桌面客户端”。
+- **它不认领任务队列**（不调用 `events.claim`）。任务事件仍由 pi 主驾驶会话或后台 agent 处理；客户端是观察者，只订阅并展示。这样就避免了“客户端开着就把事件吞掉、agent 收不到”。
+- 如果用户没有 pi 会话，也没启用后台 agent，任务事件进摘要，客户端在看板上显示为“未读”。
+
+### 4.2 在场
+
+客户端按窗口状态上报 `session.presence`：
+- 窗口在前台、且最近 `idleAwayMinutes` 内有操作：`present`；
+- 最小化到托盘或长时间无操作：`away`。
+
+hub 计算某个 owner 是否在场时，同一用户的任何 `present` 会话都算在场（与现在一致）。所以用户盯着桌面客户端时，不会再收到手机推送。
+
+### 4.3 订阅
+
+```
+events.subscribe { scope: 'all' | { task } | { job }, sinceSeq? }  → { subscription, seq }
+  ← notify 'event'   { subscription, event: AoEvent }
+  ← notify 'changed' { kind: 'job' | 'task' | 'approval' | 'matrix' | 'agent' | 'peer', id }
+events.unsubscribe { subscription }
+```
+
+- `event` 是原始事件（`research.job.terminal` 等，类型见 `src/kernel/domain/event.ts`）。客户端用它渲染时间线。
+- `changed` 只说“哪个对象变了”。客户端收到后调用对应的 `*.get` 重新拉取，这样不需要在协议里定义一套增量格式。
+- `sinceSeq`：断线重连后补发错过的事件（hub 事件表已有单调 seq）。
+
+### 4.4 日志跟随
+
+```
+logs.follow { job, source, fromOffset? } → { stream }
+  ← notify 'logs.chunk' { stream, offset, text }   // 每块 ≤ 16 KB，至多每 500 ms 一次
+logs.unfollow { stream }
+```
+
+底层复用 `logs.read` 的有界读取，hub 端按偏移量轮询 exec。远端日志不整份传输。
+
+## 5. 方法清单（v1）
+
+现有 handler 原样暴露。下表列出客户端会用到的，并标出需要新增的。
+
+| 组 | 方法 | 说明 |
+|---|---|---|
+| 会话 | `auth.hello` **新** · `session.hello` · `session.presence` · `hub.info` | |
+| 任务 | `tasks.list` · `tasks.create` · `tasks.close` · `tasks.get` **新** | `tasks.get` 返回任务详情、作业、待审批、未读数 |
+| 作业 | `jobs.list` · `jobs.get` · `run.submit` · `run.attach` · `job.stop` · `job.forget` · `logs.read` · `logs.follow` **新** | |
+| 矩阵 | `research.matrix.list/get/pause/resume` · `research.pipeline.status` | |
+| 审批 | `approvals.list` · `approvals.answer` | 信任等级在 `approvals.answer` 内检查 |
+| 交代单 | `duties.list/get/create/update` | 表单向导生成交代单 |
+| 定时器 | `timers.list/create/cancel` | |
+| agent | `agent.status` · `agent.ask` · `agent.conversations` **新** · `agent.history` **新** | 对话记录用于客户端的聊天界面 |
+| 自主 | `research.autonomy.status/draft/confirm/off` | `confirm` 只允许 `local-ui` |
+| 早报 | `digest.get` · `reports.latest` **新** | |
+| 配置 | `setup.*` **新**，见 §6 | 只允许 `local-ui` |
+| 协议 | `api.describe` **新** | 返回 api 版本、方法列表和 schema 哈希 |
+
+### 5.1 版本规则
+
+- 路径带主版本：`/v1`。`gateway.json` 的 `api` 字段是引擎支持的最高主版本。
+- 同一主版本内只做**加法**：新方法、新的可选字段、新的事件类型。客户端必须忽略不认识的字段和事件。
+- 删除或改变语义时升主版本，旧版本至少保留一个发布周期。
+- 客户端连接时调用 `api.describe`，按 schema 哈希判断是否需要提示用户更新。
+
+### 5.2 Schema 导出
+
+- 所有方法的参数和返回值用 TypeBox 定义（pi 扩展已在用），放在 `src/protocol/v1.ts`，由 handler 和客户端共用。
+- 构建时生成 `dist/protocol/gateway.v1.schema.json` 和 `.d.ts`。ao-desk 的 `packages/client` 从这里生成类型，不手抄。
+- 测试：每个方法的真实返回值都要通过 schema 校验（契约测试），防止实现和文档漂移。
+
+## 6. 配置即 API（`setup.*`）
+
+向导的每一步都是一个 RPC。引擎负责写配置、校验和回滚，客户端只负责界面。所有 `setup.*` 方法都是幂等的，返回的是**完整的当前状态**，而不是只返回差量。
+
+### 6.0 场景包
+
+客户端面向的不只是研究者（画像分析见 ao-desk `design/personas.md`）。向导的步骤由启用的场景包决定：
+
+```
+setup.scenarios.list   → [{ id: 'research' | 'office' | 'teaching', title, enabled, steps: ['models', 'compute', 'devices', …] }]
+setup.scenarios.enable { id, enabled }
+```
+
+- 每个 pack 声明自己的向导步骤、权限规则和界面术语；`setup.status.nextStep` 按已启用的包计算。
+- `setup.compute.*`（SSH、Slurm）只属于 research 包。只启用 office 或 teaching 的用户，exec 只跑本机，界面上不会出现集群相关内容。
+- office、teaching 包尚未设计，v1 只实现 research，但接口按多场景预留。
+
+### 6.1 总览
+
+```
+setup.status → {
+  roles, origin,
+  models:   { configured: boolean, providers: [{ id, model, ok?, checkedAt? }] },
+  compute:  [{ name, kind: 'local' | 'ssh', host?, state, scheduler?: 'slurm' | 'none', gpus?, problems: string[] }],
+  notify:   { desktop: boolean, devices: [{ id, name, lastSeen }], feishu: boolean },
+  ready: boolean, nextStep?: 'models' | 'compute' | 'devices'
+}
+```
+
+### 6.2 模型（用户自带 API key）
+
+| 方法 | 作用 |
+|---|---|
+| `setup.models.providers` | 可选的 provider 及其常用模型，来自 pi-ai 的模型目录（OpenAI、Anthropic、DeepSeek、Google、OpenRouter 等），附“去哪里申请 key”的链接 |
+| `setup.models.set { provider, apiKey, model? }` | 写入 `<home>/secrets.env`（权限 600），设置 `hub.agent.models.default`，启用后台 agent |
+| `setup.models.test { provider }` | 发一次 1 token 的请求（复用 `agent doctor --probe`），返回成功/失败和可读原因（key 无效、余额不足、网络不通） |
+| `setup.models.remove { provider }` | 删除 key |
+
+- key 只存在本机，不经过中继，也不会出现在日志和 `setup.status` 的返回值里（只返回末 4 位）。
+- macOS 和 Windows 以后可以改存系统钥匙串（Keychain / Credential Manager），接口不变。
+
+### 6.3 计算资源（SSH）
+
+非专业用户最难的一步是 SSH 免密登录，由引擎全程代办：
+
+| 方法 | 作用 |
+|---|---|
+| `setup.compute.addLocal` | 把本机登记为 exec（默认已有） |
+| `setup.compute.addSsh { name, host, port?, user, password?, jumpHost? }` | 见下方流程 |
+| `setup.compute.probe { name }` | 探测：能否登录、Node 能否部署、有无 Slurm（`sinfo`/`sbatch`）、GPU（`nvidia-smi`）、家目录文件系统类型与剩余空间、登录节点是否允许常驻进程（读集群说明，无法确定时提示用户确认） |
+| `setup.compute.remove { name }` | 停掉远端 exec，删除登记；可选保留远端运行记录 |
+
+`addSsh` 的流程：
+1. 本机没有专用密钥时，用 `ssh-keygen -t ed25519 -N ''` 在 `<home>/ssh/` 生成一把（不碰用户已有的 `~/.ssh`）。
+2. 用户提供一次密码，引擎用它把公钥追加到远端的 `~/.ssh/authorized_keys`。
+   - 系统 `ssh` 不能从参数读密码，需要用 `SSH_ASKPASS` + `SSH_ASKPASS_REQUIRE=force`，指向一个从环境变量读一次性密码的小助手（OpenSSH ≥ 8.4，Windows 10 自带的 OpenSSH 也支持）。
+   - 密码只在内存中停留，用完即弃，不落盘。
+3. 用新密钥验证免密登录成功，在 `<home>/ssh/config` 里写一个 Host 条目（`IdentitiesOnly yes`）；hub 连远端时用 `ssh -F <home>/ssh/config`。
+4. 调用 `probe`，返回结果。
+5. 需要短信或 OTP 二次验证的集群：流程照常，在第 2 步的 askpass 里逐个转交提示，客户端把提示原样展示给用户。
+
+`jumpHost` 和已有 `~/.ssh/config` 别名（高级用户）也支持：后者直接 `host: '<别名>'`，跳过第 1–2 步。
+
+### 6.4 通知
+
+| 方法 | 作用 |
+|---|---|
+| `setup.notify.desktop { enabled }` | 桌面系统通知（由客户端弹，hub 只决定发不发） |
+| `setup.devices.pair` | 生成配对二维码内容（§9.2），等待手机扫码 |
+| `setup.devices.list` / `setup.devices.revoke { id }` | 管理已配对设备 |
+| `setup.notify.test` | 等价于 `ao notify-test`，发往所有渠道 |
+
+### 6.5 高级项
+
+`setup.config.get` / `setup.config.patch { jsonPatch }`：给高级用户的原始配置编辑。先校验，失败则拒绝；成功后热重载能热重载的部分，其余提示“需要重启引擎”。
+
+## 7. 桌面通知渠道 `desktop`
+
+新增一个和 `console`、`feishu` 平级的渠道：
+- hub 把要发的通知推给所有 `local-ui` 连接（`notify 'notification'`），由客户端调用系统通知 API。
+- 没有客户端连着时，消息留在发件箱里，下次连接时补发最近 20 条，其余合并成一条。
+- 安静时段、在场判断、合并规则与飞书完全一致（复用 outbox）。
+
+## 8. Sidecar 打包
+
+| 项 | 方案 |
+|---|---|
+| 形态 | Node SEA（single executable application）：`node --experimental-sea-config` 把 `dist/runtime/cli.mjs` 及其分块注入 Node 可执行文件 |
+| 平台 | `x86_64` / `aarch64` × Linux / macOS / Windows，在三平台 CI 上分别构建 |
+| 依赖 | `pi-durable`、`pi-ai` 打进 bundle（不再作为外部依赖）；飞书 SDK 仍是可选的外部依赖，sidecar 不带 |
+| 约束 | SEA 只支持单个 CommonJS 入口脚本：esbuild 为 sidecar 另出一份单文件 CJS 构建（`dist/sidecar/main.cjs`），动态 import 的分块在这份构建里内联 |
+| 启动 | `ao-sidecar daemon --home <客户端指定> --gateway`：前台运行，客户端管理其生命周期（退出时发 `daemon.shutdown`，等进程退出，与 `ao stop` 相同） |
+| 与 pi 共存 | 同一台机器上 pi 用户也装了插件时，两者共用同一个 `<home>` 和同一个 hub（单实例锁保证只有一个）；客户端发现 hub 已由别人启动时直接连 `gateway.json`，不再拉起自己的 sidecar |
+| 远端 exec | 现在的部署方式不变：hub 通过 ssh 推送 bundle，远端用集群上的 Node 运行。集群没有 Node 时，部署一个与远端架构匹配的 SEA（新增“自带运行时”部署路径） |
+| 签名 | 由客户端安装包整体签名（macOS 公证、Windows Authenticode），sidecar 作为其中一个二进制 |
+
+## 9. 中继渠道 `relay`（阶段 2，概要）
+
+完整设计在 ao-desk 的 `design/relay.md`，这里只定引擎侧的边界。
+
+### 9.1 引擎侧
+
+- hub 维持一条到中继的**出站** WebSocket（不需要公网 IP）。
+- 中继看到的只有：hub 的公开 ID、设备的公开 ID、密文、以及“要推一条通知”的信号。
+- 来自中继的请求在 hub 内被当作 `remote-device` 类别的连接，走同一套 handler 和权限检查（§3.2）。
+
+### 9.2 配对与加密
+
+- 配对：`setup.devices.pair` 生成一次性的配对码，二维码里包含中继地址、hub 公钥指纹和一次性密钥，10 分钟有效。手机扫码后双方做 X25519 密钥交换，建立设备专属的会话密钥；之后每条消息都用 AEAD 加密（node:crypto 的 `chacha20-poly1305`）。
+- 推送内容：APNs / FCM 的负载里只放“有 N 条需要你处理”这类无敏感信息的提示；具体内容由手机端经加密通道向 hub 拉取。iOS 上可以用 Notification Service Extension 在本地解密后显示标题。
+- 吊销：`setup.devices.revoke` 后，hub 拒绝该设备的密钥，并通知中继删除路由。
+
+### 9.3 hub 离线时
+
+hub 所在电脑睡眠时，手机连不上：
+- 手机显示“你的电脑已离线，上次在线 xx 分钟前”。
+- 中继只能告诉手机“hub 离线”，不能代答任何内容。
+- 根本办法是把 hub 放到常开的地方（例如集群登录节点，见 ao-desk `design/client.md` 的“常开问题”）。
+
+## 10. 里程碑
+
+| 编号 | 内容 | 验收 |
+|---|---|---|
+| G1 | WebSocket 网关、`auth.hello`、`gateway.json`、信任等级；现有 handler 暴露 | 用一个最小网页（`scripts/gateway-demo.html`）连上，列出作业、回答审批；Host/Origin/令牌错误都被拒绝 |
+| G2 | `events.subscribe` / `logs.follow` / `changed` 通知 / 断线补发；`desktop` 渠道 | 端到端测试：提交作业 → 网页实时看到状态和日志 → 失败时收到通知 |
+| G3 | TypeBox 协议定义、schema 导出、契约测试、`api.describe` | 每个 v1 方法都有 schema，测试校验真实返回值 |
+| G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |
+| G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |
+| G6 | `relay` 渠道与设备配对（阶段 2，与 ao-desk 的中继一起做） | 见 ao-desk |
+
+G1–G3 是客户端开工的前提；G4、G5 可以和客户端的界面开发并行。
+
+## 11. 待定问题
+
+1. 集群登录节点是否普遍允许常驻轻量进程。这决定“hub 放在集群上”能不能作为常开方案的默认推荐；需要在 `probe` 里给出依据，并让用户确认。
+2. Windows 上 `SSH_ASKPASS` 的行为差异：需要在 CI 的 Windows 运行器上实测。
+3. Node SEA 对 `node:sqlite` 的支持：Node 22.19+ 应可用，需在 G5 的三平台 CI 上验证。如果不行，退回“内置一份 Node + bundle 目录”的方案（体积更大，但等价）。
