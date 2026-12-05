@@ -1,0 +1,438 @@
+// 飞书渠道（design.md §14、D18、D33）：实现内核的 Channel 接口。
+// - 每个任务一个话题：任务的第一张卡作为话题根消息，之后用 reply_in_thread 回复；总览卡片发在话题外；
+// - 运维审批卡带按钮（一次性令牌），研究类审批只通知；处理后原地更新为“✓ 已同意 · via · 时间”；
+// - 只有白名单中的 open_id 能点按钮、发消息；
+// - 按用户节流（≤5 次/秒），230020 退避重试；230071（会话不支持话题）回退为普通消息；
+// - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
+
+import { createHash, randomBytes } from 'node:crypto';
+import type { Card, CardKind, Channel } from '../../hub/interfaces.ts';
+import type { Outgoing } from '../../hub/store.ts';
+import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type ReceiveIdType } from './api.ts';
+import { buildCard, cardKind, wantsButtons } from './cards.ts';
+
+/** 渠道状态的持久化钩子（话题根消息、消息元数据、一次性令牌）。hub 可以用自己的数据库实现。 */
+export interface FeishuStore {
+  get(key: string): string | undefined;
+  set(key: string, value: string | undefined): void;
+}
+
+export class MemoryFeishuStore implements FeishuStore {
+  readonly map = new Map<string, string>();
+  get(key: string): string | undefined {
+    return this.map.get(key);
+  }
+  set(key: string, value: string | undefined): void {
+    if (value === undefined) this.map.delete(key);
+    else this.map.set(key, value);
+  }
+}
+
+export interface FeishuConfig {
+  /** 存放 App ID / App Secret 的环境变量名（密钥不写进配置文件）。 */
+  appIdEnv?: string;
+  appSecretEnv?: string;
+  /** 接收消息的用户 open_id（与机器人单聊）。 */
+  userOpenId: string;
+  /** 允许操作的 open_id 白名单；默认只有 userOpenId。 */
+  allowedOpenIds?: string[];
+  /** 话题组织方式：thread = 单聊内每个任务一个话题（默认）；group = 私有话题群；off = 不用话题。 */
+  topics?: 'thread' | 'group' | 'off';
+  /** topics = group 时的话题群 chat_id。 */
+  groupChatId?: string;
+  /** 应用内加急：只对列出的卡片类型（或 card.urgent）生效，同一类每小时最多一次。 */
+  urgent?: { enabled: boolean; kinds?: CardKind[] };
+  /** 向同一用户发送的频率上限（飞书限制 5 次/秒），默认 4。 */
+  rateLimitPerSecond?: number;
+}
+
+export interface FeishuChannelOptions {
+  /** 测试注入；省略时用官方 SDK（按环境变量读取凭据）。 */
+  api?: FeishuApi;
+  store?: FeishuStore;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+  env?: Record<string, string | undefined>;
+  /** 按钮回调须在 3 秒内响应；hub 处理超过该时间时先回“正在处理”。默认 2500 毫秒。 */
+  actionTimeoutMs?: number;
+  /** 230020 最多重试次数，默认 4。 */
+  maxRetries?: number;
+  name?: string;
+}
+
+interface MsgMeta {
+  sentAt: number;
+  taskKey?: string;
+  hash?: string;
+  token?: string;
+  resolved?: boolean;
+  /** 被新卡接替后的新消息 ID。 */
+  alias?: string;
+}
+
+interface TokenEntry {
+  approval: string;
+  messageId?: string;
+  expiresAt: number;
+}
+
+const DAY = 86_400_000;
+/** 飞书只能更新 14 天内的消息；留一天余量。 */
+export const UPDATE_WINDOW_MS = 13 * DAY;
+const URGENT_INTERVAL_MS = 3_600_000;
+
+const hash = (s: string): string => createHash('sha1').update(s).digest('hex');
+
+export class FeishuChannel implements Channel {
+  readonly name: string;
+  readonly config: FeishuConfig;
+  readonly api: FeishuApi;
+  readonly store: FeishuStore;
+  readonly #now: () => number;
+  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #log: (line: string) => void;
+  readonly #allowed: Set<string>;
+  readonly #intervalMs: number;
+  readonly #actionTimeoutMs: number;
+  readonly #maxRetries: number;
+  /** 待处理的审批卡（按钮回调后据此生成已处理状态）。 */
+  readonly #cards = new Map<string, Card>();
+  readonly #seenMessages = new Set<string>();
+  #nextSlot = 0;
+  #actionCb: ((value: Record<string, unknown>, user: string) => Promise<string | undefined>) | undefined;
+  #messageCb: ((user: string, text: string) => Promise<void>) | undefined;
+
+  constructor(config: FeishuConfig, opts: FeishuChannelOptions = {}) {
+    if (config.userOpenId.length === 0) throw new Error('feishu: userOpenId is required');
+    if (config.topics === 'group' && (config.groupChatId === undefined || config.groupChatId.length === 0)) throw new Error('feishu: topics=group needs groupChatId');
+    this.name = opts.name ?? 'feishu';
+    this.config = config;
+    this.store = opts.store ?? new MemoryFeishuStore();
+    this.#now = opts.now ?? Date.now;
+    this.#sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.#log = opts.log ?? (() => {});
+    this.#allowed = new Set(config.allowedOpenIds ?? [config.userOpenId]);
+    this.#intervalMs = 1000 / Math.min(5, Math.max(0.1, config.rateLimitPerSecond ?? 4));
+    this.#actionTimeoutMs = opts.actionTimeoutMs ?? 2500;
+    this.#maxRetries = opts.maxRetries ?? 4;
+    if (opts.api !== undefined) {
+      this.api = opts.api;
+    } else {
+      const env = opts.env ?? process.env;
+      const idVar = config.appIdEnv ?? 'FEISHU_APP_ID';
+      const secretVar = config.appSecretEnv ?? 'FEISHU_APP_SECRET';
+      const appId = env[idVar];
+      const appSecret = env[secretVar];
+      if (appId === undefined || appId.length === 0 || appSecret === undefined || appSecret.length === 0) throw new Error(`feishu: set ${idVar} and ${secretVar} in the daemon environment`);
+      this.api = sdkApi(appId, appSecret, this.#log);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 生命周期与回调
+
+  onAction(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void {
+    this.#actionCb = cb;
+  }
+
+  onMessage(cb: (user: string, text: string) => Promise<void>): void {
+    this.#messageCb = cb;
+  }
+
+  async start(): Promise<void> {
+    await this.api.startWs({ onCardAction: (evt) => this.handleCardAction(evt), onMessage: (evt) => this.handleMessage(evt) });
+    this.#log(`[feishu] connected (topics=${this.#topicMode()})`);
+  }
+
+  async close(): Promise<void> {
+    await this.api.close();
+  }
+
+  get topicsUnsupported(): boolean {
+    return this.store.get('topics:unsupported') === '1';
+  }
+
+  #topicMode(): 'thread' | 'group' | 'off' {
+    return this.topicsUnsupported ? 'off' : (this.config.topics ?? 'thread');
+  }
+
+  // -------------------------------------------------------------------------
+  // 发送与更新
+
+  async send(card: Card, _message?: Outgoing): Promise<string | undefined> {
+    const kind = cardKind(card);
+    const token = wantsButtons(card) ? randomBytes(12).toString('base64url') : undefined;
+    const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
+    const id = await this.#deliver(card.taskKey, content);
+    const meta: MsgMeta = { sentAt: this.#now(), hash: hash(content) };
+    if (card.taskKey !== undefined) meta.taskKey = card.taskKey;
+    if (token !== undefined) {
+      meta.token = token;
+      this.#putToken(token, { approval: card.approval?.id ?? String(card.actions?.[0]?.value['approval'] ?? ''), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
+    }
+    this.#putMeta(id, meta);
+    if (kind === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending')) this.#cards.set(id, card);
+    await this.#maybeUrgent(kind, card, id);
+    return id;
+  }
+
+  async update(ref: string, card: Card): Promise<string | undefined> {
+    let id = ref;
+    let meta = this.#meta(id);
+    for (let i = 0; meta?.alias !== undefined && i < 16; i++) {
+      id = meta.alias;
+      meta = this.#meta(id);
+    }
+    const changedRef = (): string | undefined => (id === ref ? undefined : id);
+    const resolved = card.approval !== undefined && card.approval.status !== 'pending';
+    if (resolved && meta?.resolved === true) return changedRef();
+    const token = wantsButtons(card) ? (meta?.token ?? randomBytes(12).toString('base64url')) : undefined;
+    const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
+    if (meta?.hash === hash(content)) return changedRef();
+
+    if (meta !== undefined && this.#now() - meta.sentAt > UPDATE_WINDOW_MS) {
+      // 超过更新期限：补发新卡接替旧卡，旧卡标为“已迁移”
+      const taskKey = card.taskKey ?? meta.taskKey;
+      const newId = await this.#deliver(taskKey, content);
+      const next: MsgMeta = { sentAt: this.#now(), hash: hash(content) };
+      if (taskKey !== undefined) next.taskKey = taskKey;
+      if (token !== undefined) {
+        next.token = token;
+        this.#putToken(token, { approval: card.approval?.id ?? '', messageId: newId, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
+      }
+      if (resolved) next.resolved = true;
+      this.#putMeta(newId, next);
+      this.#putMeta(id, { ...meta, alias: newId });
+      const old = this.#cards.get(id);
+      this.#cards.delete(id);
+      if (old !== undefined && !resolved) this.#cards.set(newId, card);
+      try {
+        await this.#call(() => this.api.patchMessage(id, JSON.stringify(buildCard(card, { migrated: true }))));
+      } catch (error) {
+        this.#log(`[feishu] mark migrated failed for ${id}: ${errText(error)}`);
+      }
+      this.#log(`[feishu] message ${id} older than 13 days; replaced by ${newId}`);
+      return newId;
+    }
+
+    const next: MsgMeta = { ...(meta ?? { sentAt: this.#now() }) };
+    if (resolved) {
+      // 先占位，避免 hub 刷新与按钮回调重复更新
+      next.resolved = true;
+      this.#putMeta(id, next);
+      this.#cards.delete(id);
+    }
+    await this.#call(() => this.api.patchMessage(id, content));
+    next.hash = hash(content);
+    if (token !== undefined) next.token = token;
+    this.#putMeta(id, next);
+    return changedRef();
+  }
+
+  /** 投递到话题（taskKey）或话题外。 */
+  async #deliver(taskKey: string | undefined, content: string): Promise<string> {
+    const mode = this.#topicMode();
+    if (taskKey === undefined || mode === 'off') return this.#sendTo('open_id', this.config.userOpenId, content);
+    const key = `topic:${taskKey}`;
+    const root = this.store.get(key);
+    if (root === undefined) {
+      const id = mode === 'group' ? await this.#sendTo('chat_id', this.config.groupChatId ?? '', content) : await this.#sendTo('open_id', this.config.userOpenId, content);
+      this.store.set(key, id);
+      return id;
+    }
+    try {
+      return await this.#call(() => this.api.replyMessage(root, 'interactive', content, true));
+    } catch (error) {
+      if (error instanceof FeishuApiError && error.code === FeishuCodes.threadUnsupported) {
+        this.store.set('topics:unsupported', '1');
+        this.#log(`[feishu] chat does not support topic replies (230071); falling back to plain messages. Consider hub.channels.feishu.topics = "group"`);
+        return this.#sendTo('open_id', this.config.userOpenId, content);
+      }
+      throw error;
+    }
+  }
+
+  #sendTo(type: ReceiveIdType, id: string, content: string): Promise<string> {
+    return this.#call(() => this.api.sendMessage(type, id, 'interactive', content));
+  }
+
+  /** 节流（每用户每秒最多 rateLimitPerSecond 次）并在 230020 时退避重试。 */
+  async #call<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      const now = this.#now();
+      const wait = this.#nextSlot - now;
+      this.#nextSlot = Math.max(now, this.#nextSlot) + this.#intervalMs;
+      if (wait > 0) await this.#sleep(wait);
+      try {
+        return await fn();
+      } catch (error) {
+        if (error instanceof FeishuApiError && error.code === FeishuCodes.rateLimited && attempt < this.#maxRetries) {
+          const backoff = 1000 * 2 ** attempt;
+          this.#log(`[feishu] rate limited (230020); retry ${attempt + 1}/${this.#maxRetries} in ${backoff}ms`);
+          await this.#sleep(backoff);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+
+  async #maybeUrgent(kind: CardKind, card: Card, messageId: string): Promise<void> {
+    const u = this.config.urgent;
+    if (u?.enabled !== true) return;
+    if (!(u.kinds ?? ['error']).includes(kind) && card.urgent !== true) return;
+    const key = `urgent:${kind}`;
+    const last = this.store.get(key);
+    const now = this.#now();
+    if (last !== undefined && now - Number(last) < URGENT_INTERVAL_MS) {
+      this.#log(`[feishu] urgent for ${kind} skipped (at most once per hour)`);
+      return;
+    }
+    this.store.set(key, String(now));
+    try {
+      await this.#call(() => this.api.urgentApp(messageId, [this.config.userOpenId]));
+    } catch (error) {
+      this.#log(`[feishu] urgent failed: ${errText(error)}`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 回调：按钮与消息
+
+  /** 卡片按钮回调；必须在 3 秒内返回。 */
+  async handleCardAction(evt: CardActionEvent): Promise<CardActionResponse> {
+    if (!this.#allowed.has(evt.operatorOpenId)) {
+      this.#log(`[feishu] rejected card action from non-whitelisted ${evt.operatorOpenId}`);
+      return { toast: { type: 'error', content: '只有本人可以操作' } };
+    }
+    const { token, ...value } = evt.value;
+    const entry = typeof token === 'string' ? this.#token(token) : undefined;
+    if (typeof token !== 'string' || entry === undefined || entry.expiresAt < this.#now() || (entry.approval.length > 0 && entry.approval !== value['approval'])) {
+      return { toast: { type: 'warning', content: '按钮已失效，请在 pi 中处理' } };
+    }
+    this.store.set(`token:${token}`, undefined); // 一次性
+    const cb = this.#actionCb;
+    if (cb === undefined) return { toast: { type: 'error', content: 'hub 未就绪，请在 pi 中处理' } };
+    const messageId = evt.messageId ?? entry.messageId;
+    const pending = cb(value, evt.operatorOpenId);
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<'timeout'>((r) => {
+      timer = setTimeout(() => r('timeout'), this.#actionTimeoutMs);
+    });
+    try {
+      const status = await Promise.race([pending, timeout]);
+      if (status === 'timeout') {
+        void pending.then(
+          (s) => this.#afterAction(messageId, s),
+          (error: unknown) => this.#log(`[feishu] action failed: ${errText(error)}`),
+        );
+        return { toast: { type: 'info', content: '已收到，正在处理' } };
+      }
+      void this.#afterAction(messageId, status);
+      if (status === 'approved') return { toast: { type: 'success', content: '已同意' } };
+      if (status === 'denied') return { toast: { type: 'success', content: '已拒绝' } };
+      return { toast: { type: 'info', content: status === undefined ? '无法处理此按钮' : `已处理（${status}）` } };
+    } catch (error) {
+      this.#log(`[feishu] action failed: ${errText(error)}`);
+      return { toast: { type: 'error', content: `处理失败：${errText(error).slice(0, 80)}` } };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  /** 回调后把卡片原地更新为已处理状态（hub 也会更新；update 会去重）。 */
+  async #afterAction(messageId: string | undefined, status: string | undefined): Promise<void> {
+    if (messageId === undefined || status === undefined || status === 'pending') return;
+    const card = this.#cards.get(messageId);
+    if (card === undefined) return;
+    const approval = { ...(card.approval ?? { id: '', kind: 'ops' as const }), status, via: 'feishu', answeredAt: this.#now() };
+    const { actions: _actions, ...rest } = card;
+    try {
+      await this.update(messageId, { ...rest, approval });
+    } catch (error) {
+      this.#log(`[feishu] update after action failed: ${errText(error)}`);
+    }
+  }
+
+  async handleMessage(evt: MessageEvent): Promise<void> {
+    if (!this.#allowed.has(evt.senderOpenId)) {
+      this.#log(`[feishu] ignored message from non-whitelisted ${evt.senderOpenId}`);
+      return;
+    }
+    if (this.#seenMessages.has(evt.messageId)) return; // 重推去重
+    this.#seenMessages.add(evt.messageId);
+    if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
+    if (evt.text === undefined || evt.text.trim().length === 0) return;
+    await this.#messageCb?.(evt.senderOpenId, evt.text);
+  }
+
+  // -------------------------------------------------------------------------
+  // 状态存取
+
+  #meta(id: string): MsgMeta | undefined {
+    const raw = this.store.get(`msg:${id}`);
+    return raw === undefined ? undefined : (JSON.parse(raw) as MsgMeta);
+  }
+
+  #putMeta(id: string, meta: MsgMeta): void {
+    this.store.set(`msg:${id}`, JSON.stringify(meta));
+  }
+
+  #token(token: string): TokenEntry | undefined {
+    const raw = this.store.get(`token:${token}`);
+    return raw === undefined ? undefined : (JSON.parse(raw) as TokenEntry);
+  }
+
+  #putToken(token: string, entry: TokenEntry): void {
+    this.store.set(`token:${token}`, JSON.stringify(entry));
+  }
+}
+
+function errText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 从 config.json 的 hub.channels.feishu 构造渠道（校验字段）。 */
+export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: FeishuChannelOptions = {}): FeishuChannel {
+  const str = (k: string): string | undefined => {
+    const v = raw[k];
+    if (v === undefined) return undefined;
+    if (typeof v !== 'string') throw new Error(`feishu: ${k} must be a string`);
+    return v;
+  };
+  const userOpenId = str('userOpenId');
+  if (userOpenId === undefined) throw new Error('feishu: userOpenId is required');
+  const config: FeishuConfig = { userOpenId };
+  const appIdEnv = str('appIdEnv');
+  const appSecretEnv = str('appSecretEnv');
+  const groupChatId = str('groupChatId');
+  if (appIdEnv !== undefined) config.appIdEnv = appIdEnv;
+  if (appSecretEnv !== undefined) config.appSecretEnv = appSecretEnv;
+  if (groupChatId !== undefined) config.groupChatId = groupChatId;
+  const topics = raw['topics'];
+  if (topics !== undefined) {
+    if (topics !== 'thread' && topics !== 'group' && topics !== 'off') throw new Error('feishu: topics must be "thread", "group" or "off"');
+    config.topics = topics;
+  }
+  const allowed = raw['allowedOpenIds'];
+  if (allowed !== undefined) {
+    if (!Array.isArray(allowed) || !allowed.every((x) => typeof x === 'string')) throw new Error('feishu: allowedOpenIds must be a string array');
+    config.allowedOpenIds = allowed as string[];
+  }
+  const urgent = raw['urgent'];
+  if (urgent !== undefined) {
+    if (typeof urgent !== 'object' || urgent === null) throw new Error('feishu: urgent must be an object');
+    const u = urgent as Record<string, unknown>;
+    const kinds = u['kinds'];
+    if (kinds !== undefined && (!Array.isArray(kinds) || !kinds.every((x) => typeof x === 'string'))) throw new Error('feishu: urgent.kinds must be a string array');
+    config.urgent = { enabled: u['enabled'] === true };
+    if (kinds !== undefined) config.urgent.kinds = kinds as CardKind[];
+  }
+  const rate = raw['rateLimitPerSecond'];
+  if (rate !== undefined) {
+    if (typeof rate !== 'number' || !(rate > 0) || rate > 5) throw new Error('feishu: rateLimitPerSecond must be in (0, 5]');
+    config.rateLimitPerSecond = rate;
+  }
+  return new FeishuChannel(config, opts);
+}

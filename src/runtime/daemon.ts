@@ -14,6 +14,7 @@ import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
+import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { runtimePaths } from './paths.ts';
 
 export const VERSION = process.env['PI_AO_VERSION'] ?? '0.1.0-dev';
@@ -107,6 +108,23 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       }
       const channels: Channel[] = [];
       if (config.hub.channels.console !== false) channels.push(new ConsoleChannel(log));
+      // 飞书（D18、D33）：状态持久化在 hub 数据库，daemon 重启后旧卡片的按钮仍可用
+      let hubRef: HubService | undefined;
+      if (config.hub.channels.feishu !== undefined) {
+        try {
+          channels.push(
+            feishuChannelFromConfig(config.hub.channels.feishu, {
+              log,
+              store: {
+                get: (key) => hubRef?.store.kvGet('feishu', key),
+                set: (key, value) => hubRef?.store.kvSet('feishu', key, value),
+              },
+            }),
+          );
+        } catch (error) {
+          log(`[hub] feishu channel disabled: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
         execs,
@@ -121,6 +139,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       if (config.hub.quietHours !== undefined) hubConfig.quietHours = config.hub.quietHours;
       hub = new HubService(hubConfig);
+      hubRef = hub;
       servers.push(await listen(socketAddress(home, 'hub'), new Map([...common('hub'), ...hub.handlers()])));
       await hub.start();
       log(`[hub] ready execs=${Object.keys(execs).join(',') || '(none)'} default=${config.hub.defaultExec}`);

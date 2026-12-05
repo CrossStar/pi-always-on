@@ -1,0 +1,202 @@
+// 飞书开放平台的最小接口（design.md §14.7）。渠道只依赖 FeishuApi，测试用假实现；
+// 真实实现 sdkApi 懒加载官方 SDK `@larksuiteoapi/node-sdk`（可选依赖，未安装时在启动时报错）。
+
+export type ReceiveIdType = 'open_id' | 'chat_id' | 'user_id' | 'union_id' | 'email';
+
+/** 飞书接口返回非 0 错误码时抛出。 */
+export class FeishuApiError extends Error {
+  readonly code: number;
+  constructor(code: number, message: string) {
+    super(`feishu error ${code}: ${message}`);
+    this.name = 'FeishuApiError';
+    this.code = code;
+  }
+}
+
+/** 已知错误码（§14.7）。 */
+export const FeishuCodes = {
+  /** 发送频率超限。 */
+  rateLimited: 230020,
+  /** 该会话不支持话题回复。 */
+  threadUnsupported: 230071,
+} as const;
+
+/** 卡片按钮回调 `card.action.trigger`（已规范化）。 */
+export interface CardActionEvent {
+  operatorOpenId: string;
+  /** 卡片所在消息。 */
+  messageId: string | undefined;
+  chatId: string | undefined;
+  /** 按钮 behaviors.callback.value。 */
+  value: Record<string, unknown>;
+}
+
+export interface CardActionResponse {
+  toast?: { type: 'success' | 'info' | 'warning' | 'error'; content: string };
+}
+
+/** 收到的用户消息 `im.message.receive_v1`（已规范化）。 */
+export interface MessageEvent {
+  senderOpenId: string;
+  messageId: string;
+  chatId: string;
+  chatType: string;
+  messageType: string;
+  /** 文本消息的正文；其他类型为 undefined。 */
+  text: string | undefined;
+  rootId: string | undefined;
+  threadId: string | undefined;
+}
+
+export interface FeishuHandlers {
+  /** 必须在 3 秒内返回。 */
+  onCardAction(evt: CardActionEvent): Promise<CardActionResponse>;
+  onMessage(evt: MessageEvent): Promise<void>;
+}
+
+export interface FeishuApi {
+  /** 发送消息，返回 message_id。content 为 JSON 字符串。 */
+  sendMessage(receiveIdType: ReceiveIdType, receiveId: string, msgType: string, content: string): Promise<string>;
+  /** 回复消息；replyInThread 为 true 时以话题形式回复。返回新消息的 message_id。 */
+  replyMessage(messageId: string, msgType: string, content: string, replyInThread: boolean): Promise<string>;
+  /** 更新共享卡片（14 天内，前后都要 update_multi）。 */
+  patchMessage(messageId: string, content: string): Promise<void>;
+  /** 应用内加急。 */
+  urgentApp(messageId: string, userOpenIds: string[]): Promise<void>;
+  /** 建立长连接，接收卡片回调与消息。 */
+  startWs(handlers: FeishuHandlers): Promise<void>;
+  close(): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// 官方 SDK 实现。SDK 是可选依赖，这里用宽松类型，未安装时 tsc 仍能通过。
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type Loose = any;
+
+const SDK = '@larksuiteoapi/node-sdk';
+
+async function loadSdk(): Promise<Loose> {
+  try {
+    const name: string = SDK;
+    const mod: Loose = await import(name);
+    return mod.default !== undefined && mod.Client === undefined ? mod.default : mod;
+  } catch (error) {
+    throw new Error(`feishu channel needs the optional dependency ${SDK} (npm i ${SDK}): ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** 统一处理 SDK 返回：code ≠ 0 或 HTTP 错误都转成 FeishuApiError。 */
+async function call(fn: () => Promise<Loose>): Promise<Loose> {
+  let res: Loose;
+  try {
+    res = await fn();
+  } catch (error) {
+    const data: Loose = (error as Loose)?.response?.data;
+    if (data !== undefined && typeof data?.code === 'number') throw new FeishuApiError(data.code, String(data.msg ?? ''));
+    throw error;
+  }
+  if (res !== undefined && res !== null && typeof res.code === 'number' && res.code !== 0) throw new FeishuApiError(res.code, String(res.msg ?? ''));
+  return res;
+}
+
+const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+
+function parseText(messageType: string, content: unknown): string | undefined {
+  if (messageType !== 'text' || typeof content !== 'string') return undefined;
+  try {
+    const t: unknown = (JSON.parse(content) as Record<string, unknown>)['text'];
+    return typeof t === 'string' ? t : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 把 SDK 回调数据（v2 schema，header 与 event 已被 SDK 展开）规范化。 */
+export function normalizeCardAction(data: Loose): CardActionEvent {
+  const ev: Loose = data?.event ?? data;
+  const value: unknown = ev?.action?.value;
+  return {
+    operatorOpenId: String(ev?.operator?.open_id ?? ''),
+    messageId: str(ev?.context?.open_message_id),
+    chatId: str(ev?.context?.open_chat_id),
+    value: typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {},
+  };
+}
+
+export function normalizeMessage(data: Loose): MessageEvent {
+  const ev: Loose = data?.event ?? data;
+  const msg: Loose = ev?.message ?? {};
+  const messageType = String(msg.message_type ?? '');
+  return {
+    senderOpenId: String(ev?.sender?.sender_id?.open_id ?? ''),
+    messageId: String(msg.message_id ?? ''),
+    chatId: String(msg.chat_id ?? ''),
+    chatType: String(msg.chat_type ?? ''),
+    messageType,
+    text: parseText(messageType, msg.content),
+    rootId: str(msg.root_id),
+    threadId: str(msg.thread_id),
+  };
+}
+
+export function sdkApi(appId: string, appSecret: string, log: (line: string) => void = () => {}): FeishuApi {
+  let lark: Loose;
+  let client: Loose;
+  let ws: Loose;
+  const ready = async (): Promise<Loose> => {
+    lark ??= await loadSdk();
+    client ??= new lark.Client({ appId, appSecret, appType: lark.AppType?.SelfBuild, domain: lark.Domain?.Feishu });
+    return client;
+  };
+  return {
+    async sendMessage(receiveIdType, receiveId, msgType, content) {
+      const c = await ready();
+      const res = await call(() => c.im.v1.message.create({ params: { receive_id_type: receiveIdType }, data: { receive_id: receiveId, msg_type: msgType, content } }));
+      return String(res?.data?.message_id ?? '');
+    },
+    async replyMessage(messageId, msgType, content, replyInThread) {
+      const c = await ready();
+      const res = await call(() => c.im.v1.message.reply({ path: { message_id: messageId }, data: { msg_type: msgType, content, reply_in_thread: replyInThread } }));
+      return String(res?.data?.message_id ?? '');
+    },
+    async patchMessage(messageId, content) {
+      const c = await ready();
+      await call(() => c.im.v1.message.patch({ path: { message_id: messageId }, data: { content } }));
+    },
+    async urgentApp(messageId, userOpenIds) {
+      const c = await ready();
+      await call(() => c.im.v1.message.urgentApp({ path: { message_id: messageId }, params: { user_id_type: 'open_id' }, data: { user_id_list: userOpenIds } }));
+    },
+    async startWs(handlers) {
+      await ready();
+      const dispatcher = new lark.EventDispatcher({}).register({
+        'im.message.receive_v1': async (data: Loose) => {
+          try {
+            await handlers.onMessage(normalizeMessage(data));
+          } catch (error) {
+            log(`[feishu] message handler failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        },
+        'card.action.trigger': async (data: Loose) => {
+          try {
+            return await handlers.onCardAction(normalizeCardAction(data));
+          } catch (error) {
+            log(`[feishu] card action handler failed: ${error instanceof Error ? error.message : String(error)}`);
+            return { toast: { type: 'error', content: '处理失败，请在 pi 中处理' } };
+          }
+        },
+      });
+      ws = new lark.WSClient({ appId, appSecret, domain: lark.Domain?.Feishu, loggerLevel: lark.LoggerLevel?.warn });
+      await ws.start({ eventDispatcher: dispatcher });
+    },
+    async close() {
+      try {
+        ws?.close?.({ force: true });
+      } catch {
+        // 忽略：旧版 SDK 没有 close
+      }
+      ws = undefined;
+    },
+  };
+}

@@ -40,6 +40,9 @@ export const HUB_MIGRATIONS: readonly string[] = [
      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
    ALTER TABLE sessions ADD COLUMN task TEXT;
    ALTER TABLE duties ADD COLUMN task TEXT;`,
+  // 渠道的持久状态（例如飞书话题根消息、按钮令牌）
+  `CREATE TABLE channel_kv(channel TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL,
+     PRIMARY KEY(channel, key));`,
 ];
 
 export interface Task {
@@ -434,6 +437,17 @@ export class HubStore {
 
   latestSeq(): number {
     return (this.#st.get('SELECT COALESCE(MAX(seq), 0) AS m FROM events').get() as { m: number }).m;
+  }
+
+  // channel kv --------------------------------------------------------------
+  kvGet(channel: string, key: string): string | undefined {
+    const r = this.#st.get('SELECT value FROM channel_kv WHERE channel = ? AND key = ?').get(channel, key) as { value: string } | undefined;
+    return r?.value;
+  }
+
+  kvSet(channel: string, key: string, value: string | undefined): void {
+    if (value === undefined) this.#st.get('DELETE FROM channel_kv WHERE channel = ? AND key = ?').run(channel, key);
+    else this.#st.get('INSERT INTO channel_kv(channel, key, value, updated_at) VALUES(?,?,?,?) ON CONFLICT(channel, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at').run(channel, key, value, Date.now());
   }
 
   // tasks -------------------------------------------------------------------

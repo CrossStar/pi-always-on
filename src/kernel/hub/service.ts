@@ -6,7 +6,8 @@ import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/ev
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
-import { HubStore, isTaskId, type Approval, type Duty, type Task } from './store.ts';
+import { Timers, buildReport } from './timers.ts';
+import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
 
 export interface HubConfig {
@@ -23,6 +24,8 @@ export interface HubConfig {
   /** 闲置多久视为离开（毫秒）。 */
   idleAwayMs?: number;
   quietHours?: { start: string; end: string } | undefined;
+  /** 规则版报告的 cron（本地时区）；省略则用默认，设为 null 关闭。 */
+  reports?: { daily?: string | null; weekly?: string | null };
   tickMs?: number;
   log?: (line: string) => void;
 }
@@ -54,6 +57,7 @@ export class HubService {
   readonly #offlineSince = new Map<string, number>();
   readonly #packs: HubPack[];
   readonly #channels: Channel[];
+  readonly timers: Timers;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -61,6 +65,7 @@ export class HubService {
     this.store = new HubStore(config.dbPath);
     this.#packs = config.packs ?? [];
     this.#channels = config.channels ?? [];
+    this.timers = new Timers(this.store);
     for (const [name, open] of Object.entries(config.execs)) {
       this.links.set(
         name,
@@ -84,6 +89,9 @@ export class HubService {
 
   async start(): Promise<void> {
     for (const pack of this.#packs) pack.init?.(this.#ctx());
+    const reports = this.config.reports ?? {};
+    this.timers.ensureReport('daily', reports.daily === null ? undefined : (reports.daily ?? '30 8 * * *'), 'system', 'system');
+    this.timers.ensureReport('weekly', reports.weekly === null ? undefined : (reports.weekly ?? '0 17 * * 5'), 'system', 'system');
     for (const link of this.links.values()) void link.start();
     for (const ch of this.#channels) await ch.start?.();
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
@@ -179,6 +187,12 @@ export class HubService {
 
   #notifyChannels(event: AoEvent): void {
     const p = event.payload;
+    // 审批请求：一件事一张卡，dedupeKey 带审批 ID，便于发送时加按钮、处理后原地更新（§14.2）
+    if (event.type === EventTypes.approvalRequest && event.subject.approval !== undefined) {
+      const evidence = Array.isArray(p['evidence']) ? p['evidence'].map((x) => `· ${String(x)}`) : [];
+      this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body: evidence.join('\n'), dedupeKey: `approval:${event.subject.approval}`, owner: event.owner });
+      return;
+    }
     const title = event.type === EventTypes.jobTerminal ? `${String(p['name'] ?? event.subject.job)} ${String(p['state'] ?? '')}` : event.type;
     const body = [p['failure'] === undefined ? undefined : `类别 ${String(p['failure'])}`, p['evidence'] === undefined ? undefined : `证据 ${String(p['evidence'])}`, p['summary'] === undefined ? undefined : String(p['summary'])]
       .filter((x) => x !== undefined)
@@ -187,7 +201,7 @@ export class HubService {
   }
 
   notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void {
-    const title = `[${this.label(m.owner)}] ${m.title}`;
+    const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
     for (const ch of this.#channels) {
       this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner });
     }
@@ -196,7 +210,20 @@ export class HubService {
   // -------------------------------------------------------------------------
   // 周期任务：会话离线交接、审批过期、发件箱
 
+  #ticking = false;
+
   async tick(now = Date.now()): Promise<void> {
+    // 不可重入：两次 tick 重叠会让矩阵补位重复提交
+    if (this.#ticking) return;
+    this.#ticking = true;
+    try {
+      await this.#tick(now);
+    } finally {
+      this.#ticking = false;
+    }
+  }
+
+  async #tick(now: number): Promise<void> {
     // 会话离线超过宽限期 → 事件转交（有 agent 则给 agent，否则留在摘要）
     for (const [owner, since] of this.#offlineSince) {
       if (now - since < (this.config.handoffGraceMs ?? 600_000)) continue;
@@ -224,6 +251,16 @@ export class HubService {
     }
     for (const a of this.store.expireApprovals(now)) {
       this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:expired`, subject: { approval: a.id }, payload: { title: a.title, status: 'expired' }, owner: a.owner, user: a.user });
+      void this.#refreshApprovalCards(a.id);
+    }
+    for (const t of this.timers.takeDue(now)) {
+      if (t.kind === 'report') {
+        const since = now - (t.text === 'weekly' ? 7 * 86_400_000 : 86_400_000);
+        const r = buildReport(this.store.eventsSinceTime(since), this.store.approvals('pending').length, (o) => this.label(o), t.text === 'weekly' ? '周报' : '早报');
+        this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey: `report:${t.id}:${now}`, owner: 'system' });
+        continue;
+      }
+      this.emit({ type: EventTypes.timerDue, severity: 'info', dedupeKey: `timer:${t.id}:${now}`, subject: { timer: t.id }, payload: { text: t.text, kind: t.kind, cron: t.cron }, owner: t.owner, user: t.user });
     }
     for (const pack of this.#packs) {
       try {
@@ -258,8 +295,7 @@ export class HubService {
           continue;
         }
         try {
-          const card: Card = { severity: m.severity, title: m.title, body: m.body };
-          const ref = await ch.send(card, m);
+          const ref = await ch.send(this.#cardFor(m), m);
           this.store.markOutgoing(m.id, 'sent', ref);
         } catch (error) {
           this.#log(`[outbox] ${ch.name} send failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -276,6 +312,43 @@ export class HubService {
             this.#log(`[outbox] ${ch.name} digest send failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         }
+      }
+    }
+  }
+
+  /** 发件箱行 → 卡片：带上任务（话题）、审批状态与运维审批按钮。 */
+  #cardFor(m: Outgoing): Card {
+    const card: Card = { severity: m.severity, title: m.title, body: m.body };
+    if (isTaskId(m.owner)) card.taskKey = m.owner;
+    if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
+    const id = m.dedupeKey.startsWith('approval:') ? m.dedupeKey.slice('approval:'.length) : undefined;
+    const a = id === undefined ? undefined : this.store.approval(id);
+    if (a === undefined) return card;
+    card.kind = a.kind === 'ops' ? 'ops-approval' : 'research-approval';
+    card.approval = { id: a.id, kind: a.kind, status: a.status, expiresAt: a.expiresAt };
+    if (a.answerVia !== undefined) card.approval.via = a.answerVia;
+    if (a.answeredAt !== undefined) card.approval.answeredAt = a.answeredAt;
+    if (a.kind === 'ops' && a.status === 'pending') {
+      card.actions = [
+        { label: '同意', value: { approval: a.id, decision: 'approved' } },
+        { label: '拒绝', value: { approval: a.id, decision: 'denied' } },
+      ];
+    }
+    card.hint = a.kind === 'ops' ? `/ao approve ${a.id}` : '/ao approvals';
+    return card;
+  }
+
+  /** 审批状态变化后，原地更新各渠道上已发出的审批卡。 */
+  async #refreshApprovalCards(id: string): Promise<void> {
+    for (const ch of this.#channels) {
+      if (ch.update === undefined) continue;
+      try {
+        const m = this.store.outbox('sent', ch.name).find((o) => o.dedupeKey === `approval:${id}` && o.ref !== undefined);
+        if (m?.ref === undefined) continue;
+        const ref = await ch.update(m.ref, this.#cardFor(m));
+        if (typeof ref === 'string' && ref !== m.ref) this.store.markOutgoing(m.id, 'sent', ref);
+      } catch (error) {
+        this.#log(`[outbox] ${ch.name} update failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
   }
@@ -327,6 +400,7 @@ export class HubService {
     const subject: AoEvent['subject'] = { approval: id };
     if (a.duty !== undefined) subject.brief = a.duty;
     this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${id}:answer`, subject, payload: { title: a.title, status: decision, via, result }, owner: a.owner, user: a.user });
+    void this.#refreshApprovalCards(id);
     return this.store.approval(id)!;
   }
 
@@ -673,8 +747,9 @@ export class HubService {
       const params = p as Record<string, unknown> & { exec?: string };
       const exec = params.exec ?? this.config.defaultExec;
       const owner = this.ownerFor(id);
-      const request = { ...params, owner, user: state.user };
-      delete (request as { exec?: string }).exec;
+      let request: Record<string, unknown> = { ...params, owner, user: state.user };
+      delete request['exec'];
+      for (const pack of this.#packs) if (pack.prepare !== undefined) request = pack.prepare('run.submit', request, this.#ctx());
       const hints: string[] = [];
       if (!isTaskId(owner) && params['category'] === 'formal') hints.push('this session is not bound to a task; create one with /ao task new <title> so results and events stay attached to the work line');
       if (state.observer) hints.push('this session only observes its task; the job belongs to the session');
@@ -807,6 +882,34 @@ export class HubService {
       if (note !== undefined) patch.note = { by: `session:${session}`, text: note };
       return this.store.updateDuty(id, patch);
     });
+    // 定时器（§15）
+    h.set('timers.create', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      const q = p as { in?: string; at?: number; cron?: string; tz?: string; text: string };
+      if (typeof q.text !== 'string' || q.text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'timer text is required');
+      const req: Parameters<Timers['create']>[0] = { owner: this.ownerFor(id), user: state.user, kind: q.cron === undefined ? 'followup' : 'schedule', text: q.text };
+      if (q.in !== undefined) req.in = q.in;
+      if (q.at !== undefined) req.at = q.at;
+      if (q.cron !== undefined) req.cron = q.cron;
+      if (q.tz !== undefined) req.tz = q.tz;
+      try {
+        return this.timers.create(req);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
+    });
+    h.set('timers.list', (p, { peer }) => {
+      const { scope } = (p ?? {}) as { scope?: Scope };
+      const allowed = this.#allowedOwners(peer, scope ?? 'all');
+      return this.timers.list().filter((t) => allowed === undefined || allowed.has(t.owner) || t.owner === 'system');
+    });
+    h.set('timers.cancel', (p) => {
+      const raw = (p as { id: string }).id;
+      const id = resolveId(raw, this.timers.list().map((t) => t.id)) ?? raw;
+      this.timers.setStatus(id, 'done');
+      return { ok: true };
+    });
+
     // 领域包自己的方法
     for (const pack of this.#packs) {
       for (const [method, handler] of pack.handlers?.(this.#ctx()) ?? []) {
