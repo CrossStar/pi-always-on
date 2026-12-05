@@ -36,7 +36,9 @@
 - WebSocket 握手必须带 `Authorization: Bearer <token>`（浏览器环境不能设置头，可改用首条消息 `auth.hello { token }`，否则 5 秒内断开）。
 - token 是 32 字节随机数，每次 hub 启动时重新生成，写进 `gateway.json`。
 - **防 DNS 重绑定**：`Host` 必须是 `127.0.0.1:<port>` 或 `localhost:<port>`。
-- **防网页跨站**：`Origin` 必须在白名单里，即 Tauri 的 `tauri://localhost`、`http://tauri.localhost`，以及 `config.gateway.allowedOrigins`（开发时用）。不满足就拒绝握手。
+- **防网页跨站**：`Origin` 必须在白名单里，即 Tauri 的 `tauri://localhost`、`http://tauri.localhost`、`https://tauri.localhost`，网关自己的来源（`/demo` 调试页），以及 `config.gateway.allowedOrigins`（开发时用，例如 `http://localhost:1420`）。不满足就拒绝握手。
+- 浏览器一定会带 `Origin`；原生客户端（Node、Rust）可以不带，此时只靠令牌。
+- 无论是否用请求头鉴权，连接都要先调用 `auth.hello` 声明类别；在此之前只有 `auth.hello` 可用，其他方法返回“方法不存在”。令牌错误时返回拒绝并以 1008 关闭。
 
 ### 3.2 客户端类别
 
@@ -243,7 +245,7 @@ hub 所在电脑睡眠时，手机连不上：
 
 | 编号 | 内容 | 验收 |
 |---|---|---|
-| G1 | WebSocket 网关、`auth.hello`、`gateway.json`、信任等级；现有 handler 暴露 | 用一个最小网页（`scripts/gateway-demo.html`）连上，列出作业、回答审批；Host/Origin/令牌错误都被拒绝 |
+| G1 ✅ | WebSocket 网关、`auth.hello`、`gateway.json`、信任等级；现有 handler 暴露 | 调试页 `GET /demo`（`pi-always-on gateway --token` 打印链接）连上，列出作业、回答审批；Host/Origin/令牌错误都被拒绝。实现：`src/kernel/gateway/`，测试 `tests/gateway.test.ts`。本机网关只接受 `local-ui`，`remote-device` 留给 G6 的中继渠道 |
 | G2 | `events.subscribe` / `logs.follow` / `changed` 通知 / 断线补发；`desktop` 渠道 | 端到端测试：提交作业 → 网页实时看到状态和日志 → 失败时收到通知 |
 | G3 | TypeBox 协议定义、schema 导出、契约测试、`api.describe` | 每个 v1 方法都有 schema，测试校验真实返回值 |
 | G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |

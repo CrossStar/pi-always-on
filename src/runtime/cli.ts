@@ -1,7 +1,7 @@
 // pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
 
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { connect } from 'node:net';
@@ -140,6 +140,18 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`queued test message for channels: ${r.channels.join(', ') || '(none)'}\n`);
       return 0;
     }
+    case 'gateway': {
+      // 本机网关（gateway.md）：显示地址与调试页链接；令牌只放在 URL 片段里，不会发给服务器
+      const file = join(home, 'gateway.json');
+      if (!existsSync(file)) {
+        process.stdout.write('gateway not running; set "gateway": { "enabled": true } in config.json and restart the daemon\n');
+        return 1;
+      }
+      const info = JSON.parse(readFileSync(file, 'utf8')) as { url: string; token: string; pid: number; api: number };
+      const http = info.url.replace(/^ws:/, 'http:').replace(/\/v\d+$/, '');
+      process.stdout.write(`url:  ${info.url} (api ${info.api}, pid ${info.pid})\ndemo: ${http}/demo${flags['token'] === 'true' ? `#token=${info.token}` : '  (add --token to include the token in the link)'}\n`);
+      return 0;
+    }
     case 'agent': {
       const { agentCommand } = await import('./agent-cli.ts');
       return agentCommand(positional[1], flags, home);
@@ -178,6 +190,7 @@ async function main(argv: string[]): Promise<number> {
           '  status   show role status and peers',
           '  notify-test [TEXT] [--topic]  send a test message to every channel; --topic sends two into one task topic',
           '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
+          '  gateway [--token]  show the local gateway address and the /demo page link',
           '  agent doctor [--probe]          check this machine can host the background agent',
           '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',
           '',

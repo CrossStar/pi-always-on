@@ -228,6 +228,7 @@ ao daemon                 # 前台运行（调试用）
 ao notify-test [文字] [--topic]   # 给所有通知渠道发一条测试消息
 ao agent doctor [--probe] # 检查本机能否当后台 agent 宿主
 ao agent install --hub <ssh>      # 本机作为 agent 宿主连到远端 hub，并注册开机自启
+ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gateway）
 ```
 
 ## 6. 配置参考
@@ -253,6 +254,7 @@ ao agent install --hub <ssh>      # 本机作为 agent 宿主连到远端 hub，
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
     "agent": { "enabled": false }
   },
+  "gateway": { "enabled": false },  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
   "client": { "hub": { "ssh": "lab-desktop" } }   // 只在“本机不跑 hub、连别处的 hub”时写
 }
 ```
@@ -325,6 +327,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | M6 远端宿主（RPC）、值班令牌、`/ao agent move`、`agent doctor/install`、离线提醒 | ✅ 协议与本机 socket 测试；远端依赖部署与 doctor 已在 moon 实测 |
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
+| 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 
 仓库外的改动（已执行，记录在 `design/patches/`）：
