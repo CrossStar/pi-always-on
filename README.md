@@ -135,7 +135,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | M5 自主模式 L1–L3（D28、D29） | ✅ 规则与测试（未在真实夜间跑过） |
 | M6 远端宿主（RPC）、值班令牌、`/ao agent move`、`agent doctor/install`、离线提醒 | ✅ 协议与本机 socket 测试；远端依赖部署与 doctor 已在 moon 实测 |
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
-| 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书** |
+| 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 
 仓库外的改动（已执行，记录在 `design/patches/`）：

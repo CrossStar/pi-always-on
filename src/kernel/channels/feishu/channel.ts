@@ -357,9 +357,11 @@ export class FeishuChannel implements Channel {
 
   async handleMessage(evt: MessageEvent): Promise<void> {
     if (!this.#allowed.has(evt.senderOpenId)) {
-      this.#log(`[feishu] ignored message from non-whitelisted ${evt.senderOpenId}`);
+      // 打印 open_id 和 chat_id，供首次配置时抄写（见 docs/feishu.md）
+      this.#log(`[feishu] ignored message from non-whitelisted ${evt.senderOpenId} (chat_type=${evt.chatType} chat_id=${evt.chatId})`);
       return;
     }
+    if (evt.chatType === 'group' && evt.chatId !== this.config.groupChatId) this.#log(`[feishu] message in group chat_id=${evt.chatId} (not the configured groupChatId)`);
     if (this.#seenMessages.has(evt.messageId)) return; // 重推去重
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);

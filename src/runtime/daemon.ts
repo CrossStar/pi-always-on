@@ -16,6 +16,7 @@ import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { runtimePaths } from './paths.ts';
+import { loadSecrets } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
 import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
 
@@ -59,6 +60,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   const servers: RpcServer[] = [];
   const paths = runtimePaths();
   log(`=== pi-always-on daemon start ${new Date().toISOString()} | ${VERSION} | host=${hostname()} pid=${process.pid} roles=${config.roles.join(',')} home=${home} ===`);
+  const secrets = loadSecrets(home);
+  if (secrets.skipped !== undefined) log(`[daemon] secrets.env ignored: ${secrets.skipped}`);
+  else if (secrets.loaded.length > 0) log(`[daemon] secrets.env: ${secrets.loaded.length} variable(s) loaded (${secrets.loaded.join(', ')})`);
 
   let exec: ExecService | undefined;
   let hub: HubService | undefined;

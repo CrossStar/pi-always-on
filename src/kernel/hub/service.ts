@@ -633,6 +633,12 @@ export class HubService {
 
   handlers(): Map<string, Handler> {
     const h = new Map<string, Handler>();
+    // 渠道连通性测试：向所有渠道发一条 warn（不受摘要合并影响，安静时段会推迟）
+    h.set('channels.test', (params) => {
+      const text = typeof (params as { text?: unknown } | undefined)?.text === 'string' ? String((params as { text: string }).text) : 'pi-always-on 渠道测试';
+      this.notify({ severity: 'warn', title: text, body: `来自 ${hostname()} · ${new Date().toISOString()}`, dedupeKey: `channels.test:${Date.now()}`, owner: 'system' });
+      return { channels: this.#channels.map((c) => c.name) };
+    });
     h.set('hub.info', () => ({
       host: hostname(),
       pid: process.pid,
