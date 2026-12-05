@@ -110,4 +110,15 @@ test('offline task: failure is diagnosed by the background agent and recorded in
   assert.match(inspected, /复现 Table 2/, 'duty brief is in the agent input');
   // 事件已确认：agent 队列为空
   await until(() => hub.store.pendingCount('agent') === 0, 'agent queue drained');
+
+  // 从会话向后台 agent 提问（/ao agent ask）
+  hub.agent = host;
+  faux.setResponses([fauxAssistantMessage('train 因为配置里缺少 lr 键而失败（KeyError: lr）。')]);
+  const asker = await connectLocal(socketAddress(home, 'hub'));
+  await asker.call('session.hello', { sessionId: 's-ask', user: 'me', cwd: project });
+  const r = (await asker.call('agent.ask', { question: 'train 为什么失败？' }, { timeoutMs: 30_000 })) as { answer: string };
+  assert.match(r.answer, /KeyError: lr/);
+  const st = (await asker.call('agent.status')) as { enabled: boolean };
+  assert.equal(st.enabled, true);
+  asker.close();
 });

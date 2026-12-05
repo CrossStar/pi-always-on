@@ -104,3 +104,9 @@ export interface Channel {
   start?(): Promise<void>;
   close?(): Promise<void>;
 }
+
+/** hub 看到的后台 agent（由组装层注入；内核不依赖 agent-host）。 */
+export interface AgentPort {
+  status(): Record<string, unknown>;
+  ask(owner: string, question: string): Promise<string>;
+}

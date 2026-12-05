@@ -9,7 +9,7 @@ import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
 import { Timers, buildReport } from './timers.ts';
 import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
+import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -61,6 +61,8 @@ export class HubService {
   readonly timers: Timers;
   /** 进程内信号：'agent.available'（有事件交给 agent）、'approval.answered'。 */
   readonly signals = new EventEmitter();
+  /** 后台 agent（启用时由 daemon 注入）。 */
+  agent: AgentPort | undefined;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -434,7 +436,22 @@ export class HubService {
     const t = text.trim();
     if (t === '状态') {
       const pending = this.store.approvals('pending').length;
-      this.notify({ severity: 'info', title: '状态', body: `待审批 ${pending} 项`, dedupeKey: `status:${Date.now()}`, owner: user });
+      const running = this.store.tasks('active').map((x) => `· ${x.title}${x.driver !== undefined && this.#sessions.has(x.driver) ? '（会话在线）' : ''}`).join('\n');
+      this.notify({ severity: 'info', title: '状态', body: `待审批 ${pending} 项\n进行中的任务：\n${running || '无'}`, dedupeKey: `status:${Date.now()}`, owner: 'system' });
+      return;
+    }
+    if (t === '暂停 agent' && this.agent !== undefined) {
+      this.notify({ severity: 'info', title: '后台 agent', body: '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', dedupeKey: `agent-pause:${Date.now()}`, owner: 'system' });
+      return;
+    }
+    // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为事件进入摘要
+    if (this.agent !== undefined) {
+      try {
+        const answer = await this.agent.ask(`channel:${user}`, t);
+        this.notify({ severity: 'info', title: '回答', body: answer.slice(0, 3_000), dedupeKey: `answer:${Date.now()}:${Math.random()}`, owner: 'system' });
+      } catch (error) {
+        this.notify({ severity: 'warn', title: '后台 agent 无法回答', body: error instanceof Error ? error.message : String(error), dedupeKey: `answer-err:${Date.now()}`, owner: 'system' });
+      }
       return;
     }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: user, user });
@@ -892,6 +909,14 @@ export class HubService {
       if (note !== undefined) patch.note = { by: `session:${session}`, text: note };
       return this.store.updateDuty(id, patch);
     });
+    // 后台 agent（§12.6）
+    h.set('agent.status', () => (this.agent === undefined ? { enabled: false } : { enabled: true, ...this.agent.status() }));
+    h.set('agent.ask', async (p, { peer }) => {
+      const { id } = this.#session(peer);
+      if (this.agent === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'background agent is not enabled (hub.agent.enabled)');
+      return { answer: await this.agent.ask(this.ownerFor(id), String((p as { question: string }).question)) };
+    });
+
     // 定时器（§15）
     h.set('timers.create', (p, { peer }) => {
       const { id, state } = this.#session(peer);

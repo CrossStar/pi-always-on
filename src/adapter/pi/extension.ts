@@ -441,7 +441,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题>] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -575,6 +575,18 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             }
             const m = await c.call<{ name: string; status: string; pausedReason?: string; cells: { key: string; state: string; attempts: number; jobId?: string }[] }>('research.matrix.get', { id: rest[0] });
             ctx.ui.notify(`${m.name} · ${m.status}${m.pausedReason === undefined ? '' : `（${m.pausedReason}）`}\n${m.cells.map((x) => `  ${x.key.padEnd(16)} ${x.state}${x.attempts > 1 ? ` · 第 ${x.attempts} 次` : ''}${x.jobId === undefined ? '' : ` · ${x.jobId}`}`).join('\n')}`, 'info');
+            return;
+          }
+          case 'agent': {
+            if (rest[0] === 'ask') {
+              const q = rest.slice(1).join(' ').trim();
+              if (q.length === 0) throw new Error('用法：/ao agent ask <问题>');
+              ctx.ui.notify('ao: 已提交给后台 agent，等待回答…', 'info');
+              const r = await c.call<{ answer: string }>('agent.ask', { question: q }, 600_000);
+              ctx.ui.notify(`后台 agent：\n${r.answer}`, 'info');
+              return;
+            }
+            ctx.ui.notify(JSON.stringify(await c.call('agent.status'), null, 2), 'info');
             return;
           }
           case 'timers': {

@@ -161,6 +161,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           const host = createAgentHost(hostConfig, inProcessAgentHubApi(hub));
           await host.start();
           agent = host;
+          hub.agent = host;
           log(`[agent] ready storage=${hostConfig.storageDir} model=${agentCfg.models.default.model}`);
         } catch (error) {
           log(`[agent] FAILED to start: ${error instanceof Error ? error.message : String(error)} (events go to digests)`);
