@@ -1,0 +1,164 @@
+// pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
+
+import { spawn } from 'node:child_process';
+import { mkdirSync, openSync } from 'node:fs';
+import { join } from 'node:path';
+import { connect } from 'node:net';
+import { defaultHome, loadConfig } from '../kernel/common/config.ts';
+import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
+import { hhmmss, makeLogger, startDaemon } from './daemon.ts';
+import { runtimePaths } from './paths.ts';
+
+function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
+  const positional: string[] = [];
+  const flags: Record<string, string> = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i] ?? '';
+    if (a.startsWith('--')) {
+      const [k, v] = a.slice(2).split('=', 2);
+      if (k === undefined) continue;
+      if (v !== undefined) flags[k] = v;
+      else if (argv[i + 1] !== undefined && !(argv[i + 1] ?? '').startsWith('--')) flags[k] = argv[++i] ?? '';
+      else flags[k] = 'true';
+    } else positional.push(a);
+  }
+  return { positional, flags };
+}
+
+async function tryConnect(home: string, role: string): Promise<RpcPeer | undefined> {
+  try {
+    return await connectLocal(socketAddress(home, role));
+  } catch {
+    return undefined;
+  }
+}
+
+/** 确保 daemon 已运行（以分离进程启动），返回到指定角色的连接。 */
+export async function ensureDaemon(home: string, role: string, timeoutMs = 15_000): Promise<RpcPeer> {
+  const existing = await tryConnect(home, role);
+  if (existing !== undefined) return existing;
+  mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 });
+  const out = openSync(join(home, 'logs', 'daemon.log'), 'a', 0o600);
+  const child = spawn(process.execPath, [runtimePaths().cli, 'daemon', '--home', home], {
+    detached: true,
+    stdio: ['ignore', out, out],
+    windowsHide: true,
+    env: process.env,
+  });
+  child.unref();
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+    const peer = await tryConnect(home, role);
+    if (peer !== undefined) return peer;
+  }
+  throw new Error(`daemon did not start within ${timeoutMs}ms; see ${join(home, 'logs', 'daemon.log')}`);
+}
+
+async function main(argv: string[]): Promise<number> {
+  const { positional, flags } = parseFlags(argv);
+  const command = positional[0] ?? 'help';
+  const home = flags['home'] !== undefined ? flags['home'].replace(/^~(?=\/|$)/, process.env['HOME'] ?? '~') : defaultHome();
+  switch (command) {
+    case 'daemon': {
+      const log = makeLogger();
+      let daemon;
+      try {
+        daemon = await startDaemon(home, log);
+      } catch (error) {
+        log(`[daemon] FAILED to start: ${error instanceof Error ? error.message : String(error)}`);
+        log('=== pi-always-on daemon FAILED ===');
+        return 1;
+      }
+      await new Promise<void>((resolve) => {
+        const stop = (sig: string): void => void daemon.shutdown(sig).then(resolve);
+        process.once('SIGTERM', () => stop('SIGTERM'));
+        process.once('SIGINT', () => stop('SIGINT'));
+        process.once('SIGHUP', () => stop('SIGHUP'));
+        const orig = daemon.shutdown;
+        daemon.shutdown = async (reason) => {
+          await orig(reason);
+          resolve();
+        };
+      });
+      return 0;
+    }
+    case 'start': {
+      const cfg = loadConfig(home);
+      const peer = await ensureDaemon(home, cfg.roles[0] ?? 'hub');
+      const info = await peer.call('daemon.info');
+      process.stdout.write(`${JSON.stringify(info)}\n`);
+      peer.close();
+      return 0;
+    }
+    case 'stop': {
+      const cfg = loadConfig(home);
+      const peer = await tryConnect(home, cfg.roles[0] ?? 'hub');
+      if (peer === undefined) {
+        process.stdout.write('daemon not running\n');
+        return 0;
+      }
+      await peer.call('daemon.shutdown');
+      peer.close();
+      process.stdout.write('daemon stopping\n');
+      return 0;
+    }
+    case 'status': {
+      const cfg = loadConfig(home);
+      for (const role of cfg.roles) {
+        const peer = await tryConnect(home, role);
+        if (peer === undefined) {
+          process.stdout.write(`${role}: not running\n`);
+          continue;
+        }
+        const info = await peer.call(role === 'hub' ? 'hub.info' : 'exec.info');
+        process.stdout.write(`${role}: ${JSON.stringify(info)}\n`);
+        if (role === 'hub') process.stdout.write(`peers: ${JSON.stringify(await peer.call('peers.list'))}\n`);
+        peer.close();
+      }
+      return 0;
+    }
+    case 'bridge': {
+      // stdio ↔ 本机角色 socket；由远端 ssh 调用
+      const role = flags['role'] ?? 'exec';
+      const peer = await ensureDaemon(home, role);
+      peer.close();
+      const socket = connect(socketAddress(home, role));
+      await new Promise<void>((resolve, reject) => {
+        socket.once('connect', () => resolve());
+        socket.once('error', reject);
+      });
+      process.stdin.pipe(socket);
+      socket.pipe(process.stdout);
+      await new Promise<void>((resolve) => {
+        socket.once('close', () => resolve());
+        process.stdin.once('end', () => socket.end());
+      });
+      return 0;
+    }
+    default:
+      process.stdout.write(
+        [
+          'usage: pi-always-on <command> [--home DIR]',
+          '  daemon   run roles in the foreground',
+          '  start    start the daemon in the background if needed',
+          '  stop     ask the daemon to stop',
+          '  status   show role status and peers',
+          '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
+          '',
+        ].join('\n'),
+      );
+      return command === 'help' ? 0 : 2;
+  }
+}
+
+const invokedDirectly = process.argv[1] !== undefined && /cli\.(mjs|ts)$/.test(process.argv[1]);
+if (invokedDirectly) {
+  main(process.argv.slice(2)).then(
+    (code) => process.exit(code),
+    (error: unknown) => {
+      process.stderr.write(`${hhmmss()} [cli] ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exit(1);
+    },
+  );
+}

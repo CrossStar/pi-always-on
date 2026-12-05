@@ -1,0 +1,92 @@
+// 配置（design.md §3.3、§16.1）。所有字段都有默认值；配置文件为 <home>/config.json。
+
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir, hostname } from 'node:os';
+import { join, resolve } from 'node:path';
+
+export type Role = 'hub' | 'exec';
+
+/** 命令模板 launcher（与科研包的 TemplateConfig 结构相同；内核不依赖包）。 */
+export interface LauncherTemplate {
+  argv: string[];
+  handle?: Record<string, string>;
+  stop?: string[] | null;
+}
+
+export interface PeerConfig {
+  /** ssh 目标；省略表示本机另一个 home（测试用）。 */
+  ssh?: string;
+  /** 远端 node 路径；"auto" 表示通过登录 shell 解析。 */
+  node?: string;
+  /** 远端 service root，默认 ~/.pi/always-on。 */
+  home?: string;
+  /** 本机 socket 地址（仅当 ssh 省略时使用）。 */
+  socket?: string;
+}
+
+export interface AoConfig {
+  home: string;
+  /** 本机 exec 在系统中的名字。 */
+  origin: string;
+  roles: Role[];
+  exec: {
+    runsRoot: string;
+    maxActiveSchedulerJobs?: number;
+    launchers: Record<string, LauncherTemplate>;
+    /** 执行节点上可用的 node；默认当前 node。 */
+    execNode: string;
+    tickMs: number;
+    /** exit 记录出现后等待最终日志落盘的时间（毫秒）。 */
+    settleMs: number;
+  };
+  hub: {
+    defaultExec: string;
+    peers: Record<string, PeerConfig>;
+    agentEnabled: boolean;
+    quietHours?: { start: string; end: string };
+    idleAwayMinutes: number;
+    handoffGraceMinutes: number;
+    channels: { console?: boolean; feishu?: Record<string, unknown> };
+  };
+  /** 作为客户端时连接的 hub：本机或 ssh。 */
+  client: { hub?: { ssh: string; node?: string; home?: string } };
+}
+
+type Partial2<T> = { [K in keyof T]?: T[K] extends object ? Partial<T[K]> : T[K] };
+
+export function defaultHome(): string {
+  return resolve(process.env['PI_AO_HOME'] ?? join(homedir(), '.pi', 'always-on'));
+}
+
+export function loadConfig(home: string = defaultHome()): AoConfig {
+  const file = join(home, 'config.json');
+  let raw: Partial2<AoConfig> & { hub?: Partial<AoConfig['hub']>; exec?: Partial<AoConfig['exec']>; client?: AoConfig['client'] } = {};
+  if (existsSync(file)) raw = JSON.parse(readFileSync(file, 'utf8')) as typeof raw;
+  const origin = raw.origin ?? hostname().split('.')[0] ?? 'local';
+  const execRaw = raw.exec ?? {};
+  const hubRaw = raw.hub ?? {};
+  const cfg: AoConfig = {
+    home,
+    origin,
+    roles: (raw.roles as Role[] | undefined) ?? ['hub', 'exec'],
+    exec: {
+      runsRoot: execRaw.runsRoot ?? join(home, 'runs'),
+      launchers: execRaw.launchers ?? {},
+      execNode: execRaw.execNode ?? process.execPath,
+      tickMs: execRaw.tickMs ?? 2_000,
+      settleMs: execRaw.settleMs ?? 10_000,
+    },
+    hub: {
+      defaultExec: hubRaw.defaultExec ?? origin,
+      peers: hubRaw.peers ?? {},
+      agentEnabled: hubRaw.agentEnabled ?? false,
+      idleAwayMinutes: hubRaw.idleAwayMinutes ?? 30,
+      handoffGraceMinutes: hubRaw.handoffGraceMinutes ?? 10,
+      channels: hubRaw.channels ?? { console: true },
+    },
+    client: raw.client ?? {},
+  };
+  if (execRaw.maxActiveSchedulerJobs !== undefined) cfg.exec.maxActiveSchedulerJobs = execRaw.maxActiveSchedulerJobs;
+  if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;
+  return cfg;
+}

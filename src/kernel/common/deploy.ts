@@ -1,0 +1,73 @@
+// 远端 bundle 部署（design.md §16.2）：按 sha256 安装到 <home>/runtime/<sha>/，已存在则跳过。
+// 通过系统 ssh 传输 tar 流；不保存凭据。
+
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+export interface RemoteSpec {
+  host: string;
+  /** 远端 service root（可含 ~）。 */
+  home: string;
+  /** 远端 node：绝对路径或 "auto"。 */
+  node: string;
+}
+
+export function bundleSha(distDir: string): string {
+  return readFileSync(join(distDir, 'BUNDLE_SHA256'), 'utf8').trim();
+}
+
+/** 把一段 POSIX shell 脚本包成 `bash -lc '<script>'`，以便使用登录 shell 的 PATH（moon 的 node 在 ~/.local/node）。 */
+export function loginShell(script: string): string {
+  return `bash -lc ${posixQuote(script)}`;
+}
+
+export function posixQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+function remotePath(home: string, ...parts: string[]): string {
+  // 保留 ~ 由远端 shell 展开
+  return [home.replace(/\/$/, ''), ...parts].join('/');
+}
+
+function runSsh(host: string, command: string, input?: NodeJS.ReadableStream): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const p = spawn('ssh', ['-o', 'BatchMode=yes', host, command], { stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'], windowsHide: true });
+    let stdout = '';
+    let stderr = '';
+    p.stdout?.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
+    p.stderr?.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
+    p.once('error', reject);
+    p.once('exit', (code) => resolve({ code, stdout, stderr }));
+    if (input !== undefined && p.stdin !== null) input.pipe(p.stdin);
+  });
+}
+
+/** 确保远端已安装当前 bundle，返回远端 cli.mjs 路径。 */
+export async function ensureRemoteBundle(remote: RemoteSpec, distDir: string, log: (line: string) => void = () => {}): Promise<string> {
+  const sha = bundleSha(distDir);
+  const dir = remotePath(remote.home, 'runtime', sha);
+  const marker = `${dir}/BUNDLE_SHA256`;
+  const check = await runSsh(remote.host, loginShell(`test -f ${marker} && echo present || echo missing`));
+  if (check.code !== 0) throw new Error(`ssh ${remote.host} failed: ${check.stderr.trim().slice(-300)}`);
+  if (check.stdout.trim() !== 'present') {
+    log(`[deploy] ${remote.host}: installing bundle ${sha.slice(0, 12)} → ${dir}`);
+    const tar = spawn('tar', ['-C', distDir, '-czf', '-', '.'], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const tmp = `${dir}.tmp-$$`;
+    const install = await runSsh(
+      remote.host,
+      loginShell(`umask 077 && mkdir -p ${tmp} && tar -xzf - -C ${tmp} && test "$(cat ${tmp}/BUNDLE_SHA256)" = ${sha} && mv ${tmp} ${dir} || { rm -rf ${tmp}; exit 1; }`),
+      tar.stdout,
+    );
+    if (install.code !== 0) throw new Error(`bundle install on ${remote.host} failed: ${install.stderr.trim().slice(-300)}`);
+    log(`[deploy] ${remote.host}: bundle ${sha.slice(0, 12)} installed`);
+  }
+  return `${dir}/runtime/cli.mjs`;
+}
+
+/** 远端 bridge 命令：连接（必要时启动）远端角色进程，并把 stdio 接到它的 socket。 */
+export function remoteBridgeCommand(remote: RemoteSpec, cliPath: string, role: string): string {
+  const node = remote.node === 'auto' ? 'node' : posixQuote(remote.node);
+  return loginShell(`exec ${node} ${cliPath} bridge --role ${role} --home ${remote.home}`);
+}
