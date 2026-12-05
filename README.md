@@ -136,7 +136,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | M6 远端宿主（RPC）、值班令牌、`/ao agent move`、`agent doctor/install`、离线提醒 | ✅ 协议与本机 socket 测试；远端依赖部署与 doctor 已在 moon 实测 |
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书** |
-| Windows / macOS | ⏳ 静态审查；三平台 CI 已写好（`ci/github-workflow.yml`），需带 `workflow` 权限的令牌才能推送启用 |
+| Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 
 仓库外的改动（已执行，记录在 `design/patches/`）：
 - moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明）。
