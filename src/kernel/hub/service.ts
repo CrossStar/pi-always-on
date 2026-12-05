@@ -109,7 +109,7 @@ export class HubService {
     }
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
-      ch.onMessage?.(async (user, text) => this.#onChannelMessage(user, text));
+      ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context));
     }
   }
 
@@ -473,29 +473,56 @@ export class HubService {
     return a.status;
   }
 
-  async #onChannelMessage(user: string, text: string): Promise<void> {
+  async #onChannelMessage(user: string, text: string, context?: { task?: string }): Promise<void> {
     const t = text.trim();
+    // 话题里的消息属于该任务：回答发回同一话题，提问带上任务上下文（agent 按任务分对话）
+    const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
+    const owner = task ?? 'system';
+    const reply = (severity: Severity, title: string, body: string, key: string): void =>
+      this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner });
+    if (t === '帮助' || t === 'help') {
+      reply('info', '可用指令', ['状态：待审批与进行中的任务（在任务话题里发送则只看该任务）', '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）', '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理'].join('\n'), 'status');
+      return;
+    }
     if (t === '状态') {
+      if (task !== undefined) {
+        const tk = this.store.task(task)!;
+        const approvals = this.store.approvals('pending').filter((a) => a.owner === task);
+        const driver = tk.driver === undefined ? undefined : this.#sessions.get(tk.driver);
+        reply(
+          'info',
+          '任务状态',
+          [
+            `${tk.title}${tk.project === undefined ? '' : ` · ${tk.project}`}`,
+            `主驾驶会话：${driver === undefined ? '离线' : `在线（${driver.presence === 'present' ? '在场' : '离开'}）`}`,
+            `收件箱未读 ${this.store.pendingCount(`task:${task}`)} 条 · 待审批 ${approvals.length} 项`,
+            ...approvals.slice(0, 5).map((a) => `· ${a.title}`),
+          ].join('\n'),
+          'status',
+        );
+        return;
+      }
       const pending = this.store.approvals('pending').length;
       const running = this.store.tasks('active').map((x) => `· ${x.title}${x.driver !== undefined && this.#sessions.has(x.driver) ? '（会话在线）' : ''}`).join('\n');
-      this.notify({ severity: 'info', title: '状态', body: `待审批 ${pending} 项\n进行中的任务：\n${running || '无'}`, dedupeKey: `status:${Date.now()}`, owner: 'system' });
+      reply('info', '状态', `待审批 ${pending} 项\n进行中的任务：\n${running || '无'}`, 'status');
       return;
     }
     if (t === '暂停 agent' && this.agent !== undefined) {
-      this.notify({ severity: 'info', title: '后台 agent', body: '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', dedupeKey: `agent-pause:${Date.now()}`, owner: 'system' });
+      reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
-    // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为事件进入摘要
+    // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为留言进入收件箱或摘要
     if (this.agent !== undefined) {
       try {
-        const answer = await this.agent.ask(`channel:${user}`, t);
-        this.notify({ severity: 'info', title: '回答', body: answer.slice(0, 3_000), dedupeKey: `answer:${Date.now()}:${Math.random()}`, owner: 'system' });
+        const answer = await this.agent.ask(task ?? `channel:${user}`, t);
+        reply('info', '回答', answer.slice(0, 3_000), 'answer');
       } catch (error) {
-        this.notify({ severity: 'warn', title: '后台 agent 无法回答', body: error instanceof Error ? error.message : String(error), dedupeKey: `answer-err:${Date.now()}`, owner: 'system' });
+        reply('warn', '后台 agent 无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
       }
       return;
     }
-    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: user, user });
+    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: task ?? user, user });
+    if (task !== undefined) reply('info', '已留言', '已放进该任务的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
   }
 
   #ctx(): PackContext {

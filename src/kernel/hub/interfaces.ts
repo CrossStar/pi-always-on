@@ -100,7 +100,8 @@ export interface Channel {
   update?(ref: string, card: Card): Promise<string | void>;
   /** 卡片按钮回调与用户消息。 */
   onAction?(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void;
-  onMessage?(cb: (user: string, text: string) => Promise<void>): void;
+  /** context.task：消息发在某个任务的话题里（渠道支持话题时）。 */
+  onMessage?(cb: (user: string, text: string, context?: { task?: string }) => Promise<void>): void;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

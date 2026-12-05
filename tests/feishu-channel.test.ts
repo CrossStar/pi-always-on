@@ -171,6 +171,25 @@ test('topics=group sends task roots to the topic group and overview cards to the
   assert.equal(sends[1]!.type, 'open_id');
 });
 
+test('replies inside a task topic carry the task; @mentions are stripped', async () => {
+  const { api, ch } = setup({ topics: 'group', groupChatId: 'oc_group' });
+  const got: { text: string; task: string | undefined }[] = [];
+  ch.onMessage(async (_u, text, context) => void got.push({ text, task: context?.task }));
+  await ch.start();
+  const root = (await ch.send({ severity: 'error', title: 'a', body: '', taskKey: 't_1' }))!;
+  const base = { senderOpenId: ME, chatId: 'oc_group', chatType: 'group', messageType: 'text', threadId: 'omt_1' };
+  await api.message({ ...base, messageId: 'm1', text: '状态', rootId: root });
+  await api.message({ ...base, messageId: 'm2', text: '状态', rootId: 'om_unknown' });
+  assert.deepEqual(got, [
+    { text: '状态', task: 't_1' },
+    { text: '状态', task: undefined },
+  ]);
+  const { normalizeMessage } = await import('../src/kernel/channels/feishu/api.ts');
+  const ev = normalizeMessage({ message: { message_type: 'text', content: JSON.stringify({ text: '@_user_1 状态' }), root_id: 'om_r' }, sender: { sender_id: { open_id: ME } } });
+  assert.equal(ev.text, '状态');
+  assert.equal(ev.rootId, 'om_r');
+});
+
 test('approval button → hub callback → toast within 3 s → card patched to resolved state', async () => {
   const { api, ch } = setup();
   const seen: { value: Record<string, unknown>; user: string }[] = [];

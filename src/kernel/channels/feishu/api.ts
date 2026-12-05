@@ -106,7 +106,8 @@ function parseText(messageType: string, content: unknown): string | undefined {
   if (messageType !== 'text' || typeof content !== 'string') return undefined;
   try {
     const t: unknown = (JSON.parse(content) as Record<string, unknown>)['text'];
-    return typeof t === 'string' ? t : undefined;
+    // 群里 @机器人 时正文带 @_user_N 占位符，去掉
+    return typeof t === 'string' ? t.replace(/@_user_\d+/g, '').trim() : undefined;
   } catch {
     return undefined;
   }

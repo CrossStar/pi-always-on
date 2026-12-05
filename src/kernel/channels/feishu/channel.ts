@@ -101,7 +101,7 @@ export class FeishuChannel implements Channel {
   readonly #seenMessages = new Set<string>();
   #nextSlot = 0;
   #actionCb: ((value: Record<string, unknown>, user: string) => Promise<string | undefined>) | undefined;
-  #messageCb: ((user: string, text: string) => Promise<void>) | undefined;
+  #messageCb: ((user: string, text: string, context?: { task?: string }) => Promise<void>) | undefined;
 
   constructor(config: FeishuConfig, opts: FeishuChannelOptions = {}) {
     if (config.userOpenId.length === 0) throw new Error('feishu: userOpenId is required');
@@ -136,7 +136,7 @@ export class FeishuChannel implements Channel {
     this.#actionCb = cb;
   }
 
-  onMessage(cb: (user: string, text: string) => Promise<void>): void {
+  onMessage(cb: (user: string, text: string, context?: { task?: string }) => Promise<void>): void {
     this.#messageCb = cb;
   }
 
@@ -241,6 +241,7 @@ export class FeishuChannel implements Channel {
     if (root === undefined) {
       const id = mode === 'group' ? await this.#sendTo('chat_id', this.config.groupChatId ?? '', content) : await this.#sendTo('open_id', this.config.userOpenId, content);
       this.store.set(key, id);
+      this.store.set(`topicroot:${id}`, taskKey); // 反查：话题内的回复 → 任务
       return id;
     }
     try {
@@ -368,7 +369,8 @@ export class FeishuChannel implements Channel {
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
     if (evt.text === undefined || evt.text.trim().length === 0) return;
-    await this.#messageCb?.(evt.senderOpenId, evt.text);
+    const task = evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`);
+    await this.#messageCb?.(evt.senderOpenId, evt.text, task === undefined ? undefined : { task });
   }
 
   // -------------------------------------------------------------------------
