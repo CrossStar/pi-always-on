@@ -119,7 +119,7 @@ logs.unfollow { stream }
 ### 5.2 Schema 导出
 
 - 所有方法的参数和返回值、网关推送的通知用 TypeBox 定义（pi 扩展已在用），放在 `src/protocol/v1.ts`（`METHODS`、`NOTIFICATIONS`）。内核不引用它：daemon 把 `PROTOCOL_V1` 注入网关，`api.describe` 的 `schemaHash` 是 `{ api, methods, notifications }` 规范 JSON（键排序）的 sha256 前 16 位。
-- 构建时生成 `dist/protocol/gateway.v1.schema.json`（`{ api, schemaHash, methods: { 名: { params, result } }, notifications }`）。ao-desk 的 `packages/client` 从这里生成类型，不手抄；引擎不另出 `.d.ts`。
+- 构建时生成 `dist/protocol/gateway.v1.schema.json`（`{ api, schemaHash, $defs, methods: { 名: { params, result } }, notifications }`）。`NAMED_SCHEMAS` 里的共用结构（`Job`、`Approval`、`AoEvent` 等）放进 `$defs`，用到处换成 `$ref`，客户端生成的是具名类型；展开后与原 schema 完全一致（`tests/protocol-doc.test.ts`），哈希按展开形式计算。ao-desk 的 `packages/client` 从这里生成类型，不手抄；引擎不另出 `.d.ts`。
 - 结果对象不设 `additionalProperties: false`：同一主版本可以加字段，客户端忽略不认识的字段。
 - 测试：每个方法的真实返回值都要通过 schema 校验（契约测试 `tests/gateway-contract.test.ts`），网关方法表与 schema 必须一一对应，防止实现和文档漂移。
 

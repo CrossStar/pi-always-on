@@ -8,7 +8,7 @@
 // 在 JSON 中不出现，用 Optional 表示；明确返回 null 的字段用 Nullable 表示。
 
 import { Type, type TSchema } from 'typebox';
-import { schemaHash } from '../kernel/common/canonical-json.ts';
+import { canonicalJson, schemaHash } from '../kernel/common/canonical-json.ts';
 
 export const PROTOCOL_API_VERSION = 1;
 
@@ -584,14 +584,47 @@ export interface ProtocolSchemas {
 
 export const PROTOCOL_V1: ProtocolSchemas = { api: PROTOCOL_API_VERSION, methods: METHODS, notifications: NOTIFICATIONS };
 
+/**
+ * 命名的共用结构：导出文档里放进 $defs，用到的地方换成 $ref，客户端生成类型时得到具名类型而不是重复的内联结构。
+ * 只影响导出格式；schemaHash 仍按展开后的 schema 计算，与 api.describe 一致。
+ */
+export const NAMED_SCHEMAS: Record<string, TSchema> = {
+  Severity, Presence, Scope, Risk, ApprovalStatus, ApprovalKind, JobState, JobCategory, Verdict, FailureClass, ChangedKind,
+  EventSubject, AoEvent, JobSpec, Job, JobListItem, JobDetail, LogRead, Approval, Duty, Timer, Digest, TaskView, TaskBinding,
+  FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
+  RunSpecParams, MatrixSpecParams, DesktopNotification,
+};
+
+type Json = null | boolean | number | string | Json[] | { [k: string]: Json };
+
+/** 把与某个命名结构完全相同的子树换成 $ref（自顶向下，先换大的）。 */
+function factor(node: Json, byCanon: Map<string, string>, self?: string): Json {
+  if (node === null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map((x) => factor(x, byCanon));
+  const name = byCanon.get(canonicalJson(node));
+  if (name !== undefined && name !== self) return { $ref: `#/$defs/${name}` };
+  const out: { [k: string]: Json } = {};
+  for (const [k, v] of Object.entries(node)) out[k] = factor(v, byCanon);
+  return out;
+}
+
 /** 导出为一个 JSON 文档（dist/protocol/gateway.v1.schema.json）。schemaHash 与 api.describe 相同。 */
-export function protocolDocument(p: ProtocolSchemas = PROTOCOL_V1): { $comment: string; api: number; schemaHash: string; methods: Record<string, MethodSchema>; notifications: Record<string, TSchema> } {
+export function protocolDocument(
+  p: ProtocolSchemas = PROTOCOL_V1,
+  named: Record<string, TSchema> = NAMED_SCHEMAS,
+): { $comment: string; api: number; schemaHash: string; $defs: Record<string, unknown>; methods: Record<string, MethodSchema>; notifications: Record<string, TSchema> } {
   const plain = JSON.parse(JSON.stringify({ api: p.api, methods: p.methods, notifications: p.notifications })) as ProtocolSchemas;
+  const defsPlain = JSON.parse(JSON.stringify(named)) as Record<string, Json>;
+  const byCanon = new Map<string, string>();
+  for (const [name, schema] of Object.entries(defsPlain)) if (!byCanon.has(canonicalJson(schema))) byCanon.set(canonicalJson(schema), name);
+  const $defs: Record<string, unknown> = {};
+  for (const [name, schema] of Object.entries(defsPlain)) $defs[name] = factor(schema, byCanon, name);
   return {
     $comment: 'pi-always-on gateway protocol; generated from src/protocol/v1.ts — do not edit',
     api: plain.api,
     schemaHash: schemaHash(plain),
-    methods: plain.methods,
-    notifications: plain.notifications,
+    $defs,
+    methods: factor(plain.methods as unknown as Json, byCanon) as unknown as Record<string, MethodSchema>,
+    notifications: factor(plain.notifications as unknown as Json, byCanon) as unknown as Record<string, TSchema>,
   };
 }
