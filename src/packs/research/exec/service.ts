@@ -25,6 +25,8 @@ import { RUN_CONTRACT, RUN_FILES, type RunExitFile, type RunSpecFile, type RunSt
 import { JobAdapters, inferCategory } from './adapters.ts';
 import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, type Launcher, type TemplateConfig } from './launchers.ts';
 import { Slurm, jobOutcome } from './slurm.ts';
+import type { ExecMonitor } from './monitor-api.ts';
+import { checkGate, matrixNameFromCommand } from './projects.ts';
 import { ExecStore, type StoredJob } from './store.ts';
 
 export interface ExecConfig {
@@ -43,6 +45,8 @@ export interface ExecConfig {
   /** sbatch / 模板作业的调度器查询间隔。 */
   probeIntervalMs?: number;
   slurm?: Slurm;
+  /** 每个 tick 对账后调用的监控（design.md §10）。 */
+  monitor?: ExecMonitor;
   now?: () => number;
 }
 
@@ -126,6 +130,13 @@ export class ExecService {
     }
     if (!JOB_CATEGORIES.includes(category)) throw new RpcError(RpcErrorCode.invalidParams, `invalid category ${category}`);
     if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
+    if (category === 'formal') {
+      // research-experiment-code 项目的 gate（design.md §6.4）；其他项目不适用
+      const gate = checkGate(req.spec.cwd, matrixNameFromCommand(req.spec.command));
+      if (gate.applicable && !gate.ok) {
+        throw new RpcError(RpcErrorCode.denied, `formal-run gate failed: ${gate.reasons.join('; ')}`, gate);
+      }
+    }
     if (launcher.consumesSchedulerJob && this.config.maxActiveSchedulerJobs !== undefined) {
       const active = await this.#slurm.activeJobCount();
       if (active >= this.config.maxActiveSchedulerJobs) {
@@ -281,6 +292,26 @@ export class ExecService {
         } catch (error) {
           // 单个作业的读取错误不影响其他作业；下一轮重试
           void error;
+        }
+      }
+      const monitor = this.config.monitor;
+      if (monitor !== undefined) {
+        try {
+          await monitor.onTick({
+            store: this.store,
+            slurm: this.#slurm,
+            now: this.#now(),
+            activeJobs: this.store.listJobs({ active: true, limit: 1_000 }),
+            emit: (job, type, severity, dedupeKey, payload) => {
+              const ev: NewEvent =
+                job === undefined
+                  ? { type, severity, dedupeKey, subject: {}, payload, owner: 'system', user: process.env['USER'] ?? 'user' }
+                  : this.#event(job, type, severity, dedupeKey, payload);
+              this.store.publish(this.store.appendEvent(ev));
+            },
+          });
+        } catch {
+          // 监控错误不影响对账
         }
       }
     } finally {
@@ -574,6 +605,20 @@ export class ExecService {
   handlers(): Map<string, Handler> {
     const h = new Map<string, Handler>();
     h.set('exec.info', () => this.info());
+    h.set('exec.capacity', async () => {
+      let active: number | undefined;
+      let error: string | undefined;
+      try {
+        active = await this.#slurm.activeJobCount();
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      return { active, cap: this.config.maxActiveSchedulerJobs, error };
+    });
+    h.set('exec.gate', (p) => {
+      const { cwd, matrix } = p as { cwd: string; matrix?: string };
+      return checkGate(cwd, matrix);
+    });
     h.set('exec.submit', async (p) => this.submit(p as SubmitRequest));
     h.set('exec.attach', (p) => this.attach(p as AttachRequest));
     h.set('exec.stop', async (p) => {

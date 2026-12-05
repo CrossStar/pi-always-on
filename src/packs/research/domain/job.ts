@@ -31,6 +31,8 @@ export interface RunSpec {
   timeoutSeconds?: number;
   /** 额外登记的日志文件（绝对路径或相对 cwd）。 */
   logs?: string[];
+  /** 由 hub 从交代单展开的监控规则（design.md §10.1）。 */
+  watch?: import('./watch.ts').WatchRule[];
 }
 
 export interface WatchSpec {
