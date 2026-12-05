@@ -17,6 +17,8 @@ export interface HelloParams {
   user: string;
   presence: 'present' | 'away';
   cwd: string;
+  name?: string | undefined;
+  host?: string;
 }
 
 export type ClientState = 'connecting' | 'connected' | 'disconnected';
@@ -85,6 +87,8 @@ export class HubClient extends EventEmitter {
       this.#peer = peer;
       peer.onNotification('events.available', (p) => this.emit('events', p));
       peer.onNotification('session.presence', (p) => this.emit('presence', p));
+      peer.onNotification('task.observer', (p) => this.emit('observer', p));
+      peer.onNotification('session.warning', (p) => this.emit('warning', p));
       peer.once('close', () => {
         if (this.#peer === peer) this.#peer = undefined;
         this.#setState('disconnected');

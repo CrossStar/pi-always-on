@@ -6,7 +6,7 @@ import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/ev
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
-import { HubStore, type Approval, type Duty } from './store.ts';
+import { HubStore, isTaskId, type Approval, type Duty, type Task } from './store.ts';
 import type { AdmissionDecision, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
 
 export interface HubConfig {
@@ -34,7 +34,15 @@ interface SessionState {
   manualAway: boolean;
   lastInputAt: number;
   cwd: string | undefined;
+  name: string | undefined;
+  host: string | undefined;
+  /** 绑定的任务（D35）。 */
+  task: string | undefined;
+  /** 任务已被其他会话接管时为只读观察。 */
+  observer: boolean;
 }
+
+export type Scope = 'task' | 'session' | 'project' | 'all';
 
 const CLAIM_RECLAIM_MS = 120_000;
 
@@ -107,15 +115,47 @@ export class HubService {
   }
 
   presenceOf(owner: string): Presence | 'offline' {
+    if (isTaskId(owner)) {
+      const driver = this.store.task(owner)?.driver;
+      return driver === undefined ? 'offline' : this.presenceOf(driver);
+    }
     const s = this.#sessions.get(owner);
     return s === undefined ? 'offline' : s.presence;
+  }
+
+  /** 会话提交作业时的 owner：绑定任务且是主驾驶时为任务，否则为会话。 */
+  ownerFor(sessionId: string): string {
+    const st = this.#sessions.get(sessionId);
+    return st?.task !== undefined && !st.observer ? st.task : sessionId;
+  }
+
+  /** 事件 owner 的显示标签：任务标题或会话名。 */
+  label(owner: string): string {
+    if (isTaskId(owner)) return this.store.task(owner)?.title ?? owner;
+    const st = this.#sessions.get(owner);
+    const info = this.store.session(owner);
+    const name = st?.name ?? info?.name;
+    const cwd = st?.cwd ?? info?.cwd;
+    return [name, cwd === undefined ? undefined : cwd.split('/').filter((x) => x.length > 0).pop()].filter((x) => x !== undefined).join(' · ') || owner.slice(0, 8);
+  }
+
+  #consumersFor(sessionId: string): string[] {
+    const st = this.#sessions.get(sessionId);
+    const out = [`session:${sessionId}`];
+    if (st?.task !== undefined && !st.observer) out.push(`task:${st.task}`);
+    return out;
+  }
+
+  #driverPeer(owner: string): RpcPeer | undefined {
+    const sessionId = isTaskId(owner) ? this.store.task(owner)?.driver : owner;
+    return sessionId === undefined ? undefined : this.#sessions.get(sessionId)?.peer;
   }
 
   async #route(event: AoEvent): Promise<void> {
     const presence = this.presenceOf(event.owner);
     const consumer = this.#consumerFor(event, presence);
     this.store.addDelivery(event.id, consumer);
-    if (consumer.startsWith('session:')) this.#sessions.get(event.owner)?.peer.notify('events.available', { count: this.store.pendingCount(consumer) });
+    if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
     if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present') {
       this.#notifyChannels(event);
     }
@@ -129,6 +169,8 @@ export class HubService {
   }
 
   #consumerFor(event: AoEvent, presence: Presence | 'offline'): string {
+    // 任务的事件始终进任务队列：换会话、换主驾驶都不用搬动（D35）
+    if (isTaskId(event.owner)) return `task:${event.owner}`;
     if (presence !== 'offline') return `session:${event.owner}`;
     if (this.config.agentEnabled === true && event.subject.brief !== undefined && wantsWake(event)) return 'agent';
     return `digest:${event.owner}`;
@@ -144,8 +186,9 @@ export class HubService {
   }
 
   notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void {
+    const title = `[${this.label(m.owner)}] ${m.title}`;
     for (const ch of this.#channels) {
-      this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title: m.title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner });
+      this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner });
     }
   }
 
@@ -160,6 +203,16 @@ export class HubService {
       const to = this.config.agentEnabled === true ? 'agent' : `digest:${owner}`;
       const moved = this.store.reassign(`session:${owner}`, to);
       if (moved > 0) this.#log(`[route] session ${owner} offline; ${moved} event(s) → ${to}`);
+    }
+    // 任务没有在线主驾驶超过宽限期 → 交给后台 agent（若启用）
+    if (this.config.agentEnabled === true) {
+      for (const t of this.store.tasks('active')) {
+        if (t.driver !== undefined && this.#sessions.has(t.driver)) continue;
+        const since = t.driver === undefined ? t.updatedAt : (this.#offlineSince.get(t.driver) ?? t.updatedAt);
+        if (now - since < (this.config.handoffGraceMs ?? 600_000)) continue;
+        const moved = this.store.reassign(`task:${t.id}`, 'agent');
+        if (moved > 0) this.#log(`[route] task ${t.title} has no driver; ${moved} event(s) → agent`);
+      }
     }
     // 闲置自动离开（D24）
     for (const [, s] of this.#sessions) {
@@ -349,6 +402,84 @@ export class HubService {
     };
   }
 
+  #taskView(t: Task): Record<string, unknown> {
+    const driverState = t.driver === undefined ? undefined : this.#sessions.get(t.driver);
+    return {
+      id: t.id,
+      title: t.title,
+      project: t.project,
+      worktree: t.worktree,
+      branch: t.branch,
+      status: t.status,
+      driver: t.driver,
+      driverOnline: driverState !== undefined,
+      driverLabel: t.driver === undefined ? undefined : this.label(t.driver),
+      pending: this.store.pendingCount(`task:${t.id}`),
+      createdAt: t.createdAt,
+    };
+  }
+
+  /** 会话绑定任务并成为主驾驶；先前的主驾驶变为只读观察（D35）。 */
+  #bind(sessionId: string, task: Task, explicit: boolean): Record<string, unknown> {
+    const st = this.#sessions.get(sessionId);
+    if (st === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'session not registered');
+    const warnings: string[] = [];
+    const previous = task.driver;
+    if (previous !== undefined && previous !== sessionId && this.#sessions.has(previous)) {
+      if (!explicit) {
+        // 自动恢复绑定时不抢主驾驶，只做观察
+        st.task = task.id;
+        st.observer = true;
+        this.store.bindSession(sessionId, task.id);
+        return { ...this.#taskView(task), observer: true, warnings: [`task is driven by ${this.label(previous)}; this session observes only`] };
+      }
+      const prevState = this.#sessions.get(previous)!;
+      prevState.observer = true;
+      prevState.peer.notify('task.observer', { task: task.id, title: task.title, by: this.label(sessionId) });
+    }
+    // 旧任务：若本会话是主驾驶，则释放
+    if (st.task !== undefined && st.task !== task.id) {
+      const old = this.store.task(st.task);
+      if (old?.driver === sessionId) this.store.setTaskDriver(old.id, undefined);
+    }
+    st.task = task.id;
+    st.observer = false;
+    this.store.setTaskDriver(task.id, sessionId);
+    this.store.bindSession(sessionId, task.id);
+    // 交给 agent 的事件收回到任务队列
+    this.store.reassignOwned('agent', `task:${task.id}`, task.id);
+    // 共用工作树提醒
+    for (const other of this.store.tasks('active')) {
+      if (other.id === task.id || other.project === undefined || other.project !== task.project) continue;
+      if (other.driver !== undefined && this.#sessions.has(other.driver)) {
+        warnings.push(`task "${other.title}" is also active in ${task.project}; parallel edits in one working tree can overwrite each other and break the formal-run gate — consider /ao task new --worktree`);
+      }
+    }
+    const fresh = this.store.task(task.id)!;
+    const digest = this.digest(task.id, fresh.lastDigestSeq);
+    this.store.setTaskDigestSeq(task.id, this.store.latestSeq());
+    return { ...this.#taskView(fresh), observer: false, warnings, digest };
+  }
+
+  /** 视图范围对应的 owner 集合；undefined 表示不过滤。 */
+  #allowedOwners(peer: RpcPeer, scope: Scope): Set<string> | undefined {
+    if (scope === 'all') return undefined;
+    const sessionId = peer.state.get('session') as string | undefined;
+    if (sessionId === undefined) return undefined;
+    const st = this.#sessions.get(sessionId);
+    const out = new Set<string>([sessionId]);
+    if (scope === 'session') return out;
+    if (st?.task !== undefined) out.add(st.task);
+    if (scope === 'task') return st?.task === undefined ? out : new Set([st.task]);
+    // project：同目录的任务与会话
+    const cwd = st?.cwd;
+    if (cwd !== undefined) {
+      for (const t of this.store.tasks()) if (t.project === cwd) out.add(t.id);
+      for (const info of this.store.sessions(0)) if (info.cwd === cwd) out.add(info.id);
+    }
+    return out;
+  }
+
   handlers(): Map<string, Handler> {
     const h = new Map<string, Handler>();
     h.set('hub.info', () => ({
@@ -364,11 +495,29 @@ export class HubService {
 
     // 会话
     h.set('session.hello', (p, { peer }) => {
-      const { sessionId, user, presence, cwd } = p as { sessionId: string; user?: string; presence?: Presence; cwd?: string };
+      const { sessionId, user, presence, cwd, name, host } = p as { sessionId: string; user?: string; presence?: Presence; cwd?: string; name?: string; host?: string };
       const u = user ?? 'user';
       const prev = this.#sessions.get(sessionId);
-      if (prev !== undefined && prev.peer !== peer) prev.peer.close();
-      this.#sessions.set(sessionId, { peer, user: u, presence: presence ?? 'present', manualAway: presence === 'away', lastInputAt: Date.now(), cwd });
+      const warnings: string[] = [];
+      if (prev !== undefined && prev.peer !== peer) {
+        // 同一会话被两处打开：警告双方，不静默挤掉（pi 会话文件被两处写入会分叉）
+        warnings.push('this session is also open elsewhere; writing to the same session file from two pi processes forks its history');
+        prev.peer.notify('session.warning', { message: 'this session was opened in another pi process' });
+      }
+      const info = this.store.session(sessionId);
+      const state: SessionState = {
+        peer,
+        user: u,
+        presence: presence ?? 'present',
+        manualAway: presence === 'away',
+        lastInputAt: Date.now(),
+        cwd,
+        name: name ?? info?.name,
+        host,
+        task: undefined,
+        observer: false,
+      };
+      this.#sessions.set(sessionId, state);
       this.#offlineSince.delete(sessionId);
       peer.state.set('session', sessionId);
       peer.once('close', () => {
@@ -377,12 +526,27 @@ export class HubService {
           this.#offlineSince.set(sessionId, Date.now());
         }
       });
-      // 收回：摘要中、以及交给 agent 但尚未处理的事件回到会话
       this.store.reassign(`digest:${sessionId}`, `session:${sessionId}`);
-      const { lastDigestSeq } = this.store.touchSession(sessionId, u);
+      this.store.reassignOwned('agent', `session:${sessionId}`, sessionId);
+      const { lastDigestSeq } = this.store.touchSession(sessionId, u, { name: state.name, cwd, host });
       const digest = this.digest(sessionId, lastDigestSeq);
       this.store.setDigestSeq(sessionId, this.store.latestSeq());
-      return { digest, pending: this.store.pendingCount(`session:${sessionId}`) };
+      // 恢复上次的任务绑定（resume 同一会话）
+      let task: Record<string, unknown> | undefined;
+      const boundId = info?.task;
+      const bound = boundId === undefined ? undefined : this.store.task(boundId);
+      if (bound !== undefined && bound.status === 'active') task = this.#bind(sessionId, bound, false);
+      const candidates = cwd === undefined ? [] : this.store.tasks('active').filter((t) => t.project === cwd && t.id !== bound?.id).map((t) => this.#taskView(t));
+      return { digest, pending: this.store.pendingCount(`session:${sessionId}`), task, candidates, warnings };
+    });
+    h.set('session.update', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      const { name } = p as { name?: string };
+      if (name !== undefined) {
+        state.name = name;
+        this.store.renameSession(id, name);
+      }
+      return { ok: true };
     });
     h.set('session.presence', (p, { peer }) => {
       const { state } = this.#session(peer);
@@ -400,15 +564,98 @@ export class HubService {
     h.set('events.claim', (p, { peer }) => {
       const { id } = this.#session(peer);
       const { limit } = (p ?? {}) as { limit?: number };
-      return this.store.claim(`session:${id}`, limit ?? 20, CLAIM_RECLAIM_MS);
+      return this.store.claim(this.#consumersFor(id), limit ?? 20, CLAIM_RECLAIM_MS);
     });
     h.set('events.ack', (p, { peer }) => {
       const { id } = this.#session(peer);
-      return { acked: this.store.ack(`session:${id}`, (p as { ids: string[] }).ids) };
+      return { acked: this.store.ack(this.#consumersFor(id), (p as { ids: string[] }).ids) };
     });
     h.set('digest.get', (p, { peer }) => {
       const { id } = this.#session(peer);
-      return this.digest(id, (p as { sinceSeq?: number } | undefined)?.sinceSeq ?? 0);
+      return this.digest(this.ownerFor(id), (p as { sinceSeq?: number } | undefined)?.sinceSeq ?? 0);
+    });
+    h.set('sessions.list', (p, { peer }) => {
+      const { id: me } = this.#session(peer);
+      const days = (p as { days?: number } | undefined)?.days ?? 7;
+      return this.store.sessions(Date.now() - days * 86_400_000).map((info) => {
+        const live = this.#sessions.get(info.id);
+        const taskId = live?.task ?? info.task;
+        const task = taskId === undefined ? undefined : this.store.task(taskId);
+        return {
+          id: info.id,
+          me: info.id === me,
+          name: live?.name ?? info.name,
+          cwd: live?.cwd ?? info.cwd,
+          host: live?.host ?? info.host,
+          online: live !== undefined,
+          presence: live?.presence ?? 'offline',
+          task: task === undefined ? undefined : { id: task.id, title: task.title, driver: task.driver === info.id },
+          lastSeen: info.lastSeen,
+          pending: this.store.pendingCount(`session:${info.id}`) + (task !== undefined && task.driver === info.id ? this.store.pendingCount(`task:${task.id}`) : 0),
+        };
+      });
+    });
+
+    // 任务（D35）
+    h.set('tasks.create', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      const { title, project, worktree, branch } = p as { title: string; project?: string; worktree?: boolean; branch?: string };
+      if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
+      const task = this.store.createTask({ title: title.trim(), project: project ?? state.cwd, worktree: worktree === true, branch, user: state.user, driver: id });
+      return this.#bind(id, task, true);
+    });
+    h.set('tasks.use', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const { task: raw, takeover } = p as { task: string; takeover?: boolean };
+      const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? this.store.tasks('active').find((t) => t.title === raw)?.id ?? raw;
+      const task = this.store.task(tid);
+      if (task === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${raw}`);
+      if (task.status !== 'active') throw new RpcError(RpcErrorCode.conflict, `task ${task.title} is closed`);
+      const driver = task.driver;
+      if (driver !== undefined && driver !== id && this.#sessions.has(driver) && takeover !== true) {
+        throw new RpcError(RpcErrorCode.conflict, `task "${task.title}" is driven by another online session (${this.label(driver)}); pass takeover to take it over`, { driver });
+      }
+      return this.#bind(id, task, true);
+    });
+    h.set('tasks.leave', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      void p;
+      if (state.task !== undefined) {
+        const t = this.store.task(state.task);
+        if (t?.driver === id) this.store.setTaskDriver(t.id, undefined);
+      }
+      state.task = undefined;
+      state.observer = false;
+      this.store.bindSession(id, undefined);
+      return { ok: true };
+    });
+    h.set('tasks.list', (p, { peer }) => {
+      const { state } = this.#session(peer);
+      const { scope, status } = (p ?? {}) as { scope?: 'project' | 'all'; status?: Task['status'] };
+      return this.store
+        .tasks(status ?? 'active')
+        .filter((t) => scope !== 'project' || t.project === state.cwd)
+        .map((t) => this.#taskView(t));
+    });
+    h.set('tasks.current', (_p, { peer }) => {
+      const { state } = this.#session(peer);
+      const t = state.task === undefined ? undefined : this.store.task(state.task);
+      return t === undefined ? null : { ...this.#taskView(t), observer: state.observer };
+    });
+    h.set('tasks.close', (p, { peer }) => {
+      const { state } = this.#session(peer);
+      const raw = (p as { task?: string } | undefined)?.task ?? state.task;
+      if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'no task given and none bound');
+      const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw;
+      this.store.setTaskStatus(tid, 'closed');
+      for (const [sid, st] of this.#sessions) {
+        if (st.task === tid) {
+          st.task = undefined;
+          st.observer = false;
+          this.store.bindSession(sid, undefined);
+        }
+      }
+      return { ok: true };
     });
 
     // 作业
@@ -416,33 +663,40 @@ export class HubService {
       const { id, state } = this.#session(peer);
       const params = p as Record<string, unknown> & { exec?: string };
       const exec = params.exec ?? this.config.defaultExec;
-      const request = { ...params, owner: id, user: state.user };
+      const owner = this.ownerFor(id);
+      const request = { ...params, owner, user: state.user };
       delete (request as { exec?: string }).exec;
+      const hints: string[] = [];
+      if (!isTaskId(owner) && params['category'] === 'formal') hints.push('this session is not bound to a task; create one with /ao task new <title> so results and events stay attached to the work line');
+      if (state.observer) hints.push('this session only observes its task; the job belongs to the session');
       const decision = this.#admit('run.submit', { ...request, exec }, id);
       if (decision.decision === 'deny') throw new RpcError(RpcErrorCode.denied, decision.reason);
       if (decision.decision === 'ask') {
-        const a = this.requestApproval({ ...decision.approval, owner: id, user: state.user, requestedBy: `session:${id}`, action: { type: 'submit', exec, request } });
-        return { pendingApproval: a.id };
+        const a = this.requestApproval({ ...decision.approval, owner, user: state.user, requestedBy: `session:${id}`, action: { type: 'submit', exec, request } });
+        return { pendingApproval: a.id, hints };
       }
       const job = await this.callExec<{ id: string }>(exec, 'exec.submit', request);
       this.store.indexJob(job.id, exec);
-      return { job, exec };
+      return { job, exec, hints };
     });
     h.set('run.attach', async (p, { peer }) => {
       const { id, state } = this.#session(peer);
       const params = p as Record<string, unknown> & { exec?: string };
       const exec = params.exec ?? this.config.defaultExec;
-      const job = await this.callExec<{ id: string }>(exec, 'exec.attach', { ...params, owner: id, user: state.user });
+      const job = await this.callExec<{ id: string }>(exec, 'exec.attach', { ...params, owner: this.ownerFor(id), user: state.user });
       this.store.indexJob(job.id, exec);
       return { job, exec };
     });
-    h.set('jobs.list', async (p) => {
-      const params = (p ?? {}) as { exec?: string; active?: boolean; limit?: number };
+    h.set('jobs.list', async (p, { peer }) => {
+      const params = (p ?? {}) as { exec?: string; active?: boolean; limit?: number; scope?: Scope };
+      const allowed = this.#allowedOwners(peer, params.scope ?? 'all');
       const execs = params.exec === undefined ? [...this.links.keys()] : [params.exec];
       const out: { exec: string; jobs: unknown[]; error?: string }[] = [];
       for (const exec of execs) {
         try {
-          out.push({ exec, jobs: await this.callExec<unknown[]>(exec, 'exec.jobs', { active: params.active, limit: params.limit }) });
+          const jobs = await this.callExec<{ owner: string }[]>(exec, 'exec.jobs', { active: params.active, limit: allowed === undefined ? params.limit : 1_000 });
+          const filtered = allowed === undefined ? jobs : jobs.filter((j) => allowed.has(j.owner)).slice(0, params.limit ?? 200);
+          out.push({ exec, jobs: filtered.map((j) => ({ ...j, ownerLabel: this.label(j.owner) })) });
         } catch (error) {
           out.push({ exec, jobs: [], error: error instanceof Error ? error.message : String(error) });
         }
@@ -489,7 +743,7 @@ export class HubService {
         action: { type: 'stop', exec, jobId: id },
         evidence: [`launcher ${detail.job.spec.launcher ?? ''}`],
         requestedBy: `session:${session}`,
-        owner: session,
+        owner: this.ownerFor(session),
         user: state.user,
       };
       if (detail.job.brief !== undefined) req.duty = detail.job.brief;
@@ -501,7 +755,14 @@ export class HubService {
     });
 
     // 审批
-    h.set('approvals.list', (p) => this.store.approvals((p as { status?: Approval['status'] } | undefined)?.status));
+    h.set('approvals.list', (p, { peer }) => {
+      const { status, scope } = (p ?? {}) as { status?: Approval['status']; scope?: Scope };
+      const allowed = this.#allowedOwners(peer, scope ?? 'all');
+      return this.store
+        .approvals(status)
+        .filter((a) => allowed === undefined || allowed.has(a.owner))
+        .map((a) => ({ ...a, ownerLabel: this.label(a.owner) }));
+    });
     h.set('approvals.answer', async (p, { peer }) => {
       this.#session(peer);
       const { id, decision } = p as { id: string; decision: 'approved' | 'denied' };
@@ -516,7 +777,8 @@ export class HubService {
       const packName = pack ?? 'research';
       const errors = this.#packs.find((x) => x.name === packName)?.validateDuty?.({ fields: fields ?? {} }) ?? [];
       if (errors.length > 0) throw new RpcError(RpcErrorCode.invalidParams, errors.join('; '));
-      return this.store.createDuty({ pack: packName, title, owner: id, user: state.user, fields: fields ?? {} });
+      const owner = this.ownerFor(id);
+      return this.store.createDuty({ pack: packName, title, owner, user: state.user, fields: fields ?? {}, task: isTaskId(owner) ? owner : undefined });
     });
     h.set('duties.list', (p) => this.store.duties((p as { status?: Duty['status'] } | undefined)?.status));
     h.set('duties.get', (p) => {

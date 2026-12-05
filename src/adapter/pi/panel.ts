@@ -43,6 +43,9 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     let logSources: string[] = [];
     let logScroll = 0;
     let debug = false;
+    const scopes = ['task', 'project', 'all'] as const;
+    const scopeNames: Record<string, string> = { task: '本任务', project: '本项目', all: '全部' };
+    let scopeIndex = 0;
     let message = '';
     let cache: { width: number; lines: string[] } | undefined;
 
@@ -56,10 +59,10 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
 
     const loadList = async (): Promise<void> => {
       try {
-        const groups = await client.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 100 });
+        const groups = await client.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 100, scope: scopes[scopeIndex] });
         jobs = groups.flatMap((g) => g.jobs.map((j) => ({ ...j, exec: g.exec })));
         jobs.sort((a, b) => (RANK[a.state] ?? 5) - (RANK[b.state] ?? 5) || b.createdAt - a.createdAt);
-        approvals = (await client.call<ApprovalRow[]>('approvals.list', { status: 'pending' })) ?? [];
+        approvals = (await client.call<ApprovalRow[]>('approvals.list', { status: 'pending', scope: scopes[scopeIndex] })) ?? [];
         selected = Math.min(selected, Math.max(0, jobs.length - 1));
         approvalSel = Math.min(approvalSel, Math.max(0, approvals.length - 1));
       } catch (error) {
@@ -102,14 +105,15 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
 
     const renderList = (width: number): string[] => {
       const now = Date.now();
-      const lines = [header(`需要你(${approvals.length})  任务(${jobs.length})   a 审批 · Enter 详情 · l 日志 · r 刷新 · ? 调试 · Esc 关闭`)];
+      const lines = [header(`${scopeNames[scopes[scopeIndex] ?? 'task'] ?? ''}  需要你(${approvals.length})  作业(${jobs.length})   Tab 范围 · a 审批 · Enter 详情 · l 日志 · r 刷新 · ? 调试 · Esc 关闭`)];
       if (approvals.length > 0) lines.push(theme.fg('warning', `⚠ ${approvals.length} 项待审批：${approvals[0]?.title ?? ''}${approvals.length > 1 ? ' …' : ''}（按 a 处理）`));
       if (jobs.length === 0) lines.push(theme.fg('dim', '  （暂无任务）'));
       jobs.forEach((j, i) => {
         const age = j.endedAt !== undefined ? duration(j.endedAt - (j.startedAt ?? j.createdAt)) : duration(now - (j.startedAt ?? j.createdAt));
         const extra = j.failure !== undefined ? ` ${j.failure}` : j.verdict !== undefined && j.verdict !== 'consistent' ? ` ${j.verdict}` : '';
         const id = debug ? j.id : shortJob(j.id);
-        const row = `${i === selected ? '› ' : '  '}${theme.fg(STATE_COLOR[j.state] ?? 'dim', j.state.padEnd(9))} ${id}  ${j.name}  ${theme.fg('dim', j.category)}  ${age}${extra}  ${theme.fg('dim', j.exec)}`;
+        const owner = scopes[scopeIndex] === 'task' ? '' : `  ${theme.fg('dim', (j as JobSummary & { ownerLabel?: string }).ownerLabel ?? '')}`;
+        const row = `${i === selected ? '› ' : '  '}${theme.fg(STATE_COLOR[j.state] ?? 'dim', j.state.padEnd(9))} ${id}  ${j.name}  ${theme.fg('dim', j.category)}  ${age}${extra}  ${theme.fg('dim', j.exec)}${owner}`;
         lines.push(row);
       });
       if (message.length > 0) lines.push(theme.fg('error', message));
@@ -206,6 +210,11 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
             void loadDetail().then(loadLogs);
           } else if (data === 'a') view = 'approvals';
           else if (data === 'r') void loadList();
+          else if (data === '\t') {
+            scopeIndex = (scopeIndex + 1) % scopes.length;
+            selected = 0;
+            void loadList();
+          }
         } else if (view === 'detail') {
           if (data === 'l') {
             view = 'logs';

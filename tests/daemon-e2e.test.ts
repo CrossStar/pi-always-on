@@ -101,3 +101,45 @@ test('hub reconnect: a second hello on the same session replaces the first conne
   assert.ok(r.digest);
   other.close();
 });
+
+test('tasks: bind, conflict, takeover, task-routed delivery and scoped listing (D35)', async () => {
+  const cwd = mkdtempSync(join(tmpdir(), 'ao-e2e-task-'));
+  const a = await connectLocal(socketAddress(home, 'hub'));
+  const b = await connectLocal(socketAddress(home, 'hub'));
+  await a.call('session.hello', { sessionId: 'sa', user: 'me', cwd, name: 'A' });
+  const helloB = (await b.call('session.hello', { sessionId: 'sb', user: 'me', cwd, name: 'B' })) as { candidates: unknown[] };
+  assert.equal(helloB.candidates.length, 0);
+  const task = (await a.call('tasks.create', { title: '复现 GRPO' })) as { id: string; observer: boolean };
+  assert.match(task.id, /^t_/);
+  // B 看到同目录的候选任务；未接管时绑定被拒
+  await assert.rejects(b.call('tasks.use', { task: task.id }), /driven by another online session/);
+  // A 在任务下提交作业
+  const sub = (await a.call('run.submit', { name: 'in-task', category: 'analysis', spec: { command: ['true'], cwd, launcher: 'local' } })) as { job: { id: string; owner: string } };
+  assert.equal(sub.job.owner, task.id);
+  // B 接管：A 收到 observer 通知
+  const observed = new Promise((resolve) => a.onNotification('task.observer', resolve));
+  const tb = (await b.call('tasks.use', { task: task.id, takeover: true })) as { observer: boolean; warnings: string[] };
+  assert.equal(tb.observer, false);
+  await observed;
+  // 作业终态事件投递给 B（当前主驾驶），A 收不到
+  const claimed = await waitFor(async () => {
+    const c = (await b.call('events.claim', { limit: 50 })) as { events: AoEvent[] };
+    const t = c.events.find((e) => e.type === 'research.job.terminal' && e.subject.job === sub.job.id);
+    return t === undefined ? undefined : c;
+  });
+  await b.call('events.ack', { ids: claimed.events.map((e) => e.id) });
+  const forA = (await a.call('events.claim', { limit: 50 })) as { events: AoEvent[] };
+  assert.ok(!forA.events.some((e) => e.subject.job === sub.job.id));
+  // 范围过滤：本任务只含任务的作业
+  const scoped = (await b.call('jobs.list', { scope: 'task' })) as { jobs: { id: string }[] }[];
+  const ids = scoped.flatMap((g) => g.jobs.map((j) => j.id));
+  assert.deepEqual(ids, [sub.job.id]);
+  const sessions = (await b.call('sessions.list', {})) as { id: string; task?: { title: string; driver: boolean } }[];
+  assert.equal(sessions.find((x) => x.id === 'sb')?.task?.driver, true);
+  assert.equal(sessions.find((x) => x.id === 'sa')?.task?.driver, false);
+  // 第二个任务在同一目录：绑定时提醒共用工作树
+  const other = (await a.call('tasks.create', { title: '实现 idea X' })) as { warnings: string[] };
+  assert.ok(other.warnings.some((w) => w.includes('worktree')));
+  a.close();
+  b.close();
+});

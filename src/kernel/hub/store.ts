@@ -30,7 +30,46 @@ export const HUB_MIGRATIONS: readonly string[] = [
      created_at INTEGER NOT NULL, sent_at INTEGER, UNIQUE(channel, dedupe_key));
    CREATE TABLE job_index(job_id TEXT PRIMARY KEY, exec TEXT NOT NULL);
    CREATE TABLE sessions(id TEXT PRIMARY KEY, user TEXT NOT NULL, last_seen INTEGER NOT NULL, last_digest_seq INTEGER NOT NULL DEFAULT 0);`,
+  // D34：多会话并行，登记会话名、目录、主机
+  `ALTER TABLE sessions ADD COLUMN name TEXT;
+   ALTER TABLE sessions ADD COLUMN cwd TEXT;
+   ALTER TABLE sessions ADD COLUMN host TEXT;`,
+  // D35：任务（工作线）。owner 为任务 ID 的事件走 task:<id> 投递队列
+  `CREATE TABLE tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, project TEXT, worktree INTEGER NOT NULL DEFAULT 0,
+     branch TEXT, user TEXT NOT NULL, driver TEXT, status TEXT NOT NULL, last_digest_seq INTEGER NOT NULL DEFAULT 0,
+     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+   ALTER TABLE sessions ADD COLUMN task TEXT;
+   ALTER TABLE duties ADD COLUMN task TEXT;`,
 ];
+
+export interface Task {
+  id: string;
+  title: string;
+  project: string | undefined;
+  worktree: boolean;
+  branch: string | undefined;
+  user: string;
+  /** 当前主驾驶会话 ID。 */
+  driver: string | undefined;
+  status: 'active' | 'closed';
+  lastDigestSeq: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export function isTaskId(owner: string): boolean {
+  return owner.startsWith('t_');
+}
+
+export interface SessionInfo {
+  id: string;
+  user: string;
+  name: string | undefined;
+  cwd: string | undefined;
+  host: string | undefined;
+  task: string | undefined;
+  lastSeen: number;
+}
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
 export type Risk = 'read' | 'notify' | 'reversible' | 'spend' | 'irreversible' | 'external';
@@ -63,6 +102,7 @@ export interface Duty {
   fields: Record<string, unknown>;
   notes: { at: number; by: string; text: string }[];
   status: 'active' | 'closed';
+  task: string | undefined;
   createdAt: number;
   updatedAt: number;
 }
@@ -132,8 +172,37 @@ function rowToDuty(r: Row): Duty {
     fields: JSON.parse(s(r['fields'])) as Record<string, unknown>,
     notes: JSON.parse(s(r['notes'])) as Duty['notes'],
     status: s(r['status']) as Duty['status'],
+    task: o(r['task'], String),
     createdAt: n(r['created_at']),
     updatedAt: n(r['updated_at']),
+  };
+}
+
+function rowToTask(r: Row): Task {
+  return {
+    id: s(r['id']),
+    title: s(r['title']),
+    project: o(r['project'], String),
+    worktree: n(r['worktree']) === 1,
+    branch: o(r['branch'], String),
+    user: s(r['user']),
+    driver: o(r['driver'], String),
+    status: s(r['status']) as Task['status'],
+    lastDigestSeq: n(r['last_digest_seq']),
+    createdAt: n(r['created_at']),
+    updatedAt: n(r['updated_at']),
+  };
+}
+
+function rowToSession(r: Row): SessionInfo {
+  return {
+    task: o(r['task'], String),
+    id: s(r['id']),
+    user: s(r['user']),
+    name: o(r['name'], String),
+    cwd: o(r['cwd'], String),
+    host: o(r['host'], String),
+    lastSeen: n(r['last_seen']),
   };
 }
 
@@ -260,19 +329,21 @@ export class HubStore {
   }
 
   /** 认领待投递事件；超过 reclaimMs 未确认的 claimed 视为待投递。 */
-  claim(consumer: string, limit: number, reclaimMs: number): { batchId: string; events: AoEvent[] } {
+  claim(consumers: string | readonly string[], limit: number, reclaimMs: number): { batchId: string; events: AoEvent[] } {
+    const list = typeof consumers === 'string' ? [consumers] : [...consumers];
+    const marks = list.map(() => '?').join(',');
     const batchId = newId('b');
     const now = Date.now();
     return this.tx(() => {
       const rows = this.#st
         .get(
-          `SELECT d.event_id FROM deliveries d JOIN events e ON e.id = d.event_id
-           WHERE d.consumer = ? AND (d.status = 'pending' OR (d.status = 'claimed' AND d.updated_at < ?))
+          `SELECT d.event_id, d.consumer FROM deliveries d JOIN events e ON e.id = d.event_id
+           WHERE d.consumer IN (${marks}) AND (d.status = 'pending' OR (d.status = 'claimed' AND d.updated_at < ?))
            ORDER BY e.seq LIMIT ?`,
         )
-        .all(consumer, now - reclaimMs, limit) as { event_id: string }[];
+        .all(...list, now - reclaimMs, limit) as { event_id: string; consumer: string }[];
       const events: AoEvent[] = [];
-      for (const { event_id } of rows) {
+      for (const { event_id, consumer } of rows) {
         this.#st
           .get("UPDATE deliveries SET status = 'claimed', batch_id = ?, attempts = attempts + 1, updated_at = ? WHERE event_id = ? AND consumer = ?")
           .run(batchId, now, event_id, consumer);
@@ -283,11 +354,14 @@ export class HubStore {
     });
   }
 
-  ack(consumer: string, eventIds: readonly string[]): number {
+  ack(consumers: string | readonly string[], eventIds: readonly string[]): number {
+    const list = typeof consumers === 'string' ? [consumers] : [...consumers];
     let changed = 0;
     this.tx(() => {
       for (const id of eventIds) {
-        changed += Number(this.#st.get("UPDATE deliveries SET status = 'done', updated_at = ? WHERE event_id = ? AND consumer = ?").run(Date.now(), id, consumer).changes);
+        for (const consumer of list) {
+          changed += Number(this.#st.get("UPDATE deliveries SET status = 'done', updated_at = ? WHERE event_id = ? AND consumer = ? AND status != 'done'").run(Date.now(), id, consumer).changes);
+        }
       }
     });
     return changed;
@@ -295,6 +369,20 @@ export class HubStore {
 
   pendingCount(consumer: string): number {
     return (this.#st.get("SELECT count(*) AS c FROM deliveries WHERE consumer = ? AND status IN ('pending','claimed')").get(consumer) as { c: number }).c;
+  }
+
+  /** 只转移 owner 为指定值的事件（agent 队列是所有任务共享的）。 */
+  reassignOwned(from: string, to: string, owner: string): number {
+    return Number(
+      this.#st
+        .get(
+          `UPDATE deliveries SET consumer = ?, status = 'pending', updated_at = ?
+           WHERE consumer = ? AND status IN ('pending','claimed')
+             AND event_id IN (SELECT id FROM events WHERE owner = ?)
+             AND NOT EXISTS (SELECT 1 FROM deliveries d2 WHERE d2.event_id = deliveries.event_id AND d2.consumer = ?)`,
+        )
+        .run(to, Date.now(), from, owner, to).changes,
+    );
   }
 
   /** 把某个消费者的未完成投递转给另一个消费者（会话离线 → agent，或收回）。 */
@@ -311,12 +399,29 @@ export class HubStore {
   }
 
   // sessions ----------------------------------------------------------------
-  touchSession(id: string, user: string): { lastDigestSeq: number } {
+  touchSession(id: string, user: string, meta: { name?: string | undefined; cwd?: string | undefined; host?: string | undefined } = {}): { lastDigestSeq: number } {
     this.#st
-      .get('INSERT INTO sessions(id, user, last_seen) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET last_seen = excluded.last_seen')
-      .run(id, user, Date.now());
+      .get(
+        `INSERT INTO sessions(id, user, last_seen, name, cwd, host) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+           last_seen = excluded.last_seen, name = COALESCE(excluded.name, sessions.name),
+           cwd = COALESCE(excluded.cwd, sessions.cwd), host = COALESCE(excluded.host, sessions.host)`,
+      )
+      .run(id, user, Date.now(), meta.name ?? null, meta.cwd ?? null, meta.host ?? null);
     const r = this.#st.get('SELECT last_digest_seq FROM sessions WHERE id = ?').get(id) as { last_digest_seq: number };
     return { lastDigestSeq: r.last_digest_seq };
+  }
+
+  session(id: string): SessionInfo | undefined {
+    const r = this.#st.get('SELECT * FROM sessions WHERE id = ?').get(id) as Row | undefined;
+    return r === undefined ? undefined : rowToSession(r);
+  }
+
+  sessions(sinceMs: number): SessionInfo[] {
+    return (this.db.prepare('SELECT * FROM sessions WHERE last_seen >= ? ORDER BY last_seen DESC').all(sinceMs) as Row[]).map(rowToSession);
+  }
+
+  renameSession(id: string, name: string): void {
+    this.#st.get('UPDATE sessions SET name = ? WHERE id = ?').run(name, id);
   }
 
   setDigestSeq(id: string, seq: number): void {
@@ -327,13 +432,49 @@ export class HubStore {
     return (this.#st.get('SELECT COALESCE(MAX(seq), 0) AS m FROM events').get() as { m: number }).m;
   }
 
+  // tasks -------------------------------------------------------------------
+  createTask(t: { title: string; project: string | undefined; worktree: boolean; branch: string | undefined; user: string; driver: string }): Task {
+    const id = newId('t');
+    const now = Date.now();
+    this.#st
+      .get("INSERT INTO tasks(id, title, project, worktree, branch, user, driver, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?, 'active', ?, ?)")
+      .run(id, t.title, t.project ?? null, t.worktree ? 1 : 0, t.branch ?? null, t.user, t.driver, now, now);
+    return this.task(id)!;
+  }
+
+  task(id: string): Task | undefined {
+    const r = this.#st.get('SELECT * FROM tasks WHERE id = ?').get(id) as Row | undefined;
+    return r === undefined ? undefined : rowToTask(r);
+  }
+
+  tasks(status?: Task['status']): Task[] {
+    const rows = status === undefined ? this.db.prepare('SELECT * FROM tasks ORDER BY updated_at DESC').all() : this.db.prepare('SELECT * FROM tasks WHERE status = ? ORDER BY updated_at DESC').all(status);
+    return (rows as Row[]).map(rowToTask);
+  }
+
+  setTaskDriver(id: string, driver: string | undefined): void {
+    this.#st.get('UPDATE tasks SET driver = ?, updated_at = ? WHERE id = ?').run(driver ?? null, Date.now(), id);
+  }
+
+  setTaskStatus(id: string, status: Task['status']): void {
+    this.#st.get('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?').run(status, Date.now(), id);
+  }
+
+  setTaskDigestSeq(id: string, seq: number): void {
+    this.#st.get('UPDATE tasks SET last_digest_seq = MAX(last_digest_seq, ?) WHERE id = ?').run(seq, id);
+  }
+
+  bindSession(sessionId: string, taskId: string | undefined): void {
+    this.#st.get('UPDATE sessions SET task = ? WHERE id = ?').run(taskId ?? null, sessionId);
+  }
+
   // duties ------------------------------------------------------------------
-  createDuty(d: { pack: string; title: string; owner: string; user: string; fields: Record<string, unknown> }): Duty {
+  createDuty(d: { pack: string; title: string; owner: string; user: string; fields: Record<string, unknown>; task?: string | undefined }): Duty {
     const id = newId('b');
     const now = Date.now();
     this.#st
-      .get("INSERT INTO duties(id, pack, title, owner, user, fields, status, created_at, updated_at) VALUES(?,?,?,?,?,?, 'active', ?, ?)")
-      .run(id, d.pack, d.title, d.owner, d.user, JSON.stringify(d.fields), now, now);
+      .get("INSERT INTO duties(id, pack, title, owner, user, fields, status, created_at, updated_at, task) VALUES(?,?,?,?,?,?, 'active', ?, ?, ?)")
+      .run(id, d.pack, d.title, d.owner, d.user, JSON.stringify(d.fields), now, now, d.task ?? null);
     return this.duty(id)!;
   }
 

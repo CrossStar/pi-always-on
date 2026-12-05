@@ -1,8 +1,9 @@
 // pi 扩展：ao_* 工具、/ao 命令、事件投递、状态栏与小部件（design.md §11.3、§18）。
 
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
-import { join } from 'node:path';
+import { homedir, hostname, userInfo } from 'node:os';
+import { basename, dirname, join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
@@ -37,6 +38,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let client: HubClient | undefined;
   let current: ExtensionContext | undefined;
   let presence: 'present' | 'away' = 'present';
+  let task: { id: string; title: string; observer: boolean } | undefined;
   let pumpTimer: NodeJS.Timeout | undefined;
   let statusTimer: NodeJS.Timeout | undefined;
   let pumping = false;
@@ -110,13 +112,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       return;
     }
     try {
-      const groups = await c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 50 });
-      const approvals = await c.call<{ title: string; id: string }[]>('approvals.list', { status: 'pending' });
+      const groups = await c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 50, scope: 'task' });
+      const approvals = await c.call<{ title: string; id: string }[]>('approvals.list', { status: 'pending', scope: 'task' });
       const jobs = groups.flatMap((g) => g.jobs.map((j) => ({ ...j, exec: g.exec })));
       const running = jobs.filter((j) => j.state === 'running' || j.state === 'admitting');
       const hour = Date.now() - 3_600_000;
       const failedRecent = jobs.filter((j) => (j.state === 'failed' || j.state === 'lost') && (j.endedAt ?? 0) > hour).length;
-      ctx.ui.setStatus('ao', statusLine({ connected: true, target: c.target, running: running.length, failedRecent, approvals: approvals.length, presence }));
+      const taskLabel = task === undefined ? '' : `${task.observer ? '👁 ' : ''}${task.title}  `;
+      ctx.ui.setStatus('ao', taskLabel + statusLine({ connected: true, target: c.target, running: running.length, failedRecent, approvals: approvals.length, presence }));
       const lines: string[] = [];
       const formal = running.filter((j) => j.category === 'formal');
       if (formal.length > 0) lines.push(`ao │ 正式实验运行中 ${formal.length} 个：${formal.slice(0, 3).map((j) => j.name).join('、')}${formal.length > 3 ? ' …' : ''}`);
@@ -140,7 +143,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       presence = p.presence;
       void refreshStatus();
     });
-    c.on('hello', (result: { digest?: Record<string, unknown> }) => {
+    c.on('hello', (result: { digest?: Record<string, unknown>; task?: { id: string; title: string; observer: boolean; warnings?: string[] }; candidates?: { id: string; title: string; driverLabel?: string; driverOnline: boolean }[]; warnings?: string[] }) => {
+      task = result.task === undefined ? undefined : { id: result.task.id, title: result.task.title, observer: result.task.observer };
+      for (const w of [...(result.warnings ?? []), ...(result.task?.warnings ?? [])]) ctx.ui.notify(`ao: ${w}`, 'warning');
+      if (task === undefined && (result.candidates?.length ?? 0) > 0) {
+        const list = (result.candidates ?? []).map((t) => `  ${t.id}  ${t.title}${t.driverOnline ? `（${t.driverLabel ?? '另一会话'} 正在驱动）` : ''}`).join('\n');
+        ctx.ui.notify(`ao: 此目录有进行中的任务，可用 /ao task use <id> 绑定：\n${list}`, 'info');
+      }
       const d = result.digest;
       if (d === undefined) return;
       const approvals = (d['pendingApprovals'] as { title: string }[] | undefined) ?? [];
@@ -155,7 +164,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       pi.sendMessage({ customType: DIGEST_TYPE, content: lines.join('\n'), display: true, details: d }, { deliverAs: 'nextTurn' });
     });
     c.on('state', () => void refreshStatus());
-    void c.connect({ sessionId: ctx.sessionManager.getSessionId(), user: user(), presence, cwd: ctx.cwd });
+    c.on('observer', (p: { title: string; by: string }) => {
+      if (task !== undefined) task.observer = true;
+      ctx.ui.notify(`ao: 任务「${p.title}」已由 ${p.by} 接管；本会话改为只读观察，不再接收该任务的事件`, 'warning');
+      void refreshStatus();
+    });
+    c.on('warning', (p: { message: string }) => ctx.ui.notify(`ao: ${p.message}`, 'warning'));
+    void c.connect({ sessionId: ctx.sessionManager.getSessionId(), user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname() });
     pumpTimer = setInterval(() => void pump(), 5_000);
     pumpTimer.unref();
     statusTimer = setInterval(() => void refreshStatus(), 10_000);
@@ -168,6 +183,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     client?.close();
     client = undefined;
     current = undefined;
+  });
+
+  pi.on('session_info_changed', async () => {
+    const name = pi.getSessionName();
+    if (name !== undefined && client?.state === 'connected') void client.call('session.update', { name }).catch(() => undefined);
   });
 
   pi.on('agent_settled', async (_event, ctx) => {
@@ -262,9 +282,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const req: Record<string, unknown> = { name: p.name, spec, exec: p.exec };
       if (p.category !== undefined) req['category'] = p.category;
       if (p.brief !== undefined) req['brief'] = p.brief;
-      const r = await c.call<{ job?: { id: string; runDir?: string; category: string }; exec?: string; pendingApproval?: string }>('run.submit', req);
-      if (r.pendingApproval !== undefined) return text(`Submission needs the user's approval (${r.pendingApproval}); it will run once approved. Do not resubmit.`);
-      return text(`Submitted ${r.job?.id} (${r.job?.category}) on ${r.exec}; run dir ${r.job?.runDir ?? '?'}. End the turn; the result will arrive as an <ao-events> message.`);
+      const r = await c.call<{ job?: { id: string; runDir?: string; category: string }; exec?: string; pendingApproval?: string; hints?: string[] }>('run.submit', req);
+      const hint = (r.hints ?? []).map((h) => `\nNote: ${h}`).join('');
+      if (r.pendingApproval !== undefined) return text(`Submission needs the user's approval (${r.pendingApproval}); it will run once approved. Do not resubmit.${hint}`);
+      return text(`Submitted ${r.job?.id} (${r.job?.category}) on ${r.exec}; run dir ${r.job?.runDir ?? '?'}. End the turn; the result will arrive as an <ao-events> message.${hint}`);
     },
   });
 
@@ -279,12 +300,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       source: Type.Optional(Type.String({ description: 'Log source name, e.g. stdout, stderr, run.log, slurm' })),
       maxBytes: Type.Optional(Type.Number({ description: 'Max bytes of log text (default 8192, max 65536)' })),
       active: Type.Optional(Type.Boolean()),
+      scope: Type.Optional(lit(['task', 'session', 'project', 'all'])),
     }),
     async execute(_id, params) {
-      const p = params as { id?: string; view?: string; source?: string; maxBytes?: number; active?: boolean };
+      const p = params as { id?: string; view?: string; source?: string; maxBytes?: number; active?: boolean; scope?: string };
       const c = need();
       if (p.id === undefined) {
-        const groups = await c.call<{ exec: string; jobs: JobSummary[]; error?: string }[]>('jobs.list', { active: p.active, limit: 30 });
+        const groups = await c.call<{ exec: string; jobs: JobSummary[]; error?: string }[]>('jobs.list', { active: p.active, limit: 30, scope: p.scope ?? 'task' });
         return text(renderJobList(groups));
       }
       if (p.view === 'logs') {
@@ -343,7 +365,72 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // ---------------------------------------------------------------------------
   // 命令
 
-  const commandHelp = '/ao [list | show <id> | logs <id> [source] | stop <id> | forget <id> | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]';
+  const commandHelp =
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+  async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
+    const [op = '', ...rest] = args;
+    const flags = new Set(rest.filter((a) => a.startsWith('--')));
+    const words = rest.filter((a) => !a.startsWith('--'));
+    const show = (t: { id: string; title: string; observer?: boolean; warnings?: string[]; digest?: Record<string, unknown> }): void => {
+      task = { id: t.id, title: t.title, observer: t.observer === true };
+      ctx.ui.notify(`ao: 本会话已绑定任务「${t.title}」（${t.id}）${t.observer === true ? '，只读观察' : '，为主驾驶'}`, 'info');
+      for (const w of t.warnings ?? []) ctx.ui.notify(`ao: ${w}`, 'warning');
+      void refreshStatus();
+    };
+    switch (op) {
+      case 'new': {
+        const title = words.join(' ').trim();
+        if (title.length === 0) throw new Error('用法：/ao task new <标题> [--worktree]');
+        let project = ctx.cwd;
+        let branch: string | undefined;
+        if (flags.has('--worktree')) {
+          const top = execFileSync('git', ['-C', ctx.cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+          const slug = title.replace(/[^\w\u4e00-\u9fff-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
+          branch = `task/${slug}`;
+          project = join(dirname(top), `${basename(top)}-${slug}`);
+          execFileSync('git', ['-C', top, 'worktree', 'add', '-b', branch, project], { encoding: 'utf8', stdio: 'pipe' });
+        }
+        const t = await c.call<{ id: string; title: string; observer: boolean; warnings?: string[] }>('tasks.create', { title, project, worktree: flags.has('--worktree'), branch });
+        show(t);
+        if (project !== ctx.cwd) ctx.ui.notify(`ao: 已创建 worktree ${project}（分支 ${branch ?? ''}）。请在该目录打开新的 pi 并执行 /ao task use ${t.id}`, 'info');
+        return;
+      }
+      case 'use': {
+        if (words[0] === undefined) throw new Error('用法：/ao task use <id|标题> [--takeover]');
+        try {
+          show(await c.call('tasks.use', { task: words.join(' '), takeover: flags.has('--takeover') }));
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          if (/driven by another online session/.test(msg) && ctx.hasUI && (await ctx.ui.confirm('任务正由另一会话驱动', `${msg}\n\n要接管吗？对方会改为只读观察。`))) {
+            show(await c.call('tasks.use', { task: words.join(' '), takeover: true }));
+          } else throw error;
+        }
+        return;
+      }
+      case 'leave':
+        await c.call('tasks.leave', {});
+        task = undefined;
+        ctx.ui.notify('ao: 已解除任务绑定', 'info');
+        void refreshStatus();
+        return;
+      case 'list': {
+        const list = await c.call<{ id: string; title: string; project?: string; driverLabel?: string; driverOnline: boolean; pending: number }[]>('tasks.list', { scope: words[0] === 'all' ? 'all' : 'project' });
+        ctx.ui.notify(list.map((t) => `${t.id}  ${t.title}  ${t.project ?? ''}${t.driverOnline ? `  ● ${t.driverLabel ?? ''}` : ''}${t.pending > 0 ? `  待处理 ${t.pending}` : ''}`).join('\n') || '没有进行中的任务（/ao task list all 查看全部目录）', 'info');
+        return;
+      }
+      case 'close':
+        await c.call('tasks.close', words[0] === undefined ? {} : { task: words[0] });
+        if (words[0] === undefined || words[0] === task?.id) task = undefined;
+        ctx.ui.notify('ao: 任务已关闭', 'info');
+        void refreshStatus();
+        return;
+      default: {
+        const cur = await c.call<{ id: string; title: string; observer: boolean; project?: string; pending: number } | null>('tasks.current', {});
+        ctx.ui.notify(cur === null ? '本会话未绑定任务。/ao task new <标题> 新建，/ao task list 查看本目录的任务' : `当前任务「${cur.title}」（${cur.id}）${cur.observer ? ' · 只读观察' : ' · 主驾驶'} · ${cur.project ?? ''}`, 'info');
+      }
+    }
+  }
+
   pi.registerCommand('ao', {
     description: 'pi-always-on: panel, jobs, approvals, presence',
     handler: async (args, ctx) => {
@@ -356,8 +443,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             await openPanel(ctx, c);
             return;
           case 'list':
-            ctx.ui.notify(renderJobList(await c.call('jobs.list', { limit: 30 })), 'info');
+            ctx.ui.notify(renderJobList(await c.call('jobs.list', { limit: 30, scope: rest[0] === 'all' ? 'all' : 'task' })), 'info');
             return;
+          case 'task':
+            await taskCommand(rest, ctx, c);
+            return;
+          case 'sessions': {
+            const list = await c.call<{ id: string; me: boolean; name?: string; cwd?: string; host?: string; online: boolean; presence: string; task?: { title: string; driver: boolean }; pending: number; lastSeen: number }[]>('sessions.list', {});
+            ctx.ui.notify(
+              list
+                .map((x) => `${x.me ? '→' : ' '} ${x.online ? (x.presence === 'away' ? '◌' : '●') : '○'} ${x.name ?? x.id.slice(0, 8)}  ${x.task === undefined ? '（未绑定任务）' : `${x.task.driver ? '' : '👁 '}${x.task.title}`}  ${x.host ?? ''}:${x.cwd ?? ''}${x.pending > 0 ? `  待处理 ${x.pending}` : ''}`)
+                .join('\n') || '没有会话',
+              'info',
+            );
+            return;
+          }
           case 'show':
             ctx.ui.notify(renderJobDetail(await c.call('jobs.get', { id: rest[0] })), 'info');
             return;
