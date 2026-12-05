@@ -14,6 +14,7 @@ import type { AoEvent } from '../src/kernel/domain/event.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
+let ticker: NodeJS.Timeout;
 let client: RpcPeer;
 
 // 第一次运行时格子 1 失败；--retry-failed 只重跑未完成的格子
@@ -62,11 +63,13 @@ before(async () => {
   daemon = await startDaemon(home, () => {});
   client = await connectLocal(socketAddress(home, 'hub'));
   await client.call('session.hello', { sessionId: 'x1', user: 'me', cwd: home, presence: 'present' });
-  setInterval(() => void daemon.hub?.tick(), 100).unref();
+  ticker = setInterval(() => void daemon.hub?.tick(), 100);
+  ticker.unref();
 });
 
 after(async () => {
   client.close();
+  clearInterval(ticker);
   await daemon.shutdown('test');
 });
 

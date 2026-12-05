@@ -129,7 +129,10 @@ export class ExecService {
     this.#timer = undefined;
   }
 
+  #closed = false;
+
   close(): void {
+    this.#closed = true;
     this.stop();
     this.store.close();
   }
@@ -325,7 +328,7 @@ export class ExecService {
   // 跟踪循环
 
   async tick(): Promise<void> {
-    if (this.#ticking) return;
+    if (this.#ticking || this.#closed) return;
     this.#ticking = true;
     try {
       for (const job of this.store.listJobs({ active: true, limit: 1_000 })) {

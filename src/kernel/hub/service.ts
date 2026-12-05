@@ -123,8 +123,13 @@ export class HubService {
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
   }
 
+  #closed = false;
+
   async close(): Promise<void> {
+    this.#closed = true;
     if (this.#timer !== undefined) clearInterval(this.#timer);
+    // 等正在执行的 tick 结束，避免它访问已关闭的数据库
+    for (let i = 0; i < 250 && this.#ticking; i += 1) await new Promise((r) => setTimeout(r, 20));
     for (const link of this.links.values()) link.close();
     for (const ch of this.#channels) await ch.close?.();
     this.agentDuty.close();
@@ -241,8 +246,8 @@ export class HubService {
   #ticking = false;
 
   async tick(now = Date.now()): Promise<void> {
-    // 不可重入：两次 tick 重叠会让矩阵补位重复提交
-    if (this.#ticking) return;
+    // 不可重入：两次 tick 重叠会让矩阵补位重复提交；关闭后不再访问数据库
+    if (this.#ticking || this.#closed) return;
     this.#ticking = true;
     try {
       await this.#tick(now);

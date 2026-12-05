@@ -13,6 +13,7 @@ import type { AoEvent } from '../src/kernel/domain/event.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
+let ticker: NodeJS.Timeout;
 let client: RpcPeer;
 
 before(async () => {
@@ -23,11 +24,13 @@ before(async () => {
   client = await connectLocal(socketAddress(home, 'hub'));
   await client.call('session.hello', { sessionId: 'm1', user: 'me', cwd: home });
   // hub 的周期任务默认 2 秒；测试里加快
-  setInterval(() => void daemon.hub?.tick(), 100).unref();
+  ticker = setInterval(() => void daemon.hub?.tick(), 100);
+  ticker.unref();
 });
 
 after(async () => {
   client.close();
+  clearInterval(ticker);
   await daemon.shutdown('test');
 });
 
