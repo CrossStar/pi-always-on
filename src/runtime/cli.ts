@@ -187,7 +187,22 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
+/**
+ * node:sqlite 在 Node 22/24 上会打印 ExperimentalWarning，每条命令都带两行噪音。
+ * 警告经 process.nextTick 派发，这里（模块求值时、同步）替换监听器即可只过滤这一条。
+ */
+export function silenceSqliteWarning(): void {
+  const listeners = process.listeners('warning');
+  process.removeAllListeners('warning');
+  process.on('warning', (w) => {
+    if (w.name === 'ExperimentalWarning' && /SQLite/i.test(w.message)) return;
+    if (listeners.length > 0) for (const l of listeners) l(w);
+    else process.stderr.write(`${w.name}: ${w.message}\n`);
+  });
+}
+
 const invokedDirectly = process.argv[1] !== undefined && /cli\.(mjs|ts)$/.test(process.argv[1]);
+if (invokedDirectly) silenceSqliteWarning();
 if (invokedDirectly) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),

@@ -127,8 +127,12 @@ export class RpcPeer extends EventEmitter {
     return () => set.delete(handler);
   }
 
-  close(): void {
-    this.#shutdown(new RpcError(RpcErrorCode.closed, `connection ${this.name} closed`));
+  /** 关闭原因（例如 ssh 退出时远端的最后几行 stderr），供上层展示。 */
+  closeReason: string | undefined;
+
+  close(reason?: string): void {
+    if (!this.#closed && reason !== undefined) this.closeReason = reason;
+    this.#shutdown(new RpcError(RpcErrorCode.closed, reason ?? `connection ${this.name} closed`));
     this.#stream.end();
     this.#stream.destroy();
   }

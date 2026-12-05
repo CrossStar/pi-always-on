@@ -246,7 +246,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       name: Type.String({ description: 'Short human-readable job name' }),
       command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'argv array, or a shell string (run with bash -c)' })),
       cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host; defaults to the session cwd' })),
-      exec: Type.Optional(Type.String({ description: 'Exec peer name, e.g. "moon"; defaults to the hub default' })),
+      exec: Type.Optional(Type.String({ description: 'Exec name (a configured machine). Omit to use the hub default. If the name is unknown the error lists the configured execs; only the user can add a machine (/ao peers add <name> --ssh <host>), so ask them instead of editing config files.' })),
       launcher: Type.Optional(Type.String({ description: 'local (default), sbatch, or a registered template name' })),
       launcherArgs: Type.Optional(Type.Record(Type.String(), Type.String())),
       category: Type.Optional(lit(['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'])),
@@ -317,8 +317,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       if (p.attach !== undefined) {
         const watch: Record<string, unknown> = { slurm: { jobId: p.attach.slurmJobId, ...(p.attach.arrayTaskId === undefined ? {} : { arrayTaskId: p.attach.arrayTaskId }) } };
         if (p.attach.files !== undefined) watch['files'] = p.attach.files;
-        const r = await c.call<{ job: { id: string }; exec: string }>('run.attach', { name: p.name, watch, exec: p.exec, brief: p.brief });
-        return text(`Attached ${r.job.id} on ${r.exec} to Slurm job ${p.attach.slurmJobId}. The terminal state will arrive as an <ao-events> message.`);
+        const r = await c.call<{ job: { id: string; warnings?: string[] }; exec: string }>('run.attach', { name: p.name, watch, exec: p.exec, brief: p.brief });
+        const warn = (r.job.warnings ?? []).map((w) => `\nWarning: ${w}`).join('');
+        return text(`Attached ${r.job.id} on ${r.exec} to Slurm job ${p.attach.slurmJobId}. The terminal state will arrive as an <ao-events> message.${warn}`);
       }
       if (p.command === undefined) throw new Error('command is required unless attach is given');
       const spec: Record<string, unknown> = { command: p.command, cwd: p.cwd ?? ctx.cwd, launcher: p.launcher ?? 'local' };
@@ -460,7 +461,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -686,9 +687,32 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             void refreshStatus();
             return;
           }
-          case 'peers':
-            ctx.ui.notify(JSON.stringify(await c.call('peers.list'), null, 2), 'info');
+          case 'peers': {
+            if (rest[0] === 'add') {
+              const name = rest[1];
+              const flag = (k: string): string | undefined => {
+                const i = rest.indexOf(k);
+                return i < 0 ? undefined : rest[i + 1];
+              };
+              const ssh = flag('--ssh') ?? name;
+              if (name === undefined || name.startsWith('--')) throw new Error('用法：/ao peers add <名字> [--ssh <主机或别名>] [--home <远端目录>] [--default]');
+              ctx.ui.notify(`ao: 正在部署并连接 ${name}（ssh ${ssh}），可能需要一分钟…`, 'info');
+              const params: Record<string, unknown> = { name, ssh, makeDefault: rest.includes('--default') };
+              const h = flag('--home');
+              if (h !== undefined) params['home'] = h;
+              const r = await c.call<{ ok: boolean; error?: string; default?: boolean }>('peers.add', params, 180_000);
+              ctx.ui.notify(r.ok ? `ao: 已添加 ${name}${r.default === true ? '，并设为默认机器' : ''}；已写入 config.json` : `ao: 添加 ${name} 失败：${r.error ?? '未知原因'}`, r.ok ? 'info' : 'error');
+              return;
+            }
+            const peers = await c.call<{ name: string; connected: boolean; state?: string; lastError?: string }[]>('peers.list');
+            const info = await c.call<{ defaultExec?: string }>('hub.info');
+            ctx.ui.notify(
+              peers.map((p) => `${p.connected ? '●' : '○'} ${p.name}${p.name === info.defaultExec ? '（默认）' : ''}${p.connected ? '' : ` · ${p.lastError ?? p.state ?? '未连接'}`}`).join('\n') +
+                '\n添加远端机器：/ao peers add <名字> --ssh <主机> [--default]',
+              'info',
+            );
             return;
+          }
           case 'status':
             ctx.ui.notify(`${c.target} · ${c.state}${c.lastError === undefined ? '' : ` · ${c.lastError}`}\n${JSON.stringify(await c.call('hub.info'), null, 2)}`, 'info');
             return;

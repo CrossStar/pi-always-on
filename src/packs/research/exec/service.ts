@@ -1,7 +1,7 @@
 // exec 角色：提交、跟踪、交叉核对、失败分类、发出事件（design.md §7、§8）。
 
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { newId } from '../../../kernel/common/ids.ts';
@@ -26,7 +26,7 @@ import {
 import { RUN_CONTRACT, RUN_FILES, type RunExitFile, type RunSpecFile, type RunStartFile } from '../run-contract.ts';
 import { JobAdapters, inferCategory, type MatrixSnapshot } from './adapters.ts';
 import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, type Launcher, type TemplateConfig } from './launchers.ts';
-import { Slurm, jobOutcome } from './slurm.ts';
+import { Slurm, jobOutcome, validJobId } from './slurm.ts';
 import type { ExecMonitor } from './monitor-api.ts';
 import { checkGate, matrixNameFromCommand, projectCapabilities, retryCellsCommand } from './projects.ts';
 import { appendLedger, readProjectFile } from './files.ts';
@@ -277,6 +277,42 @@ export class ExecService {
     });
     for (const f of req.watch.files ?? []) this.store.setSource(jobId, f.split(/[\\/]/).pop() || f, f, 'file');
     return this.store.getJob(jobId)!;
+  }
+
+  /**
+   * attach 前置校验（RPC 入口使用）：这台 exec 上确实能看到要跟踪的东西，否则直接报错，不创建作业。
+   * - slurm：sacct/squeue 必须存在，且能查到该作业；
+   * - runDir：必须存在；
+   * - files：全部不存在且没有 slurm/runDir 时报错；部分不存在只给出警告（日志可能稍后才生成）。
+   */
+  async checkAttach(watch: WatchSpec): Promise<string[]> {
+    const where = `exec ${this.config.origin}`;
+    const warnings: string[] = [];
+    if (watch.slurm !== undefined) {
+      const id = String(watch.slurm.jobId);
+      if (!validJobId(id)) throw new RpcError(RpcErrorCode.invalidParams, `invalid Slurm job id ${id}`);
+      let found = false;
+      try {
+        const [queue, acct] = await Promise.all([this.#slurm.queue([id]), this.#slurm.accounting([id]).catch(() => [])]);
+        found = [...queue, ...acct].some((r) => r.id === id || r.id.startsWith(`${id}_`) || r.id.startsWith(`${id}.`));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          throw new RpcError(RpcErrorCode.invalidParams, `${where} has no Slurm (squeue/sacct not found); attach on the exec that runs on the cluster, e.g. a peer configured with ssh`);
+        }
+        throw new RpcError(RpcErrorCode.internal, `${where}: cannot query Slurm: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (!found) throw new RpcError(RpcErrorCode.invalidParams, `Slurm job ${id} is not visible on ${where} (not in squeue or sacct)`);
+    }
+    if (watch.runDir !== undefined && !existsSync(watch.runDir)) throw new RpcError(RpcErrorCode.invalidParams, `runDir ${watch.runDir} does not exist on ${where}`);
+    const files = watch.files ?? [];
+    const missing = files.filter((f) => !existsSync(f));
+    if (missing.length > 0) {
+      if (missing.length === files.length && watch.slurm === undefined && watch.runDir === undefined) {
+        throw new RpcError(RpcErrorCode.invalidParams, `none of the files exist on ${where}: ${missing.join(', ')}`);
+      }
+      warnings.push(`not found yet on ${where} (will be followed once created): ${missing.join(', ')}`);
+    }
+    return warnings;
   }
 
   /** 补跑 external 矩阵中未完成的格子：作为新的 formal 作业提交（gate 照常生效）。 */
@@ -708,7 +744,11 @@ export class ExecService {
       return checkGate(cwd, matrix);
     });
     h.set('exec.submit', async (p) => this.submit(p as SubmitRequest));
-    h.set('exec.attach', (p) => this.attach(p as AttachRequest));
+    h.set('exec.attach', async (p) => {
+      const req = p as AttachRequest;
+      const warnings = await this.checkAttach(req.watch ?? {});
+      return { ...this.attach(req), warnings };
+    });
     h.set('exec.stop', async (p) => {
       const { id, approved } = p as { id: string; approved?: boolean };
       return this.stopJob(id, approved === true);
@@ -744,8 +784,14 @@ export function subscribe(store: { eventsSince(seq: number, limit?: number): AoE
   previous?.();
   let cursor = sinceSeq;
   const flush = (): void => {
+    if (peer.isClosed) return;
     for (;;) {
-      const batch = store.eventsSince(cursor, 500);
+      let batch: AoEvent[];
+      try {
+        batch = store.eventsSince(cursor, 500);
+      } catch {
+        return; // exec 正在关闭（数据库已关闭）
+      }
       if (batch.length === 0) return;
       cursor = batch[batch.length - 1]?.seq ?? cursor;
       peer.notify('events.push', batch);

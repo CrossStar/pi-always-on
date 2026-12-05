@@ -40,8 +40,14 @@ export function sshOpener(target: SshTarget, name: string, onStderr?: (line: str
       { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
     );
     child.stderr?.setEncoding('utf8');
+    const tail: string[] = []; // 远端最后几行 stderr：连接失败时作为原因返回，而不是只说“connection closed”
     child.stderr?.on('data', (d: string) => {
-      for (const line of d.split('\n')) if (line.trim().length > 0) onStderr?.(line.trim());
+      for (const line of d.split('\n')) {
+        if (line.trim().length === 0) continue;
+        onStderr?.(line.trim());
+        tail.push(line.trim());
+        if (tail.length > 3) tail.shift();
+      }
     });
     await new Promise<void>((resolve, reject) => {
       child.once('error', reject);
@@ -49,7 +55,10 @@ export function sshOpener(target: SshTarget, name: string, onStderr?: (line: str
     });
     const stream = Duplex.from({ readable: child.stdout!, writable: child.stdin! });
     const peer = new RpcPeer(stream, handlers, name);
-    child.once('exit', () => peer.close());
+    child.once('exit', (code, signal) => {
+      // stderr 可能比 exit 晚到一点
+      setTimeout(() => peer.close(`ssh ${target.host} exited (${signal ?? `code ${code ?? '?'}`})${tail.length > 0 ? `: ${tail.join(' | ')}` : ''}`), 50);
+    });
     peer.once('close', () => {
       if (child.exitCode === null) child.kill();
     });
@@ -84,6 +93,9 @@ export class PeerLink {
     this.#backoff = opts.minBackoffMs ?? 1_000;
   }
 
+  /** 最近一次断开或连接失败的原因。 */
+  lastError: string | undefined;
+
   get connected(): boolean {
     return this.#peer !== undefined && !this.#peer.isClosed;
   }
@@ -109,16 +121,20 @@ export class PeerLink {
       });
       peer.once('close', () => {
         this.#peer = undefined;
-        this.#opts.onState('disconnected');
+        if (this.#closed) return; // 主动关闭（hub 退出）：不再回调，存储可能已关闭
+        if (peer.closeReason !== undefined) this.lastError = peer.closeReason;
+        this.#opts.onState('disconnected', peer.closeReason);
         this.#schedule();
       });
       await peer.call('events.subscribe', { sinceSeq: applied }, { timeoutMs: 30_000 });
       this.#backoff = this.#opts.minBackoffMs ?? 1_000;
+      this.lastError = undefined;
       this.#opts.onState('connected');
     } catch (error) {
       this.#peer?.close();
       this.#peer = undefined;
-      this.#opts.onState('disconnected', error instanceof Error ? error.message : String(error));
+      this.lastError = error instanceof Error ? error.message : String(error);
+      this.#opts.onState('disconnected', this.lastError);
       this.#schedule();
     }
   }
@@ -137,7 +153,7 @@ export class PeerLink {
   async call<T = unknown>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
     if (!this.connected) await this.start();
     const peer = this.#peer;
-    if (peer === undefined) throw new Error(`peer ${this.name} is not connected`);
+    if (peer === undefined) throw new Error(`peer ${this.name} is not connected${this.lastError === undefined ? '' : `: ${this.lastError}`}`);
     return peer.call<T>(method, params, { timeoutMs });
   }
 

@@ -92,21 +92,7 @@ export class HubService {
       hostConfig: () => this.config.agentHostConfig,
       log: (line) => this.#log(line),
     });
-    for (const [name, open] of Object.entries(config.execs)) {
-      this.links.set(
-        name,
-        new PeerLink({
-          name,
-          open,
-          cursor: () => this.store.cursor(name),
-          onEvents: (events) => void this.ingest(name, events),
-          onState: (state, error) => {
-            this.store.setPeerState(name, state, error);
-            this.#log(`[peer] ${name} ${state}${error === undefined ? '' : ` (${error})`}`);
-          },
-        }),
-      );
-    }
+    for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open);
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
       ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context));
@@ -121,6 +107,38 @@ export class HubService {
     for (const link of this.links.values()) void link.start();
     for (const ch of this.#channels) await ch.start?.();
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
+  }
+
+  #makeLink(name: string, open: PeerOpener): PeerLink {
+    const link = new PeerLink({
+      name,
+      open,
+      cursor: () => this.store.cursor(name),
+      onEvents: (events) => void this.ingest(name, events),
+      onState: (state, error) => {
+        this.store.setPeerState(name, state, error);
+        this.#log(`[peer] ${name} ${state}${error === undefined ? '' : ` (${error})`}`);
+      },
+    });
+    this.links.set(name, link);
+    return link;
+  }
+
+  /**
+   * 运行时新增一个 exec（`/ao peers add`）：建立连接并等它连上或明确失败。
+   * 失败时移除这条连接，返回远端的真实原因。
+   */
+  async addExec(name: string, open: PeerOpener, timeoutMs = 120_000): Promise<{ ok: boolean; error?: string }> {
+    if (this.links.has(name)) throw new RpcError(RpcErrorCode.conflict, `exec ${name} already exists`);
+    const link = this.#makeLink(name, open);
+    const deadline = Date.now() + timeoutMs;
+    await link.start();
+    while (!link.connected && link.lastError === undefined && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+    if (link.connected) return { ok: true };
+    const error = link.lastError ?? `no connection within ${Math.round(timeoutMs / 1000)}s`;
+    link.close();
+    this.links.delete(name);
+    return { ok: false, error };
   }
 
   #closed = false;
@@ -540,7 +558,12 @@ export class HubService {
 
   async callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T> {
     const link = this.links.get(exec);
-    if (link === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec ${exec}`);
+    if (link === undefined) {
+      throw new RpcError(
+        RpcErrorCode.invalidParams,
+        `unknown exec "${exec}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}. A remote machine is added with \`/ao peers add <name> --ssh <host>\` (or hub.peers in ~/.pi/always-on/config.json, then restart the daemon)`,
+      );
+    }
     return link.call<T>(method, params);
   }
 
@@ -563,7 +586,10 @@ export class HubService {
   }
 
   digest(owner: string, sinceSeq: number): Record<string, unknown> {
-    const events = this.store.eventsForOwner(owner, sinceSeq, 500);
+    const all = this.store.eventsForOwner(owner, sinceSeq, 500);
+    // 进了会话或任务队列的事件会作为 <ao-events> 逐条送达，摘要只汇总其余的（进了摘要或 agent 的）
+    const individually = this.store.deliveredTo([`session:${owner}`, `task:${owner}`], all.map((e) => e.id));
+    const events = all.filter((e) => !individually.has(e.id));
     const approvals = this.store.approvals('pending').filter((a) => a.owner === owner);
     const terminal = events.filter((e) => e.type === EventTypes.jobTerminal);
     const counts: Record<string, number> = {};
@@ -681,7 +707,13 @@ export class HubService {
       fs: this.store.opened.fs,
       time: Date.now(),
     }));
-    h.set('peers.list', () => this.store.peers().map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false })));
+    h.set('peers.list', () => {
+      const known = new Set(this.store.peers().map((p) => p.name));
+      const rows: Record<string, unknown>[] = this.store.peers().map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false, lastError: this.links.get(p.name)?.lastError ?? p.lastError }));
+      // 已配置但还没连上过的 peer 也要列出来
+      for (const name of this.links.keys()) if (!known.has(name)) rows.push({ name, state: 'connecting', connected: false, lastError: this.links.get(name)?.lastError });
+      return rows;
+    });
 
     // 会话
     h.set('session.hello', (p, { peer }) => {

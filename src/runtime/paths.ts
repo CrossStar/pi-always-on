@@ -35,17 +35,33 @@ export interface RuntimePaths {
   logLibDir: string;
 }
 
-/** 打包产物路径。exec 角色运行在 bundle 内时，这些文件就在同一目录下。 */
-export function runtimePaths(): RuntimePaths {
-  const here = dirname(fileURLToPath(import.meta.url));
-  // 打包后 cli.mjs 与 ao-exec.mjs 同在 dist/runtime/，lib 在 dist/lib/
-  if (existsSync(join(here, 'ao-exec.mjs'))) {
-    return { aoExec: join(here, 'ao-exec.mjs'), cli: join(here, 'cli.mjs'), logLibDir: join(here, '..', 'lib') };
+/**
+ * 打包产物路径。
+ * 打包后的布局是 <bundle>/runtime/{cli,ao-exec}.mjs、<bundle>/runtime/chunks/*.mjs、<bundle>/lib/、<bundle>/BUNDLE_SHA256。
+ * 本函数可能被代码分割进 chunks/，所以从当前文件向上找含 runtime/ao-exec.mjs 的目录。
+ * 远端 bundle 不含 package.json，只有找不到 bundle 布局时（tsx 开发模式）才退回 packageRoot()。
+ */
+export function runtimePaths(from: string = fileURLToPath(import.meta.url)): RuntimePaths {
+  const root = bundleRoot(dirname(from));
+  if (root !== undefined) {
+    return { aoExec: join(root, 'runtime', 'ao-exec.mjs'), cli: join(root, 'runtime', 'cli.mjs'), logLibDir: join(root, 'lib') };
   }
-  const root = packageRoot();
+  const pkg = packageRoot();
   return {
-    aoExec: join(root, 'dist', 'runtime', 'ao-exec.mjs'),
-    cli: join(root, 'dist', 'runtime', 'cli.mjs'),
-    logLibDir: join(root, 'lib'),
+    aoExec: join(pkg, 'dist', 'runtime', 'ao-exec.mjs'),
+    cli: join(pkg, 'dist', 'runtime', 'cli.mjs'),
+    logLibDir: join(pkg, 'lib'),
   };
+}
+
+/** 从 start 向上（最多 3 层）找 bundle 根目录：含 runtime/ao-exec.mjs 的目录。 */
+export function bundleRoot(start: string): string | undefined {
+  let dir = start;
+  for (let i = 0; i < 3; i += 1) {
+    if (existsSync(join(dir, 'runtime', 'ao-exec.mjs'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return undefined;
 }

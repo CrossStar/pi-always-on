@@ -1,13 +1,14 @@
 // daemon：在一个进程里按配置启用 hub / exec 角色（design.md §3、§16）。
 // 这是组装层，可以同时引用内核与领域包。
 
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { writeFileAtomic } from '../kernel/common/atomic-file.ts';
 import { dirname, join } from 'node:path';
 import { hostname } from 'node:os';
 import { InstanceLock } from '../kernel/common/lock.ts';
 import { loadConfig, type AoConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
-import { listen, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
+import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
 import { HubService } from '../kernel/hub/service.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
@@ -21,6 +22,16 @@ import { agentRpcHandlers } from './agent-rpc.ts';
 import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
 
 export const VERSION = process.env['PI_AO_VERSION'] ?? '0.1.0-dev';
+
+/** 远端 exec 的打开方式：通过 ssh 部署 bundle，再经 bridge 连到远端 exec。 */
+function sshExecOpener(name: string, peer: { ssh: string; home?: string; node?: string }, daemonLog: (line: string) => void): PeerOpener {
+  const remote = { host: peer.ssh, home: peer.home ?? '~/.pi/always-on', node: peer.node ?? 'auto' };
+  const onStderr = (line: string): void => daemonLog(`[peer] ${name} ssh: ${line}`);
+  return async () => {
+    const cli = await ensureRemoteBundle(remote, dirname(dirname(runtimePaths().aoExec)), daemonLog);
+    return sshOpener({ host: remote.host, remoteCommand: remoteBridgeCommand(remote, cli, 'exec') }, name, onStderr)();
+  };
+}
 
 export function hhmmss(d = new Date()): string {
   return d.toTimeString().slice(0, 8);
@@ -106,12 +117,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         // agent 宿主（模式 A）不是 exec：在 hub 启动后单独连接
         if (peer.roles !== undefined && !peer.roles.includes('exec')) continue;
         if (peer.ssh !== undefined) {
-          const remote = { host: peer.ssh, home: peer.home ?? '~/.pi/always-on', node: peer.node ?? 'auto' };
-          const onStderr = (line: string): void => log(`[peer] ${name} ssh: ${line}`);
-          execs[name] = async () => {
-            const cli = await ensureRemoteBundle(remote, dirname(dirname(paths.aoExec)), log);
-            return sshOpener({ host: remote.host, remoteCommand: remoteBridgeCommand(remote, cli, 'exec') }, name, onStderr)();
-          };
+          execs[name] = sshExecOpener(name, { ssh: peer.ssh, ...(peer.home === undefined ? {} : { home: peer.home }), ...(peer.node === undefined ? {} : { node: peer.node }) }, log);
         } else if (peer.socket !== undefined) {
           execs[name] = localSocketOpener(peer.socket, name);
         }
@@ -155,7 +161,32 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (config.hub.agent?.offlineReminderMinutes !== undefined) hubConfig.agentOfflineReminderMs = config.hub.agent.offlineReminderMinutes * 60_000;
       hub = new HubService(hubConfig);
       hubRef = hub;
-      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub)]);
+      const hubForPeers = hub;
+      // /ao peers add：运行时加入远端 exec，先部署并连通，成功后才写进 config.json
+      const peersAdd: Handler = async (p) => {
+        const q = (p ?? {}) as { name?: unknown; ssh?: unknown; home?: unknown; node?: unknown; makeDefault?: unknown };
+        const name = String(q.name ?? '');
+        const ssh = String(q.ssh ?? '');
+        if (!/^[A-Za-z0-9_.-]{1,40}$/.test(name)) throw new RpcError(RpcErrorCode.invalidParams, 'peer name must be 1–40 letters, digits, . _ -');
+        if (!/^[A-Za-z0-9_.@:-]+$/.test(ssh) || ssh.startsWith('-')) throw new RpcError(RpcErrorCode.invalidParams, 'ssh must be an ssh host alias or user@host');
+        const spec: { ssh: string; home?: string; node?: string } = { ssh };
+        if (typeof q.home === 'string') spec.home = q.home;
+        if (typeof q.node === 'string') spec.node = q.node;
+        const r = await hubForPeers.addExec(name, sshExecOpener(name, spec, log));
+        if (!r.ok) return { ok: false, error: r.error, saved: false };
+        const file = join(home, 'config.json');
+        const raw = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as { hub?: { peers?: Record<string, unknown>; defaultExec?: string } };
+        raw.hub ??= {};
+        raw.hub.peers = { ...(raw.hub.peers ?? {}), [name]: spec };
+        if (q.makeDefault === true) {
+          raw.hub.defaultExec = name;
+          hubForPeers.config.defaultExec = name;
+        }
+        writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+        log(`[peer] ${name} added (ssh ${ssh})${q.makeDefault === true ? ' as default exec' : ''}`);
+        return { ok: true, saved: true, default: q.makeDefault === true };
+      };
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ['peers.add', peersAdd] as const]);
       servers.push(await listen(socketAddress(home, 'hub'), hubHandlers));
       await hub.start();
       // 后台 agent（pi-durable）：按需加载，exec-only 的部署不需要它。同进程与异机宿主都走值班令牌（§12.4）

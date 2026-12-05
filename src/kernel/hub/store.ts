@@ -374,6 +374,15 @@ export class HubStore {
     return changed;
   }
 
+  /** 投递给指定消费者（任何状态）的事件 ID：这些事件会以 <ao-events> 逐条送达，摘要里不再重复。 */
+  deliveredTo(consumers: readonly string[], eventIds: readonly string[]): Set<string> {
+    const out = new Set<string>();
+    if (consumers.length === 0 || eventIds.length === 0) return out;
+    const q = this.#st.get(`SELECT event_id FROM deliveries WHERE consumer = ? AND event_id = ?`);
+    for (const c of consumers) for (const id of eventIds) if (q.get(c, id) !== undefined) out.add(id);
+    return out;
+  }
+
   pendingCount(consumer: string): number {
     return (this.#st.get("SELECT count(*) AS c FROM deliveries WHERE consumer = ? AND status IN ('pending','claimed')").get(consumer) as { c: number }).c;
   }
