@@ -262,6 +262,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       logs: Type.Optional(Type.Array(Type.String(), { description: 'Extra log files or directories (runkit output dirs) to follow' })),
       brief: Type.Optional(Type.String({ description: 'Duty brief id (from ao_brief) this job belongs to' })),
       attach: Type.Optional(Type.Object({ slurmJobId: Type.String(), arrayTaskId: Type.Optional(Type.Number()), files: Type.Optional(Type.Array(Type.String())) })),
+      matrix: Type.Optional(
+        Type.Object(
+          {
+            cells: Type.Array(
+              Type.Object({
+                key: Type.String(),
+                command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())])),
+                env: Type.Optional(Type.Record(Type.String(), Type.String())),
+              }),
+            ),
+            concurrency: Type.Optional(Type.Number()),
+          },
+          { description: 'Run the command once per cell (env AO_CELL=<key>), refilling slots up to concurrency and the shared scheduler job cap' },
+        ),
+      ),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {
       const p = params as {
@@ -277,8 +292,24 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         logs?: string[];
         brief?: string;
         attach?: { slurmJobId: string; arrayTaskId?: number; files?: string[] };
+        matrix?: { cells: { key: string; command?: string | string[]; env?: Record<string, string> }[]; concurrency?: number };
       };
       const c = need();
+      if (p.matrix !== undefined) {
+        if (p.command === undefined && p.matrix.cells.some((x) => x.command === undefined)) throw new Error('matrix needs a base command or a command per cell');
+        const spec: Record<string, unknown> = { command: p.command ?? [], cwd: p.cwd ?? ctx.cwd, launcher: p.launcher ?? 'local' };
+        for (const k of ['launcherArgs', 'sbatch', 'env', 'logs'] as const) if (p[k] !== undefined) spec[k] = p[k];
+        const m = await c.call<{ id: string; counts: Record<string, number> }>('research.matrix.create', {
+          name: p.name,
+          exec: p.exec,
+          category: p.category ?? 'formal',
+          spec,
+          cells: p.matrix.cells,
+          concurrency: p.matrix.concurrency,
+          brief: p.brief,
+        });
+        return text(`Registered matrix ${m.id} with ${m.counts['total'] ?? p.matrix.cells.length} cells; cells are submitted as slots free up. Progress and completion arrive as <ao-events> messages; do not poll.`);
+      }
       if (p.attach !== undefined) {
         const watch: Record<string, unknown> = { slurm: { jobId: p.attach.slurmJobId, ...(p.attach.arrayTaskId === undefined ? {} : { arrayTaskId: p.attach.arrayTaskId }) } };
         if (p.attach.files !== undefined) watch['files'] = p.attach.files;
@@ -342,9 +373,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     name: 'ao_brief',
     label: 'ao brief',
     description:
-      'Create, update, get or list duty briefs: what a batch of experiments is for, success criteria, target numbers with tolerance, deviations, failure handling (retryInfra ask|auto), and stages. Jobs submitted with brief=<id> are handled by these rules while the user is away.',
+      'Create, update, get or list duty briefs: what a batch of experiments is for, success criteria, target numbers with tolerance, deviations, failure handling (retryInfra ask|auto), watchPreset (e.g. rl-training), and stages [{name, after?, category?, spec:{command,cwd,launcher,...}, cells?, concurrency?, partialOk?}]. action=start runs the stages as a pipeline. Jobs submitted with brief=<id> are handled by these rules while the user is away.',
     parameters: Type.Object({
-      action: lit(['create', 'update', 'get', 'list']),
+      action: lit(['create', 'update', 'get', 'list', 'start']),
       id: Type.Optional(Type.String()),
       title: Type.Optional(Type.String()),
       fields: Type.Optional(Type.Record(Type.String(), Type.Unknown(), { description: 'goal, success, onFailure, retryInfra, maxRetriesPerCell, targets, deviations, stages, watchPreset, project' })),
@@ -363,6 +394,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           return text(JSON.stringify(await c.call('duties.update', { id: p.id, title: p.title, fields: p.fields, note: p.note, status: p.status }), null, 2));
         case 'get':
           return text(JSON.stringify(await c.call('duties.get', { id: p.id }), null, 2));
+        case 'start': {
+          const r = await c.call<{ stages: { name: string; state: string }[] }>('research.pipeline.start', { brief: p.id });
+          return text(`Pipeline started: ${r.stages.map((x) => `${x.name}=${x.state}`).join(', ')}. Stages advance automatically; results arrive as <ao-events>.`);
+        }
         default: {
           const list = await c.call<{ id: string; title: string; status: string }[]>('duties.list', {});
           return text(list.map((d) => `${d.id} ${d.status} ${d.title}`).join('\n') || 'No briefs.');
@@ -375,7 +410,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -494,6 +529,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             const a = await c.call<{ status: string; title: string; result?: unknown }>('approvals.answer', { id: rest[0], decision: sub === 'approve' ? 'approved' : 'denied' });
             ctx.ui.notify(`${a.title}：${a.status}${a.result === undefined ? '' : ` → ${JSON.stringify(a.result).slice(0, 200)}`}`, 'info');
             void refreshStatus();
+            return;
+          }
+          case 'matrix': {
+            if (rest[0] === undefined) {
+              const list = await c.call<{ id: string; name: string; status: string; counts: Record<string, number> }[]>('research.matrix.list', {});
+              ctx.ui.notify(list.map((m) => `${m.id} ${m.status} ${m.name}  ✓${m.counts['completed'] ?? 0} ▶${m.counts['running'] ?? 0} …${m.counts['pending'] ?? 0} ✗${(m.counts['failed'] ?? 0) + (m.counts['lost'] ?? 0)} /${m.counts['total'] ?? 0}`).join('\n') || '没有矩阵', 'info');
+              return;
+            }
+            if (rest[1] === 'pause' || rest[1] === 'resume') {
+              await c.call(`research.matrix.${rest[1]}`, { id: rest[0] });
+              ctx.ui.notify(`矩阵 ${rest[0]} 已${rest[1] === 'pause' ? '暂停' : '恢复'}`, 'info');
+              return;
+            }
+            const m = await c.call<{ name: string; status: string; pausedReason?: string; cells: { key: string; state: string; attempts: number; jobId?: string }[] }>('research.matrix.get', { id: rest[0] });
+            ctx.ui.notify(`${m.name} · ${m.status}${m.pausedReason === undefined ? '' : `（${m.pausedReason}）`}\n${m.cells.map((x) => `  ${x.key.padEnd(16)} ${x.state}${x.attempts > 1 ? ` · 第 ${x.attempts} 次` : ''}${x.jobId === undefined ? '' : ` · ${x.jobId}`}`).join('\n')}`, 'info');
             return;
           }
           case 'briefs': {

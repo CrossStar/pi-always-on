@@ -5,7 +5,14 @@
   "type": "module",
   "private": true,
   "license": "ISC",
-  "keywords": ["pi-package", "pi-extension", "pi", "always-on", "background-jobs", "slurm"],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi",
+    "always-on",
+    "background-jobs",
+    "slurm"
+  ],
   "bin": {
     "pi-always-on": "dist/runtime/cli.mjs"
   },
@@ -13,10 +20,13 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "node scripts/build.mjs",
     "test": "tsx --test 'tests/**/*.test.ts'",
-    "check": "npm run typecheck && npm run test"
+    "check": "npm run typecheck && npm run test",
+    "prepare": "node scripts/build.mjs --quiet"
   },
   "pi": {
-    "extensions": ["./extensions/pi-always-on.ts"]
+    "extensions": [
+      "./extensions/pi-always-on.ts"
+    ]
   },
   "engines": {
     "node": ">=22.13.0"
