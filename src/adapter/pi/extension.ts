@@ -12,6 +12,7 @@ import { defaultHome } from '../../kernel/common/config.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
+import { renderTerminalText } from './term-render.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 
 const MESSAGE_TYPE = 'ao-events';
@@ -358,8 +359,12 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         return text(renderJobList(groups));
       }
       if (p.view === 'logs') {
-        const r = await c.call<{ source: string; text: string; size: number }>('logs.read', { id: p.id, source: p.source, maxBytes: Math.min(p.maxBytes ?? 8_192, 65_536) });
-        return text(`[${r.source}] last ${r.text.length} chars of ${r.size} bytes\n${r.text}`);
+        // 进度条（\r 反复覆盖）会让原始字节膨胀：多读一些，用无头终端折叠成最终屏幕内容后再截取
+        const budget = Math.min(p.maxBytes ?? 8_192, 65_536);
+        const r = await c.call<{ source: string; text: string; size: number }>('logs.read', { id: p.id, source: p.source, maxBytes: Math.min(budget * 4, 65_536) });
+        let rendered = (await renderTerminalText(r.text, { cols: 200, colors: false })).join('\n');
+        if (rendered.length > budget) rendered = rendered.slice(rendered.length - budget);
+        return text(`[${r.source}] last ${rendered.length} chars (terminal-rendered: progress bars collapsed, colors removed) of ${r.size} bytes\n${rendered}`);
       }
       const d = await c.call<Parameters<typeof renderJobDetail>[0]>('jobs.get', { id: p.id });
       return text(renderJobDetail(d));
@@ -579,8 +584,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             ctx.ui.notify(renderJobDetail(await c.call('jobs.get', { id: rest[0] })), 'info');
             return;
           case 'logs': {
-            const r = await c.call<{ source: string; text: string }>('logs.read', { id: rest[0], source: rest[1], maxBytes: 8_192 });
-            ctx.ui.notify(`[${r.source}]\n${r.text}`, 'info');
+            const r = await c.call<{ source: string; text: string }>('logs.read', { id: rest[0], source: rest[1], maxBytes: 32_768 });
+            const lines = await renderTerminalText(r.text, { cols: 200, colors: true, maxLines: 60 });
+            ctx.ui.notify(`[${r.source}]\n${lines.join('\n')}`, 'info');
             return;
           }
           case 'stop': {

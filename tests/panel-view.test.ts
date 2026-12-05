@@ -20,7 +20,7 @@ test('panel list: title, scope tabs, header row, Chinese states, contextual foot
   assert.match(text, /⚠ 需要你决定 {2}重跑 seed2 {3}a 去处理/);
   assert.match(text, /状态 +作业 +类别 +用时 +机器 +说明/);
   assert.match(text, /› ✗ 失败 +seed3 +正式 .*资源不足/);
-  assert.match(lines.at(-1)!, /↑↓ 选择 {2}Enter 详情 {2}l 日志 {2}│ {2}←→ 范围 {2}a 审批\(1\)/);
+  assert.match(lines.at(-1)!, /↑↓ 选择 {2}Enter 日志 {2}d 详情 {2}│ {2}←→ 范围 {2}a 审批\(1\)/);
   for (const l of lines) assert.ok(visibleWidth(l) <= 100, l);
 });
 
