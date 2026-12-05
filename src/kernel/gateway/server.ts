@@ -40,6 +40,8 @@ export interface GatewayOptions {
   /** 测试注入。 */
   token?: string;
   websocket?: WebSocketOptions;
+  /** 连接通过 auth.hello 之后（例如补发桌面通知）。 */
+  onAuthenticated?: (peer: RpcPeer, cls: ClientClass) => void;
   /** auth.hello 返回给客户端的 hub 信息。 */
   hubInfo?: () => Record<string, unknown>;
 }
@@ -180,6 +182,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
         throw new RpcError(RpcErrorCode.conflict, 'already authenticated');
       });
       log(`[gateway] client connected class=${cls}${typeof q.name === 'string' ? ` name=${q.name.slice(0, 80)}` : ''}`);
+      if (options.onAuthenticated !== undefined) setImmediate(() => options.onAuthenticated?.(peer, cls));
       return { api: GATEWAY_API_VERSION, client: cls, hub: options.hubInfo?.() ?? {} };
     });
   });

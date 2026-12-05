@@ -11,6 +11,7 @@ import { Timers, buildReport } from './timers.ts';
 import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
 import { AgentDuty } from './agent-duty.ts';
+import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -51,6 +52,8 @@ interface SessionState {
   task: string | undefined;
   /** 任务已被其他会话接管时为只读观察。 */
   observer: boolean;
+  /** 图形客户端（gateway.md §4.1）：观察者，不消费事件队列，但它在场时同一用户算在场。 */
+  ui: boolean;
 }
 
 export type Scope = 'task' | 'session' | 'project' | 'all';
@@ -59,6 +62,9 @@ const CLAIM_RECLAIM_MS = 120_000;
 
 export class HubService {
   readonly store: HubStore;
+  /** 图形客户端的事件订阅（gateway.md §4.3）。 */
+  readonly feed: ClientFeed;
+  #logFollower: LogFollower | undefined;
   readonly config: HubConfig;
   readonly links = new Map<string, PeerLink>();
   readonly #sessions = new Map<string, SessionState>();
@@ -77,6 +83,8 @@ export class HubService {
   constructor(config: HubConfig) {
     this.config = config;
     this.store = new HubStore(config.dbPath);
+    this.feed = new ClientFeed(this.store);
+    this.signals.on('approval.answered', (a: { id: string }) => this.feed.changed('approval', a.id));
     this.#packs = config.packs ?? [];
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
@@ -148,6 +156,7 @@ export class HubService {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     // 等正在执行的 tick 结束，避免它访问已关闭的数据库
     for (let i = 0; i < 250 && this.#ticking; i += 1) await new Promise((r) => setTimeout(r, 20));
+    this.#logFollower?.close();
     for (const link of this.links.values()) link.close();
     for (const ch of this.#channels) await ch.close?.();
     this.agentDuty.close();
@@ -163,13 +172,17 @@ export class HubService {
 
   async ingest(peer: string, events: readonly AoEvent[]): Promise<void> {
     const imported = this.store.importEvents(peer, events);
+    for (const e of imported) this.feed.publish(e);
     for (const e of imported) await this.#route(e);
   }
 
   /** hub 本地事件。 */
   emit(e: Omit<AoEvent, 'seq' | 'id' | 'origin' | 'createdAt'>): AoEvent | undefined {
     const event = this.store.appendLocalEvent(e);
-    if (event !== undefined) void this.#route(event);
+    if (event !== undefined) {
+      this.feed.publish(event);
+      void this.#route(event);
+    }
     return event;
   }
 
@@ -216,7 +229,7 @@ export class HubService {
     this.store.addDelivery(event.id, consumer);
     if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
     if (consumer === 'agent') this.signals.emit('agent.available');
-    if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present') {
+    if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present' && !this.#uiPresent()) {
       this.#notifyChannels(event);
     }
     for (const pack of this.#packs) {
@@ -228,10 +241,17 @@ export class HubService {
     }
   }
 
+  /** 有图形客户端在前台：用户就在电脑前，不再往手机推（gateway.md §4.2）。 */
+  #uiPresent(): boolean {
+    for (const s of this.#sessions.values()) if (s.ui && s.presence === 'present') return true;
+    return false;
+  }
+
   #consumerFor(event: AoEvent, presence: Presence | 'offline'): string {
     // 任务的事件始终进任务队列：换会话、换主驾驶都不用搬动（D35）
     if (isTaskId(event.owner)) return `task:${event.owner}`;
-    if (presence !== 'offline') return `session:${event.owner}`;
+    // 图形客户端不认领队列：它名下的事件按离线处理（交给 agent 或进摘要）
+    if (presence !== 'offline' && this.#sessions.get(event.owner)?.ui !== true) return `session:${event.owner}`;
     if (this.config.agentEnabled === true && !this.agentDuty.digestMode && event.subject.brief !== undefined && wantsWake(event)) return 'agent';
     return `digest:${event.owner}`;
   }
@@ -717,7 +737,7 @@ export class HubService {
 
     // 会话
     h.set('session.hello', (p, { peer }) => {
-      const { sessionId, user, presence, cwd, name, host } = p as { sessionId: string; user?: string; presence?: Presence; cwd?: string; name?: string; host?: string };
+      const { sessionId, user, presence, cwd, name, host, kind } = p as { sessionId: string; user?: string; presence?: Presence; cwd?: string; name?: string; host?: string; kind?: 'pi' | 'ui' };
       const u = user ?? 'user';
       const prev = this.#sessions.get(sessionId);
       const warnings: string[] = [];
@@ -738,6 +758,7 @@ export class HubService {
         host,
         task: undefined,
         observer: false,
+        ui: kind === 'ui',
       };
       this.#sessions.set(sessionId, state);
       this.#offlineSince.delete(sessionId);
@@ -824,7 +845,9 @@ export class HubService {
       const { title, project, worktree, branch } = p as { title: string; project?: string; worktree?: boolean; branch?: string };
       if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
       const task = this.store.createTask({ title: title.trim(), project: project ?? state.cwd, worktree: worktree === true, branch, user: state.user, driver: id });
-      return this.#bind(id, task, true);
+      const bound = this.#bind(id, task, true);
+      this.feed.changed('task', task.id);
+      return bound;
     });
     h.set('tasks.use', (p, { peer }) => {
       const { id } = this.#session(peer);
@@ -870,6 +893,7 @@ export class HubService {
       if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'no task given and none bound');
       const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw;
       this.store.setTaskStatus(tid, 'closed');
+      this.feed.changed('task', tid);
       for (const [sid, st] of this.#sessions) {
         if (st.task === tid) {
           st.task = undefined;
@@ -953,6 +977,30 @@ export class HubService {
       const { exec, id } = await locate(params.id);
       return this.callExec(exec, 'exec.logs', { ...params, id });
     });
+    // 图形客户端：事件订阅与日志跟随（gateway.md §4.3–§4.4）。观察者，不需要 session.hello。
+    this.#logFollower ??= new LogFollower(async (q) => {
+      const { exec, id } = await locate(q.id);
+      return this.callExec(exec, 'exec.logs', { ...q, id });
+    });
+    const follower = this.#logFollower;
+    h.set('events.subscribe', (p, { peer }) => {
+      const q = (p ?? {}) as { scope?: unknown; sinceSeq?: unknown };
+      if (q.sinceSeq !== undefined && (typeof q.sinceSeq !== 'number' || !Number.isInteger(q.sinceSeq) || q.sinceSeq < 0)) {
+        throw new RpcError(RpcErrorCode.invalidParams, 'sinceSeq must be a non-negative integer');
+      }
+      return this.feed.subscribe(peer, parseScope(q.scope), q.sinceSeq as number | undefined);
+    });
+    h.set('events.unsubscribe', (p, { peer }) => this.feed.unsubscribe(peer, String((p as { subscription?: unknown } | undefined)?.subscription ?? '')));
+    h.set('logs.follow', (p, { peer }) => {
+      const q = (p ?? {}) as { job?: unknown; source?: unknown; fromOffset?: unknown };
+      if (typeof q.job !== 'string' || q.job.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'job is required');
+      return follower.follow(peer, {
+        job: q.job,
+        ...(typeof q.source === 'string' ? { source: q.source } : {}),
+        ...(typeof q.fromOffset === 'number' ? { fromOffset: q.fromOffset } : {}),
+      });
+    });
+    h.set('logs.unfollow', (p, { peer }) => follower.unfollow(peer, String((p as { stream?: unknown } | undefined)?.stream ?? '')));
     h.set('job.stop', async (p, { peer }) => {
       const { id: session, state } = this.#session(peer);
       const { exec, id } = await locate((p as { id: string }).id);

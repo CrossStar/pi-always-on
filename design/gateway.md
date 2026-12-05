@@ -202,7 +202,7 @@ setup.status → {
 
 新增一个和 `console`、`feishu` 平级的渠道：
 - hub 把要发的通知推给所有 `local-ui` 连接（`notify 'notification'`），由客户端调用系统通知 API。
-- 没有客户端连着时，消息留在发件箱里，下次连接时补发最近 20 条，其余合并成一条。
+- 没有客户端连着时，在内存里保留最近 20 条，下一个客户端连上时补发，更早的合并成一条计数（G2 实现；引擎重启后不保留，手机和飞书渠道不受影响）。
 - 安静时段、在场判断、合并规则与飞书完全一致（复用 outbox）。
 
 ## 8. Sidecar 打包
@@ -246,7 +246,7 @@ hub 所在电脑睡眠时，手机连不上：
 | 编号 | 内容 | 验收 |
 |---|---|---|
 | G1 ✅ | WebSocket 网关、`auth.hello`、`gateway.json`、信任等级；现有 handler 暴露 | 调试页 `GET /demo`（`pi-always-on gateway --token` 打印链接）连上，列出作业、回答审批；Host/Origin/令牌错误都被拒绝。实现：`src/kernel/gateway/`，测试 `tests/gateway.test.ts`。本机网关只接受 `local-ui`，`remote-device` 留给 G6 的中继渠道 |
-| G2 | `events.subscribe` / `logs.follow` / `changed` 通知 / 断线补发；`desktop` 渠道 | 端到端测试：提交作业 → 网页实时看到状态和日志 → 失败时收到通知 |
+| G2 ✅ | `events.subscribe` / `logs.follow` / `changed` 通知 / 断线补发；`desktop` 渠道 | 端到端测试：提交作业 → 网页实时看到状态和日志 → 失败时收到通知 |
 | G3 | TypeBox 协议定义、schema 导出、契约测试、`api.describe` | 每个 v1 方法都有 schema，测试校验真实返回值 |
 | G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |
 | G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |

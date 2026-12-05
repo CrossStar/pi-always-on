@@ -10,7 +10,8 @@ import { loadConfig, type AoConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
 import { HubService } from '../kernel/hub/service.ts';
-import { startGateway } from '../kernel/gateway/server.ts';
+import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
+import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
@@ -125,6 +126,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       }
       const channels: Channel[] = [];
       if (config.hub.channels.console !== false) channels.push(new ConsoleChannel(log));
+      // 桌面通知：推给已连接的图形客户端（网关启动后才有连接）
+      let gatewayRef: Gateway | undefined;
+      const desktop = config.gateway.enabled ? new DesktopChannel(() => [...(gatewayRef?.peers ?? [])].filter((p) => p.state.get('clientClass') === 'local-ui')) : undefined;
+      if (desktop !== undefined) channels.push(desktop);
       // 飞书（D18、D33）：状态持久化在 hub 数据库，daemon 重启后旧卡片的按钮仍可用
       let hubRef: HubService | undefined;
       if (config.hub.channels.feishu !== undefined) {
@@ -198,8 +203,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           ...(config.gateway.port === undefined ? {} : { port: config.gateway.port }),
           ...(config.gateway.allowedOrigins === undefined ? {} : { allowedOrigins: config.gateway.allowedOrigins }),
           log,
+          onAuthenticated: (peer) => desktop?.flush(peer),
           hubInfo: () => ({ version: VERSION, host: hostname(), origin: config.origin, pid: process.pid }),
         });
+        gatewayRef = gw;
         servers.push({ server: gw.server, peers: gw.peers, close: () => gw.close() });
       }
       // 后台 agent（pi-durable）：按需加载，exec-only 的部署不需要它。同进程与异机宿主都走值班令牌（§12.4）
