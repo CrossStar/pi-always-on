@@ -129,12 +129,34 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 |---|---|
 | M0 骨架：存储（BeeGFS 感知）、单实例锁、RPC、SSH 部署 | ✅ moon 登录节点实测 |
 | M1 作业值守：运行目录契约、ao-exec、local/sbatch/模板 launcher、交叉核对、失败分类、runkit/ao_log 适配器、合并投递、在场状态、规则版早报 | ✅ |
-| M2 矩阵：补位、阶段流水线、research-experiment-code gate、infra 重跑策略（D20） | ✅（external 模式 matrix.py manifest 适配、续跑动作未做） |
+| M2 矩阵：ao 模式补位、external 模式（matrix.py manifest）、阶段流水线、gate、infra 重跑（D20）、单格补跑（D25）、续跑（D26） | ✅ |
 | M3 监控：指标规则与 `rl-training` 预设、停滞、时限预警、资源检查 | ✅ |
-| M4 后台 agent：pi-durable 宿主、工具与审批挂起、预算护栏、模型回退 | ✅ 同进程宿主（远端宿主 RPC、按角色子对话未做） |
+| M4 后台 agent：pi-durable 宿主、工具与审批挂起、预算护栏、模型回退、`/ao agent ask` | ✅ |
+| M5 自主模式 L1–L3（D28、D29） | ✅ 规则与测试（未在真实夜间跑过） |
+| M6 远端宿主（RPC）、值班令牌、`/ao agent move`、`agent doctor/install`、离线提醒 | ✅ 协议与本机 socket 测试；远端依赖部署与 doctor 已在 moon 实测 |
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书** |
-| M5 自主模式 L1–L3（D28、D29） | ⏳ 未做 |
-| M6 agent 迁移、`agent doctor/install`、Windows 实测 | ⏳ 未做 |
+| Windows / macOS | ⏳ 静态审查；三平台 CI 已写好（`ci/github-workflow.yml`），需带 `workflow` 权限的令牌才能推送启用 |
 
-需要在本仓库之外进行、尚未执行的改动（需另行授权）：resource_session 的 `rs-run`（§7.4）、research-experiment-code 模板 `tools/matrix.py` 的单格补跑（D25）。
+仓库外的改动（已执行，记录在 `design/patches/`）：
+- moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明）。
+- research-experiment-code 模板：`tools/matrix.py --retry-failed`（单格补跑）。
+
+## 后台 agent 与自主模式（配置示例）
+
+```jsonc
+// 常开机器 config.json 的 hub 段
+"agent": {
+  "enabled": true,
+  "host": "self",                       // 或某个 peer 名（远端宿主，见 design.md §16.4）
+  "storageDir": "~/.pi/always-on/agent", // 必须是本地盘
+  "models": {
+    "default": { "model": "anthropic/claude-sonnet-x", "thinking": "medium" },
+    "roles": { "chat": { "model": "openai/gpt-x-mini" } },
+    "fallback": ["openai/gpt-x"]
+  },
+  "dailyBudgetUsd": 5
+}
+```
+
+凭据从环境变量中的 API key 读取（pi-ai 的 provider 约定）。自主模式由 agent 用 `ao_autonomy` 起草、你用 `/ao autonomy confirm` 确认；`/ao autonomy off` 随时收回。
