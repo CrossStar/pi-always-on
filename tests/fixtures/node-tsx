@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# 测试用：以 tsx 加载器运行 node，使 ExecService 可以直接执行 src/runtime/ao-exec.ts（不依赖构建产物）。
+here="$(cd "$(dirname "$0")" && pwd)"
+exec "${PI_AO_TEST_NODE:-node}" --import "file://$here/../../node_modules/tsx/dist/loader.mjs" "$@"

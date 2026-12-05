@@ -114,7 +114,12 @@ export class SbatchLauncher implements Launcher {
 
   async launch(req: LaunchRequest): Promise<Handle> {
     const script = join(req.runDir, 'job.sbatch');
-    const exports = Object.entries({ ...(req.spec.env ?? {}), [RUN_ENV.logLib]: req.logLibDir, PI_AO_EXEC_ECHO: '0' })
+    const vars = { ...(req.spec.env ?? {}), [RUN_ENV.logLib]: req.logLibDir, PI_AO_EXEC_ECHO: '0' };
+    for (const k of Object.keys(vars)) {
+      // 变量名原样写进脚本，必须是合法的 shell 标识符，否则会注入命令
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`invalid environment variable name ${JSON.stringify(k)}`);
+    }
+    const exports = Object.entries(vars)
       .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
       .join('\n');
     const body = [
@@ -159,11 +164,7 @@ export class SbatchLauncher implements Launcher {
     // 只取消本插件提交的这个作业；调用前 hub 已完成审批（design.md §7.6）
     const id = String(handle['slurmJobId'] ?? '');
     if (!/^\d+$/.test(id)) return;
-    await new Promise<void>((resolve) => {
-      const p = spawn('scancel', [id], { stdio: 'ignore' });
-      p.once('exit', () => resolve());
-      p.once('error', () => resolve());
-    });
+    await this.#slurm.cancel(id);
   }
 }
 

@@ -1,5 +1,6 @@
-// Slurm 只读查询与解析（design.md §7.3、§7.5、§7.7、§10.4）。
-// 解析部分来自旧仓库 src/persistent/slurm-watch.mjs。这里只有查询命令；取消作业不在这个模块里。
+// Slurm 查询与解析（design.md §7.3、§7.5、§7.6、§7.7、§10.4）。
+// 解析部分来自旧仓库 src/persistent/slurm-watch.mjs。所有命令都经注入的 CommandRunner 执行（便于测试）；
+// cancel 只在审批通过后由 SbatchLauncher.stop 调用。
 
 import { execFile } from 'node:child_process';
 
@@ -60,12 +61,14 @@ export function parseQueue(text: string): QueueRecord[] {
   return out;
 }
 
-/** 解析 Slurm 时长：`[D-]HH:MM:SS`、`MM:SS`、`INVALID`、`UNLIMITED`。 */
+/** 解析 Slurm 时长：`[D-]HH:MM:SS`、`MM:SS`、`D-HH:MM`、`INVALID`、`UNLIMITED`。 */
 export function parseSlurmDuration(text: string): number | undefined {
   const m = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)$/.exec(text.trim());
   if (m === null) return undefined;
-  const [, d = '0', h = '0', mi = '0', s = '0'] = m;
-  return Number(d) * 86_400 + Number(h) * 3_600 + Number(mi) * 60 + Number(s);
+  const [, d, h, mi = '0', s = '0'] = m;
+  // 带天数但只有两段时是 D-HH:MM（Slurm 的时长格式），不是 D-MM:SS
+  if (d !== undefined && h === undefined) return Number(d) * 86_400 + Number(mi) * 3_600 + Number(s) * 60;
+  return Number(d ?? '0') * 86_400 + Number(h ?? '0') * 3_600 + Number(mi) * 60 + Number(s);
 }
 
 export interface SlurmOutcome {
@@ -77,7 +80,8 @@ export interface SlurmOutcome {
 
 /** 单个作业（非数组）的最终状态：取主记录（不含 .batch 等 step）。 */
 export function jobOutcome(records: readonly AccountingRecord[], jobId: string): SlurmOutcome {
-  const main = records.find((r) => r.id === jobId);
+  // 畸形行会以 UNKNOWN 占位同一个作业号；有正常记录时优先用正常记录
+  const main = records.find((r) => r.id === jobId && r.state !== 'UNKNOWN') ?? records.find((r) => r.id === jobId);
   if (main === undefined) return { terminal: false, state: undefined, exitCode: undefined, signal: undefined };
   const [code = '0', sig = '0'] = main.exitCode.split(':');
   return { terminal: TERMINAL_STATES.test(main.state), state: main.state, exitCode: Number(code), signal: Number(sig) };
@@ -108,10 +112,17 @@ export class Slurm {
     try {
       return parseQueue(await this.#run('squeue', args));
     } catch (error) {
-      // squeue -j 对已结束的作业会报错；视为空
-      if (jobIds !== undefined) return [];
+      // squeue -j 对已结束的作业会报 Invalid job id；视为空。其他错误（如 slurmctld 超时）不能当成"作业已不在"
+      const stderr = String((error as { stderr?: unknown }).stderr ?? '') + String((error as Error).message ?? '');
+      if (jobIds !== undefined && /invalid job id/i.test(stderr)) return [];
       throw error;
     }
+  }
+
+  /** 取消一个作业。只在审批通过后调用（design.md §7.6）。 */
+  async cancel(jobId: string): Promise<void> {
+    if (!validJobId(jobId)) throw new Error(`invalid slurm job id ${jobId}`);
+    await this.#run('scancel', [jobId]);
   }
 
   /** 当前用户的活动作业数（包含插件外的作业；作业数组计为一个）。 */

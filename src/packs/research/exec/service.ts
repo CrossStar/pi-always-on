@@ -256,7 +256,15 @@ export class ExecService {
       throw new RpcError(RpcErrorCode.denied, 'stopping scheduler jobs or tasks in an allocation requires approval');
     }
     this.store.patchJob(id, { stopRequested: true });
-    if (job.handle !== undefined) await launcher.stop(job.handle);
+    if (job.handle !== undefined) {
+      try {
+        await launcher.stop(job.handle);
+      } catch (error) {
+        // 没有停下来：撤销标记，否则之后的正常结束会被误记为 stopped
+        this.store.patchJob(id, { stopRequested: false });
+        throw error;
+      }
+    }
     return this.store.getJob(id)!;
   }
 
@@ -334,7 +342,7 @@ export class ExecService {
     }
 
     // 运行目录证据
-    const exitFile = runDir === undefined ? undefined : readJsonIfComplete<RunExitFile>(join(runDir, RUN_FILES.exit));
+    const exitFile0 = runDir === undefined ? undefined : readJsonIfComplete<RunExitFile>(join(runDir, RUN_FILES.exit));
     const startFile = runDir === undefined ? undefined : readJsonIfComplete<RunStartFile>(join(runDir, RUN_FILES.start));
     let aliveAgeMs: number | undefined;
     if (runDir !== undefined) {
@@ -359,7 +367,7 @@ export class ExecService {
     const launcher = this.#launchers.get(spec.launcher);
     if (launcher === undefined) return;
     const probeEvery = launcher.name === 'local' ? 0 : (this.config.probeIntervalMs ?? 20_000);
-    if (job.handle !== undefined && (now - t.lastProbeAt >= probeEvery || exitFile !== undefined)) {
+    if (job.handle !== undefined && (now - t.lastProbeAt >= probeEvery || exitFile0 !== undefined)) {
       try {
         t.evidence = await launcher.probe(job.handle);
         t.lastProbeAt = now;
@@ -367,6 +375,12 @@ export class ExecService {
         // 查询失败：保留上一次证据
       }
     }
+    // ao-exec 先写 exit.json 再退出：若读 exit.json 之后、查询调度器之前进程刚好结束，
+    // 必须重读一次，否则会把正常结束的作业误判为 allocation_gone_without_exit
+    const exitFile =
+      exitFile0 === undefined && !t.evidence.alive && runDir !== undefined
+        ? readJsonIfComplete<RunExitFile>(join(runDir, RUN_FILES.exit))
+        : exitFile0;
 
     const exit: ExitEvidence | undefined =
       exitFile === undefined

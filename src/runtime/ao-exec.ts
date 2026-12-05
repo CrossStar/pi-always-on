@@ -204,7 +204,9 @@ function spawnChild(args: AoExecArgs, env: NodeJS.ProcessEnv): ChildProcess {
       const comspec = env['ComSpec'] ?? env['COMSPEC'] ?? 'cmd.exe';
       return spawn(comspec, ['/d', '/s', '/c', `"${script}"`], { ...common, windowsVerbatimArguments: true });
     }
-    return spawn('/bin/sh', ['-c', script], common);
+    // 优先 bash：日志库 ao_log.sh 依赖 bash；没有 bash 时退回 /bin/sh
+    const shell = ['/bin/bash', '/usr/bin/bash'].find((p) => fs.existsSync(p)) ?? '/bin/sh';
+    return spawn(shell, ['-c', script], common);
   }
   const [file, ...rest] = args.command;
   return spawn(file ?? '', rest, common);

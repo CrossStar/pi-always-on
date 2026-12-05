@@ -8,6 +8,7 @@ import { defaultHome, loadConfig } from '../kernel/common/config.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
 import { hhmmss, makeLogger, startDaemon } from './daemon.ts';
 import { runtimePaths } from './paths.ts';
+import { findNode } from './node-path.ts';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
   const positional: string[] = [];
@@ -39,7 +40,7 @@ export async function ensureDaemon(home: string, role: string, timeoutMs = 15_00
   if (existing !== undefined) return existing;
   mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 });
   const out = openSync(join(home, 'logs', 'daemon.log'), 'a', 0o600);
-  const child = spawn(process.execPath, [runtimePaths().cli, 'daemon', '--home', home], {
+  const child = spawn(findNode(), [runtimePaths().cli, 'daemon', '--home', home], {
     detached: true,
     stdio: ['ignore', out, out],
     windowsHide: true,

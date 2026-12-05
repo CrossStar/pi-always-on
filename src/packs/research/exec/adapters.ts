@@ -121,7 +121,7 @@ export class AoLogAdapter {
 export class RunkitAdapter {
   readonly #dir: string;
   readonly #records = new LineReader();
-  #metaMtime = 0;
+  #metaKey = '';
 
   constructor(dir: string) {
     this.#dir = dir;
@@ -135,13 +135,18 @@ export class RunkitAdapter {
     const out = emptyPoll();
     const metaPath = join(this.#dir, 'run_meta.json');
     try {
-      const m = statSync(metaPath).mtimeMs;
-      if (m !== this.#metaMtime) {
+      const st = statSync(metaPath);
+      // mtime 粒度可能较粗（running → complete 可能在同一个 mtime 内改写），所以连同大小一起比较
+      const key = `${st.mtimeMs}:${st.size}`;
+      if (key !== this.#metaKey) {
         const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as { status?: string; dirty?: boolean; commit?: string; error?: string };
-        this.#metaMtime = m;
+        this.#metaKey = key;
         if (meta.status === 'complete') out.selfReport = { status: 'succeeded' };
         else if (meta.status === 'failed' || meta.status === 'interrupted') {
           out.selfReport = { status: 'failed', summary: meta.error ?? `runkit status ${meta.status}` };
+        } else if (typeof meta.status === 'string') {
+          // §7.5：退出码为 0 但 runkit 状态不是 complete 也算自报失败
+          out.selfReport = { status: 'running', summary: `runkit status ${meta.status}` };
         }
       }
     } catch {

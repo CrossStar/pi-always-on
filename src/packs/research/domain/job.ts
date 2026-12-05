@@ -76,7 +76,8 @@ export interface ExitEvidence {
 }
 
 export interface SelfReport {
-  status: 'succeeded' | 'failed';
+  /** running：runkit 的 run_meta.json 仍是 running（或其他非终态），程序没有给出最终结果。 */
+  status: 'succeeded' | 'failed' | 'running';
   summary?: string;
 }
 
@@ -122,7 +123,8 @@ export function decideVerdict(input: VerdictInput): VerdictResult {
     if (code === null) {
       return { state: 'failed', verdict: 'consistent', reason: `killed by ${exit.signal ?? 'signal'}` };
     }
-    if (code === 0 && self?.status === 'failed') {
+    // §7.5：A 为 0，但 B 为 failed，或 runkit 状态不是 complete
+    if (code === 0 && self !== undefined && self.status !== 'succeeded') {
       return { state: 'failed', verdict: 'self_reported_failure', exitCode: code, reason: self.summary ?? 'program reported failure' };
     }
     if (code !== 0 && self?.status === 'succeeded') {
@@ -143,6 +145,7 @@ export function decideVerdict(input: VerdictInput): VerdictResult {
       return out;
     }
     if (input.schedulerHasAccounting) return { state: 'waiting' }; // sacct 还没给出终态
+    if (input.stopRequested) return { state: 'killed', verdict: 'stopped', reason: 'stopped; execution environment ended without an exit record' };
     return { state: 'lost', verdict: 'allocation_gone_without_exit', reason: 'execution environment ended without an exit record' };
   }
   if (input.aliveAgeMs !== undefined && input.aliveAgeMs > EXEC_VANISHED_AFTER_MS) {
