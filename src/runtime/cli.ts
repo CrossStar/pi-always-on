@@ -135,7 +135,7 @@ async function main(argv: string[]): Promise<number> {
         process.stdout.write('hub not running; run `pi-always-on start` first\n');
         return 1;
       }
-      const r = await peer.call<{ channels: string[] }>('channels.test', { text: positional.slice(1).join(' ') || 'pi-always-on 渠道测试' });
+      const r = await peer.call<{ channels: string[] }>('channels.test', { text: positional.slice(1).join(' ') || 'pi-always-on 渠道测试', topic: flags['topic'] === 'true' });
       peer.close();
       process.stdout.write(`queued test message for channels: ${r.channels.join(', ') || '(none)'}\n`);
       return 0;
@@ -176,7 +176,7 @@ async function main(argv: string[]): Promise<number> {
           '  start    start the daemon in the background if needed',
           '  stop     ask the daemon to stop',
           '  status   show role status and peers',
-          '  notify-test [TEXT]  send a test message to every configured channel (e.g. Feishu)',
+          '  notify-test [TEXT] [--topic]  send a test message to every channel; --topic sends two into one task topic',
           '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
           '  agent doctor [--probe]          check this machine can host the background agent',
           '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',

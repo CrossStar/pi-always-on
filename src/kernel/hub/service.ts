@@ -636,7 +636,12 @@ export class HubService {
     // 渠道连通性测试：向所有渠道发一条 warn（不受摘要合并影响，安静时段会推迟）
     h.set('channels.test', (params) => {
       const text = typeof (params as { text?: unknown } | undefined)?.text === 'string' ? String((params as { text: string }).text) : 'pi-always-on 渠道测试';
-      this.notify({ severity: 'warn', title: text, body: `来自 ${hostname()} · ${new Date().toISOString()}`, dedupeKey: `channels.test:${Date.now()}`, owner: 'system' });
+      const topic = (params as { topic?: unknown } | undefined)?.topic === true;
+      // topic：用固定的伪任务 owner 连发两条，第二条应回复到第一条的话题里（任务首条消息即话题根）
+      const owner = topic ? 't_channels_test' : 'system';
+      const now = Date.now();
+      this.notify({ severity: 'warn', title: text, body: `来自 ${hostname()} · ${new Date(now).toISOString()}`, dedupeKey: `channels.test:${now}`, owner });
+      if (topic) this.notify({ severity: 'warn', title: `${text}（话题内第二条）`, body: '这条应出现在上一条的话题里', dedupeKey: `channels.test:${now}:2`, owner });
       return { channels: this.#channels.map((c) => c.name) };
     });
     h.set('hub.info', () => ({
