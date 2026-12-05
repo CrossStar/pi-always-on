@@ -1,0 +1,597 @@
+// 网关协议 v1 的机器可读定义（gateway.md §5、§5.2，里程碑 G3）。
+// 每个暴露给 local-ui 客户端的方法都有 params / result 的 TypeBox schema，网关推送的通知也有。
+// 这里是唯一来源：api.describe 的 schemaHash、构建导出的 dist/protocol/gateway.v1.schema.json、
+// 契约测试都从这里取。
+//
+// 同一主版本内只做加法（§5.1）：结果对象允许出现 schema 未列出的字段，客户端必须忽略不认识的字段。
+// 因此对象 schema 不设 additionalProperties: false。服务端省略的可选字段（JS 里的 undefined）
+// 在 JSON 中不出现，用 Optional 表示；明确返回 null 的字段用 Nullable 表示。
+
+import { Type, type TSchema } from 'typebox';
+import { schemaHash } from '../kernel/common/canonical-json.ts';
+
+export const PROTOCOL_API_VERSION = 1;
+
+// ---------------------------------------------------------------------------
+// 小工具
+
+const Str = Type.String();
+const Int = Type.Integer();
+const Bool = Type.Boolean();
+/** 毫秒时间戳（Date.now()）。 */
+const Ms = Type.Integer({ description: 'epoch milliseconds' });
+const Opt = <T extends TSchema>(t: T) => Type.Optional(t);
+const Nullable = <T extends TSchema>(t: T) => Type.Union([t, Type.Null()]);
+const StrList = Type.Array(Str);
+/** 开放对象：值的形状由领域包或调用方决定。 */
+const OpenObject = Type.Record(Type.String(), Type.Unknown());
+const Lits = <const T extends readonly string[]>(values: T) => Type.Union(values.map((v) => Type.Literal(v)));
+const Ok = Type.Object({ ok: Bool });
+const Empty = Type.Object({});
+
+// ---------------------------------------------------------------------------
+// 共用的数据形状（与 src/kernel/hub/store.ts、src/kernel/domain/event.ts、科研包 exec 的存储一致）
+
+export const Severity = Lits(['info', 'warn', 'error', 'approval'] as const);
+export const Presence = Lits(['present', 'away'] as const);
+export const Scope = Lits(['task', 'session', 'project', 'all'] as const);
+export const Risk = Lits(['read', 'notify', 'reversible', 'spend', 'irreversible', 'external'] as const);
+export const ApprovalStatus = Lits(['pending', 'approved', 'denied', 'expired'] as const);
+export const ApprovalKind = Lits(['ops', 'research'] as const);
+export const JobState = Lits(['admitting', 'running', 'exiting', 'completed', 'failed', 'killed', 'lost'] as const);
+export const JobCategory = Lits(['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'] as const);
+export const Verdict = Lits([
+  'consistent',
+  'self_reported_failure',
+  'exit_contradicts_result',
+  'scheduler_only',
+  'allocation_gone_without_exit',
+  'exec_vanished',
+  'launch_failed',
+  'stopped',
+] as const);
+export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer'] as const);
+
+export const EventSubject = Type.Object({
+  job: Opt(Str),
+  matrix: Opt(Str),
+  brief: Opt(Str),
+  timer: Opt(Str),
+  approval: Opt(Str),
+});
+
+export const AoEvent = Type.Object({
+  seq: Int,
+  id: Str,
+  origin: Str,
+  dedupeKey: Str,
+  /** 带包名前缀，例如 research.job.terminal；同一主版本内会新增类型。 */
+  type: Str,
+  severity: Severity,
+  subject: EventSubject,
+  payload: OpenObject,
+  owner: Str,
+  user: Str,
+  createdAt: Ms,
+});
+
+/** 作业规格：run 为 RunSpec，watch 为 WatchSpec；客户端常用的字段列出，其余开放。 */
+export const JobSpec = Type.Object({
+  command: Opt(Type.Union([Str, StrList])),
+  cwd: Opt(Str),
+  launcher: Opt(Str),
+  env: Opt(Type.Record(Type.String(), Str)),
+  launcherArgs: Opt(Type.Record(Type.String(), Str)),
+  sbatch: Opt(OpenObject),
+  timeoutSeconds: Opt(Type.Number()),
+  logs: Opt(StrList),
+  resumedFrom: Opt(Type.Object({ jobId: Str, runDir: Opt(Str) })),
+  watch: Opt(Type.Array(OpenObject)),
+  slurm: Opt(Type.Object({ jobId: Str, arrayTaskId: Opt(Int) })),
+  runDir: Opt(Str),
+  files: Opt(StrList),
+  keyPattern: Opt(Str),
+});
+
+const JobProps = {
+  id: Str,
+  name: Str,
+  kind: Lits(['run', 'watch'] as const),
+  category: JobCategory,
+  spec: JobSpec,
+  state: JobState,
+  verdict: Opt(Verdict),
+  failure: Opt(FailureClass),
+  failureEvidence: Opt(Str),
+  runDir: Opt(Str),
+  handle: Opt(Type.Record(Type.String(), Type.Union([Str, Type.Number()]))),
+  attempt: Int,
+  owner: Str,
+  user: Str,
+  brief: Opt(Str),
+  matrix: Opt(Type.Object({ id: Str, cell: Str })),
+  createdAt: Ms,
+  startedAt: Opt(Ms),
+  endedAt: Opt(Ms),
+  exitCode: Opt(Int),
+  summary: Opt(Str),
+  stopRequested: Bool,
+};
+export const Job = Type.Object(JobProps);
+/** jobs.list 里的作业：多一个 owner 的显示名。 */
+export const JobListItem = Type.Object({ ...JobProps, ownerLabel: Str });
+
+export const JobDetail = Type.Object({
+  exec: Str,
+  job: Job,
+  metrics: Opt(
+    Type.Object({
+      progress: Opt(Type.Unknown()),
+      metrics: Opt(Type.Unknown()),
+      phase: Opt(Str),
+      selfReport: Opt(Type.Unknown()),
+      updatedAt: Ms,
+    }),
+  ),
+  sources: Type.Array(Type.Object({ source: Str, path: Str, kind: Str })),
+  adapters: StrList,
+  runFiles: StrList,
+});
+
+export const LogRead = Type.Object({
+  source: Str,
+  path: Str,
+  text: Str,
+  nextOffset: Int,
+  size: Int,
+  eof: Bool,
+});
+
+export const Approval = Type.Object({
+  id: Str,
+  kind: ApprovalKind,
+  risk: Risk,
+  title: Str,
+  /** 通过后执行的动作（由领域包解释）。 */
+  action: OpenObject,
+  evidence: StrList,
+  requestedBy: Str,
+  owner: Str,
+  user: Str,
+  duty: Opt(Str),
+  status: ApprovalStatus,
+  answerVia: Opt(Str),
+  result: Opt(Type.Unknown()),
+  createdAt: Ms,
+  expiresAt: Ms,
+  answeredAt: Opt(Ms),
+});
+
+export const Duty = Type.Object({
+  id: Str,
+  pack: Str,
+  title: Str,
+  owner: Str,
+  user: Str,
+  fields: OpenObject,
+  notes: Type.Array(Type.Object({ at: Ms, by: Str, text: Str })),
+  status: Lits(['active', 'closed'] as const),
+  task: Opt(Str),
+  createdAt: Ms,
+  updatedAt: Ms,
+});
+
+export const Timer = Type.Object({
+  id: Str,
+  owner: Str,
+  user: Str,
+  kind: Lits(['followup', 'schedule', 'report'] as const),
+  dueAt: Ms,
+  cron: Opt(Str),
+  tz: Str,
+  /** followup/schedule：叫醒说明；report：daily | weekly。 */
+  text: Str,
+  status: Lits(['active', 'paused', 'done'] as const),
+  createdAt: Ms,
+});
+
+export const Digest = Type.Object({
+  since: Int,
+  latest: Int,
+  pendingApprovals: Type.Array(Type.Object({ id: Str, kind: ApprovalKind, title: Str, risk: Risk })),
+  terminalCounts: Type.Record(Type.String(), Int),
+  failures: Type.Array(Type.Object({ job: Opt(Str), name: Opt(Type.Unknown()), failure: Opt(Type.Unknown()), evidence: Opt(Type.Unknown()) })),
+  alerts: Type.Array(Type.Object({ job: Opt(Str), msg: Opt(Type.Unknown()) })),
+});
+
+const TaskViewProps = {
+  id: Str,
+  title: Str,
+  project: Opt(Str),
+  worktree: Bool,
+  branch: Opt(Str),
+  status: Lits(['active', 'closed'] as const),
+  driver: Opt(Str),
+  driverOnline: Bool,
+  driverLabel: Opt(Str),
+  /** 任务队列里未读的事件数。 */
+  pending: Int,
+  createdAt: Ms,
+};
+export const TaskView = Type.Object(TaskViewProps);
+/** 会话绑定任务后的结果（tasks.create / tasks.use / session.hello 恢复绑定）。 */
+export const TaskBinding = Type.Object({ ...TaskViewProps, observer: Bool, warnings: StrList, digest: Opt(Digest) });
+
+export const FsInfo = Type.Object({ kind: Lits(['local', 'network'] as const), name: Str });
+
+const SnapshotMeta = Type.Object({ id: Str, sha256: Str, size: Int });
+
+export const MoveResult = Type.Object({
+  ok: Bool,
+  stage: Opt(Lits(['precheck', 'doctor', 'checkpoint', 'snapshot', 'transfer', 'verify', 'takeover'] as const)),
+  error: Opt(Str),
+  from: Opt(Str),
+  to: Str,
+  token: Int,
+  fresh: Bool,
+  snapshot: Opt(SnapshotMeta),
+  doctor: Opt(Type.Object({ ok: Bool, host: Str, time: Ms, checks: Type.Array(Type.Object({ name: Str, ok: Bool, detail: Str, skipped: Opt(Bool) })) })),
+  rolledBack: Opt(Bool),
+  takenOver: Opt(Bool),
+});
+
+export const AgentDutyInfo = Type.Object({
+  host: Nullable(Str),
+  token: Int,
+  state: Lits(['active', 'granted', 'moving'] as const),
+  online: Bool,
+  offlineSince: Nullable(Ms),
+  digestMode: Bool,
+  candidates: StrList,
+  moving: Bool,
+  lastMove: Nullable(MoveResult),
+});
+
+export const MatrixCounts = Type.Object({ pending: Int, running: Int, completed: Int, failed: Int, lost: Int, killed: Int, total: Int });
+
+const MatrixProps = {
+  id: Str,
+  name: Str,
+  exec: Str,
+  owner: Str,
+  user: Str,
+  brief: Opt(Str),
+  category: JobCategory,
+  base: JobSpec,
+  concurrency: Int,
+  status: Lits(['active', 'paused', 'done'] as const),
+  pausedReason: Opt(Str),
+  stage: Opt(Str),
+  createdAt: Ms,
+  mode: Lits(['ao', 'external'] as const),
+  extJob: Opt(Str),
+  counts: MatrixCounts,
+};
+export const Matrix = Type.Object(MatrixProps);
+export const MatrixCell = Type.Object({
+  matrixId: Str,
+  key: Str,
+  ord: Int,
+  def: Type.Object({ key: Str, command: Opt(Type.Union([Str, StrList])), env: Opt(Type.Record(Type.String(), Str)) }),
+  state: Lits(['pending', 'running', 'completed', 'failed', 'lost', 'killed'] as const),
+  jobId: Opt(Str),
+  attempts: Int,
+  resumedFrom: Opt(Str),
+});
+export const MatrixDetail = Type.Object({ ...MatrixProps, cells: Type.Array(MatrixCell) });
+export const PipelineStage = Type.Object({ name: Str, def: OpenObject, state: Str, matrixId: Opt(Str) });
+
+/** 自主授权（D28）；结构由科研包校验，这里只列出关键字段。 */
+export const AutonomyProfile = Type.Object({
+  level: Lits(['L0', 'L1', 'L2', 'L3'] as const),
+  window: Str,
+  budget: Type.Object({ gpuHours: Type.Number(), maxConcurrent: Opt(Int) }),
+  queue: Opt(Type.Array(OpenObject)),
+  engineParams: Opt(Type.Array(OpenObject)),
+  explore: Opt(OpenObject),
+  wakeMeIf: Opt(StrList),
+  owner: Opt(Str),
+});
+
+/** run.submit 的规格（RunSpec）。 */
+export const RunSpecParams = Type.Object({
+  command: Type.Union([Str, StrList]),
+  cwd: Str,
+  launcher: Str,
+  env: Opt(Type.Record(Type.String(), Str)),
+  launcherArgs: Opt(Type.Record(Type.String(), Str)),
+  sbatch: Opt(OpenObject),
+  timeoutSeconds: Opt(Type.Number()),
+  logs: Opt(StrList),
+});
+
+/** research.matrix.create 的基础规格：external 模式下 command、launcher 可省略。 */
+export const MatrixSpecParams = Type.Object({ ...RunSpecParams.properties, command: Opt(Type.Union([Str, StrList])), launcher: Opt(Str) });
+
+const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
+const PendingApproval = Type.Object({ pendingApproval: Str });
+
+// ---------------------------------------------------------------------------
+// 方法
+
+export interface MethodSchema {
+  params: TSchema;
+  result: TSchema;
+  description?: string;
+}
+
+const m = (params: TSchema, result: TSchema, description?: string): MethodSchema => (description === undefined ? { params, result } : { params, result, description });
+
+/** 方法名 → { params, result }。params 全部字段可选时，客户端也可以不传 params。 */
+export const METHODS = {
+  // 协议与鉴权（网关自身）
+  'auth.hello': m(
+    Type.Object({ token: Opt(Str), client: Opt(Str), name: Opt(Str) }),
+    Type.Object({ api: Int, client: Lits(['local-ui', 'remote-device'] as const), hub: OpenObject }),
+    '首条消息；未在 Authorization 头里带令牌时必须带 token',
+  ),
+  'api.describe': m(Empty, Type.Object({ api: Int, methods: StrList, schemaHash: Str })),
+
+  // daemon
+  'daemon.info': m(Empty, Type.Object({ role: Str, version: Str, host: Str, pid: Int, home: Str, roles: StrList })),
+  'daemon.shutdown': m(Empty, Ok),
+
+  // hub 与 peer
+  'hub.info': m(
+    Empty,
+    Type.Object({ host: Str, pid: Int, execs: StrList, defaultExec: Str, agentEnabled: Bool, channels: StrList, fs: FsInfo, time: Ms }),
+  ),
+  'peers.list': m(
+    Empty,
+    Type.Array(Type.Object({ name: Str, cursor: Opt(Int), state: Str, lastOkAt: Opt(Ms), lastError: Opt(Str), connected: Bool })),
+  ),
+  'peers.add': m(
+    Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
+    Type.Object({ ok: Bool, saved: Bool, error: Opt(Str), default: Opt(Bool) }),
+  ),
+  'channels.test': m(Type.Object({ text: Opt(Str), topic: Opt(Bool) }), Type.Object({ channels: StrList })),
+
+  // 会话
+  'session.hello': m(
+    Type.Object({ sessionId: Str, user: Opt(Str), presence: Opt(Presence), cwd: Opt(Str), name: Opt(Str), host: Opt(Str), kind: Opt(Lits(['pi', 'ui'] as const)) }),
+    Type.Object({ digest: Digest, pending: Int, task: Opt(TaskBinding), candidates: Type.Array(TaskView), warnings: StrList }),
+  ),
+  'session.update': m(Type.Object({ name: Opt(Str) }), Ok),
+  'session.presence': m(Type.Object({ presence: Opt(Presence), input: Opt(Bool) }), Type.Object({ presence: Presence })),
+  'sessions.list': m(
+    Type.Object({ days: Opt(Type.Number()) }),
+    Type.Array(
+      Type.Object({
+        id: Str,
+        me: Bool,
+        name: Opt(Str),
+        cwd: Opt(Str),
+        host: Opt(Str),
+        online: Bool,
+        presence: Lits(['present', 'away', 'offline'] as const),
+        task: Opt(Type.Object({ id: Str, title: Str, driver: Bool })),
+        lastSeen: Ms,
+        pending: Int,
+      }),
+    ),
+  ),
+  'events.claim': m(Type.Object({ limit: Opt(Int) }), Batch),
+  'events.ack': m(Type.Object({ ids: StrList }), Type.Object({ acked: Int })),
+  'digest.get': m(Type.Object({ sinceSeq: Opt(Int) }), Digest),
+
+  // 事件订阅与日志跟随（图形客户端，§4.3–§4.4）
+  'events.subscribe': m(
+    Type.Object({ scope: Opt(Type.Union([Type.Literal('all'), Type.Object({ task: Str }), Type.Object({ job: Str })])), sinceSeq: Opt(Int) }),
+    Type.Object({ subscription: Str, seq: Int }),
+  ),
+  'events.unsubscribe': m(Type.Object({ subscription: Str }), Ok),
+  'logs.follow': m(Type.Object({ job: Str, source: Opt(Str), fromOffset: Opt(Int) }), Type.Object({ stream: Str, offset: Int, source: Opt(Str) })),
+  'logs.unfollow': m(Type.Object({ stream: Str }), Ok),
+
+  // 任务（D35）
+  'tasks.create': m(Type.Object({ title: Str, project: Opt(Str), worktree: Opt(Bool), branch: Opt(Str) }), TaskBinding),
+  'tasks.use': m(Type.Object({ task: Str, takeover: Opt(Bool) }), TaskBinding),
+  'tasks.leave': m(Empty, Ok),
+  'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),
+  'tasks.current': m(Empty, Nullable(Type.Object({ ...TaskViewProps, observer: Bool }))),
+  'tasks.close': m(Type.Object({ task: Opt(Str) }), Ok),
+
+  // 作业
+  'run.submit': m(
+    Type.Object({
+      name: Str,
+      spec: RunSpecParams,
+      category: Opt(JobCategory),
+      exec: Opt(Str),
+      brief: Opt(Str),
+      runDir: Opt(Str),
+    }),
+    Type.Union([Type.Object({ job: Job, exec: Str, hints: StrList }), Type.Object({ pendingApproval: Str, hints: StrList })]),
+  ),
+  'run.attach': m(
+    Type.Object({
+      name: Str,
+      exec: Opt(Str),
+      category: Opt(JobCategory),
+      brief: Opt(Str),
+      watch: Opt(Type.Object({ slurm: Opt(Type.Object({ jobId: Str, arrayTaskId: Opt(Int) })), runDir: Opt(Str), files: Opt(StrList), keyPattern: Opt(Str) })),
+    }),
+    Type.Object({ job: Type.Object({ ...JobProps, warnings: StrList }), exec: Str }),
+  ),
+  'jobs.list': m(
+    Type.Object({ exec: Opt(Str), active: Opt(Bool), limit: Opt(Int), scope: Opt(Scope) }),
+    Type.Array(Type.Object({ exec: Str, jobs: Type.Array(JobListItem), error: Opt(Str) })),
+  ),
+  'jobs.get': m(Type.Object({ id: Str }), JobDetail),
+  'logs.read': m(Type.Object({ id: Str, source: Opt(Str), offset: Opt(Int), maxBytes: Opt(Int) }), LogRead),
+  'job.stop': m(Type.Object({ id: Str }), Type.Union([Job, PendingApproval]), 'local 作业直接停止并返回作业；调度器作业返回待审批 ID'),
+  'job.forget': m(Type.Object({ id: Str }), Ok),
+
+  // 审批
+  'approvals.list': m(Type.Object({ status: Opt(ApprovalStatus), scope: Opt(Scope) }), Type.Array(Type.Object({ ...Approval.properties, ownerLabel: Str }))),
+  'approvals.answer': m(Type.Object({ id: Str, decision: Type.String({ pattern: '^(approved|denied|approved:.+)$' }) }), Approval),
+
+  // 交代单
+  'duties.create': m(Type.Object({ pack: Opt(Str), title: Str, fields: Opt(OpenObject) }), Duty),
+  'duties.list': m(Type.Object({ status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(Duty)),
+  'duties.get': m(Type.Object({ id: Str }), Duty),
+  'duties.update': m(Type.Object({ id: Str, title: Opt(Str), fields: Opt(OpenObject), status: Opt(Lits(['active', 'closed'] as const)), note: Opt(Str) }), Duty),
+
+  // 定时器（§15）
+  'timers.create': m(Type.Object({ in: Opt(Str), at: Opt(Ms), cron: Opt(Str), tz: Opt(Str), text: Str }), Timer),
+  'timers.list': m(Type.Object({ scope: Opt(Scope) }), Type.Array(Timer)),
+  'timers.cancel': m(Type.Object({ id: Str }), Ok),
+
+  // 后台 agent：会话侧
+  'agent.status': m(Empty, Type.Object({ enabled: Bool, duty: AgentDutyInfo }), 'enabled 时还带宿主上报的状态字段（开放）'),
+  'agent.ask': m(Type.Object({ question: Str }), Type.Object({ answer: Str })),
+  'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
+
+  // 后台 agent：宿主侧（§12.4，异机宿主经同一个 hub 端口调用；需要先 agent.hello，其余带值班令牌）
+  'agent.hello': m(Type.Object({ host: Str, protocol: Int, version: Opt(Str) }), Type.Object({ protocol: Int, time: Ms, duty: AgentDutyInfo })),
+  'agent.attach': m(
+    Type.Object({ token: Opt(Int) }),
+    Type.Object({ token: Int, host: Str, config: Opt(OpenObject), snapshot: Opt(SnapshotMeta), fresh: Opt(Bool) }),
+  ),
+  'agent.snapshotRead': m(Type.Object({ id: Str, offset: Opt(Int), maxBytes: Opt(Int) }), Type.Object({ data: Str, eof: Bool })),
+  'agent.config': m(Empty, Type.Object({ models: StrList, fallback: StrList, time: Ms, protocol: Int })),
+  'agent.claim': m(Type.Object({ token: Opt(Int), limit: Opt(Int) }), Batch),
+  'agent.ack': m(Type.Object({ token: Opt(Int), ids: StrList }), Ok),
+  'agent.jobsList': m(
+    Type.Object({ token: Opt(Int), owner: Opt(Str), active: Opt(Bool), limit: Opt(Int) }),
+    Type.Array(Type.Object({ exec: Str, jobs: Type.Array(Job) })),
+  ),
+  'agent.jobGet': m(Type.Object({ token: Opt(Int), id: Str }), JobDetail),
+  'agent.logsRead': m(Type.Object({ token: Opt(Int), id: Str, source: Opt(Str), maxBytes: Opt(Int) }), LogRead),
+  'agent.fileRead': m(
+    Type.Object({ token: Opt(Int), exec: Str, project: Str, path: Str, maxBytes: Opt(Int) }),
+    Type.Object({ text: Str, size: Int, truncated: Bool }),
+  ),
+  'agent.ledgerAppend': m(Type.Object({ token: Opt(Int), exec: Str, project: Str, file: Opt(Str), text: Str, model: Str }), Type.Object({ path: Str })),
+  'agent.requestApproval': m(
+    Type.Object({ token: Opt(Int), owner: Str, title: Str, action: OpenObject, evidence: StrList, duty: Opt(Str) }),
+    Type.Object({ id: Str }),
+  ),
+  'agent.notify': m(Type.Object({ token: Opt(Int), owner: Str, severity: Severity, title: Str, body: Str }), Ok),
+  'agent.task': m(Type.Object({ token: Opt(Int), id: Str }), Nullable(Type.Object({ id: Str, title: Str, project: Opt(Str) }))),
+  'agent.duty': m(
+    Type.Object({ token: Opt(Int), id: Str }),
+    Nullable(Type.Object({ id: Str, title: Str, fields: OpenObject, notes: Type.Array(Type.Object({ at: Ms, by: Str, text: Str })) })),
+  ),
+  'agent.dutyNote': m(Type.Object({ token: Opt(Int), id: Str, text: Str }), Ok),
+
+  // 科研包（research.*）：只对已 session.hello 的连接开放
+  'research.autonomy.draft': m(Type.Object({ profile: AutonomyProfile }), Type.Object({ hash: Str, errors: StrList, summary: Str })),
+  'research.autonomy.confirm': m(Type.Object({ profile: AutonomyProfile }), Type.Object({ hash: Str, window: Type.Object({ start: Ms, end: Ms }) })),
+  'research.autonomy.off': m(Empty, Ok),
+  'research.autonomy.status': m(
+    Empty,
+    Type.Object({
+      level: Lits(['L0', 'L1', 'L2', 'L3'] as const),
+      armed: Bool,
+      active: Bool,
+      window: Opt(Type.Object({ start: Ms, end: Ms })),
+      gpuHoursUsed: Type.Number(),
+      budget: Opt(Type.Object({ gpuHours: Type.Number(), maxConcurrent: Opt(Int) })),
+      queue: Type.Object({ position: Int, total: Int }),
+      exploreDone: Int,
+      profile: Opt(Type.Object({ hash: Str, level: Str, window: Str })),
+      log: Type.Array(Type.Object({ at: Ms, action: Str, detail: Type.Unknown(), gpuHours: Type.Number() })),
+      now: Ms,
+    }),
+  ),
+  'research.matrix.create': m(
+    Type.Object({
+      name: Str,
+      exec: Opt(Str),
+      category: Opt(JobCategory),
+      spec: MatrixSpecParams,
+      cells: Opt(Type.Array(Type.Object({ key: Str, command: Opt(Type.Union([Str, StrList])), env: Opt(Type.Record(Type.String(), Str)) }))),
+      concurrency: Opt(Int),
+      brief: Opt(Str),
+      queued: Opt(Bool),
+      mode: Opt(Lits(['ao', 'external'] as const)),
+    }),
+    Matrix,
+  ),
+  'research.matrix.list': m(Empty, Type.Array(Matrix)),
+  'research.matrix.get': m(Type.Object({ id: Str }), MatrixDetail),
+  'research.matrix.pause': m(Type.Object({ id: Str }), Ok),
+  'research.matrix.resume': m(Type.Object({ id: Str }), Ok),
+  'research.pipeline.start': m(Type.Object({ brief: Str }), Type.Object({ stages: Type.Array(PipelineStage) })),
+  'research.pipeline.status': m(Type.Object({ brief: Str }), Type.Array(PipelineStage)),
+} satisfies Record<string, MethodSchema>;
+
+export type MethodName = keyof typeof METHODS;
+
+// ---------------------------------------------------------------------------
+// 通知（服务端 → 客户端，JSON-RPC 无 id）：方法名 → params 的 schema
+
+export const DesktopNotification = Type.Object({
+  id: Str,
+  severity: Severity,
+  kind: Nullable(Str),
+  title: Str,
+  body: Str,
+  task: Nullable(Str),
+  approval: Nullable(
+    Type.Object({ id: Str, kind: ApprovalKind, status: Str, via: Opt(Str), answeredAt: Opt(Ms), expiresAt: Opt(Ms) }),
+  ),
+  createdAt: Ms,
+  /** 客户端连上时补发的积压通知。 */
+  backlog: Opt(Bool),
+});
+
+export const NOTIFICATIONS = {
+  /** events.subscribe 的事件推送（含 sinceSeq 补发）。 */
+  event: Type.Object({ subscription: Str, event: AoEvent }),
+  /** 某个对象变了；客户端重新拉取对应的 *.get。 */
+  changed: Type.Object({ subscription: Str, kind: ChangedKind, id: Str }),
+  'logs.chunk': Type.Object({ stream: Str, offset: Int, text: Str, reset: Opt(Bool) }),
+  'logs.error': Type.Object({ stream: Str, message: Str }),
+  /** 桌面通知渠道（§7）。 */
+  notification: DesktopNotification,
+  /** 闲置自动离开。 */
+  'session.presence': Type.Object({ presence: Presence, reason: Opt(Str) }),
+  /** 本会话（或其主驾驶的任务）队列里有待认领事件。 */
+  'events.available': Type.Object({ count: Int }),
+  /** 任务被另一个会话接管，本会话改为只读观察。 */
+  'task.observer': Type.Object({ task: Str, title: Str, by: Str }),
+  /** 同一会话在别处被打开。 */
+  'session.warning': Type.Object({ message: Str }),
+  /** 以下三个只发给已 agent.hello 的宿主连接；agent.available 不带 params。 */
+  'agent.available': Empty,
+  'agent.approvalAnswered': Type.Object({ id: Str, status: ApprovalStatus, result: Opt(Type.Unknown()) }),
+  'agent.revoked': Type.Object({ token: Int, host: Str }),
+} satisfies Record<string, TSchema>;
+
+export type NotificationName = keyof typeof NOTIFICATIONS;
+
+// ---------------------------------------------------------------------------
+// 导出
+
+export interface ProtocolSchemas {
+  api: number;
+  methods: Record<string, MethodSchema>;
+  notifications: Record<string, TSchema>;
+}
+
+export const PROTOCOL_V1: ProtocolSchemas = { api: PROTOCOL_API_VERSION, methods: METHODS, notifications: NOTIFICATIONS };
+
+/** 导出为一个 JSON 文档（dist/protocol/gateway.v1.schema.json）。schemaHash 与 api.describe 相同。 */
+export function protocolDocument(p: ProtocolSchemas = PROTOCOL_V1): { $comment: string; api: number; schemaHash: string; methods: Record<string, MethodSchema>; notifications: Record<string, TSchema> } {
+  const plain = JSON.parse(JSON.stringify({ api: p.api, methods: p.methods, notifications: p.notifications })) as ProtocolSchemas;
+  return {
+    $comment: 'pi-always-on gateway protocol; generated from src/protocol/v1.ts — do not edit',
+    api: plain.api,
+    schemaHash: schemaHash(plain),
+    methods: plain.methods,
+    notifications: plain.notifications,
+  };
+}

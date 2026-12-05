@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// 打包运行时：dist/runtime/{cli,ao-exec}.mjs，并复制日志库到 dist/lib/。
+// 打包运行时：dist/runtime/{cli,ao-exec}.mjs，导出网关协议 schema 到 dist/protocol/，并复制日志库到 dist/lib/。
 // 用法：node scripts/build.mjs [--quiet]
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, renameSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, relative, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const quiet = process.argv.includes('--quiet');
@@ -61,6 +61,15 @@ try {
     banner: { js: `#!/usr/bin/env node\n${common.banner.js}` },
   });
   log('cli.mjs, ao-exec.mjs (+ chunks)');
+  // 网关协议 schema（gateway.md §5.2）：把 src/protocol/v1.ts 打成临时模块，导出为一份 JSON 文档供客户端生成类型
+  const gen = join(staging, '.protocol-gen.mjs');
+  await build({ ...common, entryPoints: [join(root, 'src/protocol/v1.ts')], outfile: gen });
+  const protocol = await import(pathToFileURL(gen).href);
+  rmSync(gen, { force: true });
+  const doc = protocol.protocolDocument();
+  mkdirSync(join(staging, 'protocol'), { recursive: true });
+  writeFileSync(join(staging, 'protocol', 'gateway.v1.schema.json'), `${JSON.stringify(doc, null, 2)}\n`);
+  log(`protocol/gateway.v1.schema.json (${Object.keys(doc.methods).length} methods, ${Object.keys(doc.notifications).length} notifications, schemaHash ${doc.schemaHash})`);
   cpSync(join(root, 'lib'), join(staging, 'lib'), { recursive: true });
   // 逐个文件 rename 到 dist/（同一文件系统内原子）
   const produced = new Set();

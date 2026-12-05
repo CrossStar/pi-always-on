@@ -118,9 +118,10 @@ logs.unfollow { stream }
 
 ### 5.2 Schema 导出
 
-- 所有方法的参数和返回值用 TypeBox 定义（pi 扩展已在用），放在 `src/protocol/v1.ts`，由 handler 和客户端共用。
-- 构建时生成 `dist/protocol/gateway.v1.schema.json` 和 `.d.ts`。ao-desk 的 `packages/client` 从这里生成类型，不手抄。
-- 测试：每个方法的真实返回值都要通过 schema 校验（契约测试），防止实现和文档漂移。
+- 所有方法的参数和返回值、网关推送的通知用 TypeBox 定义（pi 扩展已在用），放在 `src/protocol/v1.ts`（`METHODS`、`NOTIFICATIONS`）。内核不引用它：daemon 把 `PROTOCOL_V1` 注入网关，`api.describe` 的 `schemaHash` 是 `{ api, methods, notifications }` 规范 JSON（键排序）的 sha256 前 16 位。
+- 构建时生成 `dist/protocol/gateway.v1.schema.json`（`{ api, schemaHash, methods: { 名: { params, result } }, notifications }`）。ao-desk 的 `packages/client` 从这里生成类型，不手抄；引擎不另出 `.d.ts`。
+- 结果对象不设 `additionalProperties: false`：同一主版本可以加字段，客户端忽略不认识的字段。
+- 测试：每个方法的真实返回值都要通过 schema 校验（契约测试 `tests/gateway-contract.test.ts`），网关方法表与 schema 必须一一对应，防止实现和文档漂移。
 
 ## 6. 配置即 API（`setup.*`）
 
@@ -247,7 +248,7 @@ hub 所在电脑睡眠时，手机连不上：
 |---|---|---|
 | G1 ✅ | WebSocket 网关、`auth.hello`、`gateway.json`、信任等级；现有 handler 暴露 | 调试页 `GET /demo`（`pi-always-on gateway --token` 打印链接）连上，列出作业、回答审批；Host/Origin/令牌错误都被拒绝。实现：`src/kernel/gateway/`，测试 `tests/gateway.test.ts`。本机网关只接受 `local-ui`，`remote-device` 留给 G6 的中继渠道 |
 | G2 ✅ | `events.subscribe` / `logs.follow` / `changed` 通知 / 断线补发；`desktop` 渠道 | 端到端测试：提交作业 → 网页实时看到状态和日志 → 失败时收到通知 |
-| G3 | TypeBox 协议定义、schema 导出、契约测试、`api.describe` | 每个 v1 方法都有 schema，测试校验真实返回值 |
+| G3 ✅ | TypeBox 协议定义、schema 导出、契约测试、`api.describe` | 每个 v1 方法都有 schema，测试校验真实返回值。实现：`src/protocol/v1.ts`（`METHODS` 71 个、`NOTIFICATIONS` 12 个），`scripts/build.mjs` 导出 `dist/protocol/gateway.v1.schema.json`，`tests/gateway-contract.test.ts` 经网关跑完整流程并检查方法表与 schema 一一对应 |
 | G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |
 | G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |
 | G6 | `relay` 渠道与设备配对（阶段 2，与 ao-desk 的中继一起做） | 见 ao-desk |

@@ -8,6 +8,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../common/atomic-file.ts';
+import { schemaHash } from '../common/canonical-json.ts';
 import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { DEMO_PAGE } from './demo-page.ts';
 import { CloseCode, handshakeResponse, rejectUpgrade, WebSocketConnection, WsLineDuplex, type WebSocketOptions } from './websocket.ts';
@@ -44,6 +45,18 @@ export interface GatewayOptions {
   onAuthenticated?: (peer: RpcPeer, cls: ClientClass) => void;
   /** auth.hello 返回给客户端的 hub 信息。 */
   hubInfo?: () => Record<string, unknown>;
+  /**
+   * 协议 schema（gateway.md §5.2，由组装层注入 src/protocol/v1.ts 的 PROTOCOL_V1；内核不依赖具体方法清单）。
+   * api.describe 的 schemaHash 由它的规范 JSON 计算；省略时退回按方法名计算。
+   */
+  protocol?: ProtocolDescription;
+}
+
+/** 协议文档中参与哈希的部分：{ api, methods, notifications }。 */
+export interface ProtocolDescription {
+  api: number;
+  methods: Record<string, unknown>;
+  notifications: Record<string, unknown>;
 }
 
 export interface Gateway {
@@ -74,9 +87,16 @@ function bearer(req: IncomingMessage): string | undefined {
   return m?.[1];
 }
 
-/** 方法清单与 schema 哈希（G3 之前只按方法名计算）。 */
-export function describeApi(methods: Iterable<string>): { api: number; methods: string[]; schemaHash: string } {
+/**
+ * 方法清单与 schema 哈希。哈希取协议 schema（{ api, methods, notifications }）规范 JSON 的 sha256，
+ * 与构建导出的 gateway.v1.schema.json 中的 schemaHash 相同；没有 schema 时按方法名计算。
+ */
+export function describeApi(methods: Iterable<string>, protocol?: ProtocolDescription): { api: number; methods: string[]; schemaHash: string } {
   const list = [...new Set(methods)].sort();
+  if (protocol !== undefined) {
+    const plain = JSON.parse(JSON.stringify({ api: protocol.api, methods: protocol.methods, notifications: protocol.notifications })) as unknown;
+    return { api: GATEWAY_API_VERSION, methods: list, schemaHash: schemaHash(plain) };
+  }
   return { api: GATEWAY_API_VERSION, methods: list, schemaHash: createHash('sha256').update(list.join('\n')).digest('hex').slice(0, 16) };
 }
 
@@ -92,7 +112,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
 
   const fullHandlers = (): Map<string, Handler> => {
     const m = new Map(options.handlers);
-    m.set('api.describe', () => describeApi([...m.keys(), 'auth.hello']));
+    m.set('api.describe', () => describeApi([...m.keys(), 'auth.hello'], options.protocol));
     return m;
   };
 

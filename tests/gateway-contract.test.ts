@@ -1,0 +1,433 @@
+// G3 契约测试（gateway.md §5.2、§10）：经网关驱动一段真实流程，用 src/protocol/v1.ts 的 schema
+// 校验每个方法的真实返回值和收到的每条通知；另外检查网关的方法表与 schema 一一对应。
+// 需要 dist/（ao-exec.mjs 与导出的 schema JSON），测试开始时自动构建。
+//
+// 没有走成功路径的方法（需要外部设施）只校验错误路径，原因写在对应位置：
+// - peers.add：成功路径要 ssh 部署远端 exec；这里校验参数错误。
+// - agent.ask：后台 agent 未启用时报错；启用需要模型（pi-durable）。
+// - agent.snapshotRead：需要迁移产生的快照。
+// 调度器（sbatch）作业的 job.stop 审批路径需要 Slurm，这里只走 local 作业。
+
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { Value } from 'typebox/value';
+import type { TSchema } from 'typebox';
+import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
+import type { GatewayInfoFile } from '../src/kernel/gateway/server.ts';
+import { LogFollower } from '../src/kernel/hub/client-feed.ts';
+import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
+import { METHODS, NOTIFICATIONS, protocolDocument } from '../src/protocol/v1.ts';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+let daemon: Daemon;
+let home: string;
+let info: GatewayInfoFile;
+let cwd: string;
+
+type Note = { method: string; params: unknown };
+const methodSchemas = METHODS as Record<string, { params: TSchema; result: TSchema }>;
+const notificationSchemas = NOTIFICATIONS as Record<string, TSchema>;
+/** 方法 → 覆盖方式：ok 为成功结果通过校验，error 为只走了错误路径。 */
+const covered = new Map<string, 'ok' | 'error'>();
+const notesSeen = new Map<string, number>();
+const clients: GwClient[] = [];
+
+function assertSchema(schema: TSchema, value: unknown, what: string): void {
+  if (Value.Check(schema, value)) return;
+  const errors = [...Value.Errors(schema, value)].slice(0, 5).map((e) => `${e.instancePath || '/'} ${e.message}`);
+  assert.fail(`${what} does not match its schema:\n  ${errors.join('\n  ')}\nvalue: ${JSON.stringify(value).slice(0, 1_500)}`);
+}
+
+function checkNote(n: Note): void {
+  const schema = notificationSchemas[n.method];
+  assert.ok(schema !== undefined, `notification ${n.method} has no schema`);
+  assertSchema(schema, n.params ?? {}, `notification ${n.method}`);
+  notesSeen.set(n.method, (notesSeen.get(n.method) ?? 0) + 1);
+}
+
+/** 平台自带的 WebSocket（与 WebView 中的客户端相同）；每个调用的参数、结果和每条通知都按 schema 校验。 */
+class GwClient {
+  readonly ws: WebSocket;
+  readonly notes: Note[] = [];
+  readonly #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  #id = 1;
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (e) => {
+      const m = JSON.parse(String(e.data)) as { id?: number; method?: string; params?: unknown; result?: unknown; error?: { message: string } };
+      if (m.id !== undefined && this.#pending.has(m.id)) {
+        const p = this.#pending.get(m.id)!;
+        this.#pending.delete(m.id);
+        if (m.error !== undefined) p.reject(new Error(m.error.message));
+        else p.resolve(m.result);
+      } else if (m.method !== undefined) {
+        const n = { method: m.method, params: m.params };
+        checkNote(n);
+        this.notes.push(n);
+      }
+    });
+  }
+
+  static async open(): Promise<GwClient> {
+    const ws = new WebSocket(info.url);
+    await new Promise<void>((r, j) => {
+      ws.addEventListener('open', () => r());
+      ws.addEventListener('error', () => j(new Error('ws error')));
+    });
+    const c = new GwClient(ws);
+    clients.push(c);
+    return c;
+  }
+
+  #raw(method: string, params?: unknown): Promise<unknown> {
+    const id = this.#id++;
+    return new Promise((resolve, reject) => {
+      this.#pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    });
+  }
+
+  /** 调用并校验参数与结果。 */
+  async call<T = Record<string, unknown>>(method: string, params?: unknown): Promise<T> {
+    const schema = methodSchemas[method];
+    assert.ok(schema !== undefined, `method ${method} has no schema`);
+    if (params !== undefined) assertSchema(schema.params, params, `params of ${method}`);
+    const result = await this.#raw(method, params);
+    assertSchema(schema.result, result, `result of ${method}`);
+    covered.set(method, 'ok');
+    return result as T;
+  }
+
+  /** 期望报错（错误路径）；参数仍按 schema 校验。 */
+  async callError(method: string, params: unknown, re: RegExp): Promise<void> {
+    const schema = methodSchemas[method];
+    assert.ok(schema !== undefined, `method ${method} has no schema`);
+    assertSchema(schema.params, params, `params of ${method}`);
+    await assert.rejects(this.#raw(method, params), re);
+    if (!covered.has(method)) covered.set(method, 'error');
+  }
+
+  async waitNote(pred: (n: Note & { params: Record<string, unknown> }) => boolean, timeoutMs = 20_000): Promise<Note & { params: Record<string, unknown> }> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const hit = this.notes.find((n) => pred(n as Note & { params: Record<string, unknown> }));
+      if (hit !== undefined) return hit as Note & { params: Record<string, unknown> };
+      if (Date.now() > deadline) throw new Error(`timeout; got ${this.notes.map((n) => n.method).join(',')}`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+
+  close(): void {
+    this.ws.close();
+  }
+}
+
+async function uiClient(name: string): Promise<GwClient> {
+  const c = await GwClient.open();
+  await c.call('auth.hello', { token: info.token, client: 'local-ui', name });
+  return c;
+}
+
+const node = (script: string): string[] => [process.execPath, '-e', script];
+
+type Ev = { type: string; subject: { job?: string }; payload: Record<string, unknown> };
+const isEvent = (n: Note, type: string, job?: string): boolean => {
+  if (n.method !== 'event') return false;
+  const e = (n.params as { event: Ev }).event;
+  return e.type === type && (job === undefined || e.subject.job === job);
+};
+
+before(async () => {
+  execFileSync(process.execPath, [join(root, 'scripts/build.mjs'), '--quiet'], { stdio: 'inherit' });
+  home = mkdtempSync(join(tmpdir(), 'ao-gw-contract-'));
+  cwd = mkdtempSync(join(tmpdir(), 'ao-gw-contract-cwd-'));
+  writeFileSync(join(cwd, 'notes.txt'), 'hello contract\n');
+  writeFileSync(
+    join(home, 'config.json'),
+    JSON.stringify({
+      origin: 'local',
+      roles: ['hub', 'exec'],
+      exec: { tickMs: 100, settleMs: 100 },
+      // 闲置 3 秒即视为离开：用来触发 session.presence 通知
+      hub: { channels: { console: false }, idleAwayMinutes: 0.05 },
+      gateway: { enabled: true },
+    }),
+  );
+  daemon = await startDaemon(home, () => {});
+  info = JSON.parse(readFileSync(join(home, 'gateway.json'), 'utf8')) as GatewayInfoFile;
+});
+
+after(async () => {
+  for (const c of clients) c.close();
+  await daemon.shutdown('test');
+  const total = Object.keys(METHODS).length;
+  const ok = [...covered.values()].filter((v) => v === 'ok').length;
+  const errOnly = [...covered].filter(([, v]) => v === 'error').map(([k]) => k);
+  const missing = Object.keys(METHODS).filter((k) => !covered.has(k));
+  console.log(`[contract] methods: ${ok}/${total} validated on the success path; error path only: ${errOnly.join(', ') || '-'}; not exercised: ${missing.join(', ') || '-'}`);
+  console.log(`[contract] notifications validated: ${[...notesSeen].map(([k, v]) => `${k}×${v}`).join(', ')}`);
+});
+
+// ---------------------------------------------------------------------------
+
+test('the gateway handler map and the protocol schemas name exactly the same methods; schemaHash matches the exported JSON', async () => {
+  const ui = await uiClient('contract-describe');
+  const d = await ui.call<{ api: number; methods: string[]; schemaHash: string }>('api.describe');
+  const exposed = new Set(d.methods);
+  const schemas = new Set(Object.keys(METHODS));
+  const withoutSchema = [...exposed].filter((x) => !schemas.has(x));
+  const withoutHandler = [...schemas].filter((x) => !exposed.has(x));
+  assert.deepEqual(withoutSchema, [], `handlers without a schema in src/protocol/v1.ts: ${withoutSchema.join(', ')}`);
+  assert.deepEqual(withoutHandler, [], `schemas for methods the gateway does not expose: ${withoutHandler.join(', ')}`);
+  const doc = protocolDocument();
+  assert.equal(d.schemaHash, doc.schemaHash);
+  const exported = JSON.parse(readFileSync(join(root, 'dist/protocol/gateway.v1.schema.json'), 'utf8')) as { api: number; schemaHash: string; methods: Record<string, unknown>; notifications: Record<string, unknown> };
+  assert.equal(exported.schemaHash, doc.schemaHash, 'dist/protocol/gateway.v1.schema.json is stale');
+  assert.equal(exported.api, 1);
+  assert.deepEqual(Object.keys(exported.methods).sort(), [...schemas].sort());
+  assert.deepEqual(Object.keys(exported.notifications).sort(), Object.keys(NOTIFICATIONS).sort());
+  await ui.callError('auth.hello', { token: info.token }, /already authenticated/);
+});
+
+test('hub, daemon, peers and channel info', async () => {
+  const ui = await uiClient('contract-info');
+  await ui.call('hub.info');
+  await ui.call('daemon.info');
+  await ui.call('peers.list');
+  const ch = await ui.call<{ channels: string[] }>('channels.test', { text: 'contract channel test' });
+  assert.ok(ch.channels.includes('desktop'));
+  // 渠道测试经发件箱 → 桌面通知
+  await ui.waitNote((n) => n.method === 'notification' && String(n.params['title']).includes('contract channel test'));
+  // 成功路径需要 ssh 部署远端 exec
+  await ui.callError('peers.add', { name: 'bad name!', ssh: 'x' }, /peer name/);
+});
+
+let main: GwClient;
+let taskId: string;
+
+test('sessions and tasks: hello, presence, takeover (task.observer), duplicate session (session.warning), idle (session.presence)', async () => {
+  main = await uiClient('contract-main');
+  await main.call('session.hello', { sessionId: 'ui:main', kind: 'ui', presence: 'away', cwd, name: '契约测试' });
+  await main.call('session.update', { name: '契约测试客户端' });
+  await main.call('session.presence', { presence: 'away' });
+  await main.call('sessions.list', { days: 1 });
+  await main.call('digest.get', { sinceSeq: 0 });
+  const claimed = await main.call<{ events: { id: string }[] }>('events.claim', { limit: 10 });
+  await main.call('events.ack', { ids: claimed.events.map((e) => e.id) });
+  await main.call('tasks.current');
+  const t = await main.call<{ id: string }>('tasks.create', { title: '契约任务', project: cwd });
+  taskId = t.id;
+  await main.call('tasks.current');
+  await main.call('tasks.list', {});
+  await main.call('tasks.list', { scope: 'project', status: 'active' });
+
+  // 另一个客户端接管任务：原主驾驶收到 task.observer；随后接回
+  const second = await uiClient('contract-second');
+  await second.call('session.hello', { sessionId: 'ui:second', kind: 'ui', presence: 'present', cwd });
+  await second.callError('tasks.use', { task: taskId }, /driven by another online session/);
+  await second.call('tasks.use', { task: taskId, takeover: true });
+  await main.waitNote((n) => n.method === 'task.observer' && n.params['task'] === taskId);
+  await main.call('tasks.use', { task: taskId, takeover: true });
+  await second.waitNote((n) => n.method === 'task.observer');
+  await second.call('tasks.leave');
+  // second 在场但不再输入：闲置后被置为离开
+  await second.waitNote((n) => n.method === 'session.presence' && n.params['presence'] === 'away', 10_000);
+  // 同一会话在另一个连接打开：原连接收到 session.warning
+  const dup = await uiClient('contract-dup');
+  const hello = await dup.call<{ warnings: string[] }>('session.hello', { sessionId: 'ui:second', kind: 'ui', presence: 'away' });
+  assert.equal(hello.warnings.length, 1);
+  await second.waitNote((n) => n.method === 'session.warning');
+  dup.close();
+  second.close();
+  // 会话绑定任务（恢复的绑定也走 TaskBinding）
+  const other = await uiClient('contract-close');
+  await other.call('session.hello', { sessionId: 'ui:closer', kind: 'ui', presence: 'away' });
+  const scratch = await other.call<{ id: string }>('tasks.create', { title: '临时任务' });
+  await other.call('tasks.close', { task: scratch.id });
+  await other.call('tasks.list', { status: 'closed' });
+  other.close();
+});
+
+let passed: string;
+let failed: string;
+
+test('jobs: submit passing and failing local jobs; events, changed, events.available, logs.follow, desktop notification', async () => {
+  const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: 'all' });
+  const tsub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId }, sinceSeq: 0 });
+  const r = await main.call<{ job: { id: string } }>('run.submit', {
+    name: 'contract-pass',
+    category: 'analysis',
+    spec: { command: node('let i = 0; const t = setInterval(() => { console.log("line " + i); if (++i === 5) clearInterval(t); }, 120);'), cwd, launcher: 'local' },
+  });
+  passed = r.job.id;
+  const follow = await main.call<{ stream: string }>('logs.follow', { job: passed, source: 'stdout', fromOffset: 0 });
+  await main.waitNote((n) => n.method === 'logs.chunk' && n.params['stream'] === follow.stream);
+  await main.waitNote((n) => isEvent(n, 'research.job.terminal', passed));
+  await main.call('logs.unfollow', { stream: follow.stream });
+  assert.ok(main.notes.some((n) => n.method === 'changed' && (n.params as { kind: string; id: string }).kind === 'job'));
+  // 任务名下的事件进任务队列，主驾驶连接收到 events.available
+  await main.waitNote((n) => n.method === 'events.available');
+
+  const f = await main.call<{ job: { id: string } }>('run.submit', { name: 'contract-fail', category: 'analysis', spec: { command: node('process.exit(3)'), cwd, launcher: 'local' } });
+  failed = f.job.id;
+  const term = await main.waitNote((n) => isEvent(n, 'research.job.terminal', failed));
+  assert.equal((term.params['event'] as Ev).payload['state'], 'failed');
+  // 没有图形客户端在前台：失败变成桌面通知
+  await main.waitNote((n) => n.method === 'notification' && String(n.params['title']).includes('contract-fail'));
+
+  await main.call('jobs.list', {});
+  await main.call('jobs.list', { scope: 'task', limit: 10 });
+  await main.call('jobs.list', { active: true, exec: 'local' });
+  await main.call('jobs.get', { id: passed });
+  await main.call('jobs.get', { id: failed });
+  const log = await main.call<{ text: string }>('logs.read', { id: passed });
+  assert.match(log.text, /line 4/);
+  await main.call('events.unsubscribe', { subscription: tsub.subscription });
+  await main.call('events.unsubscribe', { subscription: sub.subscription });
+  // 已结束的作业可以 forget
+  await main.call('job.forget', { id: failed });
+  await main.call('digest.get', {});
+});
+
+test('job.stop on a running local job and on a watch; run.attach', async () => {
+  const long = await main.call<{ job: { id: string } }>('run.submit', { name: 'contract-long', category: 'analysis', spec: { command: node('setTimeout(() => {}, 60000)'), cwd, launcher: 'local' } });
+  // 等它真正运行起来再停
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const d = await main.call<{ job: { state: string } }>('jobs.get', { id: long.job.id });
+    if (d.job.state === 'running') break;
+    if (Date.now() > deadline) throw new Error('job did not start');
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await main.call('job.stop', { id: long.job.id });
+  const a = await main.call<{ job: { id: string } }>('run.attach', { name: 'contract-watch', category: 'analysis', watch: { files: [join(cwd, 'notes.txt')] } });
+  await main.call('job.stop', { id: a.job.id });
+});
+
+test('approvals: a formal submission while away asks; list, deny, approve', async () => {
+  const ask = await main.call<{ pendingApproval?: string }>('run.submit', { name: 'contract-formal-deny', category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' } });
+  assert.ok(ask.pendingApproval !== undefined, 'away + formal must ask');
+  const ask2 = await main.call<{ pendingApproval?: string }>('run.submit', { name: 'contract-formal-ok', category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' } });
+  const pending = await main.call<{ id: string }[]>('approvals.list', { status: 'pending' });
+  assert.ok(pending.some((a) => a.id === ask.pendingApproval));
+  await main.call('approvals.list', { scope: 'task' });
+  const denied = await main.call<{ status: string }>('approvals.answer', { id: ask.pendingApproval, decision: 'denied' });
+  assert.equal(denied.status, 'denied');
+  const approved = await main.call<{ status: string; result?: unknown }>('approvals.answer', { id: ask2.pendingApproval, decision: 'approved' });
+  assert.equal(approved.status, 'approved');
+  await main.call('approvals.list', {});
+  await main.callError('approvals.answer', { id: 'a_missing', decision: 'approved' }, /unknown approval/);
+});
+
+test('timers', async () => {
+  const t = await main.call<{ id: string }>('timers.create', { in: '2h', text: '契约提醒' });
+  await main.call('timers.create', { cron: '0 9 * * *', text: '每天看一眼' });
+  await main.call('timers.list', {});
+  await main.call('timers.list', { scope: 'task' });
+  await main.call('timers.cancel', { id: t.id });
+  await main.callError('timers.create', { text: 'no due' }, /in, at or cron/);
+});
+
+let dutyId: string;
+
+test('duties, pipeline and matrices (research pack)', async () => {
+  const spec = { command: node('0'), cwd, launcher: 'local' };
+  const d = await main.call<{ id: string }>('duties.create', { title: '契约交代单', fields: { goal: 'contract', stages: [{ name: 's1', category: 'analysis', spec, cells: [{ key: 'a' }] }] } });
+  dutyId = d.id;
+  await main.call('duties.list', {});
+  await main.call('duties.list', { status: 'active' });
+  await main.call('duties.get', { id: dutyId });
+  await main.call('duties.update', { id: dutyId, note: '契约测试备注' });
+  await main.call('research.pipeline.start', { brief: dutyId });
+  await main.call('research.pipeline.status', { brief: dutyId });
+
+  const m = await main.call<{ id: string }>('research.matrix.create', { name: 'contract-matrix', category: 'analysis', spec, cells: [{ key: 'a' }, { key: 'b', env: { X: '1' } }], concurrency: 1 });
+  await main.call('research.matrix.list');
+  await main.call('research.matrix.get', { id: m.id });
+  await main.call('research.matrix.pause', { id: m.id });
+  await main.call('research.matrix.resume', { id: m.id });
+});
+
+test('autonomy (research pack)', async () => {
+  const profile = { level: 'L1' as const, window: '23:00-08:30', budget: { gpuHours: 1 } };
+  const draft = await main.call<{ errors: string[] }>('research.autonomy.draft', { profile });
+  assert.deepEqual(draft.errors, []);
+  await main.call('research.autonomy.confirm', { profile });
+  await main.call('research.autonomy.status');
+  await main.call('research.autonomy.off');
+  await main.call('research.autonomy.status');
+});
+
+test('agent: session side and host side (agent.* host RPC), approval answers reach the host', async () => {
+  await main.call('agent.status');
+  // 后台 agent 未启用：agent.ask 报错（启用需要模型）
+  await main.callError('agent.ask', { question: 'hi' }, /not enabled/);
+  const mv = await main.call<{ ok: boolean }>('agent.move', { to: 'nowhere' });
+  assert.equal(mv.ok, false);
+
+  const host = await uiClient('contract-agent-host');
+  await host.call('agent.config');
+  await host.call('agent.hello', { host: 'contract-host', protocol: 1, version: 'test' });
+  const att = await host.call<{ token: number }>('agent.attach', {});
+  const token = att.token;
+  await host.call('agent.claim', { token, limit: 5 });
+  await host.call('agent.ack', { token, ids: [] });
+  await host.call('agent.jobsList', { token, owner: taskId });
+  await host.call('agent.jobGet', { token, id: passed });
+  await host.call('agent.logsRead', { token, id: passed, maxBytes: 1024 });
+  await host.call('agent.fileRead', { token, exec: 'local', project: cwd, path: 'notes.txt' });
+  await host.call('agent.ledgerAppend', { token, exec: 'local', project: cwd, text: '契约测试记录', model: 'test-model' });
+  await host.call('agent.task', { token, id: taskId });
+  await host.call('agent.task', { token, id: 't_missing' });
+  await host.call('agent.duty', { token, id: dutyId });
+  await host.call('agent.dutyNote', { token, id: dutyId, text: 'agent 备注' });
+  await host.call('agent.notify', { token, owner: taskId, severity: 'info', title: 'agent 通知', body: '契约' });
+  const req = await host.call<{ id: string }>('agent.requestApproval', { token, owner: taskId, title: 'agent 想做点事', action: { type: 'noop' }, evidence: ['契约'] });
+  await main.call('approvals.answer', { id: req.id, decision: 'denied' });
+  await host.waitNote((n) => n.method === 'agent.approvalAnswered' && n.params['id'] === req.id);
+  // 快照只在迁移时产生
+  await host.callError('agent.snapshotRead', { id: 'snap_missing' }, /./);
+  await main.call('agent.status');
+  host.close();
+});
+
+test('logs.error: a follower whose reads start failing reports logs.error (LogFollower with an injected reader)', async () => {
+  // 网关上难以让 exec 的日志读取出错（文件消失时返回空文本），这里直接驱动 LogFollower 的真实代码路径
+  let calls = 0;
+  const follower = new LogFollower(
+    async () => {
+      calls += 1;
+      if (calls > 1) throw new Error('log source vanished');
+      return { text: 'first\n', nextOffset: 6, size: 6, eof: true, source: 'stdout' };
+    },
+    { intervalMs: 20 },
+  );
+  const notes: Note[] = [];
+  const fakePeer = { notify: (method: string, params?: unknown) => notes.push({ method, params }), once: () => fakePeer, isClosed: false } as unknown as RpcPeer;
+  const r = await follower.follow(fakePeer, { job: 'j_x' });
+  assertSchema(methodSchemas['logs.follow']!.result, r, 'result of logs.follow');
+  const deadline = Date.now() + 5_000;
+  while (!notes.some((n) => n.method === 'logs.error') && Date.now() < deadline) await new Promise((res) => setTimeout(res, 20));
+  follower.close();
+  for (const n of notes) checkNote(n);
+  assert.ok(notes.some((n) => n.method === 'logs.chunk'));
+  assert.ok(notes.some((n) => n.method === 'logs.error'));
+});
+
+test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
+  // daemon.shutdown 放在最后：成功路径会关闭 daemon
+  const last = await uiClient('contract-shutdown');
+  await last.call('daemon.shutdown');
+  await new Promise((r) => setTimeout(r, 300));
+  const missing = Object.keys(METHODS).filter((k) => !covered.has(k));
+  assert.deepEqual(missing, [], `methods not exercised: ${missing.join(', ')}`);
+  const expectedNotes = Object.keys(NOTIFICATIONS).filter((k) => k !== 'agent.available' && k !== 'agent.revoked');
+  const unseen = expectedNotes.filter((k) => !notesSeen.has(k));
+  assert.deepEqual(unseen, [], `notifications never received: ${unseen.join(', ')}`);
+});

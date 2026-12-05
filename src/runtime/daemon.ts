@@ -12,6 +12,7 @@ import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcSe
 import { HubService } from '../kernel/hub/service.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
+import { PROTOCOL_V1 } from '../protocol/v1.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
@@ -205,6 +206,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           log,
           onAuthenticated: (peer) => desktop?.flush(peer),
           hubInfo: () => ({ version: VERSION, host: hostname(), origin: config.origin, pid: process.pid }),
+          protocol: PROTOCOL_V1,
         });
         gatewayRef = gw;
         servers.push({ server: gw.server, peers: gw.peers, close: () => gw.close() });
