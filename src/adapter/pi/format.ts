@@ -1,0 +1,142 @@
+// 文字格式化：给模型看的事件批次与 inspect 摘要（控制 token），以及状态栏、小部件（design.md §18.3）。
+
+import type { AoEvent } from '../../kernel/domain/event.ts';
+import { shortId } from '../../kernel/common/ids.ts';
+
+export interface JobSummary {
+  id: string;
+  name: string;
+  category: string;
+  state: string;
+  verdict?: string;
+  failure?: string;
+  failureEvidence?: string;
+  attempt: number;
+  createdAt: number;
+  startedAt?: number;
+  endedAt?: number;
+  exitCode?: number;
+  summary?: string;
+  runDir?: string;
+  brief?: string;
+  matrix?: { id: string; cell: string };
+  handle?: Record<string, string | number>;
+  spec: { launcher?: string; command?: string[] | string; cwd?: string };
+  kind: string;
+}
+
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h${String(m % 60).padStart(2, '0')}m`;
+  return `${Math.floor(h / 24)}d${String(h % 24).padStart(2, '0')}h`;
+}
+
+function attr(name: string, value: unknown): string {
+  if (value === undefined || value === null || value === '') return '';
+  return ` ${name}="${String(value).replace(/"/g, "'").slice(0, 200)}"`;
+}
+
+/** 给模型的事件批次（design.md §11.3）。 */
+export function renderEventBatch(batchId: string, events: readonly AoEvent[]): string {
+  const lines = [`<ao-events batch="${batchId}" count="${events.length}">`];
+  for (const e of events) {
+    const p = e.payload;
+    const head = `  <event type="${e.type}"${attr('job', e.subject.job)}${attr('name', p['name'])}${attr('exec', e.origin)}${attr('state', p['state'])}${attr('exit', p['exitCode'])}${attr('verdict', p['verdict'])}${attr('failure', p['failure'])}${attr('attempt', p['attempt'] !== undefined && Number(p['attempt']) > 1 ? p['attempt'] : undefined)}${attr('brief', e.subject.brief)}${attr('approval', e.subject.approval)}`;
+    const body: string[] = [];
+    if (p['evidence'] !== undefined) body.push(`    <evidence>${String(p['evidence']).slice(0, 300)}</evidence>`);
+    if (p['summary'] !== undefined && p['summary'] !== p['reason']) body.push(`    <summary>${String(p['summary']).slice(0, 300)}</summary>`);
+    if (p['reason'] !== undefined) body.push(`    <reason>${String(p['reason']).slice(0, 300)}</reason>`);
+    if (p['title'] !== undefined) body.push(`    <title>${String(p['title']).slice(0, 200)}</title>`);
+    if (p['status'] !== undefined && e.type.startsWith('kernel.approval')) body.push(`    <status>${String(p['status'])}</status>`);
+    if (p['msg'] !== undefined) body.push(`    <msg>${String(p['msg']).slice(0, 300)}</msg>`);
+    if (p['runDir'] !== undefined) body.push(`    <run-dir>${String(p['runDir'])}</run-dir>`);
+    if (body.length === 0) lines.push(`${head}/>`);
+    else lines.push(`${head}>`, ...body, '  </event>');
+  }
+  lines.push('</ao-events>');
+  return lines.join('\n');
+}
+
+const ICON: Record<string, string> = { running: '▶', admitting: '…', completed: '✓', failed: '✗', killed: '■', lost: '?' };
+
+/** 一行事件摘要（会话中折叠显示）。 */
+export function eventOneLiner(events: readonly AoEvent[]): string {
+  const parts = events.slice(0, 4).map((e) => {
+    const p = e.payload;
+    if (e.type === 'research.job.terminal') return `${ICON[String(p['state'])] ?? '·'} ${String(p['name'])}${p['failure'] !== undefined ? `（${String(p['failure'])}）` : ''}`;
+    if (e.type === 'kernel.approval.request') return `⚠ 待审批：${String(p['title'])}`;
+    if (e.type === 'kernel.approval.answer') return `审批 ${String(p['status'])}：${String(p['title'])}`;
+    if (e.type === 'research.job.started') return `▶ ${String(p['name'])} 已开始`;
+    return e.type;
+  });
+  return `◆ 后台事件 ×${events.length}  ${parts.join('  ')}${events.length > 4 ? ' …' : ''}`;
+}
+
+/** ao_inspect 不带 id：作业列表（给模型）。 */
+export function renderJobList(groups: { exec: string; jobs: JobSummary[]; error?: string }[], now = Date.now()): string {
+  const lines: string[] = [];
+  for (const g of groups) {
+    if (g.error !== undefined) lines.push(`[${g.exec}] unreachable: ${g.error}`);
+    for (const j of g.jobs.slice(0, 30)) {
+      const age = j.endedAt !== undefined ? `ended ${duration(now - j.endedAt)} ago` : `running ${duration(now - (j.startedAt ?? j.createdAt))}`;
+      const extra = [j.verdict, j.failure, j.exitCode === undefined ? undefined : `exit=${j.exitCode}`].filter((x) => x !== undefined).join(' ');
+      lines.push(`${j.id} [${g.exec}] ${j.name} ${j.category} ${j.state}${extra.length > 0 ? ` (${extra})` : ''} · ${age}`);
+    }
+  }
+  return lines.length === 0 ? 'No jobs.' : lines.join('\n');
+}
+
+/** ao_inspect 带 id：摘要优先（状态、判定、证据、指标、指针）。 */
+export function renderJobDetail(detail: { exec: string; job: JobSummary; metrics?: { progress?: unknown; metrics?: Record<string, number>; phase?: string; selfReport?: unknown }; sources?: { source: string; path: string }[]; adapters?: string[] }, now = Date.now()): string {
+  const j = detail.job;
+  const lines = [
+    `${j.name} (${j.id}) · ${j.category} · attempt ${j.attempt} · ${j.state}`,
+    `exec ${detail.exec} · launcher ${j.spec.launcher ?? j.kind}${j.handle?.['slurmJobId'] !== undefined ? ` · Slurm ${String(j.handle['slurmJobId'])}` : ''}`,
+  ];
+  if (j.endedAt !== undefined) lines.push(`ended ${duration(now - j.endedAt)} ago after ${duration(j.endedAt - (j.startedAt ?? j.createdAt))}`);
+  else lines.push(`running ${duration(now - (j.startedAt ?? j.createdAt))}`);
+  if (j.verdict !== undefined) lines.push(`verdict ${j.verdict}${j.exitCode === undefined ? '' : ` · exit ${j.exitCode}`}`);
+  if (j.failure !== undefined) lines.push(`failure ${j.failure}: ${j.failureEvidence ?? ''}`);
+  if (j.summary !== undefined) lines.push(`summary ${j.summary}`);
+  const m = detail.metrics;
+  if (m?.phase !== undefined) lines.push(`phase ${m.phase}`);
+  if (m?.progress !== undefined) {
+    const p = m.progress as { done?: number; total?: number; eta?: number };
+    lines.push(`progress ${p.done ?? '?'}/${p.total ?? '?'}${p.eta === undefined ? '' : ` · ETA ${duration(p.eta * 1000)}`}`);
+  }
+  if (m?.metrics !== undefined) {
+    const entries = Object.entries(m.metrics).slice(0, 12).map(([k, v]) => `${k}=${Number.isInteger(v) ? v : v.toPrecision(4)}`);
+    if (entries.length > 0) lines.push(`metrics ${entries.join(' ')}`);
+  }
+  if (j.brief !== undefined) lines.push(`brief ${j.brief}${j.matrix === undefined ? '' : ` · matrix ${j.matrix.id}[${j.matrix.cell}]`}`);
+  if (j.runDir !== undefined) lines.push(`run dir ${j.runDir}`);
+  if (detail.sources !== undefined && detail.sources.length > 0) lines.push(`log sources: ${detail.sources.map((s) => s.source).join(', ')} (read with ao_inspect view=logs source=<name>)`);
+  return lines.join('\n');
+}
+
+export interface StatusInput {
+  connected: boolean;
+  target: string;
+  running: number;
+  failedRecent: number;
+  approvals: number;
+  presence: 'present' | 'away';
+}
+
+export function statusLine(s: StatusInput): string {
+  if (!s.connected) return `ao ○ hub(${s.target}) 未连接`;
+  const parts = [`ao ● hub`];
+  parts.push(`▶ ${s.running}`);
+  if (s.approvals > 0) parts.push(`⚠ ${s.approvals} 待审批`);
+  if (s.failedRecent > 0) parts.push(`✗ ${s.failedRecent}`);
+  if (s.presence === 'away') parts.push('◌ 离开');
+  return parts.join('  ');
+}
+
+export function shortJob(id: string): string {
+  return shortId(id);
+}
