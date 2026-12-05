@@ -1,4 +1,5 @@
-// 定时器与规则版报告（design.md §15）：follow-up（到点叫醒一次）、schedule（cron 周期叫醒）、report（早报 / 周报）。
+// 定时器与规则版报告（design.md §15）：follow-up（到点叫醒一次）、schedule（cron 周期叫醒）、report（早报 / 周报）、
+// command（到点在某个 exec 上运行一条命令，不叫醒 agent；替代旧插件的 bg_schedule）。
 // 表在 hub 数据库中；错过的多次触发合并为一次（coalesceDue）。
 
 import type { DatabaseSync } from 'node:sqlite';
@@ -7,7 +8,15 @@ import { coalesceDue, nextRun, validateCron } from '../domain/cron.ts';
 import { EventTypes, type AoEvent } from '../domain/event.ts';
 import type { HubStore } from './store.ts';
 
-export type TimerKind = 'followup' | 'schedule' | 'report';
+export type TimerKind = 'followup' | 'schedule' | 'report' | 'command';
+
+/** command 定时器要运行的命令。 */
+export interface TimerCommand {
+  exec?: string;
+  command: string | string[];
+  cwd: string;
+  category?: 'prep' | 'check' | 'analysis';
+}
 
 export interface TimerRow {
   id: string;
@@ -21,6 +30,10 @@ export interface TimerRow {
   text: string;
   status: 'active' | 'paused' | 'done';
   createdAt: number;
+  /** kind = command 时的命令。 */
+  command?: TimerCommand;
+  /** command 定时器最近一次提交的作业（用于跳过重叠的运行）。 */
+  lastJob?: { exec: string; id: string };
 }
 
 const MIGRATION = `
@@ -33,7 +46,13 @@ CREATE INDEX IF NOT EXISTS timers_due ON timers(status, due_at);
 const MAX_ACTIVE_PER_OWNER = 64;
 
 type Row = Record<string, string | number | null>;
-const toTimer = (r: Row): TimerRow => ({
+const toTimer = (r: Row): TimerRow => {
+  const t = toTimerBase(r);
+  if (typeof r['command'] === 'string') t.command = JSON.parse(r['command']) as TimerCommand;
+  if (typeof r['last_job'] === 'string') t.lastJob = JSON.parse(r['last_job']) as { exec: string; id: string };
+  return t;
+};
+const toTimerBase = (r: Row): TimerRow => ({
   id: String(r['id']),
   owner: String(r['owner']),
   user: String(r['user']),
@@ -62,10 +81,14 @@ export class Timers {
   constructor(store: HubStore, tz = Intl.DateTimeFormat().resolvedOptions().timeZone) {
     this.#db = store.db;
     this.#db.exec(MIGRATION);
+    const cols = new Set((this.#db.prepare('PRAGMA table_info(timers)').all() as { name: string }[]).map((c) => c.name));
+    if (!cols.has('command')) this.#db.exec('ALTER TABLE timers ADD COLUMN command TEXT');
+    if (!cols.has('last_job')) this.#db.exec('ALTER TABLE timers ADD COLUMN last_job TEXT');
     this.tz = tz;
   }
 
-  create(t: { owner: string; user: string; kind: TimerKind; in?: string; at?: number; cron?: string; tz?: string; text: string }, now = Date.now()): TimerRow {
+  create(t: { owner: string; user: string; kind: TimerKind; in?: string; at?: number; cron?: string; tz?: string; text: string; command?: TimerCommand }, now = Date.now()): TimerRow {
+    if (t.kind === 'command' && t.command === undefined) throw new Error('command timer needs a command');
     const active = (this.#db.prepare("SELECT count(*) AS c FROM timers WHERE owner = ? AND status = 'active'").get(t.owner) as { c: number }).c;
     if (active >= MAX_ACTIVE_PER_OWNER) throw new Error(`too many active timers (${active}); delete some first`);
     const tz = t.tz ?? this.tz;
@@ -78,8 +101,8 @@ export class Timers {
     else throw new Error('timer needs in, at or cron');
     const id = newId('t');
     this.#db
-      .prepare("INSERT INTO timers(id, owner, user, kind, due_at, cron, tz, text, status, created_at) VALUES(?,?,?,?,?,?,?,?, 'active', ?)")
-      .run(id, t.owner, t.user, t.kind, dueAt, t.cron ?? null, tz, t.text, now);
+      .prepare("INSERT INTO timers(id, owner, user, kind, due_at, cron, tz, text, status, created_at, command) VALUES(?,?,?,?,?,?,?,?, 'active', ?, ?)")
+      .run(id, t.owner, t.user, t.kind, dueAt, t.cron ?? null, tz, t.text, now, t.command === undefined ? null : JSON.stringify(t.command));
     return this.get(id)!;
   }
 
@@ -91,6 +114,16 @@ export class Timers {
   list(owner?: string): TimerRow[] {
     const rows = owner === undefined ? this.#db.prepare("SELECT * FROM timers WHERE status != 'done' ORDER BY due_at").all() : this.#db.prepare("SELECT * FROM timers WHERE owner = ? AND status != 'done' ORDER BY due_at").all(owner);
     return (rows as Row[]).map(toTimer);
+  }
+
+  setLastJob(id: string, job: { exec: string; id: string }): void {
+    this.#db.prepare('UPDATE timers SET last_job = ? WHERE id = ?').run(JSON.stringify(job), id);
+  }
+
+  /** 作业 ID → 提交它的 command 定时器（用于标记定时运行的结束事件）。 */
+  timerForJob(jobId: string): TimerRow | undefined {
+    const r = this.#db.prepare("SELECT * FROM timers WHERE kind = 'command' AND json_extract(last_job, '$.id') = ?").get(jobId) as Row | undefined;
+    return r === undefined ? undefined : toTimer(r);
   }
 
   setStatus(id: string, status: TimerRow['status']): void {

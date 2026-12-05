@@ -433,30 +433,49 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     name: 'ao_timer',
     label: 'ao timer',
     description:
-      'Set a durable timer that wakes this task (or session) later with an <ao-events> message: in="30m"/"2h"/"1d" for a one-off follow-up, or cron="0 9 * * *" for a recurring check. Survives restarts. action=list shows timers, action=cancel removes one.',
-    promptSnippet: 'Schedule a durable follow-up or recurring wake-up for this task',
+      'Durable timers that survive restarts. Without command: wakes this task (or session) later with an <ao-events> message — in="30m"/"2h"/"1d" for a one-off follow-up, cron="0 9 * * *" for a recurring check. With command (+ absolute cwd, optional exec): runs that shell command at the time instead of waking you (replaces bg_schedule); each run is an ordinary ao job (logs via ao_inspect), a run is skipped while the previous one is still going, success is recorded silently and only failures wake you. action=list shows timers, action=cancel removes one.',
+    promptSnippet: 'Schedule a durable follow-up, recurring wake-up, or scheduled shell command for this task',
     parameters: Type.Object({
       action: Type.Optional(lit(['create', 'list', 'cancel'])),
-      text: Type.Optional(Type.String({ description: 'What to check or do when the timer fires' })),
+      text: Type.Optional(Type.String({ description: 'What to check when the timer fires; for command timers, a short name for the runs' })),
       in: Type.Optional(Type.String()),
       cron: Type.Optional(Type.String()),
       tz: Type.Optional(Type.String()),
       id: Type.Optional(Type.String()),
+      command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'Run this (shell string via bash -c, or argv) when the timer fires instead of waking the agent' })),
+      cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host (required with command)' })),
+      exec: Type.Optional(Type.String({ description: 'Exec to run the command on; defaults to the hub default' })),
+      category: Type.Optional(lit(['prep', 'check', 'analysis'])),
     }),
-    async execute(_id, params) {
-      const p = params as { action?: string; text?: string; in?: string; cron?: string; tz?: string; id?: string };
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const p = params as { action?: string; text?: string; in?: string; cron?: string; tz?: string; id?: string; command?: string | string[]; cwd?: string; exec?: string; category?: string };
       const c = need();
       if (p.action === 'list') {
-        const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string }[]>('timers.list', { scope: 'task' });
-        return text(list.map((t) => `${t.id} ${t.kind} due ${new Date(t.dueAt).toISOString()}${t.cron === undefined ? '' : ` cron "${t.cron}"`} · ${t.text}`).join('\n') || 'No timers.');
+        const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string; command?: { command: string | string[]; exec?: string } }[]>('timers.list', { scope: 'task' });
+        return text(
+          list
+            .map((t) => `${t.id} ${t.kind} due ${new Date(t.dueAt).toISOString()}${t.cron === undefined ? '' : ` cron "${t.cron}"`} · ${t.text}${t.command === undefined ? '' : ` · runs ${Array.isArray(t.command.command) ? t.command.command.join(' ') : t.command.command}${t.command.exec === undefined ? '' : ` on ${t.command.exec}`}`}`)
+            .join('\n') || 'No timers.',
+        );
       }
       if (p.action === 'cancel') {
         await c.call('timers.cancel', { id: p.id });
         return text(`Cancelled ${p.id}.`);
       }
       if (p.text === undefined) throw new Error('text is required');
-      const t = await c.call<{ id: string; dueAt: number }>('timers.create', { text: p.text, in: p.in, cron: p.cron, tz: p.tz });
-      return text(`Timer ${t.id} set; first due ${new Date(t.dueAt).toISOString()}. End the turn; it will arrive as an <ao-events> message.`);
+      const req: Record<string, unknown> = { text: p.text, in: p.in, cron: p.cron, tz: p.tz };
+      if (p.command !== undefined) {
+        const command: Record<string, unknown> = { command: p.command, cwd: p.cwd ?? ctx.cwd };
+        if (p.exec !== undefined) command['exec'] = p.exec;
+        if (p.category !== undefined) command['category'] = p.category;
+        req['command'] = command;
+      }
+      const t = await c.call<{ id: string; dueAt: number }>('timers.create', req);
+      return text(
+        p.command === undefined
+          ? `Timer ${t.id} set; first due ${new Date(t.dueAt).toISOString()}. End the turn; it will arrive as an <ao-events> message.`
+          : `Scheduled command ${t.id}; first run ${new Date(t.dueAt).toISOString()}. Successful runs are recorded silently; failures arrive as <ao-events>.`,
+      );
     },
   });
 
@@ -654,8 +673,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             return;
           }
           case 'timers': {
-            const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string; owner: string }[]>('timers.list', { scope: rest[0] === 'all' ? 'all' : 'task' });
-            ctx.ui.notify(list.map((t) => `${t.id} ${t.kind} ${new Date(t.dueAt).toLocaleString()}${t.cron === undefined ? '' : ` (${t.cron})`} · ${t.text}`).join('\n') || '没有定时器', 'info');
+            const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string; owner: string; command?: { command: string | string[]; exec?: string } }[]>('timers.list', { scope: rest[0] === 'all' ? 'all' : 'task' });
+            const kindLabel: Record<string, string> = { followup: '叫醒', schedule: '周期叫醒', report: '报告', command: '定时命令' };
+            ctx.ui.notify(
+              list
+                .map((t) => `${t.id} ${kindLabel[t.kind] ?? t.kind} ${new Date(t.dueAt).toLocaleString()}${t.cron === undefined ? '' : ` (${t.cron})`} · ${t.text}${t.command === undefined ? '' : ` · ${Array.isArray(t.command.command) ? t.command.command.join(' ') : t.command.command}${t.command.exec === undefined ? '' : ` @${t.command.exec}`}`}`)
+                .join('\n') || '没有定时器',
+              'info',
+            );
             return;
           }
           case 'briefs': {

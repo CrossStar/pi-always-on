@@ -53,6 +53,8 @@ export function wantsWake(event: Pick<AoEvent, 'type' | 'severity' | 'payload'>)
   if (event.severity === 'error' || event.severity === 'approval') return true;
   switch (event.type) {
     case EventTypes.jobTerminal:
+      // 定时命令（ao_timer command）成功结束只记录，不叫醒；失败照常叫醒
+      return !(event.payload['timer'] !== undefined && event.payload['state'] === 'completed');
     case EventTypes.matrixDone:
     case EventTypes.timerDue:
     case EventTypes.approvalAnswer:

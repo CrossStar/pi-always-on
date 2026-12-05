@@ -7,7 +7,7 @@ import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/ev
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
-import { Timers, buildReport } from './timers.ts';
+import { Timers, buildReport, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
 import { AgentDuty } from './agent-duty.ts';
@@ -109,6 +109,36 @@ export class HubService {
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
   }
 
+  /** command 定时器到点：上一次还在跑就跳过；否则作为普通作业提交到 exec（日志、核对、通知全部复用）。 */
+  async #runCommandTimer(t: TimerRow, now: number): Promise<void> {
+    const cmd = t.command;
+    if (cmd === undefined) return;
+    const exec = cmd.exec ?? this.config.defaultExec;
+    try {
+      if (t.lastJob !== undefined) {
+        const prev = await this.callExec<{ job?: { state: string } }>(t.lastJob.exec, 'exec.job', { id: t.lastJob.id }).catch(() => undefined);
+        const state = prev?.job?.state;
+        if (state === 'running' || state === 'admitting' || state === 'pending') {
+          this.#log(`[timer] ${t.id} skipped: previous run ${t.lastJob.id} still ${state}`);
+          return;
+        }
+      }
+      const job = await this.callExec<{ id: string }>(exec, 'exec.submit', {
+        name: t.text,
+        category: cmd.category ?? 'check',
+        spec: { command: cmd.command, cwd: cmd.cwd, launcher: 'local' },
+        owner: t.owner,
+        user: t.user,
+      });
+      this.store.indexJob(job.id, exec);
+      this.timers.setLastJob(t.id, { exec, id: job.id });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      this.#log(`[timer] ${t.id} command failed to start: ${msg}`);
+      this.emit({ type: EventTypes.timerDue, severity: 'error', dedupeKey: `timer:${t.id}:${now}:error`, subject: { timer: t.id }, payload: { text: t.text, kind: t.kind, cron: t.cron, error: msg }, owner: t.owner, user: t.user });
+    }
+  }
+
   #makeLink(name: string, open: PeerOpener): PeerLink {
     const link = new PeerLink({
       name,
@@ -162,7 +192,13 @@ export class HubService {
   // 事件导入与路由
 
   async ingest(peer: string, events: readonly AoEvent[]): Promise<void> {
-    const imported = this.store.importEvents(peer, events);
+    // 定时命令的结束事件带上定时器 ID：成功时不叫醒 agent（见 wantsWake），失败照常
+    const tagged = events.map((e) => {
+      if (e.type !== EventTypes.jobTerminal || e.subject.job === undefined) return e;
+      const t = this.timers.timerForJob(e.subject.job);
+      return t === undefined ? e : { ...e, payload: { ...e.payload, timer: t.id } };
+    });
+    const imported = this.store.importEvents(peer, tagged);
     for (const e of imported) await this.#route(e);
   }
 
@@ -317,6 +353,10 @@ export class HubService {
         const since = now - (t.text === 'weekly' ? 7 * 86_400_000 : 86_400_000);
         const r = buildReport(this.store.eventsSinceTime(since), this.store.approvals('pending').length, (o) => this.label(o), t.text === 'weekly' ? '周报' : '早报');
         this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey: `report:${t.id}:${now}`, owner: 'system' });
+        continue;
+      }
+      if (t.kind === 'command') {
+        await this.#runCommandTimer(t, now);
         continue;
       }
       this.emit({ type: EventTypes.timerDue, severity: 'info', dedupeKey: `timer:${t.id}:${now}`, subject: { timer: t.id }, payload: { text: t.text, kind: t.kind, cron: t.cron }, owner: t.owner, user: t.user });
@@ -1033,11 +1073,20 @@ export class HubService {
     });
 
     // 定时器（§15）
-    h.set('timers.create', (p, { peer }) => {
+    h.set('timers.create', async (p, { peer }) => {
       const { id, state } = this.#session(peer);
-      const q = p as { in?: string; at?: number; cron?: string; tz?: string; text: string };
+      const q = p as { in?: string; at?: number; cron?: string; tz?: string; text: string; command?: TimerCommand };
       if (typeof q.text !== 'string' || q.text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'timer text is required');
-      const req: Parameters<Timers['create']>[0] = { owner: this.ownerFor(id), user: state.user, kind: q.cron === undefined ? 'followup' : 'schedule', text: q.text };
+      if (q.command !== undefined) {
+        const c = q.command;
+        if ((typeof c.command !== 'string' && !Array.isArray(c.command)) || c.command.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command must be a non-empty string or argv array');
+        if (typeof c.cwd !== 'string' || c.cwd.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command timers need an absolute cwd');
+        if (c.category !== undefined && !['prep', 'check', 'analysis'].includes(c.category)) throw new RpcError(RpcErrorCode.invalidParams, 'scheduled commands can only be prep, check or analysis');
+        if (c.exec !== undefined && !this.links.has(c.exec)) await this.callExec(c.exec, 'exec.info'); // 产生带可用列表的报错
+      }
+      const kind = q.command !== undefined ? 'command' : q.cron === undefined ? 'followup' : 'schedule';
+      const req: Parameters<Timers['create']>[0] = { owner: this.ownerFor(id), user: state.user, kind, text: q.text };
+      if (q.command !== undefined) req.command = q.command;
       if (q.in !== undefined) req.in = q.in;
       if (q.at !== undefined) req.at = q.at;
       if (q.cron !== undefined) req.cron = q.cron;
