@@ -1,6 +1,7 @@
 // hub 角色：事件汇总、路由、会话投递、审批、委托、发件箱（design.md §11、§13、§14）。
 // 只含内核逻辑；领域规则通过 HubPack 接入。
 
+import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
@@ -58,6 +59,8 @@ export class HubService {
   readonly #packs: HubPack[];
   readonly #channels: Channel[];
   readonly timers: Timers;
+  /** 进程内信号：'agent.available'（有事件交给 agent）、'approval.answered'。 */
+  readonly signals = new EventEmitter();
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -165,6 +168,7 @@ export class HubService {
     const consumer = this.#consumerFor(event, presence);
     this.store.addDelivery(event.id, consumer);
     if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
+    if (consumer === 'agent') this.signals.emit('agent.available');
     if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present') {
       this.#notifyChannels(event);
     }
@@ -231,6 +235,7 @@ export class HubService {
       const to = this.config.agentEnabled === true ? 'agent' : `digest:${owner}`;
       const moved = this.store.reassign(`session:${owner}`, to);
       if (moved > 0) this.#log(`[route] session ${owner} offline; ${moved} event(s) → ${to}`);
+      if (moved > 0 && to === 'agent') this.signals.emit('agent.available');
     }
     // 任务没有在线主驾驶超过宽限期 → 交给后台 agent（若启用）
     if (this.config.agentEnabled === true) {
@@ -239,7 +244,10 @@ export class HubService {
         const since = t.driver === undefined ? t.updatedAt : (this.#offlineSince.get(t.driver) ?? t.updatedAt);
         if (now - since < (this.config.handoffGraceMs ?? 600_000)) continue;
         const moved = this.store.reassign(`task:${t.id}`, 'agent');
-        if (moved > 0) this.#log(`[route] task ${t.title} has no driver; ${moved} event(s) → agent`);
+        if (moved > 0) {
+          this.#log(`[route] task ${t.title} has no driver; ${moved} event(s) → agent`);
+          this.signals.emit('agent.available');
+        }
       }
     }
     // 闲置自动离开（D24）
@@ -250,6 +258,7 @@ export class HubService {
       }
     }
     for (const a of this.store.expireApprovals(now)) {
+      this.signals.emit('approval.answered', { id: a.id, status: 'expired' });
       this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:expired`, subject: { approval: a.id }, payload: { title: a.title, status: 'expired' }, owner: a.owner, user: a.user });
       void this.#refreshApprovalCards(a.id);
     }
@@ -397,6 +406,7 @@ export class HubService {
       }
       this.store.setApprovalResult(id, result);
     }
+    this.signals.emit('approval.answered', { id, status: decision, result });
     const subject: AoEvent['subject'] = { approval: id };
     if (a.duty !== undefined) subject.brief = a.duty;
     this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${id}:answer`, subject, payload: { title: a.title, status: decision, via, result }, owner: a.owner, user: a.user });
