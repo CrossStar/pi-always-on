@@ -27,6 +27,7 @@ import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, ty
 import { Slurm, jobOutcome } from './slurm.ts';
 import type { ExecMonitor } from './monitor-api.ts';
 import { checkGate, matrixNameFromCommand } from './projects.ts';
+import { appendLedger, readProjectFile } from './files.ts';
 import { ExecStore, type StoredJob } from './store.ts';
 
 export interface ExecConfig {
@@ -614,6 +615,22 @@ export class ExecService {
         error = e instanceof Error ? e.message : String(e);
       }
       return { active, cap: this.config.maxActiveSchedulerJobs, error };
+    });
+    h.set('exec.fileRead', (p) => {
+      const { project, path, maxBytes } = p as { project: string; path: string; maxBytes?: number };
+      try {
+        return readProjectFile(project, path, maxBytes);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
+    });
+    h.set('exec.ledgerAppend', (p) => {
+      const { project, text, model, file } = p as { project: string; text: string; model: string; file?: string };
+      try {
+        return appendLedger(project, text, model, file);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
     });
     h.set('exec.gate', (p) => {
       const { cwd, matrix } = p as { cwd: string; matrix?: string };
