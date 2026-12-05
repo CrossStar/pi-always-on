@@ -150,7 +150,7 @@ export class HubClient extends EventEmitter {
 export function startLocalDaemon(home: string): void {
   mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 });
   const out = openSync(join(home, 'logs', 'daemon.log'), 'a', 0o600);
-  const child = spawn(findNode(), [runtimePaths().cli, 'daemon', '--home', home], {
+  const child = spawn(findNode(), ['--disable-warning=ExperimentalWarning', runtimePaths().cli, 'daemon', '--home', home], {
     detached: true,
     stdio: ['ignore', out, out],
     windowsHide: true,

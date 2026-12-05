@@ -62,6 +62,8 @@ export async function ensureRemoteBundle(remote: RemoteSpec, distDir: string, lo
     );
     if (install.code !== 0) throw new Error(`bundle install on ${remote.host} failed: ${install.stderr.trim().slice(-300)}`);
     log(`[deploy] ${remote.host}: bundle ${sha.slice(0, 12)} installed`);
+    // 只保留最近 3 个版本（正在运行的旧版本进程已把代码载入内存，删除目录不影响它）
+    await runSsh(remote.host, loginShell(`cd ${remotePath(remote.home, 'runtime')} && ls -1dt */ 2>/dev/null | tail -n +4 | xargs -r rm -rf`));
   }
   return `${dir}/runtime/cli.mjs`;
 }
@@ -69,5 +71,5 @@ export async function ensureRemoteBundle(remote: RemoteSpec, distDir: string, lo
 /** 远端 bridge 命令：连接（必要时启动）远端角色进程，并把 stdio 接到它的 socket。 */
 export function remoteBridgeCommand(remote: RemoteSpec, cliPath: string, role: string): string {
   const node = remote.node === 'auto' ? 'node' : posixQuote(remote.node);
-  return loginShell(`exec ${node} ${cliPath} bridge --role ${role} --home ${remote.home}`);
+  return loginShell(`exec ${node} --disable-warning=ExperimentalWarning ${cliPath} bridge --role ${role} --home ${remote.home}`);
 }

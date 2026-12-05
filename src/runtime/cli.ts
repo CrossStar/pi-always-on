@@ -41,7 +41,7 @@ export async function ensureDaemon(home: string, role: string, timeoutMs = 15_00
   if (existing !== undefined) return existing;
   mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 });
   const out = openSync(join(home, 'logs', 'daemon.log'), 'a', 0o600);
-  const child = spawn(findNode(), [runtimePaths().cli, 'daemon', '--home', home], {
+  const child = spawn(findNode(), ['--disable-warning=ExperimentalWarning', runtimePaths().cli, 'daemon', '--home', home], {
     detached: true,
     stdio: ['ignore', out, out],
     windowsHide: true,
