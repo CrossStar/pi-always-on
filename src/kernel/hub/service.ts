@@ -83,6 +83,7 @@ export class HubService {
   }
 
   async start(): Promise<void> {
+    for (const pack of this.#packs) pack.init?.(this.#ctx());
     for (const link of this.links.values()) void link.start();
     for (const ch of this.#channels) await ch.start?.();
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
@@ -224,6 +225,13 @@ export class HubService {
     for (const a of this.store.expireApprovals(now)) {
       this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:expired`, subject: { approval: a.id }, payload: { title: a.title, status: 'expired' }, owner: a.owner, user: a.user });
     }
+    for (const pack of this.#packs) {
+      try {
+        await pack.tick?.(this.#ctx(), now);
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} tick failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     await this.#dispatch(now);
   }
 
@@ -351,6 +359,7 @@ export class HubService {
   #ctx(): PackContext {
     return {
       store: this.store,
+      defaultExec: this.config.defaultExec,
       call: (exec, method, params) => this.callExec(exec, method, params),
       requestApproval: (req) => this.requestApproval(req),
       emit: (e) => this.emit(e),
@@ -798,6 +807,16 @@ export class HubService {
       if (note !== undefined) patch.note = { by: `session:${session}`, text: note };
       return this.store.updateDuty(id, patch);
     });
+    // 领域包自己的方法
+    for (const pack of this.#packs) {
+      for (const [method, handler] of pack.handlers?.(this.#ctx()) ?? []) {
+        if (!method.startsWith(`${pack.name}.`)) throw new Error(`pack ${pack.name} method ${method} must be prefixed with ${pack.name}.`);
+        h.set(method, (p, { peer }) => {
+          const { id, state } = this.#session(peer);
+          return handler(p, { sessionId: id, owner: this.ownerFor(id), user: state.user, cwd: state.cwd });
+        });
+      }
+    }
     return h;
   }
 }

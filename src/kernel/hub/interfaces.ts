@@ -22,6 +22,7 @@ export interface ApprovalRequest {
 
 export interface PackContext {
   readonly store: HubStore;
+  readonly defaultExec: string;
   /** 调用某个 exec peer。 */
   call<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
   requestApproval(req: ApprovalRequest): Approval;
@@ -51,7 +52,23 @@ export interface HubPack {
   admit?(req: AdmissionRequest, ctx: PackContext): AdmissionDecision | undefined;
   /** 委托字段校验（DutySchema）。 */
   validateDuty?(duty: Pick<Duty, 'fields'>): string[];
+  /** hub 启动时调用一次（例如在 hub 数据库中建包自己的表，表名以包名为前缀）。 */
+  init?(ctx: PackContext): void;
+  /** 包自己的 RPC 方法（方法名须以 `<包名>.` 开头）；第三个参数为调用方会话的上下文。 */
+  handlers?(ctx: PackContext): Map<string, PackHandler>;
+  /** hub 周期任务中调用（例如矩阵补位、阶段推进）。 */
+  tick?(ctx: PackContext, now: number): Promise<void>;
 }
+
+export interface CallerInfo {
+  sessionId: string;
+  /** 提交作业时的 owner（绑定任务时为任务 ID）。 */
+  owner: string;
+  user: string;
+  cwd: string | undefined;
+}
+
+export type PackHandler = (params: unknown, caller: CallerInfo) => unknown;
 
 export interface Card {
   severity: Severity;
