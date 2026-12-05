@@ -15,7 +15,7 @@ import { connectLocal, socketAddress, type RpcPeer } from '../src/kernel/rpc/pee
 import type { AoEvent } from '../src/kernel/domain/event.ts';
 import type { HubClient } from '../src/client/hub-client.ts';
 import piAlwaysOn, { oldPluginInstalled } from '../src/adapter/pi/extension.ts';
-import { duration, eventOneLiner, renderEventBatch, statusLine } from '../src/adapter/pi/format.ts';
+import { duration, eventOneLiner, renderEventBatch, statusLine, statusWidget } from '../src/adapter/pi/format.ts';
 import { openPanel } from '../src/adapter/pi/panel.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -236,7 +236,7 @@ test('message renderers produce one-liners', () => {
 
 test('session_start connects and says hello', async () => {
   await h.emit('session_start', { reason: 'startup' }, fc.ctx);
-  await waitFor(() => fc.statuses.some((s) => s.startsWith('ao ● hub')), 10_000, 'connected status');
+  await waitFor(() => fc.statuses.some((s) => s.startsWith('ao ') && !s.includes('未连接')), 10_000, 'connected status');
   const list = (await observer.call('sessions.list', {})) as { id: string; name?: string; online: boolean; cwd?: string }[];
   const me = list.find((s) => s.id === SESSION);
   assert.equal(me?.online, true);
@@ -407,9 +407,22 @@ test('format: eventOneLiner, statusLine, duration', () => {
   assert.ok(one.endsWith(' …'));
   assert.ok(!one.includes('kernel.timer.due'));
 
-  assert.equal(statusLine({ connected: false, target: 'moon', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ○ hub(moon) 未连接');
-  assert.equal(statusLine({ connected: true, target: 'local', running: 2, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ● hub  ▶ 2');
-  assert.equal(statusLine({ connected: true, target: 'local', running: 1, failedRecent: 3, approvals: 2, presence: 'away' }), 'ao ● hub  ▶ 1  ⚠ 2 待审批  ✗ 3  ◌ 离开');
+  assert.equal(statusLine({ connected: false, target: 'lab', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ○ 未连接 lab');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ✓');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 2, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ▸ 2 运行');
+  assert.equal(
+    statusLine({ connected: true, target: 'local', running: 1, failedRecent: 3, approvals: 2, presence: 'away', task: { title: 'GRPO 消融', observer: false }, offlineExecs: ['moon'] }),
+    'ao GRPO 消融 · ▸ 1 运行 · ⚠ 2 待批 · ✗ 3 失败 · moon 离线 · 离开',
+  );
+  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present', task: { title: '一个很长很长很长很长很长很长的任务名字', observer: true } }), 'ao 观察 一个很长很长很长很长很长很长的任务… · ✓');
+  const marks: string[] = [];
+  statusLine({ connected: true, target: 'local', running: 1, failedRecent: 1, approvals: 1, presence: 'present' }, (c, t) => (marks.push(c), t));
+  assert.ok(marks.includes('warning') && marks.includes('error'));
+  assert.equal(statusWidget({ approvals: [], formal: [], now: 0 }), undefined);
+  assert.deepEqual(statusWidget({ approvals: [{ id: 'a', title: '重跑 seed3' }, { id: 'b', title: 'x' }], formal: [{ name: 'seed1', startedAt: 0 }], now: 2 * 3_600_000 }), [
+    '⚠ 待审批  重跑 seed3  另 1 项   /ao approvals',
+    `▸ 正式实验  seed1 ${duration(2 * 3_600_000)}`,
+  ]);
 
   assert.equal(duration(-5), '0s');
   assert.equal(duration(0), '0s');
@@ -509,21 +522,28 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
     return lines;
   };
   let lines = checkWidth(80);
-  assert.match(lines[0] ?? '', /本任务/);
+  assert.match(lines[1] ?? '', /\[本任务\]/);
   assert.ok(lines.some((l) => l.includes('j_0123') || l.includes('panel-job')));
   checkWidth(20);
 
   // Tab 切换范围
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /本项目/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本项目\]/);
   assert.equal(calls.filter((x) => x.method === 'jobs.list').at(-1)?.params['scope'], 'project');
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /全部/);
+  assert.match(checkWidth(80)[1] ?? '', /\[全部\]/);
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /本任务/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
+  // ←→ 也能切换：← 回到“全部”，→ 再回到“本任务”
+  c.handleInput('\u001b[D');
+  await tick();
+  assert.match(checkWidth(80)[1] ?? '', /\[全部\]/);
+  c.handleInput('\u001b[C');
+  await tick();
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
 
   // ? 调试：列表显示完整 id
   c.handleInput('?');
@@ -535,22 +555,29 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   await tick();
   lines = checkWidth(80);
   assert.match(lines[0] ?? '', /详情/);
-  assert.ok(lines.some((l) => l.includes('exit 3')));
+  assert.ok(lines.some((l) => /退出码 *3/.test(l)));
   assert.ok(lines.some((l) => l.includes('stdout · stderr')));
   // l 日志，Tab 切换来源
   c.handleInput('l');
   await tick();
   lines = checkWidth(80);
-  assert.match(lines[0] ?? '', /日志 stdout/);
+  assert.match(lines[0] ?? '', /日志/);
+  assert.match(lines[2] ?? '', /\[stdout\]/);
   assert.ok(lines.includes('line two'));
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /日志 stderr/);
+  assert.match(checkWidth(80)[2] ?? '', /\[stderr\]/);
+  c.handleInput('\u001b[D');
+  await tick();
+  assert.match(checkWidth(80)[2] ?? '', /\[stdout\]/);
+  c.handleInput('\u001b[C');
+  await tick();
+  assert.match(checkWidth(80)[2] ?? '', /\[stderr\]/);
   // Esc：日志 → 详情 → 列表
   c.handleInput('\u001b');
   assert.match(checkWidth(80)[0] ?? '', /详情/);
   c.handleInput('\u001b');
-  assert.match(checkWidth(80)[0] ?? '', /本任务/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
   // 从列表直接 l 进日志
   c.handleInput('l');
   await tick();

@@ -130,16 +130,63 @@ export interface StatusInput {
   failedRecent: number;
   approvals: number;
   presence: 'present' | 'away';
+  /** 当前绑定的任务。 */
+  task?: { title: string; observer: boolean };
+  /** 已配置但未连上的远端 exec。 */
+  offlineExecs?: string[];
 }
 
-export function statusLine(s: StatusInput): string {
-  if (!s.connected) return `ao ○ hub(${s.target}) 未连接`;
-  const parts = [`ao ● hub`];
-  parts.push(`▶ ${s.running}`);
-  if (s.approvals > 0) parts.push(`⚠ ${s.approvals} 待审批`);
-  if (s.failedRecent > 0) parts.push(`✗ ${s.failedRecent}`);
-  if (s.presence === 'away') parts.push('◌ 离开');
-  return parts.join('  ');
+/** 主题着色：名字是 pi 主题的颜色角色。不传时输出纯文本（测试、非 TUI）。 */
+export type Paint = (color: 'accent' | 'muted' | 'dim' | 'text' | 'success' | 'error' | 'warning', text: string) => string;
+const plain: Paint = (_c, t) => t;
+
+function clip(text: string, max: number): string {
+  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+
+/**
+ * 底栏状态：`ao` 前缀 + 用 · 分隔的若干段，只显示有内容的段。
+ *   ao · GRPO 消融 · ▸ 3 运行 · ⚠ 2 待批 · ✗ 1 失败 · moon 离线 · 离开
+ * 没有任何事时显示 `ao ✓`。
+ */
+export function statusLine(s: StatusInput, paint: Paint = plain): string {
+  const sep = paint('dim', ' · ');
+  const head = paint('dim', 'ao');
+  if (!s.connected) return `${head} ${paint('warning', `○ 未连接${s.target === 'local' ? '' : ` ${s.target}`}`)}`;
+  const parts: string[] = [];
+  if (s.task !== undefined) parts.push(s.task.observer ? paint('muted', `观察 ${clip(s.task.title, 18)}`) : paint('accent', clip(s.task.title, 18)));
+  if (s.running > 0) parts.push(paint('text', `▸ ${s.running} 运行`));
+  if (s.approvals > 0) parts.push(paint('warning', `⚠ ${s.approvals} 待批`));
+  if (s.failedRecent > 0) parts.push(paint('error', `✗ ${s.failedRecent} 失败`));
+  for (const e of s.offlineExecs ?? []) parts.push(paint('warning', `${e} 离线`));
+  if (s.presence === 'away') parts.push(paint('muted', '离开'));
+  if (parts.length === 0 || (parts.length === 1 && s.task !== undefined)) parts.push(paint('success', '✓'));
+  return `${head} ${parts.join(sep)}`;
+}
+
+export interface WidgetInput {
+  approvals: { id: string; title: string }[];
+  formal: { name: string; startedAt?: number }[];
+  now: number;
+}
+
+/**
+ * 编辑器上方的提示：只在有需要你处理的事、或有正式实验在跑时出现，最多两行。
+ *   ⚠ 待审批  重跑 seed3（节点故障）  另 1 项        /ao approvals
+ *   ▸ 正式实验  GRPO seed1 2h13m · seed2 1h02m · 另 1 个
+ */
+export function statusWidget(w: WidgetInput, paint: Paint = plain): string[] | undefined {
+  const lines: string[] = [];
+  if (w.approvals.length > 0) {
+    const more = w.approvals.length > 1 ? paint('muted', `  另 ${w.approvals.length - 1} 项`) : '';
+    lines.push(`${paint('warning', '⚠ 待审批')}  ${paint('text', clip(w.approvals[0]!.title, 48))}${more}   ${paint('dim', '/ao approvals')}`);
+  }
+  if (w.formal.length > 0) {
+    const items = w.formal.slice(0, 3).map((j) => `${clip(j.name, 24)}${j.startedAt === undefined ? '' : ` ${paint('muted', duration(w.now - j.startedAt))}`}`);
+    const more = w.formal.length > 3 ? paint('muted', ` · 另 ${w.formal.length - 3} 个`) : '';
+    lines.push(`${paint('accent', '▸ 正式实验')}  ${items.join(paint('dim', ' · '))}${more}`);
+  }
+  return lines.length > 0 ? lines : undefined;
 }
 
 export function shortJob(id: string): string {

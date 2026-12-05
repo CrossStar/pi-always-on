@@ -86,7 +86,7 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
 
 **交代单（brief）**：离开前告诉它“这批实验是干什么的、什么算成功、失败了怎么处理”。由 agent 用 `ao_brief` 创建，作业提交时带上 `brief=<id>`。离开期间 daemon 按交代单处理事件：基础设施故障按 `retryInfra: ask|auto` 处理，指标越界按监控规则告警。
 
-**定时器**：`ao_timer` 让 agent 在“2 小时后”或“每天 9 点”被叫醒检查某件事；daemon 重启也不会丢。
+**定时器**：`ao_timer` 让 agent 在“2 小时后”或“每天 9 点”被叫醒检查某件事；也可以到点直接运行一条命令（例如每小时同步一次 Trackio），这时成功只记录、失败才叫醒 agent，上一次没跑完就跳过这一次。daemon 重启也不会丢。
 
 ## 4. 常见用法
 
@@ -214,7 +214,7 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 | `ao_inspect` | 列出作业、看摘要（状态、判定、失败证据、指标）、读有界的日志片段 |
 | `ao_stop` | 停止作业（Slurm 作业和分配内任务需要你审批） |
 | `ao_brief` | 交代单：创建、更新、查看；`action=start` 启动多阶段流水线 |
-| `ao_timer` | 定时叫醒：`in: "2h"` 或 `cron: "0 9 * * *"` |
+| `ao_timer` | 定时叫醒：`in: "2h"` 或 `cron: "0 9 * * *"`；加 `command` + `cwd`（可选 `exec`）则到点运行命令 |
 | `ao_autonomy` | 起草夜间自主配置（只起草，你确认后才生效） |
 
 通常不需要记这些：直接用自然语言告诉 agent 你要什么。
@@ -230,6 +230,21 @@ ao agent doctor [--probe] # 检查本机能否当后台 agent 宿主
 ao agent install --hub <ssh>      # 本机作为 agent 宿主连到远端 hub，并注册开机自启
 ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gateway）
 ```
+
+### 从 pi-background-tasks 迁移
+
+| 旧插件 | pi-always-on |
+|---|---|
+| `bg_run` 长命令 | `ao_run`（`launcher: local`，或在远端 `exec` 上跑；需要给 `category`） |
+| `bg_run kind=slurm` 跟踪已有作业 | `ao_run` 的 `attach: {slurmJobId, files}`，并指定作业所在的 `exec`（如 moon） |
+| `bg_status` / `bg_logs` | `ao_inspect`（不带 id 列表；带 id 看摘要；`view: logs` 读日志） |
+| `bg_kill` | `ao_stop` |
+| `bg_schedule` | `ao_timer` 的 `command` 模式 |
+| `bg_forget` | `/ao forget <id>` |
+| `<background-task-notification>` | `<ao-events>`：结束事件作为消息送回对话，失败时叫醒 agent |
+| shift+down 面板 | `/ao`；旧插件卸载后 shift+down 自动交给 ao |
+
+旧插件的 resource_session 任务监视暂不迁移，等 resource_session 改成 ao 的运行目录契约后再接入。
 
 ## 6. 配置参考
 

@@ -54,6 +54,17 @@ export function runtimePaths(from: string = fileURLToPath(import.meta.url)): Run
   };
 }
 
+/** 当前运行代码所属 bundle 的指纹（dist/BUNDLE_SHA256）；开发模式（tsx）下为 undefined。 */
+export function currentBundleSha(from: string = fileURLToPath(import.meta.url)): string | undefined {
+  const root = bundleRoot(dirname(from));
+  if (root === undefined) return undefined;
+  try {
+    return readFileSync(join(root, 'BUNDLE_SHA256'), 'utf8').trim();
+  } catch {
+    return undefined;
+  }
+}
+
 /** 从 start 向上（最多 3 层）找 bundle 根目录：含 runtime/ao-exec.mjs 的目录。 */
 export function bundleRoot(start: string): string | undefined {
   let dir = start;
