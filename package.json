@@ -31,6 +31,9 @@
   "engines": {
     "node": ">=22.13.0"
   },
+  "dependencies": {
+    "esbuild": "^0.28.2"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.8.0",
     "@earendil-works/pi-tui": ">=1.8.0"
@@ -39,7 +42,6 @@
     "@earendil-works/pi-coding-agent": "1.8.0",
     "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "^22.10.0",
-    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "^5.9.0"
   },
