@@ -73,3 +73,38 @@ export function remoteBridgeCommand(remote: RemoteSpec, cliPath: string, role: s
   const node = remote.node === 'auto' ? 'node' : posixQuote(remote.node);
   return loginShell(`exec ${node} --disable-warning=ExperimentalWarning ${cliPath} bridge --role ${role} --home ${remote.home}`);
 }
+
+/** agent 宿主需要的外部依赖（bundle 不包含它们）；版本与本机安装一致。 */
+export const AGENT_PACKAGES = ['@earendil-works/pi-durable', '@earendil-works/pi-ai', '@earendil-works/chord', '@earendil-works/pi-schema'];
+
+export function localPackageVersions(packageRoot: string, names: readonly string[] = AGENT_PACKAGES): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const name of names) {
+    try {
+      out[name] = (JSON.parse(readFileSync(join(packageRoot, 'node_modules', name, 'package.json'), 'utf8')) as { version: string }).version;
+    } catch {
+      // 本机没装这个可选依赖
+    }
+  }
+  return out;
+}
+
+/**
+ * 在远端 <home>/runtime/node_modules 安装 agent 宿主的依赖（各版本 bundle 共享）。
+ * Node 从 runtime/<sha>/runtime/chunks/ 向上解析，能找到这里。已是相同版本时跳过。
+ */
+export async function ensureRemoteAgentDeps(remote: RemoteSpec, versions: Record<string, string>, log: (line: string) => void = () => {}): Promise<void> {
+  const specs = Object.entries(versions).map(([n, v]) => `${n}@${v}`);
+  if (specs.length === 0) throw new Error('agent dependencies are not installed locally; install the optional dependencies first');
+  const dir = remotePath(remote.home, 'runtime');
+  const want = specs.sort().join(' ');
+  const check = await runSsh(remote.host, loginShell(`cat ${dir}/.agent-deps 2>/dev/null`));
+  if (check.stdout.trim() === want) return;
+  log(`[deploy] ${remote.host}: installing agent dependencies (${specs.join(', ')})`);
+  const r = await runSsh(
+    remote.host,
+    loginShell(`umask 077 && mkdir -p ${dir} && cd ${dir} && npm install --no-audit --no-fund --omit=dev --prefix . ${specs.map(posixQuote).join(' ')} >/dev/null && printf '%s' ${posixQuote(want)} > .agent-deps`),
+  );
+  if (r.code !== 0) throw new Error(`agent dependency install on ${remote.host} failed: ${r.stderr.trim().slice(-300)}`);
+  log(`[deploy] ${remote.host}: agent dependencies installed`);
+}

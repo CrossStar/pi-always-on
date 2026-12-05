@@ -35,7 +35,7 @@ export async function agentCommand(sub: string | undefined, flags: Record<string
   if (sub === 'doctor') {
     const { runDoctor, formatDoctorReport } = await import('../agent-host/doctor.ts');
     const config = loadConfig(home);
-    const storageDir = config.agent?.storageDir ?? config.hub.agent?.storageDir ?? join(home, 'agent');
+    const storageDir = (flags['storage'] ?? config.agent?.storageDir ?? config.hub.agent?.storageDir ?? join(home, 'agent')).replace(/^~(?=\/|$)/, process.env['HOME'] ?? '~');
     const models = new Set<string>();
     const local = config.hub.agent?.models;
     if (local !== undefined) {

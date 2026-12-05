@@ -7,11 +7,11 @@
 
 import { dirname, join } from 'node:path';
 import type { AoConfig } from '../kernel/common/config.ts';
-import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
+import { ensureRemoteAgentDeps, ensureRemoteBundle, localPackageVersions, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { sshOpener } from '../kernel/hub/peers.ts';
 import type { HubService } from '../kernel/hub/service.ts';
 import { connectLocal, listen, socketAddress, type Handler, type RpcPeer, type RpcServer } from '../kernel/rpc/peer.ts';
-import { runtimePaths } from './paths.ts';
+import { packageRoot, runtimePaths } from './paths.ts';
 import { inProcessAgentHubApi } from './agent-hub-api.ts';
 
 export interface AgentRoleHandle {
@@ -150,6 +150,8 @@ export function agentPeerOpener(name: string, peer: { ssh?: string; home?: strin
     const remote = { host: peer.ssh, home: peer.home ?? '~/.pi/always-on', node: peer.node ?? 'auto' };
     return async () => {
       const cli = await ensureRemoteBundle(remote, dirname(dirname(runtimePaths().aoExec)), log);
+      // bundle 不含 pi-durable 等依赖（代码分割、外部依赖）；agent 角色需要在远端补装
+      await ensureRemoteAgentDeps(remote, localPackageVersions(packageRoot()), log);
       return sshOpener({ host: remote.host, remoteCommand: remoteBridgeCommand(remote, cli, 'agent') }, name, (line) => log(`[agent] ${name} ssh: ${line}`), handlers)();
     };
   }
