@@ -550,15 +550,16 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   assert.ok(checkWidth(200).some((l) => l.includes(job.id)));
   c.handleInput('?');
 
-  // Enter 详情
-  c.handleInput('\r');
+  // d 详情
+  c.handleInput('d');
   await tick();
   lines = checkWidth(80);
   assert.match(lines[0] ?? '', /详情/);
   assert.ok(lines.some((l) => /退出码 *3/.test(l)));
   assert.ok(lines.some((l) => l.includes('stdout · stderr')));
-  // l 日志，Tab 切换来源
-  c.handleInput('l');
+  // 详情里 Enter 看日志（无头终端渲染是异步的，多等一会），Tab / ←→ 切换来源
+  c.handleInput('\r');
+  await tick();
   await tick();
   lines = checkWidth(80);
   assert.match(lines[0] ?? '', /日志/);
@@ -578,13 +579,23 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   assert.match(checkWidth(80)[0] ?? '', /详情/);
   c.handleInput('\u001b');
   assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
-  // 从列表直接 l 进日志
+  // 列表里 Enter 直接进日志；Esc 回到列表；日志里 d 进详情
+  c.handleInput('\r');
+  await tick();
+  await tick();
+  assert.match(checkWidth(80)[0] ?? '', /日志/);
+  assert.match(checkWidth(80).at(-1) ?? '', /Esc 返回列表/);
+  c.handleInput('d');
+  await tick();
+  assert.match(checkWidth(80)[0] ?? '', /详情/);
+  c.handleInput('\u001b');
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
   c.handleInput('l');
   await tick();
   await tick();
   assert.match(checkWidth(80)[0] ?? '', /日志/);
   c.handleInput('\u001b');
-  c.handleInput('\u001b');
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
   assert.equal(doneCalls, 0);
 
   // Esc 关闭：done 被调用，定时器被清除

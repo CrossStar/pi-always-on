@@ -101,6 +101,17 @@ export function parseArgs(argv: readonly string[]): AoExecArgs {
   return { runDir: resolved, runId: id, shell, command };
 }
 
+/**
+ * 输出写进文件而不是终端，多数程序会因此关掉颜色。默认让常见的 Python/Node 工具照样输出颜色
+ * （/ao 日志页用无头终端渲染）。作业自己的 env 优先；设置了 NO_COLOR 时完全不强制。
+ */
+export function colorEnvDefaults(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env['NO_COLOR'] !== undefined) return {};
+  const out: NodeJS.ProcessEnv = { FORCE_COLOR: '1', PY_COLORS: '1', CLICOLOR_FORCE: '1', COLUMNS: '120' };
+  if (env['TERM'] === undefined || env['TERM'] === 'dumb') out['TERM'] = 'xterm-256color';
+  return out;
+}
+
 function aliveIntervalMs(env: NodeJS.ProcessEnv): number {
   const raw = env[ALIVE_INTERVAL_ENV];
   if (raw === undefined || raw.trim() === '') return ALIVE_INTERVAL_MS;
@@ -244,7 +255,7 @@ export async function runAoExec(argv: readonly string[]): Promise<AoExecOutcome>
   const { runDir, runId } = args;
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   const file = (name: string): string => path.join(runDir, name);
-  const env: NodeJS.ProcessEnv = { ...process.env, [RUN_ENV.runDir]: runDir, [RUN_ENV.runId]: runId };
+  const env: NodeJS.ProcessEnv = { ...colorEnvDefaults(process.env), ...process.env, [RUN_ENV.runDir]: runDir, [RUN_ENV.runId]: runId };
   delete env[EXEC_ECHO_ENV];
   const echo = process.env[EXEC_ECHO_ENV] !== '0';
   const startedAtMs = Date.now();

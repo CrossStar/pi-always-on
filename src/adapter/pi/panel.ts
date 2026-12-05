@@ -4,6 +4,7 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
 import type { HubClient } from '../../client/hub-client.ts';
 import { duration, shortJob, type JobSummary } from './format.ts';
+import { renderTerminalText } from './term-render.ts';
 import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, renderListView, rule, titleBar, type KeyHint } from './panel-view.ts';
 
 type View = 'list' | 'detail' | 'logs' | 'approvals';
@@ -39,7 +40,20 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     let selected = 0;
     let approvalSel = 0;
     let detail: Record<string, unknown> | undefined;
-    let logText = '';
+    let logRaw = '';
+    let logsFrom: 'list' | 'detail' = 'list';
+    const openLogs = (from: 'list' | 'detail'): void => {
+      logsFrom = from;
+      view = 'logs';
+      logScroll = 0;
+      if (from === 'list') {
+        logSource = undefined;
+        logRaw = '';
+        logLines = [];
+        void loadDetail().then(loadLogs);
+      } else void loadLogs();
+    };
+    let logLines: string[] = [];
     let logSource: string | undefined;
     let logSources: string[] = [];
     let logScroll = 0;
@@ -87,7 +101,11 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
       try {
         const r = await client.call<{ text: string; source: string }>('logs.read', { id: job.id, source: logSource, maxBytes: 65_536 });
         logSource = r.source;
-        logText = r.text;
+        if (r.text !== logRaw) {
+          logRaw = r.text;
+          // 无头终端渲染：进度条折叠成最新一行，保留颜色
+          logLines = await renderTerminalText(r.text, { cols: 240, colors: true });
+        }
       } catch (error) {
         message = error instanceof Error ? error.message : String(error);
       }
@@ -149,19 +167,19 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         body.push(theme.fg('dim', `command ${typeof j.spec.command === 'string' ? j.spec.command : (j.spec.command ?? []).join(' ')}`));
         body.push(theme.fg('dim', `adapters ${JSON.stringify(d['adapters'] ?? [])}`));
       }
-      return frame(width, '作业详情', theme.fg('muted', shortJob(j.id)), body, [[['l', '看日志']], [['?', debug ? '隐藏调试' : '调试'], ['Esc', '返回列表']]]);
+      return frame(width, '作业详情', theme.fg('muted', shortJob(j.id)), body, [[['Enter', '看日志']], [['?', debug ? '隐藏调试' : '调试'], ['Esc', '返回列表']]]);
     };
 
     const renderLogs = (width: number): string[] => {
       const height = rows() - 6;
-      const all = logText.split('\n');
+      const all = logLines;
       const end = Math.max(0, all.length - logScroll);
       const slice = all.slice(Math.max(0, end - height), end);
       const sources = logSources.map((x) => (x === logSource ? theme.bold(theme.fg('accent', `[${x}]`)) : theme.fg('muted', x))).join(' ');
       const follow = logScroll > 0 ? theme.fg('warning', `已暂停跟随（向上 ${logScroll} 行）`) : theme.fg('success', '● 跟随最新');
       return frame(width, '日志', follow, [`${theme.fg('muted', '来源')} ${sources || theme.fg('muted', '—')}`, ...slice], [
         [['↑↓', '滚动'], ['←→', '切换来源']],
-        [['Esc', '返回详情']],
+        [['d', '详情'], ['Esc', logsFrom === 'detail' ? '返回详情' : '返回列表']],
       ]);
     };
 
@@ -207,7 +225,7 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
             done();
             return;
           }
-          view = view === 'logs' ? 'detail' : 'list';
+          view = view === 'logs' ? logsFrom : 'list';
           logScroll = 0;
           rerender();
           return;
@@ -216,14 +234,12 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         else if (view === 'list') {
           if (up) selected = Math.max(0, selected - 1);
           else if (down) selected = Math.min(jobs.length - 1, selected + 1);
-          else if (keybindings.matches(data, 'tui.select.confirm')) {
+          // Enter（或 l）直接看日志；d 看详情
+          else if ((keybindings.matches(data, 'tui.select.confirm') || data === 'l') && jobs.length > 0) openLogs('list');
+          else if (data === 'd' && jobs.length > 0) {
             view = 'detail';
             detail = undefined;
             void loadDetail();
-          } else if (data === 'l') {
-            view = 'logs';
-            logSource = undefined;
-            void loadDetail().then(loadLogs);
           } else if (data === 'a') view = 'approvals';
           else if (data === 'r') void loadList();
           else if (left || right) {
@@ -232,12 +248,12 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
             void loadList();
           }
         } else if (view === 'detail') {
-          if (data === 'l') {
-            view = 'logs';
-            void loadLogs();
-          }
+          if (data === 'l' || keybindings.matches(data, 'tui.select.confirm')) openLogs('detail');
         } else if (view === 'logs') {
-          if (up) logScroll += 1;
+          if (data === 'd') {
+            view = 'detail';
+            void loadDetail();
+          } else if (up) logScroll += 1;
           else if (down) logScroll = Math.max(0, logScroll - 1);
           else if ((left || right) && logSources.length > 0) {
             const i = Math.max(0, logSources.indexOf(logSource ?? ''));

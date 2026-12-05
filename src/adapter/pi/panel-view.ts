@@ -152,7 +152,7 @@ export function renderListView(s: ListViewState, theme: PanelTheme, width: numbe
   const hasJob = s.jobs.length > 0;
   lines.push(
     footer(theme, [
-      hasJob ? [['↑↓', '选择'], ['Enter', '详情'], ['l', '日志']] : [],
+      hasJob ? [['↑↓', '选择'], ['Enter', '日志'], ['d', '详情']] : [],
       [['←→', '范围'], ['a', s.approvals.length > 0 ? `审批(${s.approvals.length})` : '审批'], ['r', '刷新']],
       [['?', s.debug ? '隐藏调试' : '调试'], ['Esc', '关闭']],
     ]),
