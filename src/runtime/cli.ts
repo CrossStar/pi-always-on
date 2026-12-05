@@ -101,9 +101,17 @@ async function main(argv: string[]): Promise<number> {
         process.stdout.write('daemon not running\n');
         return 0;
       }
+      const { pid } = await peer.call<{ pid: number }>('daemon.info');
       await peer.call('daemon.shutdown');
       peer.close();
-      process.stdout.write('daemon stopping\n');
+      // 等进程真正退出（锁随之释放），否则紧接着的 start 会因锁仍被占用而失败
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline && pidAlive(pid)) await new Promise((r) => setTimeout(r, 100));
+      if (pidAlive(pid)) {
+        process.stdout.write(`daemon (pid ${pid}) still running after 30s; see ${join(home, 'logs', 'daemon.log')}\n`);
+        return 1;
+      }
+      process.stdout.write(`daemon stopped (pid ${pid})\n`);
       return 0;
     }
     case 'status': {
@@ -188,4 +196,13 @@ if (invokedDirectly) {
       process.exit(1);
     },
   );
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
