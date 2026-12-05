@@ -91,10 +91,77 @@ export function checkGate(root: string, matrix?: string): GateResult {
   return { applicable: true, ok: reasons.length === 0, reasons, commit: head, todo };
 }
 
-/** 从 `tools/matrix.py <名称> ...` 命令中取矩阵名。 */
+/** 从 `tools/matrix.py <名称> ...` 命令中取矩阵名（也识别 `sh -c '... tools/matrix.py x'` 这类拼在一个参数里的写法）。 */
 export function matrixNameFromCommand(command: string[] | string): string | undefined {
-  const parts = typeof command === 'string' ? command.split(/\s+/) : command;
-  const i = parts.findIndex((p) => /tools\/matrix\.py$/.test(p));
+  const parts = (typeof command === 'string' ? command : command.join(' ')).split(/\s+/).map((p) => p.replace(/^['"]|['"]$/g, ''));
+  const i = parts.findIndex((p) => /(^|\/)tools\/matrix\.py$/.test(p));
   if (i < 0) return undefined;
-  return parts.slice(i + 1).find((p) => !p.startsWith('-'));
+  const rest = parts.slice(i + 1);
+  for (let k = 0; k < rest.length; k += 1) {
+    const p = rest[k] ?? '';
+    if (p === '--jobs' || p === '--override') {
+      k += 1; // 带值的选项
+      continue;
+    }
+    if (p.startsWith('-') || p.length === 0) continue;
+    return p;
+  }
+  return undefined;
+}
+
+/** 命令是否为正式（非 --smoke）的 matrix.py 运行。 */
+export function isFormalMatrixCommand(command: string[] | string): boolean {
+  const text = typeof command === 'string' ? command : command.join(' ');
+  return matrixNameFromCommand(command) !== undefined && !/--smoke\b/.test(text) && !/--dry-run\b/.test(text);
+}
+
+/** 项目能力（design.md §6.4）；只探测，不执行。 */
+export interface ProjectCapabilities {
+  template: boolean;
+  gate: boolean;
+  /** tools/matrix.py 支持 --retry-failed（D25）。 */
+  retryCell: boolean;
+  /** 项目声明支持从 checkpoint 续跑（存在 .ao/resume）（D26）。 */
+  resume: boolean;
+  categorize: boolean;
+}
+
+export function projectCapabilities(root: string): ProjectCapabilities {
+  const template = isResearchTemplate(root);
+  let retryCell = false;
+  try {
+    retryCell = readFileSync(join(root, 'tools', 'matrix.py'), 'utf8').includes('--retry-failed');
+  } catch {
+    retryCell = false;
+  }
+  return { template, gate: template, retryCell, resume: existsSync(join(root, '.ao', 'resume')), categorize: true };
+}
+
+/** 补跑命令：在原命令（保留 `uv run python` 前缀与 --jobs）上加 --retry-failed；没有原命令时用标准写法。 */
+export function retryCellsCommand(name: string, jobs: number | undefined, base?: string[] | string): string[] | string {
+  const jobsArgs = jobs === undefined ? [] : ['--jobs', String(jobs)];
+  if (base !== undefined && matrixNameFromCommand(base) === name && isFormalMatrixCommand(base)) {
+    const text = typeof base === 'string' ? base : base.join(' ');
+    if (/--retry-failed\b/.test(text)) return base;
+    const patchText = (s: string): string => {
+      const withJobs = jobs === undefined ? s : /--jobs[\s=]+\d+/.test(s) ? s.replace(/--jobs[\s=]+\d+/, `--jobs ${jobs}`) : `${s} --jobs ${jobs}`;
+      return `${withJobs} --retry-failed`;
+    };
+    if (typeof base === 'string') return patchText(base);
+    const out = [...base];
+    const last = out.length - 1;
+    // `sh -c '<命令>'` 或单个带空格的参数：改脚本字符串
+    if (/tools\/matrix\.py/.test(out[last] ?? '') && /\s/.test(out[last] ?? '')) {
+      out[last] = patchText(out[last] ?? '');
+      return out;
+    }
+    const j = out.indexOf('--jobs');
+    if (jobs !== undefined) {
+      if (j >= 0 && j + 1 < out.length) out[j + 1] = String(jobs);
+      else out.push(...jobsArgs);
+    }
+    out.push('--retry-failed');
+    return out;
+  }
+  return ['uv', 'run', 'python', 'tools/matrix.py', name, ...jobsArgs, '--retry-failed'];
 }

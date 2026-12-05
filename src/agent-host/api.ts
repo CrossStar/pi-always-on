@@ -3,6 +3,9 @@
 // 异机时由 RPC 适配（hub 提供同名方法 agent.*）。
 
 import type { AoEvent, Severity } from '../kernel/domain/event.ts';
+import type { AttachResult } from '../kernel/hub/agent-duty.ts';
+
+export type { AttachResult } from '../kernel/hub/agent-duty.ts';
 
 export interface AgentClaim {
   batchId: string;
@@ -42,6 +45,40 @@ export interface AgentHubApi {
   task(id: string): Promise<{ id: string; title: string; project?: string } | undefined>;
   duty(id: string): Promise<{ id: string; title: string; fields: Record<string, unknown>; notes: { at: number; by: string; text: string }[] } | undefined>;
   dutyNote(id: string, text: string): Promise<void>;
+}
+
+/** hub → 宿主请求的处理函数。 */
+export type HostHandler = (params: unknown) => unknown;
+
+export interface HelloResult {
+  protocol: number;
+  /** hub 的时钟（毫秒），用于偏差检查。 */
+  time: number;
+  duty: Record<string, unknown>;
+}
+
+/**
+ * 带值班令牌的 hub 接口（§12.4）：同进程（runtime/agent-hub-api.ts）与 RPC（rpc-hub-api.ts）两种实现。
+ * 所有 AgentHubApi 调用都带上 attach 得到的令牌；hub 只接受最新令牌。
+ */
+export interface DutyHubApi extends AgentHubApi {
+  /** 本宿主在系统中的名字。 */
+  readonly host: string;
+  /** 当前持有的令牌（未接任时为 undefined）。 */
+  readonly token: number | undefined;
+  /** 登记为候选宿主（可被迁移为目标）。 */
+  hello(info: { version: string; durableVersion?: string }): Promise<HelloResult>;
+  /** 用令牌换取值班；没有令牌时申请新令牌。令牌过期或他人在线时抛 conflict。 */
+  attach(token: number | undefined): Promise<AttachResult>;
+  /** 下载迁移快照的一段（base64）。 */
+  readSnapshot(id: string, offset: number, maxBytes: number): Promise<{ data: string; eof: boolean }>;
+  /** 注册 hub → 宿主的请求处理（host.status、host.ask、host.doctor、host.checkpoint…）。 */
+  serve(method: string, handler: HostHandler): void;
+  /** 每次（重新）连上 hub 时回调。 */
+  onConnected(cb: () => void): void;
+  /** 令牌被收回（迁移到别处）时回调。 */
+  onRevoked(cb: (info: { token: number; host: string }) => void): void;
+  close(): void;
 }
 
 /** 按角色配置的模型（D30）。 */

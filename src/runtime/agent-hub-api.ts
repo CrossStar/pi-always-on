@@ -1,13 +1,19 @@
-// 同进程的 AgentHubApi（design.md §12）：agent 宿主与 hub 在同一个 daemon 时使用。
-// 所有有副作用的调用都经过 hub（审批、策略、底线），宿主不直接接触 exec。
+// hub 侧的 agent 操作（design.md §12、§16.4）：同进程宿主直接调用，异机宿主经 RPC（agent-rpc.ts）调用同一组操作。
+// 所有有副作用的调用都经过 hub（审批、策略、底线），宿主不直接接触 exec；每个调用先核对值班令牌（§12.4）。
 
-import type { AgentHubApi, ApprovalAnswer } from '../agent-host/api.ts';
+import { hostname } from 'node:os';
+import type { AgentHubApi, ApprovalAnswer, AttachResult, DutyHubApi, HelloResult, HostHandler } from '../agent-host/api.ts';
 import type { HubService } from '../kernel/hub/service.ts';
+import type { AgentConn } from '../kernel/hub/agent-duty.ts';
+import { RpcError, RpcErrorCode } from '../kernel/rpc/peer.ts';
 import { resolveId } from '../kernel/common/ids.ts';
 
 const AGENT = 'agent';
 
-export function inProcessAgentHubApi(hub: HubService): AgentHubApi {
+/** 宿主可调用的 hub 操作（不含回调注册）。 */
+export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'>;
+
+export function agentOps(hub: HubService): AgentOps {
   const execOf = async (jobId: string): Promise<{ exec: string; id: string }> => {
     const known = hub.store.execForJob(jobId);
     if (known !== undefined) return { exec: known, id: jobId };
@@ -26,12 +32,6 @@ export function inProcessAgentHubApi(hub: HubService): AgentHubApi {
     claim: async (limit) => hub.store.claim(AGENT, limit, 600_000),
     ack: async (ids) => {
       hub.store.ack(AGENT, ids);
-    },
-    onAvailable: (cb) => {
-      hub.signals.on('agent.available', cb);
-    },
-    onApprovalAnswered: (cb) => {
-      hub.signals.on('approval.answered', (a: ApprovalAnswer) => cb(a));
     },
     jobsList: async ({ owner, active, limit }) => {
       const out: { exec: string; jobs: Record<string, unknown>[] }[] = [];
@@ -86,6 +86,103 @@ export function inProcessAgentHubApi(hub: HubService): AgentHubApi {
     },
     dutyNote: async (id, text) => {
       hub.store.updateDuty(id, { note: { by: 'agent', text } });
+    },
+  };
+}
+
+/**
+ * 同进程的 DutyHubApi：宿主与 hub 在同一个 daemon 时使用，与 RPC 宿主走同一套值班令牌。
+ * 直接拿它构造 createAgentHost（不经 runner）也能用：第一次调用时自动 attach。
+ */
+export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = {}): DutyHubApi {
+  const host = opts.host ?? `${hostname().split('.')[0] ?? 'local'}`;
+  const ops = agentOps(hub);
+  const handlers = new Map<string, HostHandler>();
+  const listeners = new Map<string, Set<(p: unknown) => void>>();
+  const closeCbs: (() => void)[] = [];
+  let closed = false;
+  let token: number | undefined;
+  const on = (method: string, cb: (p: unknown) => void): void => {
+    let set = listeners.get(method);
+    if (set === undefined) listeners.set(method, (set = new Set()));
+    set.add(cb);
+  };
+  const conn: AgentConn = {
+    host,
+    kind: 'in-process',
+    call: async <T>(method: string, params?: unknown): Promise<T> => {
+      const h = handlers.get(method);
+      if (h === undefined) throw new RpcError(RpcErrorCode.methodNotFound, `unknown method ${method}`);
+      return (await h(params)) as T;
+    },
+    notify: (method, params) => {
+      // 异步投递，与 RPC 通知的时序一致
+      setImmediate(() => {
+        for (const cb of listeners.get(method) ?? []) cb(params);
+      });
+    },
+    get isClosed() {
+      return closed;
+    },
+    onClose: (cb) => {
+      if (closed) cb();
+      else closeCbs.push(cb);
+    },
+  };
+  on('agent.revoked', () => {
+    token = undefined;
+  });
+  const attach = async (t: number | undefined): Promise<AttachResult> => {
+    const r = hub.agentDuty.attach(conn, t);
+    token = r.token;
+    return r;
+  };
+  const guard = async (): Promise<void> => {
+    if (closed) throw new RpcError(RpcErrorCode.closed, 'in-process agent connection closed');
+    if (token === undefined) await attach(undefined);
+    hub.agentDuty.check(conn, token);
+  };
+  const g =
+    <A extends unknown[], R>(fn: (...args: A) => Promise<R>) =>
+    async (...args: A): Promise<R> => {
+      await guard();
+      return fn(...args);
+    };
+  return {
+    host,
+    get token() {
+      return token;
+    },
+    claim: g(ops.claim),
+    ack: g(ops.ack),
+    jobsList: g(ops.jobsList),
+    jobGet: g(ops.jobGet),
+    logsRead: g(ops.logsRead),
+    fileRead: g(ops.fileRead),
+    ledgerAppend: g(ops.ledgerAppend),
+    requestApproval: g(ops.requestApproval),
+    notify: g(ops.notify),
+    task: g(ops.task),
+    duty: g(ops.duty),
+    dutyNote: g(ops.dutyNote),
+    onAvailable: (cb) => on('agent.available', () => cb()),
+    onApprovalAnswered: (cb) => on('agent.approvalAnswered', (a) => cb(a as ApprovalAnswer)),
+    onRevoked: (cb) => on('agent.revoked', (p) => cb(p as { token: number; host: string })),
+    onConnected: (cb) => {
+      setImmediate(() => {
+        if (!closed) cb();
+      });
+    },
+    hello: async (): Promise<HelloResult> => hub.agentDuty.hello(conn),
+    attach,
+    readSnapshot: async (id, offset, maxBytes) => hub.agentDuty.readSnapshot(conn, id, offset, maxBytes),
+    serve: (method, handler) => {
+      handlers.set(method, handler);
+    },
+    close: () => {
+      if (closed) return;
+      closed = true;
+      for (const cb of closeCbs.splice(0)) cb();
     },
   };
 }

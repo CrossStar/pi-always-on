@@ -113,12 +113,16 @@ async function main(argv: string[]): Promise<number> {
           process.stdout.write(`${role}: not running\n`);
           continue;
         }
-        const info = await peer.call(role === 'hub' ? 'hub.info' : 'exec.info');
+        const info = await peer.call(role === 'hub' ? 'hub.info' : role === 'agent' ? 'agent.info' : 'exec.info');
         process.stdout.write(`${role}: ${JSON.stringify(info)}\n`);
         if (role === 'hub') process.stdout.write(`peers: ${JSON.stringify(await peer.call('peers.list'))}\n`);
         peer.close();
       }
       return 0;
+    }
+    case 'agent': {
+      const { agentCommand } = await import('./agent-cli.ts');
+      return agentCommand(positional[1], flags, home);
     }
     case 'bridge': {
       // stdio ↔ 本机角色 socket；由远端 ssh 调用
@@ -153,6 +157,8 @@ async function main(argv: string[]): Promise<number> {
           '  stop     ask the daemon to stop',
           '  status   show role status and peers',
           '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
+          '  agent doctor [--probe]          check this machine can host the background agent',
+          '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',
           '',
         ].join('\n'),
       );

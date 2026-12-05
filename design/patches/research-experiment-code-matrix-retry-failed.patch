@@ -1,0 +1,240 @@
+D25: tools/matrix.py --retry-failed (research-experiment-code skill, outside this repo).
+Apply from the skill directory (~/.pi/agent/skills/research-experiment-code): patch -p1 < this-file
+
+--- a/template/tools/matrix.py
++++ b/template/tools/matrix.py
+@@ -95,15 +95,75 @@
+     if len({json.dumps(c, sort_keys=True) for c in configs}) != len(configs):
+         raise ValueError("duplicate job configs")
+     out.mkdir(parents=True, exist_ok=False)
+-    lock = threading.Lock()
+-    stop = threading.Event()
+-    children: list[subprocess.Popen] = []
+     manifest.update(
+         status="running",
+         expected=len(configs),
+         completed=0,
+-        jobs=[{"id": str(i), "config": c, "status": "pending"} for i, c in enumerate(configs)],
++        jobs=[{"id": str(i), "config": c, "status": "pending", "attempt": 1} for i, c in enumerate(configs)],
+     )
++    return run_cells(out, jobs, manifest, list(range(len(configs))))
++
++
++def _alive(pid: object) -> bool:
++    if not isinstance(pid, int):
++        return False
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except PermissionError:
++        return True
++    return True
++
++
++def retry_failed(configs: list[dict], out: Path, jobs: int, header: dict) -> int:
++    """只补跑已有正式矩阵中未完成的格子（failed / pending / 残留 running）。
++
++    要求与 manifest 同一 commit、同一网格；已完成的格子不动；失败格子的旧目录与日志移到
++    `<matrix>/.attempts/`（formal_runs 只读 `*/run_meta.json`，不会读到），attempt 加一。
++    """
++    if jobs < 1:
++        raise ValueError("positive jobs required")
++    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
++    head = git("rev-parse", "HEAD")
++    if not manifest.get("commit") or not head.startswith(manifest["commit"]):
++        raise ValueError(f"manifest commit {manifest.get('commit')} 与当前 HEAD {head[:12]} 不一致，不能补跑")
++    if manifest.get("config_hash") != header.get("config_hash"):
++        raise ValueError("conf/matrix 网格已改动（config_hash 不一致），不能补跑")
++    recorded = [j["config"] for j in manifest["jobs"]]
++    if json.dumps(recorded, sort_keys=True) != json.dumps(configs, sort_keys=True):
++        raise ValueError("展开的配置与 manifest 不一致，不能补跑")
++    if live := [j["id"] for j in manifest["jobs"] if j["status"] == "running" and _alive(j.get("pid"))]:
++        raise ValueError(f"格子 {', '.join(live)} 仍在运行")
++    todo = [i for i, j in enumerate(manifest["jobs"]) if j["status"] != "complete"]
++    if not todo:
++        print("没有需要补跑的格子", flush=True)
++        return 0
++    archive = out / ".attempts"
++    for index in todo:
++        job = manifest["jobs"][index]
++        attempt = int(job.get("attempt", 1))
++        for source, target in (
++            (out / str(index), f"{index}-{attempt}"),
++            (out / f"job-{index}.log", f"job-{index}-{attempt}.log"),
++        ):
++            if source.exists():
++                archive.mkdir(exist_ok=True)
++                source.replace(archive / target)
++        job.pop("pid", None)
++        job.pop("returncode", None)
++        job.update(status="pending", attempt=attempt + 1)
++    manifest["completed"] = sum(j["status"] == "complete" for j in manifest["jobs"])
++    print(f"补跑 {len(todo)} 个格子：{', '.join(map(str, todo))}", flush=True)
++    return run_cells(out, jobs, manifest, todo)
++
++
++def run_cells(out: Path, jobs: int, manifest: dict, indices: list[int]) -> int:
++    """在 out 中运行 manifest 的指定格子；其余格子保持原状。"""
++    lock = threading.Lock()
++    stop = threading.Event()
++    children: list[subprocess.Popen] = []
++    manifest["status"] = "running"
+ 
+     def save() -> None:
+         temporary = out / "manifest.tmp"
+@@ -162,12 +222,13 @@
+             overall.set_postfix(failed=sum(j["status"] == "failed" for j in manifest["jobs"]), refresh=False)
+         return ok
+ 
+-    overall = progress_bar(total=len(configs), desc="矩阵", unit="job", stream=sys.stdout)
++    overall = progress_bar(total=len(indices), desc="矩阵", unit="job", stream=sys.stdout)
+     pool = ThreadPoolExecutor(max_workers=jobs)
+     previous = {s: signal.signal(s, _terminate) for s in (signal.SIGTERM, signal.SIGHUP)}
+     try:
+-        futures = [pool.submit(worker, i, c) for i, c in enumerate(configs)]
+-        success = all([f.result() for f in futures])
++        futures = [pool.submit(worker, i, manifest["jobs"][i]["config"]) for i in indices]
++        for future in futures:
++            future.result()
+     except BaseException:
+         with lock:
+             stop.set()
+@@ -189,6 +250,7 @@
+             signal.signal(s, handler)
+     pool.shutdown()
+     overall.close()
++    success = all(j["status"] == "complete" for j in manifest["jobs"])
+     manifest["status"] = "complete" if success else "incomplete"
+     save()
+     return 0 if success else 1
+@@ -201,27 +263,36 @@
+     parser.add_argument("--smoke", action="store_true")
+     parser.add_argument("--dry-run", action="store_true")
+     parser.add_argument("--override", action="append", default=[])
++    parser.add_argument("--retry-failed", action="store_true", help="只补跑未完成的格子（同 commit）")
+     args = parser.parse_args(argv)
+     if args.jobs < 1:
+         parser.error("jobs must be positive")
++    if args.retry_failed and args.smoke:
++        parser.error("--retry-failed 只用于正式矩阵")
+     if not args.smoke and (reason := refuse(args.name, args.override)):
+         parser.error(reason)
+     configs, out = plan(args.name, args.smoke, args.override)
++    if args.retry_failed and not (out / "manifest.json").exists():
++        parser.error(f"{out} 没有 manifest.json，无可补跑")
+     print(f"{len(configs)} jobs, concurrency={args.jobs}, output={out}", flush=True)
+     if args.dry_run:
++        if args.retry_failed:
++            jobs = json.loads((out / "manifest.json").read_text(encoding="utf-8"))["jobs"]
++            configs = [j["config"] for j in jobs if j["status"] != "complete"]
+         print(json.dumps(configs, indent=2))
+         return 0
+     spec = (ROOT / "conf" / "matrix" / f"{args.name}.yaml").read_bytes()
+-    return execute(
+-        configs,
+-        out,
+-        args.jobs,
+-        {
+-            "name": args.name,
+-            "commit": git("rev-parse", "--short", "HEAD"),
+-            "config_hash": hashlib.sha256(spec).hexdigest()[:12],
+-        },
+-    )
++    header = {
++        "name": args.name,
++        "commit": git("rev-parse", "--short", "HEAD"),
++        "config_hash": hashlib.sha256(spec).hexdigest()[:12],
++    }
++    if args.retry_failed:
++        try:
++            return retry_failed(configs, out, args.jobs, header)
++        except ValueError as error:
++            parser.error(str(error))
++    return execute(configs, out, args.jobs, header)
+ 
+ 
+ if __name__ == "__main__":
+--- a/template/tests/test_matrix.py
++++ b/template/tests/test_matrix.py
+@@ -137,3 +137,72 @@
+                     pass
+             unrelated.terminate()
+             unrelated.wait(timeout=5)
++
++
++def test_retry_failed_reruns_only_unfinished_cells(tmp_path, monkeypatch):
++    launched = []
++    fail = {2}
++
++    class Process:
++        def __init__(self, command, **kwargs):
++            self.stdout = io.StringIO("progress\n")
++            self.directory = Path(command[-1].split("=", 1)[1])
++            self.index = int(self.directory.name)
++            self.pid = 10000 + self.index
++            launched.append(self.index)
++
++        def wait(self):
++            self.directory.mkdir()
++            (self.directory / "run_meta.json").write_text(
++                json.dumps({"status": "complete", "config": {"seed": self.index}})
++            )
++            return 1 if self.index in fail else 0
++
++    monkeypatch.setattr(matrix.subprocess, "Popen", Process)
++    monkeypatch.setattr(matrix, "git", lambda *args: "abc1234def")
++    configs = [{"seed": i} for i in range(4)]
++    header = {"commit": "abc1234", "config_hash": "h"}
++    out = tmp_path / "attempt"
++    assert matrix.execute(configs, out, 2, dict(header)) == 1
++    before = json.loads((out / "manifest.json").read_text())
++    assert before["status"] == "incomplete"
++    assert before["completed"] == 3
++    kept = (out / "0" / "run_meta.json").stat().st_mtime_ns
++
++    monkeypatch.setattr(matrix, "git", lambda *args: "fff0000aaa")
++    with pytest.raises(ValueError, match="commit"):
++        matrix.retry_failed(configs, out, 2, header)
++    monkeypatch.setattr(matrix, "git", lambda *args: "abc1234def")
++    with pytest.raises(ValueError, match="config_hash"):
++        matrix.retry_failed(configs, out, 2, {**header, "config_hash": "other"})
++    with pytest.raises(ValueError, match="manifest"):
++        matrix.retry_failed([*configs[:3], {"seed": 9}], out, 2, header)
++    assert json.loads((out / "manifest.json").read_text()) == before
++
++    launched.clear()
++    fail.clear()
++    assert matrix.retry_failed(configs, out, 2, header) == 0
++    assert launched == [2]
++    after = json.loads((out / "manifest.json").read_text())
++    assert after["status"] == "complete"
++    assert after["completed"] == 4
++    assert [j["attempt"] for j in after["jobs"]] == [1, 1, 2, 1]
++    assert (out / "0" / "run_meta.json").stat().st_mtime_ns == kept
++    assert (out / ".attempts" / "2-1" / "run_meta.json").exists()
++    assert (out / ".attempts" / "job-2-1.log").exists()
++    assert sorted(p.parent.name for p in out.glob("*/run_meta.json")) == ["0", "1", "2", "3"]
++
++    launched.clear()
++    assert matrix.retry_failed(configs, out, 2, header) == 0
++    assert launched == []
++
++
++def test_retry_failed_refuses_while_a_cell_is_alive(tmp_path, monkeypatch):
++    out = tmp_path / "attempt"
++    out.mkdir()
++    jobs = [{"id": "0", "config": {"seed": 0}, "status": "running", "pid": os.getpid(), "attempt": 1}]
++    manifest = {"commit": "abc1234", "config_hash": "h", "status": "running", "expected": 1, "completed": 0}
++    (out / "manifest.json").write_text(json.dumps({**manifest, "jobs": jobs}))
++    monkeypatch.setattr(matrix, "git", lambda *args: "abc1234def")
++    with pytest.raises(ValueError, match="仍在运行"):
++        matrix.retry_failed([{"seed": 0}], out, 1, {"commit": "abc1234", "config_hash": "h"})
+--- a/references/matrix-execution.md
++++ b/references/matrix-execution.md
+@@ -15,3 +15,5 @@
+ 启动子进程前原子写 manifest，status 为 running；每个格子完成后更新。只有本次所有格子退出码为零、run_meta 状态 complete、配置字段与该格子吻合才标记 complete。失败或配置不符为 incomplete。Ctrl-C 只终止本次启动的进程组；强制杀死调度器可能留下 running，不能当作完成，也不能复用该目录。
+ 
+ 并行可能重复触发共享产物构建。校准前先单独预热共享产物。此调度器不修改训练参数或缓存规则。
++
++补跑：`uv run python tools/matrix.py <名称> --retry-failed --jobs 3` 只重跑已有正式矩阵中状态不是 complete 的格子（failed、pending，或调度器被强杀后残留、进程已不存在的 running）。与正式运行同样要求实验已声明、src/conf/tools 无未提交改动；另外要求当前 HEAD 与 manifest 的 commit 一致、网格（config_hash 与展开的配置）未变，并且没有格子仍在运行。已完成的格子不动；待补跑格子的旧目录与日志移到 `<matrix>/.attempts/<id>-<attempt>` 与 `job-<id>-<attempt>.log`，manifest 中该格子的 `attempt` 加一，仍然原子更新。全部格子 complete 后 manifest 才标为 complete。`--dry-run --retry-failed` 列出将要补跑的配置。

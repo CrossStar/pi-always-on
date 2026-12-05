@@ -1,5 +1,6 @@
 // exec 角色：提交、跟踪、交叉核对、失败分类、发出事件（design.md §7、§8）。
 
+import { execFileSync } from 'node:child_process';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -22,11 +23,11 @@ import {
   type WatchSpec,
 } from '../domain/job.ts';
 import { RUN_CONTRACT, RUN_FILES, type RunExitFile, type RunSpecFile, type RunStartFile } from '../run-contract.ts';
-import { JobAdapters, inferCategory } from './adapters.ts';
+import { JobAdapters, inferCategory, type MatrixSnapshot } from './adapters.ts';
 import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, type Launcher, type TemplateConfig } from './launchers.ts';
 import { Slurm, jobOutcome } from './slurm.ts';
 import type { ExecMonitor } from './monitor-api.ts';
-import { checkGate, matrixNameFromCommand } from './projects.ts';
+import { checkGate, matrixNameFromCommand, projectCapabilities, retryCellsCommand } from './projects.ts';
 import { appendLedger, readProjectFile } from './files.ts';
 import { ExecStore, type StoredJob } from './store.ts';
 
@@ -80,6 +81,23 @@ export interface AttachRequest {
   brief?: string;
 }
 
+/** external 矩阵的单格补跑（D25）：在项目中运行 `tools/matrix.py <名称> --retry-failed`。 */
+export interface RetryCellsRequest {
+  cwd: string;
+  /** matrix.py 的矩阵名。 */
+  matrix: string;
+  jobs?: number;
+  /** 原 matrix.py 作业的 spec（沿用 launcher、资源与命令前缀）。 */
+  spec?: RunSpec;
+  name?: string;
+  owner: string;
+  user?: string;
+  brief?: string;
+  /** hub 矩阵的关联（subject.matrix）。 */
+  link?: { id: string; cell: string };
+  attempt?: number;
+}
+
 export class ExecService {
   readonly store: ExecStore;
   readonly config: ExecConfig;
@@ -131,6 +149,10 @@ export class ExecService {
     }
     if (!JOB_CATEGORIES.includes(category)) throw new RpcError(RpcErrorCode.invalidParams, `invalid category ${category}`);
     if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
+    if (category === 'formal' && onAgentBranch(req.spec.cwd)) {
+      // D29：自主改代码只发生在 agent/* 分支；基于它的运行只能是探索实验
+      throw new RpcError(RpcErrorCode.denied, 'runs from an agent/* branch can only be explore runs (D29); merge after review first');
+    }
     if (category === 'formal') {
       // research-experiment-code 项目的 gate（design.md §6.4）；其他项目不适用
       const gate = checkGate(req.spec.cwd, matrixNameFromCommand(req.spec.command));
@@ -162,6 +184,7 @@ export class ExecService {
     };
     if (req.brief !== undefined) specFile.brief = req.brief;
     if (req.matrix !== undefined) specFile.matrix = req.matrix;
+    if (req.spec.resumedFrom !== undefined) specFile.resumedFrom = req.spec.resumedFrom;
     writeFileAtomic(join(runDir, RUN_FILES.spec), JSON.stringify(specFile, null, 2));
     const user = req.user ?? process.env['USER'] ?? 'user';
     this.store.insertJob({
@@ -252,6 +275,23 @@ export class ExecService {
     return this.store.getJob(jobId)!;
   }
 
+  /** 补跑 external 矩阵中未完成的格子：作为新的 formal 作业提交（gate 照常生效）。 */
+  async retryCells(req: RetryCellsRequest): Promise<StoredJob> {
+    if (typeof req.cwd !== 'string' || !isAbsolute(req.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'cwd must be absolute');
+    if (typeof req.matrix !== 'string' || !/^[A-Za-z0-9_-]+$/.test(req.matrix)) throw new RpcError(RpcErrorCode.invalidParams, 'invalid matrix name');
+    const caps = projectCapabilities(req.cwd);
+    if (!caps.retryCell) {
+      throw new RpcError(RpcErrorCode.invalidParams, 'project does not declare retryCell (tools/matrix.py has no --retry-failed); report instead of retrying');
+    }
+    const base: RunSpec = req.spec ?? { command: [], cwd: req.cwd, launcher: 'local' };
+    const spec: RunSpec = { ...base, cwd: req.cwd, command: retryCellsCommand(req.matrix, req.jobs, req.spec?.command) };
+    const submit: SubmitRequest = { name: req.name ?? `${req.matrix} (retry-failed)`, category: 'formal', spec, owner: req.owner, attempt: req.attempt ?? 2 };
+    if (req.user !== undefined) submit.user = req.user;
+    if (req.brief !== undefined) submit.brief = req.brief;
+    if (req.link !== undefined) submit.matrix = req.link;
+    return this.submit(submit);
+  }
+
   /** 停止。非 local 的作业必须带 approved（由 hub 完成审批）。watch 只停止观察。 */
   async stopJob(id: string, approved: boolean): Promise<StoredJob> {
     const job = this.store.getJob(id);
@@ -323,7 +363,7 @@ export class ExecService {
   #track(job: StoredJob): Tracking {
     let t = this.#tracking.get(job.id);
     if (t === undefined) {
-      t = { adapters: new JobAdapters(cwdOf(job)), lastProbeAt: 0, evidence: { alive: true }, nonfinite: false };
+      t = { adapters: new JobAdapters(cwdOf(job), job.kind === 'run' ? (job.spec as RunSpec).command : undefined), lastProbeAt: 0, evidence: { alive: true }, nonfinite: false };
       this.#tracking.set(job.id, t);
     }
     return t;
@@ -358,6 +398,7 @@ export class ExecService {
       if (poll.selfReport !== undefined) data.selfReport = poll.selfReport;
       this.store.saveMetrics(job.id, data);
     }
+    if (poll.matrix !== undefined) this.#matrixProgress(job, poll.matrix);
     for (const log of poll.logEvents) {
       const event = this.store.appendEvent(this.#event(job, EventTypes.jobLog, log.level === 'error' ? 'warn' : 'info', `job:${job.id}:${log.key}`, {
         name: job.name,
@@ -437,6 +478,7 @@ export class ExecService {
       t.settleSince ??= now;
       if (now - t.settleSince < settleMs) return;
       const final = t.adapters.poll(runDir, declared);
+      if (final.matrix !== undefined) this.#matrixProgress(job, final.matrix);
       if (final.selfReport !== undefined) t.selfReport = final.selfReport;
       if (final.nonfinite === true) t.nonfinite = true;
       const again = decideVerdict({
@@ -522,9 +564,32 @@ export class ExecService {
         durationMs: now - (job.startedAt ?? job.createdAt),
         metrics: metrics?.metrics,
         schedulerState: t?.evidence.finalState,
+        resumedFrom: spec.resumedFrom,
       }),
     );
     this.#tracking.delete(job.id);
+  }
+
+  /** external 矩阵的 manifest 快照 → research.matrix.progress（按作业、完成数、失败数、manifest 状态去重）。 */
+  #matrixProgress(job: StoredJob, snap: MatrixSnapshot): void {
+    const severity: Severity = snap.status === 'incomplete' ? 'warn' : 'info';
+    const ev = this.store.appendEvent(
+      this.#event(job, EventTypes.matrixProgress, severity, `job:${job.id}:matrix:${snap.completed}:${snap.failed}:${snap.status}`, {
+        name: snap.name,
+        mode: 'external',
+        status: snap.status,
+        commit: snap.commit,
+        expected: snap.expected,
+        completed: snap.completed,
+        failed: snap.failed,
+        running: snap.running,
+        pending: snap.pending,
+        cells: snap.cells,
+        manifest: snap.manifest,
+        attempt: job.attempt,
+      }),
+    );
+    if (ev !== undefined) this.store.publish(ev);
   }
 
   #event(job: StoredJob, type: string, severity: Severity, dedupeKey: string, payload: Record<string, unknown>): NewEvent {
@@ -632,6 +697,8 @@ export class ExecService {
         throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
       }
     });
+    h.set('exec.capabilities', (p) => projectCapabilities((p as { cwd: string }).cwd));
+    h.set('exec.retryCells', async (p) => this.retryCells(p as RetryCellsRequest));
     h.set('exec.gate', (p) => {
       const { cwd, matrix } = p as { cwd: string; matrix?: string };
       return checkGate(cwd, matrix);
@@ -685,6 +752,16 @@ export function subscribe(store: { eventsSince(seq: number, limit?: number): AoE
   peer.once('close', unsubscribe);
   setImmediate(flush);
   return { ok: true };
+}
+
+/** 工作目录当前 git 分支是否为 agent/*（自主改代码的独立分支，D29）。 */
+function onAgentBranch(cwd: string): boolean {
+  try {
+    const branch = execFileSync('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 }).trim();
+    return branch.startsWith('agent/');
+  } catch {
+    return false;
+  }
 }
 
 function cwdOf(job: StoredJob): string {

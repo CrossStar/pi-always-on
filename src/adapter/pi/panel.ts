@@ -165,11 +165,15 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     };
 
     const renderApprovals = (width: number): string[] => {
-      const lines = [header('审批   y 同意 · n 拒绝 · Esc 返回（研究类审批只在 pi 中处理）')];
+      const lines = [header('审批   y 同意 · 1/2… 选项 · n 拒绝 · Esc 返回（研究类审批只在 pi 中处理）')];
       if (approvals.length === 0) lines.push(theme.fg('dim', '  （没有待审批事项）'));
       approvals.forEach((a, i) => {
         lines.push(`${i === approvalSel ? '› ' : '  '}${theme.fg(a.kind === 'research' ? 'accent' : 'warning', a.kind === 'research' ? '研究' : '运维')}  ${a.title}  ${theme.fg('dim', `${a.risk} · ${debug ? a.id : shortJob(a.id)}`)}`);
-        if (i === approvalSel) for (const ev of a.evidence.slice(0, 4)) lines.push(theme.fg('dim', `      证据 ${ev}`));
+        if (i === approvalSel) {
+          for (const ev of a.evidence.slice(0, 4)) lines.push(theme.fg('dim', `      证据 ${ev}`));
+          const choices = (a as unknown as { action?: { choices?: { label: string }[] } }).action?.choices ?? [];
+          if (choices.length > 0) lines.push(theme.fg('accent', `      选项 ${choices.map((c, k) => `${k + 1} ${c.label}`).join(' · ')}`));
+        }
       });
       if (message.length > 0) lines.push(theme.fg('error', message));
       return lines.map((l) => truncateToWidth(l, width));
@@ -234,9 +238,13 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           const a = approvals[approvalSel];
           if (up) approvalSel = Math.max(0, approvalSel - 1);
           else if (down) approvalSel = Math.min(approvals.length - 1, approvalSel + 1);
-          else if ((data === 'y' || data === 'n') && a !== undefined) {
+          else if ((data === 'y' || data === 'n' || /^[1-9]$/.test(data)) && a !== undefined) {
+            // 数字键选择带选项审批的第 N 个选项（如 1 续跑、2 从头重跑）
+            const choices = ((a as unknown as { action?: { choices?: { value: string }[] } }).action?.choices ?? []).map((c) => c.value);
+            const choice = /^[1-9]$/.test(data) ? choices[Number(data) - 1] : undefined;
+            if (/^[1-9]$/.test(data) && choice === undefined) return;
             void client
-              .call('approvals.answer', { id: a.id, decision: data === 'y' ? 'approved' : 'denied' })
+              .call('approvals.answer', { id: a.id, decision: data === 'n' ? 'denied' : choice === undefined ? 'approved' : `approved:${choice}` })
               .then(() => loadList())
               .catch((error: unknown) => {
                 message = error instanceof Error ? error.message : String(error);

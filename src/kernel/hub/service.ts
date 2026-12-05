@@ -10,6 +10,7 @@ import { PeerLink, type PeerOpener } from './peers.ts';
 import { Timers, buildReport } from './timers.ts';
 import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
+import { AgentDuty } from './agent-duty.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -20,6 +21,12 @@ export interface HubConfig {
   channels?: Channel[];
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
   agentEnabled?: boolean;
+  /** agent 宿主离线多久后提醒并改走摘要（毫秒，默认 15 分钟，§16.4）。 */
+  agentOfflineReminderMs?: number;
+  /** 迁移快照目录（§12.4）。 */
+  agentSnapshotDir?: string;
+  /** 接任时下发给 agent 宿主的配置（模型、预算、限额）。 */
+  agentHostConfig?: Record<string, unknown>;
   /** 会话离线多久后，它负责的事件转给 agent（毫秒）。 */
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
@@ -63,6 +70,8 @@ export class HubService {
   readonly signals = new EventEmitter();
   /** 后台 agent（启用时由 daemon 注入）。 */
   agent: AgentPort | undefined;
+  /** 值班令牌与宿主在线状态（§12.4）。 */
+  readonly agentDuty: AgentDuty;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -71,6 +80,18 @@ export class HubService {
     this.#packs = config.packs ?? [];
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
+    this.agentDuty = new AgentDuty({
+      db: this.store.db,
+      signals: this.signals,
+      notify: (m) => this.notify(m),
+      pendingCount: () => this.store.pendingCount('agent'),
+      approvals: () => this.store.approvals(),
+      enabled: () => this.config.agentEnabled === true,
+      ...(config.agentOfflineReminderMs === undefined ? {} : { offlineReminderMs: config.agentOfflineReminderMs }),
+      ...(config.agentSnapshotDir === undefined ? {} : { snapshotDir: config.agentSnapshotDir }),
+      hostConfig: () => this.config.agentHostConfig,
+      log: (line) => this.#log(line),
+    });
     for (const [name, open] of Object.entries(config.execs)) {
       this.links.set(
         name,
@@ -106,6 +127,7 @@ export class HubService {
     if (this.#timer !== undefined) clearInterval(this.#timer);
     for (const link of this.links.values()) link.close();
     for (const ch of this.#channels) await ch.close?.();
+    this.agentDuty.close();
     this.store.close();
   }
 
@@ -187,7 +209,7 @@ export class HubService {
     // 任务的事件始终进任务队列：换会话、换主驾驶都不用搬动（D35）
     if (isTaskId(event.owner)) return `task:${event.owner}`;
     if (presence !== 'offline') return `session:${event.owner}`;
-    if (this.config.agentEnabled === true && event.subject.brief !== undefined && wantsWake(event)) return 'agent';
+    if (this.config.agentEnabled === true && !this.agentDuty.digestMode && event.subject.brief !== undefined && wantsWake(event)) return 'agent';
     return `digest:${event.owner}`;
   }
 
@@ -230,17 +252,20 @@ export class HubService {
   }
 
   async #tick(now: number): Promise<void> {
+    // agent 宿主离线提醒（§16.4）；提醒后交给 agent 的事件改进摘要
+    this.agentDuty.tick(now);
+    const agentRoutable = this.config.agentEnabled === true && !this.agentDuty.digestMode;
     // 会话离线超过宽限期 → 事件转交（有 agent 则给 agent，否则留在摘要）
     for (const [owner, since] of this.#offlineSince) {
       if (now - since < (this.config.handoffGraceMs ?? 600_000)) continue;
       this.#offlineSince.delete(owner);
-      const to = this.config.agentEnabled === true ? 'agent' : `digest:${owner}`;
+      const to = agentRoutable ? 'agent' : `digest:${owner}`;
       const moved = this.store.reassign(`session:${owner}`, to);
       if (moved > 0) this.#log(`[route] session ${owner} offline; ${moved} event(s) → ${to}`);
       if (moved > 0 && to === 'agent') this.signals.emit('agent.available');
     }
     // 任务没有在线主驾驶超过宽限期 → 交给后台 agent（若启用）
-    if (this.config.agentEnabled === true) {
+    if (agentRoutable) {
       for (const t of this.store.tasks('active')) {
         if (t.driver !== undefined && this.#sessions.has(t.driver)) continue;
         const since = t.driver === undefined ? t.updatedAt : (this.#offlineSince.get(t.driver) ?? t.updatedAt);
@@ -340,8 +365,12 @@ export class HubService {
     if (a.answerVia !== undefined) card.approval.via = a.answerVia;
     if (a.answeredAt !== undefined) card.approval.answeredAt = a.answeredAt;
     if (a.kind === 'ops' && a.status === 'pending') {
+      // 带选项的审批（例如“续跑 / 从头重跑”）：每个选项一个按钮，decision = approved:<value>
+      const choices = approvalChoices(a.action);
       card.actions = [
-        { label: '同意', value: { approval: a.id, decision: 'approved' } },
+        ...(choices.length > 0
+          ? choices.map((c) => ({ label: c.label, value: { approval: a.id, decision: `approved:${c.value}` } }))
+          : [{ label: '同意', value: { approval: a.id, decision: 'approved' } }]),
         { label: '拒绝', value: { approval: a.id, decision: 'denied' } },
       ];
     }
@@ -394,19 +423,26 @@ export class HubService {
     return approval;
   }
 
-  async answerApproval(id: string, decision: 'approved' | 'denied', via: string): Promise<Approval> {
+  /** decision 为 `approved:<choice>` 时，choice 必须是动作声明的选项之一，并以 action.choice 传给执行。 */
+  async answerApproval(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string): Promise<Approval> {
     const a = this.store.approval(id);
     if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown approval ${id}`);
     if (a.kind === 'research' && via !== 'pi') throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi');
+    const choice = decisionIn.startsWith('approved:') ? decisionIn.slice('approved:'.length) : undefined;
+    const decision: 'approved' | 'denied' = decisionIn === 'denied' ? 'denied' : 'approved';
+    if (decisionIn !== 'approved' && decisionIn !== 'denied' && choice === undefined) throw new RpcError(RpcErrorCode.invalidParams, `invalid decision ${decisionIn}`);
+    if (choice !== undefined && !approvalChoices(a.action).some((c) => c.value === choice)) {
+      throw new RpcError(RpcErrorCode.invalidParams, `approval ${id} has no choice ${choice}`);
+    }
     if (!this.store.answerApproval(id, decision, via)) return this.store.approval(id)!;
     let result: unknown;
     if (decision === 'approved') {
       try {
-        result = await this.executeAction(a.action);
+        result = await this.executeAction(choice === undefined ? a.action : { ...a.action, choice });
       } catch (error) {
         result = { error: error instanceof Error ? error.message : String(error) };
       }
-      this.store.setApprovalResult(id, result);
+      this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
     }
     this.signals.emit('approval.answered', { id, status: decision, result });
     const subject: AoEvent['subject'] = { approval: id };
@@ -427,8 +463,8 @@ export class HubService {
   async #onChannelAction(value: Record<string, unknown>, _user: string): Promise<string | undefined> {
     const id = value['approval'];
     const decision = value['decision'];
-    if (typeof id !== 'string' || (decision !== 'approved' && decision !== 'denied')) return undefined;
-    const a = await this.answerApproval(id, decision, 'feishu');
+    if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
+    const a = await this.answerApproval(id, decision as 'approved' | 'denied' | `approved:${string}`, 'feishu');
     return a.status;
   }
 
@@ -600,6 +636,7 @@ export class HubService {
       agentEnabled: this.config.agentEnabled === true,
       channels: this.#channels.map((c) => c.name),
       fs: this.store.opened.fs,
+      time: Date.now(),
     }));
     h.set('peers.list', () => this.store.peers().map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false })));
 
@@ -876,7 +913,7 @@ export class HubService {
     });
     h.set('approvals.answer', async (p, { peer }) => {
       this.#session(peer);
-      const { id, decision } = p as { id: string; decision: 'approved' | 'denied' };
+      const { id, decision } = p as { id: string; decision: 'approved' | 'denied' | `approved:${string}` };
       const resolved = resolveId(id, this.store.approvals().map((a) => a.id)) ?? id;
       return this.answerApproval(resolved, decision, 'pi');
     });
@@ -910,7 +947,10 @@ export class HubService {
       return this.store.updateDuty(id, patch);
     });
     // 后台 agent（§12.6）
-    h.set('agent.status', () => (this.agent === undefined ? { enabled: false } : { enabled: true, ...this.agent.status() }));
+    h.set('agent.status', async () => {
+      await this.agent?.refresh?.();
+      return this.agent === undefined ? { enabled: false, duty: this.agentDuty.info() } : { enabled: true, ...this.agent.status() };
+    });
     h.set('agent.ask', async (p, { peer }) => {
       const { id } = this.#session(peer);
       if (this.agent === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'background agent is not enabled (hub.agent.enabled)');
@@ -957,4 +997,11 @@ export class HubService {
     }
     return h;
   }
+}
+
+/** 审批动作声明的选项（action.choices = [{ value, label }]）；没有时为空。 */
+function approvalChoices(action: Record<string, unknown>): { value: string; label: string }[] {
+  const raw = action['choices'];
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((c): c is { value: string; label: string } => typeof c === 'object' && c !== null && typeof (c as { value?: unknown }).value === 'string' && typeof (c as { label?: unknown }).label === 'string');
 }

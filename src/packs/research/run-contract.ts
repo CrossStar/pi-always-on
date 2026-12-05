@@ -38,6 +38,8 @@ export interface RunSpecFile {
   createdAt: string; // ISO 8601
   brief?: string;
   matrix?: { id: string; cell: string };
+  /** 从 checkpoint 续跑时的来源作业（D26）。 */
+  resumedFrom?: { jobId: string; runDir?: string };
   attempt: number;
 }
 

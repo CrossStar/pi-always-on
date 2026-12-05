@@ -32,7 +32,7 @@ export interface SshTarget {
 }
 
 /** 用系统 ssh 建立 stdio 通道（D13）。stderr 收集用于诊断。 */
-export function sshOpener(target: SshTarget, name: string, onStderr?: (line: string) => void): PeerOpener {
+export function sshOpener(target: SshTarget, name: string, onStderr?: (line: string) => void, handlers: ReadonlyMap<string, Handler> = new Map()): PeerOpener {
   return async () => {
     const child: ChildProcess = spawn(
       'ssh',
@@ -48,7 +48,7 @@ export function sshOpener(target: SshTarget, name: string, onStderr?: (line: str
       child.once('spawn', () => resolve());
     });
     const stream = Duplex.from({ readable: child.stdout!, writable: child.stdin! });
-    const peer = new RpcPeer(stream, new Map(), name);
+    const peer = new RpcPeer(stream, handlers, name);
     child.once('exit', () => peer.close());
     peer.once('close', () => {
       if (child.exitCode === null) child.kill();

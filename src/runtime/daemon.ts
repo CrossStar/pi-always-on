@@ -16,6 +16,8 @@ import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { runtimePaths } from './paths.ts';
+import { agentRpcHandlers } from './agent-rpc.ts';
+import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
 
 export const VERSION = process.env['PI_AO_VERSION'] ?? '0.1.0-dev';
 
@@ -61,6 +63,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   let exec: ExecService | undefined;
   let hub: HubService | undefined;
   let agent: { close(): Promise<void> } | undefined;
+  const agentLinks: { close(): void }[] = [];
   const common = (role: string): Map<string, Handler> =>
     new Map<string, Handler>([
       ['daemon.info', () => ({ role, version: VERSION, host: hostname(), pid: process.pid, home, roles: config.roles })],
@@ -96,6 +99,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       const execs: Record<string, PeerOpener> = {};
       if (exec !== undefined) execs[config.origin] = inProcessOpener(exec.handlers(), config.origin);
       for (const [name, peer] of Object.entries(config.hub.peers)) {
+        // agent 宿主（模式 A）不是 exec：在 hub 启动后单独连接
+        if (peer.roles !== undefined && !peer.roles.includes('exec')) continue;
         if (peer.ssh !== undefined) {
           const remote = { host: peer.ssh, home: peer.home ?? '~/.pi/always-on', node: peer.node ?? 'auto' };
           const onStderr = (line: string): void => log(`[peer] ${name} ssh: ${line}`);
@@ -140,35 +145,48 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       if (config.hub.quietHours !== undefined) hubConfig.quietHours = config.hub.quietHours;
       if (config.hub.reports !== undefined) hubConfig.reports = config.hub.reports;
+      hubConfig.agentSnapshotDir = join(home, 'agent-snapshots');
+      const agentHostConfig = hubAgentHostConfig(config.hub.agent);
+      if (agentHostConfig !== undefined) hubConfig.agentHostConfig = agentHostConfig;
+      if (config.hub.agent?.offlineReminderMinutes !== undefined) hubConfig.agentOfflineReminderMs = config.hub.agent.offlineReminderMinutes * 60_000;
       hub = new HubService(hubConfig);
       hubRef = hub;
-      servers.push(await listen(socketAddress(home, 'hub'), new Map([...common('hub'), ...hub.handlers()])));
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub)]);
+      servers.push(await listen(socketAddress(home, 'hub'), hubHandlers));
       await hub.start();
-      // 后台 agent（pi-durable）：按需加载，exec-only 的部署不需要它
+      // 后台 agent（pi-durable）：按需加载，exec-only 的部署不需要它。同进程与异机宿主都走值班令牌（§12.4）
       const agentCfg = config.hub.agent;
-      if (agentCfg?.enabled === true && (agentCfg.host ?? 'self') === 'self') {
-        try {
-          if (agentCfg.models === undefined) throw new Error('hub.agent.models.default is required');
-          const { createAgentHost } = await import('../agent-host/host.ts');
-          const { inProcessAgentHubApi } = await import('./agent-hub-api.ts');
-          const hostConfig: Parameters<typeof createAgentHost>[0] = {
-            storageDir: agentCfg.storageDir ?? join(home, 'agent'),
-            models: agentCfg.models as Parameters<typeof createAgentHost>[0]['models'],
-          };
-          if (agentCfg.dailyBudgetUsd !== undefined) hostConfig.dailyBudgetUsd = agentCfg.dailyBudgetUsd;
-          if (agentCfg.maxWakesPerTaskPerDay !== undefined) hostConfig.maxWakesPerTaskPerDay = agentCfg.maxWakesPerTaskPerDay;
-          if (agentCfg.runTimeoutMinutes !== undefined) hostConfig.runTimeoutMs = agentCfg.runTimeoutMinutes * 60_000;
-          const host = createAgentHost(hostConfig, inProcessAgentHubApi(hub));
-          await host.start();
-          agent = host;
-          hub.agent = host;
-          log(`[agent] ready storage=${hostConfig.storageDir} model=${agentCfg.models.default.model}`);
-        } catch (error) {
-          log(`[agent] FAILED to start: ${error instanceof Error ? error.message : String(error)} (events go to digests)`);
-          agent = undefined;
+      if (agentCfg?.enabled === true) {
+        hub.agent = hub.agentDuty.port();
+        const where = agentCfg.host ?? 'self';
+        if (agentCfg.models === undefined) log('[agent] WARNING hub.agent.models.default is not set; hosts cannot start');
+        if (where === 'self' || where === config.origin) {
+          try {
+            agent = await startInProcessAgent(hub, { config, version: VERSION, log });
+            log(`[agent] in-process host started (model ${agentCfg.models?.default.model ?? '?'})`);
+          } catch (error) {
+            log(`[agent] FAILED to start: ${error instanceof Error ? error.message : String(error)} (events go to digests)`);
+            agent = undefined;
+          }
+        }
+        // 模式 A：hub 连各个 agent 宿主 peer（当前宿主与可迁移目标）
+        for (const [name, peer] of Object.entries(config.hub.peers)) {
+          if (peer.roles?.includes('agent') !== true) continue;
+          try {
+            agentLinks.push(agentPeerLink(name, agentPeerOpener(name, peer, hubHandlers, log), log));
+          } catch (error) {
+            log(`[agent] peer ${name}: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
       }
       log(`[hub] ready execs=${Object.keys(execs).join(',') || '(none)'} default=${config.hub.defaultExec}`);
+    }
+    // agent 角色（本机没有 hub：模式 B 拨号到 client.hub，模式 A 等 hub 连进来）
+    if (config.roles.includes('agent') && !config.roles.includes('hub')) {
+      locks.push(InstanceLock.acquire(join(home, 'agent.lock')));
+      const role = await startAgentRole({ home, config, version: VERSION, log, common: common('agent') });
+      servers.push(role.server);
+      agent = role;
     }
   } catch (error) {
     for (const l of locks) l.release();
@@ -184,6 +202,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       stopping = true;
       log(`[daemon] shutting down (${reason})`);
       for (const s of servers) await s.close();
+      for (const l of agentLinks) l.close();
       await agent?.close();
       await hub?.close();
       exec?.close();

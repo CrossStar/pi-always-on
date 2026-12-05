@@ -109,4 +109,6 @@ export interface Channel {
 export interface AgentPort {
   status(): Record<string, unknown>;
   ask(owner: string, question: string): Promise<string>;
+  /** 刷新缓存的宿主状态（异机宿主经 RPC 查询）。 */
+  refresh?(): Promise<void>;
 }

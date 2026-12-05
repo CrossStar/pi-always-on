@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 
-export type Role = 'hub' | 'exec';
+export type Role = 'hub' | 'exec' | 'agent';
 
 /** 命令模板 launcher（与科研包的 TemplateConfig 结构相同；内核不依赖包）。 */
 export interface LauncherTemplate {
@@ -22,6 +22,8 @@ export interface PeerConfig {
   home?: string;
   /** 本机 socket 地址（仅当 ssh 省略时使用）。 */
   socket?: string;
+  /** peer 担任的角色，默认 ['exec']；['agent'] 表示 agent 宿主（模式 A：hub 连 agent，§16.4）。 */
+  roles?: string[];
 }
 
 export interface AoConfig {
@@ -56,11 +58,15 @@ export interface AoConfig {
       dailyBudgetUsd?: number;
       maxWakesPerTaskPerDay?: number;
       runTimeoutMinutes?: number;
+      /** 宿主离线多久后提醒并改走摘要（分钟，默认 15，§16.4）。 */
+      offlineReminderMinutes?: number;
     };
     reports?: { daily?: string | null; weekly?: string | null };
   };
   /** 作为客户端时连接的 hub：本机或 ssh。 */
   client: { hub?: { ssh: string; node?: string; home?: string } };
+  /** 本机担任 agent 角色时的设置（§16.4）：宿主名、存储目录；模型等配置由 hub 在接任时下发。 */
+  agent?: { name?: string; storageDir?: string };
 }
 
 type Partial2<T> = { [K in keyof T]?: T[K] extends object ? Partial<T[K]> : T[K] };
@@ -101,6 +107,8 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;
   if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;
   if (hubRaw.reports !== undefined) cfg.hub.reports = hubRaw.reports;
-  if (cfg.hub.agent?.enabled === true && (cfg.hub.agent.host ?? 'self') === 'self') cfg.hub.agentEnabled = true;
+  if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;
+  const agentRaw = (raw as { agent?: AoConfig['agent'] }).agent;
+  if (agentRaw !== undefined) cfg.agent = agentRaw;
   return cfg;
 }

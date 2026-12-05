@@ -5,6 +5,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { LineReader } from '../../../runtime/log-sources.ts';
 import type { SelfReport } from '../domain/job.ts';
+import { isFormalMatrixCommand, matrixNameFromCommand } from './projects.ts';
 
 export interface AdapterLogEvent {
   key: string; // 去重键的后缀
@@ -13,12 +14,37 @@ export interface AdapterLogEvent {
   msg: string;
 }
 
+export interface MatrixCellSnapshot {
+  key: string;
+  /** manifest 中的状态：pending / running / complete / failed。 */
+  status: string;
+  attempt: number;
+  returncode?: number;
+}
+
+/** external 矩阵（matrix.py 驱动）的 manifest 快照（design.md §9.2）。 */
+export interface MatrixSnapshot {
+  name: string;
+  manifest: string;
+  /** manifest 整体状态：running / complete / incomplete。 */
+  status: string;
+  commit: string | undefined;
+  expected: number;
+  completed: number;
+  failed: number;
+  running: number;
+  pending: number;
+  cells: MatrixCellSnapshot[];
+}
+
 export interface AdapterPoll {
   metrics?: Record<string, number>;
   progress?: { done: number; total?: number; rate?: number; eta?: number };
   phase?: string;
   selfReport?: SelfReport;
   nonfinite?: boolean;
+  /** manifest 有变化时的最新快照；exec 转成 research.matrix.progress 事件。 */
+  matrix?: MatrixSnapshot;
   logEvents: AdapterLogEvent[];
   declaredSources: { name: string; path: string }[];
 }
@@ -31,6 +57,7 @@ function merge(into: AdapterPoll, from: AdapterPoll): void {
   if (from.phase !== undefined) into.phase = from.phase;
   if (from.selfReport !== undefined) into.selfReport = from.selfReport;
   if (from.nonfinite === true) into.nonfinite = true;
+  if (from.matrix !== undefined) into.matrix = from.matrix;
   into.logEvents.push(...from.logEvents);
   into.declaredSources.push(...from.declaredSources);
 }
@@ -166,13 +193,83 @@ export class RunkitAdapter {
   }
 }
 
-/** 一个作业的全部适配器：运行目录本身，加上程序声明或 spec 登记的目录。 */
+/**
+ * research-experiment-code 的 `tools/matrix.py <名称>`（正式）：读 `<cwd>/experiments/<名称>/manifest.json`，
+ * 把每格状态、`job-<id>.log` 日志与整体结果报给 exec（design.md §9.2）。
+ */
+export class MatrixManifestAdapter {
+  readonly name: string;
+  readonly dir: string;
+  #key = '';
+  readonly #sources = new Set<string>();
+
+  constructor(cwd: string, name: string) {
+    this.name = name;
+    this.dir = join(cwd, 'experiments', name);
+  }
+
+  /** 只对正式的 matrix.py 命令生效（冒烟写到 outputs/ 下的随机目录，不跟踪）。 */
+  static forCommand(cwd: string, command: string[] | string | undefined): MatrixManifestAdapter | undefined {
+    if (command === undefined || !isFormalMatrixCommand(command)) return undefined;
+    const name = matrixNameFromCommand(command);
+    if (name === undefined || !/^[A-Za-z0-9_-]+$/.test(name)) return undefined;
+    return new MatrixManifestAdapter(cwd, name);
+  }
+
+  poll(): AdapterPoll {
+    const out = emptyPoll();
+    const path = join(this.dir, 'manifest.json');
+    let manifest: { status?: string; commit?: string; expected?: number; completed?: number; jobs?: { id?: string; status?: string; attempt?: number; returncode?: number }[] };
+    try {
+      const st = statSync(path);
+      const key = `${st.mtimeMs}:${st.size}`;
+      if (key === this.#key) return out;
+      manifest = JSON.parse(readFileSync(path, 'utf8')) as typeof manifest;
+      this.#key = key;
+    } catch {
+      return out; // 尚未写出（manifest 是原子替换的，解析失败只可能是不存在）
+    }
+    const cells: MatrixCellSnapshot[] = (manifest.jobs ?? []).map((j, i) => {
+      const c: MatrixCellSnapshot = { key: String(j.id ?? i), status: String(j.status ?? 'pending'), attempt: Number(j.attempt ?? 1) };
+      if (typeof j.returncode === 'number') c.returncode = j.returncode;
+      return c;
+    });
+    const count = (s: string): number => cells.filter((c) => c.status === s).length;
+    const snap: MatrixSnapshot = {
+      name: this.name,
+      manifest: path,
+      status: String(manifest.status ?? 'running'),
+      commit: manifest.commit,
+      expected: Number(manifest.expected ?? cells.length),
+      completed: count('complete'),
+      failed: count('failed'),
+      running: count('running'),
+      pending: count('pending'),
+      cells,
+    };
+    out.matrix = snap;
+    out.progress = { done: snap.completed + snap.failed, total: snap.expected };
+    for (const c of cells) {
+      if (this.#sources.has(c.key)) continue;
+      this.#sources.add(c.key);
+      out.declaredSources.push({ name: `job-${c.key}.log`, path: join(this.dir, `job-${c.key}.log`) });
+    }
+    if (snap.status === 'complete') out.selfReport = { status: 'succeeded', summary: `${snap.completed}/${snap.expected} cells complete` };
+    else if (snap.status === 'incomplete') out.selfReport = { status: 'failed', summary: `matrix incomplete: ${snap.completed}/${snap.expected} complete, ${snap.failed} failed` };
+    else out.selfReport = { status: 'running', summary: `matrix status ${snap.status}` };
+    return out;
+  }
+}
+
+/** 一个作业的全部适配器：运行目录本身，加上程序声明或 spec 登记的目录；正式 matrix.py 命令另读 manifest。 */
 export class JobAdapters {
   readonly #byDir = new Map<string, { aoLog?: AoLogAdapter; runkit?: RunkitAdapter }>();
   readonly #cwd: string;
+  readonly #manifest: MatrixManifestAdapter | undefined;
 
-  constructor(cwd: string) {
+  constructor(cwd: string, command?: string[] | string) {
     this.#cwd = cwd;
+    this.#manifest = MatrixManifestAdapter.forCommand(cwd, command);
   }
 
   #dirs(runDir: string | undefined, extra: readonly string[]): string[] {
@@ -202,11 +299,14 @@ export class JobAdapters {
       if (entry.aoLog !== undefined) merge(out, entry.aoLog.poll());
       if (entry.runkit !== undefined) merge(out, entry.runkit.poll());
     }
+    // manifest 最后合并：矩阵的整体结果优先于运行目录里可能出现的其他自报
+    if (this.#manifest !== undefined) merge(out, this.#manifest.poll());
     return out;
   }
 
   kinds(): string[] {
     const kinds = new Set<string>();
+    if (this.#manifest !== undefined) kinds.add('matrix-manifest');
     for (const e of this.#byDir.values()) {
       if (e.aoLog !== undefined) kinds.add('ao-log');
       if (e.runkit !== undefined) kinds.add('runkit');

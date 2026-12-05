@@ -6,6 +6,7 @@ import { newId } from '../../kernel/common/ids.ts';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import type { PackContext } from '../../kernel/hub/interfaces.ts';
 import type { JobCategory, RunSpec } from './domain/job.ts';
+import { isFormalMatrixCommand, matrixNameFromCommand } from './exec/projects.ts';
 
 export interface CellDef {
   key: string;
@@ -37,7 +38,11 @@ export interface StageDef {
   concurrency?: number;
   /** 前一阶段部分失败时仍继续（只对完成的格子有意义的场合）。 */
   partialOk?: boolean;
+  /** external：整个 matrix.py 作为一个作业提交，格子来自 manifest（design.md §9.2）。 */
+  mode?: MatrixMode;
 }
+
+export type MatrixMode = 'ao' | 'external';
 
 type CellState = 'pending' | 'running' | 'completed' | 'failed' | 'lost' | 'killed';
 
@@ -49,6 +54,8 @@ export interface CellRow {
   state: CellState;
   jobId: string | undefined;
   attempts: number;
+  /** 从 checkpoint 续跑时的来源作业（D26）；报告与结果表中标出。 */
+  resumedFrom: string | undefined;
 }
 
 export interface MatrixRow {
@@ -65,6 +72,9 @@ export interface MatrixRow {
   pausedReason: string | undefined;
   stage: string | undefined;
   createdAt: number;
+  mode: MatrixMode;
+  /** external 模式：当前的 matrix.py 作业。 */
+  extJob: string | undefined;
 }
 
 const MIGRATION = `
@@ -96,6 +106,8 @@ function toMatrix(r: Row): MatrixRow {
     pausedReason: r['paused_reason'] === null ? undefined : String(r['paused_reason']),
     stage: r['stage'] === null ? undefined : String(r['stage']),
     createdAt: Number(r['created_at']),
+    mode: r['mode'] === 'external' ? 'external' : 'ao',
+    extJob: r['ext_job'] === null || r['ext_job'] === undefined ? undefined : String(r['ext_job']),
   };
 }
 
@@ -108,7 +120,28 @@ function toCell(r: Row): CellRow {
     state: String(r['state']) as CellState,
     jobId: r['job_id'] === null ? undefined : String(r['job_id']),
     attempts: Number(r['attempts']),
+    resumedFrom: r['resumed_from'] === null || r['resumed_from'] === undefined ? undefined : String(r['resumed_from']),
   };
+}
+
+/** 旧库补列（列不存在时才 ALTER）。 */
+function addColumn(db: DatabaseSync, table: string, column: string, decl: string): void {
+  const cols = (db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+}
+
+/** manifest 中的格子状态 → 格子状态。 */
+function manifestCellState(status: string): CellState {
+  switch (status) {
+    case 'complete':
+      return 'completed';
+    case 'failed':
+      return 'failed';
+    case 'running':
+      return 'running';
+    default:
+      return 'pending';
+  }
 }
 
 export class MatrixScheduler {
@@ -121,6 +154,9 @@ export class MatrixScheduler {
   init(ctx: PackContext): void {
     this.#db = ctx.store.db;
     this.#db.exec(MIGRATION);
+    addColumn(this.#db, 'research_matrices', 'mode', "TEXT NOT NULL DEFAULT 'ao'");
+    addColumn(this.#db, 'research_matrices', 'ext_job', 'TEXT');
+    addColumn(this.#db, 'research_cells', 'resumed_from', 'TEXT');
   }
 
   get db(): DatabaseSync {
@@ -184,6 +220,136 @@ export class MatrixScheduler {
     this.db.prepare("UPDATE research_matrices SET status = 'active', updated_at = ? WHERE id = ? AND status = 'done'").run(Date.now(), matrixId);
   }
 
+  /** 续跑（D26）或从头重跑后记录格子的来源；undefined 表示从头跑，清除标记。 */
+  markResumed(matrixId: string, key: string, fromJob: string | undefined): void {
+    this.db.prepare('UPDATE research_cells SET resumed_from = ?, updated_at = ? WHERE matrix_id = ? AND key = ?').run(fromJob ?? null, Date.now(), matrixId, key);
+  }
+
+  // -------------------------------------------------------------------------
+  // external 模式（design.md §9.2）：整个 matrix.py 是一个作业，格子来自 exec 转发的 manifest 快照
+
+  readonly #submitting = new Set<string>();
+
+  /** 登记 external 矩阵；命令省略时用 `uv run python tools/matrix.py <名称> --jobs <concurrency>`。作业由 submitExternal / tick 提交。 */
+  createExternal(def: Omit<MatrixDef, 'cells'> & { cells?: CellDef[] }): MatrixRow {
+    const given = def.base.command;
+    const hasCommand = typeof given === 'string' ? given.trim().length > 0 : Array.isArray(given) && given.length > 0;
+    const command = hasCommand ? given : ['uv', 'run', 'python', 'tools/matrix.py', def.name, '--jobs', String(Math.max(1, def.concurrency))];
+    if (!isFormalMatrixCommand(command)) throw new Error('an external matrix runs a formal `tools/matrix.py <name>` command (no --smoke / --dry-run)');
+    const name = matrixNameFromCommand(command) ?? def.name;
+    const id = newId('m');
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO research_matrices(id, name, exec, owner, user, brief, category, base, concurrency, status, stage, created_at, updated_at, mode)
+         VALUES(?,?,?,?,?,?, 'formal', ?, ?, 'active', ?, ?, ?, 'external')`,
+      )
+      .run(id, name, def.exec, def.owner, def.user, def.brief ?? null, JSON.stringify({ ...def.base, command }), Math.max(1, def.concurrency), def.stage ?? null, now, now);
+    return this.matrix(id)!;
+  }
+
+  externalByJob(jobId: string | undefined): MatrixRow | undefined {
+    if (jobId === undefined) return undefined;
+    const r = this.db.prepare("SELECT * FROM research_matrices WHERE mode = 'external' AND ext_job = ?").get(jobId) as Row | undefined;
+    return r === undefined ? undefined : toMatrix(r);
+  }
+
+  /** external 矩阵换到新的 matrix.py 作业（首次提交或补跑），并重新激活。 */
+  setExtJob(matrixId: string, jobId: string): void {
+    this.db.prepare("UPDATE research_matrices SET ext_job = ?, status = 'active', paused_reason = NULL, updated_at = ? WHERE id = ?").run(jobId, Date.now(), matrixId);
+  }
+
+  /** 提交 external 矩阵的 matrix.py 作业（formal：exec 的 gate 生效）。throwOnError 时把错误交给调用方。 */
+  async submitExternal(ctx: PackContext, m: MatrixRow, throwOnError = false): Promise<{ id: string } | undefined> {
+    if (this.#submitting.has(m.id)) return undefined;
+    this.#submitting.add(m.id);
+    try {
+      const request: Record<string, unknown> = {
+        name: `${m.name} (matrix.py)`,
+        category: 'formal',
+        spec: this.prepareSpec(m.base, m.brief),
+        owner: m.owner,
+        user: m.user,
+        matrix: { id: m.id, cell: '*' },
+        attempt: 1,
+      };
+      if (m.brief !== undefined) request['brief'] = m.brief;
+      const job = await ctx.call<{ id: string }>(m.exec, 'exec.submit', request);
+      ctx.store.indexJob(job.id, m.exec);
+      this.setExtJob(m.id, job.id);
+      return job;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if ((error as { code?: number }).code === -32009 && !throwOnError) return undefined; // 作业上限：下一 tick 再试
+      this.setStatus(m.id, 'paused', msg);
+      ctx.emit({
+        type: EventTypes.matrixProgress,
+        severity: 'error',
+        dedupeKey: `matrix:${m.id}:paused:${Date.now()}`,
+        subject: { matrix: m.id, ...(m.brief === undefined ? {} : { brief: m.brief }) },
+        payload: { name: m.name, mode: 'external', status: 'paused', reason: msg },
+        owner: m.owner,
+        user: m.user,
+      });
+      if (throwOnError) throw error;
+      return undefined;
+    } finally {
+      this.#submitting.delete(m.id);
+    }
+  }
+
+  /** exec 转发的 manifest 快照 → 格子。返回是否属于某个 external 矩阵。 */
+  mirrorExternal(event: AoEvent): boolean {
+    const id = event.subject.matrix;
+    if (id === undefined) return false;
+    const m = this.matrix(id);
+    if (m?.mode !== 'external') return false;
+    if (m.extJob !== undefined && event.subject.job !== m.extJob) return true; // 旧作业迟到的快照
+    const cells = event.payload['cells'];
+    if (!Array.isArray(cells)) return true;
+    const now = Date.now();
+    const stmt = this.db.prepare(
+      `INSERT INTO research_cells(matrix_id, key, ord, def, state, job_id, attempts, updated_at) VALUES(?,?,?,?,?,?,?,?)
+       ON CONFLICT(matrix_id, key) DO UPDATE SET state = excluded.state, job_id = excluded.job_id, attempts = excluded.attempts, updated_at = excluded.updated_at`,
+    );
+    (cells as { key?: unknown; status?: unknown; attempt?: unknown }[]).forEach((c, i) => {
+      const key = String(c.key ?? i);
+      const ord = /^\d+$/.test(key) ? Number(key) : i;
+      stmt.run(m.id, key, ord, JSON.stringify({ key }), manifestCellState(String(c.status ?? 'pending')), event.subject.job ?? null, Number(c.attempt ?? 1), now);
+    });
+    return true;
+  }
+
+  /** matrix.py 作业结束 → 未到终态的格子按作业结果收尾，矩阵结束并发 matrix.done。 */
+  #externalTerminal(m: MatrixRow, event: AoEvent, ctx: PackContext): MatrixRow | undefined {
+    const state = String(event.payload['state'] ?? 'failed');
+    const leftover: CellState = state === 'killed' ? 'killed' : state === 'lost' ? 'lost' : 'failed';
+    const now = Date.now();
+    if (this.cells(m.id).length === 0) {
+      // 没有读到 manifest（例如 matrix.py 在写 manifest 前就拒绝了）：用一个占位格子记录结果，避免空矩阵被当成全部完成
+      this.db
+        .prepare('INSERT INTO research_cells(matrix_id, key, ord, def, state, job_id, attempts, updated_at) VALUES(?,?,?,?,?,?,?,?)')
+        .run(m.id, 'matrix.py', 0, JSON.stringify({ key: 'matrix.py' }), state === 'completed' ? 'completed' : leftover, event.subject.job ?? null, Number(event.payload['attempt'] ?? 1), now);
+    } else {
+      this.db.prepare("UPDATE research_cells SET state = ?, updated_at = ? WHERE matrix_id = ? AND state IN ('pending','running')").run(leftover, now, m.id);
+    }
+    const counts = this.counts(m.id);
+    const failed = counts.failed + counts.lost + counts.killed;
+    const subject: AoEvent['subject'] = { matrix: m.id };
+    if (m.brief !== undefined) subject.brief = m.brief;
+    this.setStatus(m.id, 'done');
+    ctx.emit({
+      type: EventTypes.matrixDone,
+      severity: failed > 0 ? 'warn' : 'info',
+      dedupeKey: `matrix:${m.id}:done:${event.subject.job ?? ''}:${counts.completed}:${failed}`,
+      subject,
+      payload: { name: m.name, mode: 'external', job: event.subject.job, jobState: state, ...counts, stage: m.stage },
+      owner: m.owner,
+      user: m.user,
+    });
+    return m;
+  }
+
   async #capacityOf(ctx: PackContext, exec: string, now: number): Promise<{ active: number | undefined; cap: number | undefined }> {
     const cached = this.#capacity.get(exec);
     if (cached !== undefined && now - cached.at < 30_000) return cached;
@@ -200,6 +366,11 @@ export class MatrixScheduler {
   /** 排队补位：每个活动矩阵在并发上限与调度器作业上限内提交下一批格子。 */
   async tick(ctx: PackContext, now: number): Promise<void> {
     for (const m of this.matrices('active')) {
+      if (m.mode === 'external') {
+        // external：只提交一次 matrix.py，补位由它自己负责
+        if (m.extJob === undefined) await this.submitExternal(ctx, m);
+        continue;
+      }
       const cells = this.cells(m.id);
       const running = cells.filter((c) => c.state === 'running').length;
       let free = m.concurrency - running;
@@ -263,6 +434,8 @@ export class MatrixScheduler {
   onTerminal(event: AoEvent, ctx: PackContext): MatrixRow | undefined {
     const jobId = event.subject.job;
     if (jobId === undefined) return undefined;
+    const ext = this.externalByJob(jobId);
+    if (ext !== undefined) return this.#externalTerminal(ext, event, ctx);
     const r = this.db.prepare('SELECT * FROM research_cells WHERE job_id = ?').get(jobId) as Row | undefined;
     if (r === undefined) return undefined;
     const cell = toCell(r);
@@ -366,7 +539,7 @@ export class MatrixScheduler {
           concurrency: s.def.concurrency ?? s.def.cells?.length ?? 1,
           stage: s.name,
         };
-        const m = this.create(def);
+        const m = s.def.mode === 'external' ? this.createExternal(def) : this.create(def);
         this.db.prepare("UPDATE research_stages SET state = 'running', matrix_id = ?, updated_at = ? WHERE brief = ? AND name = ?").run(m.id, Date.now(), brief, s.name);
         ctx.log(`[research] stage ${s.name} of ${brief} started as matrix ${m.id}`);
       }

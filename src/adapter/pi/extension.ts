@@ -12,6 +12,7 @@ import { defaultHome } from '../../kernel/common/config.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, type JobSummary } from './format.ts';
 import { openPanel } from './panel.ts';
+import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
@@ -42,6 +43,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let current: ExtensionContext | undefined;
   let presence: 'present' | 'away' = 'present';
   let task: { id: string; title: string; observer: boolean } | undefined;
+  let lastAutonomyDraft: Record<string, unknown> | undefined;
   let pumpTimer: NodeJS.Timeout | undefined;
   let statusTimer: NodeJS.Timeout | undefined;
   let pumping = false;
@@ -273,6 +275,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
               }),
             ),
             concurrency: Type.Optional(Type.Number()),
+            queued: Type.Optional(Type.Boolean({ description: 'Register without starting; the night-time autonomy queue (or /ao matrix <id> resume) starts it' })),
           },
           { description: 'Run the command once per cell (env AO_CELL=<key>), refilling slots up to concurrency and the shared scheduler job cap' },
         ),
@@ -292,7 +295,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         logs?: string[];
         brief?: string;
         attach?: { slurmJobId: string; arrayTaskId?: number; files?: string[] };
-        matrix?: { cells: { key: string; command?: string | string[]; env?: Record<string, string> }[]; concurrency?: number };
+        matrix?: { cells: { key: string; command?: string | string[]; env?: Record<string, string> }[]; concurrency?: number; queued?: boolean };
       };
       const c = need();
       if (p.matrix !== undefined) {
@@ -307,6 +310,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           cells: p.matrix.cells,
           concurrency: p.matrix.concurrency,
           brief: p.brief,
+          queued: p.matrix.queued,
         });
         return text(`Registered matrix ${m.id} with ${m.counts['total'] ?? p.matrix.cells.length} cells; cells are submitted as slots free up. Progress and completion arrive as <ao-events> messages; do not poll.`);
       }
@@ -407,6 +411,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: 'ao_autonomy',
+    label: 'ao autonomy',
+    description:
+      'Draft a night-time autonomy grant (D28): level L1 (auto infra retries/resume, queue refill), L2 (+ engine-only params on OOM, scheduling), L3 (+ explore runs within a declared space). Fields: level, window "23:00-08:30", budget {gpuHours, maxConcurrent?}, queue [{matrix}|{brief}|{name,spec,category}], engineParams [{key, initial, min?, pair?, pairInitial?}], explore {project, base spec, space {param: values}, maxRuns, stopOwnIfDiverged?}. This only drafts; the user must confirm with /ao autonomy confirm.',
+    parameters: Type.Object({ profile: Type.Record(Type.String(), Type.Unknown()) }),
+    async execute(_id, params) {
+      const profile = (params as { profile: Record<string, unknown> }).profile;
+      const d = await need().call<{ hash: string; errors: string[]; summary: string }>('research.autonomy.draft', { profile });
+      if (d.errors.length > 0) return text(`Draft has errors: ${d.errors.join('; ')}`);
+      lastAutonomyDraft = profile;
+      return text(`Draft ${d.hash}:\n${d.summary}\nAsk the user to run /ao autonomy confirm; nothing is enabled until then.`);
+    },
+  });
+
+  pi.registerTool({
     name: 'ao_timer',
     label: 'ao timer',
     description:
@@ -441,7 +460,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题>] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -557,7 +576,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           }
           case 'approve':
           case 'deny': {
-            const a = await c.call<{ status: string; title: string; result?: unknown }>('approvals.answer', { id: rest[0], decision: sub === 'approve' ? 'approved' : 'denied' });
+            // /ao approve <id> [选项]：审批带选项（如 resume / restart）时用 approved:<选项>
+            const decision = sub === 'approve' ? (rest[1] === undefined ? 'approved' : `approved:${rest[1]}`) : 'denied';
+            const a = await c.call<{ status: string; title: string; result?: unknown }>('approvals.answer', { id: rest[0], decision });
             ctx.ui.notify(`${a.title}：${a.status}${a.result === undefined ? '' : ` → ${JSON.stringify(a.result).slice(0, 200)}`}`, 'info');
             void refreshStatus();
             return;
@@ -586,7 +607,46 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
               ctx.ui.notify(`后台 agent：\n${r.answer}`, 'info');
               return;
             }
-            ctx.ui.notify(JSON.stringify(await c.call('agent.status'), null, 2), 'info');
+            if (rest[0] === 'move') {
+              const to = rest.slice(1).find((x) => !x.startsWith('--'));
+              if (to === undefined) throw new Error('用法：/ao agent move <机器> [--fresh]');
+              const fresh = rest.includes('--fresh');
+              ctx.ui.notify(`ao: 正在把后台 agent 迁移到 ${to}${fresh ? '（新对话）' : ''}：体检 → checkpoint → 快照 → 接任…`, 'info');
+              const r = await c.call<Record<string, unknown>>('agent.move', { to, fresh }, 1_800_000);
+              ctx.ui.notify(formatMoveResult(r), r['ok'] === true ? 'info' : 'error');
+              return;
+            }
+            ctx.ui.notify(formatAgentStatus(await c.call<Record<string, unknown>>('agent.status')), 'info');
+            return;
+          }
+          case 'autonomy': {
+            const op = rest[0] ?? 'status';
+            if (op === 'off') {
+              await c.call('research.autonomy.off', {});
+              ctx.ui.notify('ao: 自主模式已关闭（回到 L0）', 'info');
+              return;
+            }
+            if (op === 'confirm') {
+              if (lastAutonomyDraft === undefined) throw new Error('没有待确认的自主配置；先让 agent 用 ao_autonomy 起草');
+              const d = await c.call<{ hash: string; errors: string[]; summary: string }>('research.autonomy.draft', { profile: lastAutonomyDraft });
+              if (d.errors.length > 0) throw new Error(`配置有误：${d.errors.join('；')}`);
+              const ok = ctx.hasUI ? await ctx.ui.confirm('确认自主模式授权', `${d.summary}\n\n确认后在窗口内生效，窗口结束自动回到 L0。`) : false;
+              if (!ok) {
+                ctx.ui.notify('ao: 未确认', 'info');
+                return;
+              }
+              const r = await c.call<{ hash: string; window: { start: number; end: number } }>('research.autonomy.confirm', { profile: lastAutonomyDraft });
+              ctx.ui.notify(`ao: 已授权（${r.hash}），窗口 ${new Date(r.window.start).toLocaleString()} – ${new Date(r.window.end).toLocaleString()}`, 'info');
+              return;
+            }
+            const st = await c.call<{ level: string; armed: boolean; active: boolean; gpuHoursUsed: number; budget?: { gpuHours: number }; log: { at: number; action: string; detail: unknown }[] }>('research.autonomy.status', {});
+            ctx.ui.notify(
+              `自主模式 ${st.level}${st.active ? '（窗口内）' : st.armed ? '（已布防，等待窗口）' : ''} · 已用 ${st.gpuHoursUsed}/${st.budget?.gpuHours ?? '-'} GPU 小时\n${st.log
+                .slice(0, 12)
+                .map((l) => `  ${new Date(l.at).toLocaleTimeString()} ${l.action} ${JSON.stringify(l.detail).slice(0, 120)}`)
+                .join('\n')}`,
+              'info',
+            );
             return;
           }
           case 'timers': {
@@ -604,6 +664,25 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             presence = sub === 'away' ? 'away' : 'present';
             await c.call('session.presence', { presence });
             ctx.ui.notify(presence === 'away' ? '已切换为离开：提交按无人值守处理，紧急事项发到通知渠道' : '已切换为在场', 'info');
+            if (sub === 'away' && rest.includes('--autonomy')) {
+              // D29：夜间自主改代码只能在独立的 agent/* 分支上进行；基于它的运行只算探索实验
+              let branch = '';
+              try {
+                branch = execFileSync('git', ['-C', ctx.cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+              } catch {
+                branch = '';
+              }
+              if (!branch.startsWith('agent/')) {
+                const top = execFileSync('git', ['-C', ctx.cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+                const date = new Date().toISOString().slice(0, 10);
+                const wtBranch = `agent/${date}-${basename(top)}`;
+                const wt = join(dirname(top), `${basename(top)}-agent-${date}`);
+                execFileSync('git', ['-C', top, 'worktree', 'add', '-b', wtBranch, wt], { encoding: 'utf8', stdio: 'pipe' });
+                ctx.ui.notify(`ao: 已为夜间自主改代码创建 worktree ${wt}（分支 ${wtBranch}）。请让本会话只在该目录修改代码；基于该分支的运行一律是探索实验，合并由你早上审阅决定。`, 'warning');
+              } else {
+                ctx.ui.notify(`ao: 当前在 ${branch} 分支，自主改代码只影响该分支；基于它的运行一律是探索实验。`, 'info');
+              }
+            }
             void refreshStatus();
             return;
           }
