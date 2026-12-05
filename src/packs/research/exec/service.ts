@@ -1,0 +1,621 @@
+// exec 角色：提交、跟踪、交叉核对、失败分类、发出事件（design.md §7、§8）。
+
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { newId } from '../../../kernel/common/ids.ts';
+import { readJsonIfComplete, writeFileAtomic } from '../../../kernel/common/atomic-file.ts';
+import { EventTypes, type AoEvent, type NewEvent, type Severity } from '../../../kernel/domain/event.ts';
+import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../../../kernel/rpc/peer.ts';
+import { collapseCarriageReturns, readRange, stripAnsi } from '../../../runtime/log-sources.ts';
+import {
+  JOB_CATEGORIES,
+  classifyFailure,
+  decideVerdict,
+  isTerminal,
+  type ExitEvidence,
+  type JobCategory,
+  type JobState,
+  type RunSpec,
+  type SchedulerEvidence,
+  type SelfReport,
+  type WatchSpec,
+} from '../domain/job.ts';
+import { RUN_CONTRACT, RUN_FILES, type RunExitFile, type RunSpecFile, type RunStartFile } from '../run-contract.ts';
+import { JobAdapters, inferCategory } from './adapters.ts';
+import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, type Launcher, type TemplateConfig } from './launchers.ts';
+import { Slurm, jobOutcome } from './slurm.ts';
+import { ExecStore, type StoredJob } from './store.ts';
+
+export interface ExecConfig {
+  /** 本 exec 在系统中的名字（事件的 origin）。 */
+  origin: string;
+  dbPath: string;
+  runsRoot: string;
+  /** 同时活动的调度器作业上限（含插件外的作业）；undefined 表示不检查。 */
+  maxActiveSchedulerJobs?: number;
+  launchers?: Record<string, TemplateConfig>;
+  aoExec: AoExecCommand;
+  logLibDir: string;
+  tickMs?: number;
+  /** exit 记录出现后等待最终日志落盘的时间。 */
+  settleMs?: number;
+  /** sbatch / 模板作业的调度器查询间隔。 */
+  probeIntervalMs?: number;
+  slurm?: Slurm;
+  now?: () => number;
+}
+
+interface Tracking {
+  adapters: JobAdapters;
+  settleSince?: number | undefined;
+  lastProbeAt: number;
+  evidence: SchedulerEvidence;
+  selfReport?: SelfReport;
+  nonfinite: boolean;
+}
+
+export interface SubmitRequest {
+  name: string;
+  category?: JobCategory;
+  spec: RunSpec;
+  owner: string;
+  user?: string;
+  brief?: string;
+  matrix?: { id: string; cell: string };
+  attempt?: number;
+  runDir?: string;
+}
+
+export interface AttachRequest {
+  name: string;
+  watch: WatchSpec;
+  owner: string;
+  user?: string;
+  brief?: string;
+}
+
+export class ExecService {
+  readonly store: ExecStore;
+  readonly config: ExecConfig;
+  readonly #slurm: Slurm;
+  readonly #launchers = new Map<string, Launcher>();
+  readonly #tracking = new Map<string, Tracking>();
+  readonly #now: () => number;
+  #timer: NodeJS.Timeout | undefined;
+  #ticking = false;
+
+  constructor(config: ExecConfig) {
+    this.config = config;
+    this.store = new ExecStore(config.dbPath, config.origin);
+    this.#slurm = config.slurm ?? new Slurm();
+    this.#now = config.now ?? Date.now;
+    this.#launchers.set('local', new LocalLauncher());
+    this.#launchers.set('sbatch', new SbatchLauncher(this.#slurm));
+    for (const [name, tpl] of Object.entries(config.launchers ?? {})) this.#launchers.set(name, new TemplateLauncher(name, tpl, this.#slurm));
+    mkdirSync(config.runsRoot, { recursive: true, mode: 0o700 });
+  }
+
+  start(): void {
+    this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
+  }
+
+  stop(): void {
+    if (this.#timer !== undefined) clearInterval(this.#timer);
+    this.#timer = undefined;
+  }
+
+  close(): void {
+    this.stop();
+    this.store.close();
+  }
+
+  launcherNames(): string[] {
+    return [...this.#launchers.keys()];
+  }
+
+  // -------------------------------------------------------------------------
+  // 提交
+
+  async submit(req: SubmitRequest): Promise<StoredJob> {
+    const launcher = this.#launchers.get(req.spec.launcher);
+    if (launcher === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown launcher ${req.spec.launcher}`);
+    const category = req.category ?? inferCategory(req.spec.command);
+    if (category === undefined) {
+      throw new RpcError(RpcErrorCode.invalidParams, 'cannot infer job category; specify one of ' + JOB_CATEGORIES.join(', '));
+    }
+    if (!JOB_CATEGORIES.includes(category)) throw new RpcError(RpcErrorCode.invalidParams, `invalid category ${category}`);
+    if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
+    if (launcher.consumesSchedulerJob && this.config.maxActiveSchedulerJobs !== undefined) {
+      const active = await this.#slurm.activeJobCount();
+      if (active >= this.config.maxActiveSchedulerJobs) {
+        throw new RpcError(RpcErrorCode.conflict, `scheduler job cap reached (${active}/${this.config.maxActiveSchedulerJobs})`, { active, cap: this.config.maxActiveSchedulerJobs });
+      }
+    }
+    const jobId = newId('j');
+    const runId = newId('r');
+    const runDir = req.runDir !== undefined ? resolve(req.runDir) : join(this.config.runsRoot, runId);
+    mkdirSync(runDir, { recursive: true, mode: 0o700 });
+    const specFile: RunSpecFile = {
+      contract: RUN_CONTRACT,
+      runId,
+      jobId,
+      name: req.name,
+      category,
+      command: req.spec.command,
+      cwd: req.spec.cwd,
+      launcher: req.spec.launcher,
+      createdAt: new Date(this.#now()).toISOString(),
+      attempt: req.attempt ?? 1,
+    };
+    if (req.brief !== undefined) specFile.brief = req.brief;
+    if (req.matrix !== undefined) specFile.matrix = req.matrix;
+    writeFileAtomic(join(runDir, RUN_FILES.spec), JSON.stringify(specFile, null, 2));
+    const user = req.user ?? process.env['USER'] ?? 'user';
+    this.store.insertJob({
+      id: jobId,
+      name: req.name,
+      kind: 'run',
+      category,
+      spec: req.spec,
+      state: 'admitting',
+      verdict: undefined,
+      failure: undefined,
+      failureEvidence: undefined,
+      runDir,
+      handle: undefined,
+      attempt: req.attempt ?? 1,
+      owner: req.owner,
+      user,
+      brief: req.brief,
+      matrix: req.matrix,
+      createdAt: this.#now(),
+      startedAt: undefined,
+      endedAt: undefined,
+      exitCode: undefined,
+      summary: undefined,
+    });
+    for (const [source, file] of [
+      ['stdout', RUN_FILES.stdout],
+      ['stderr', RUN_FILES.stderr],
+      ['run.log', 'run.log'],
+    ] as const) {
+      this.store.setSource(jobId, source, join(runDir, file), 'file');
+    }
+    if (launcher.name === 'sbatch') this.store.setSource(jobId, 'slurm', join(runDir, 'slurm.out'), 'file');
+    for (const extra of req.spec.logs ?? []) {
+      const path = isAbsolute(extra) ? extra : resolve(req.spec.cwd, extra);
+      this.store.setSource(jobId, extra.split('/').pop() ?? extra, path, 'file');
+    }
+    try {
+      const handle = await launcher.launch({
+        jobId,
+        name: req.name,
+        runId,
+        runDir,
+        spec: req.spec,
+        aoExec: this.config.aoExec,
+        logLibDir: this.config.logLibDir,
+      });
+      this.store.patchJob(jobId, { handle, state: 'running' });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.#finish(this.store.getJob(jobId)!, { state: 'failed', verdict: 'launch_failed', reason: message }, undefined);
+      throw new RpcError(RpcErrorCode.internal, `launch failed: ${message}`, { jobId });
+    }
+    return this.store.getJob(jobId)!;
+  }
+
+  attach(req: AttachRequest): StoredJob {
+    if (req.watch.slurm === undefined && req.watch.runDir === undefined && (req.watch.files?.length ?? 0) === 0) {
+      throw new RpcError(RpcErrorCode.invalidParams, 'attach needs slurm, runDir or files');
+    }
+    const jobId = newId('j');
+    const handle: Record<string, string | number> = {};
+    if (req.watch.slurm !== undefined) handle['slurmJobId'] = req.watch.slurm.jobId;
+    this.store.insertJob({
+      id: jobId,
+      name: req.name,
+      kind: 'watch',
+      category: 'formal',
+      spec: req.watch,
+      state: 'running',
+      verdict: undefined,
+      failure: undefined,
+      failureEvidence: undefined,
+      runDir: req.watch.runDir,
+      handle,
+      attempt: 1,
+      owner: req.owner,
+      user: req.user ?? process.env['USER'] ?? 'user',
+      brief: req.brief,
+      matrix: undefined,
+      createdAt: this.#now(),
+      startedAt: this.#now(),
+      endedAt: undefined,
+      exitCode: undefined,
+      summary: undefined,
+    });
+    for (const f of req.watch.files ?? []) this.store.setSource(jobId, f.split('/').pop() ?? f, f, 'file');
+    return this.store.getJob(jobId)!;
+  }
+
+  /** 停止。非 local 的作业必须带 approved（由 hub 完成审批）。watch 只停止观察。 */
+  async stopJob(id: string, approved: boolean): Promise<StoredJob> {
+    const job = this.store.getJob(id);
+    if (job === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${id}`);
+    if (isTerminal(job.state)) return job;
+    if (job.kind === 'watch') {
+      this.#finish(job, { state: 'killed', verdict: 'stopped', reason: 'monitoring stopped (the job itself is not cancelled)' }, undefined);
+      return this.store.getJob(id)!;
+    }
+    const spec = job.spec as RunSpec;
+    const launcher = this.#launchers.get(spec.launcher);
+    if (launcher === undefined) throw new RpcError(RpcErrorCode.internal, `launcher ${spec.launcher} missing`);
+    if (launcher.name !== 'local' && !approved) {
+      throw new RpcError(RpcErrorCode.denied, 'stopping scheduler jobs or tasks in an allocation requires approval');
+    }
+    this.store.patchJob(id, { stopRequested: true });
+    if (job.handle !== undefined) await launcher.stop(job.handle);
+    return this.store.getJob(id)!;
+  }
+
+  // -------------------------------------------------------------------------
+  // 跟踪循环
+
+  async tick(): Promise<void> {
+    if (this.#ticking) return;
+    this.#ticking = true;
+    try {
+      for (const job of this.store.listJobs({ active: true, limit: 1_000 })) {
+        try {
+          await this.#reconcile(job);
+        } catch (error) {
+          // 单个作业的读取错误不影响其他作业；下一轮重试
+          void error;
+        }
+      }
+    } finally {
+      this.#ticking = false;
+    }
+  }
+
+  #track(job: StoredJob): Tracking {
+    let t = this.#tracking.get(job.id);
+    if (t === undefined) {
+      t = { adapters: new JobAdapters(cwdOf(job)), lastProbeAt: 0, evidence: { alive: true }, nonfinite: false };
+      this.#tracking.set(job.id, t);
+    }
+    return t;
+  }
+
+  async #reconcile(job: StoredJob): Promise<void> {
+    if (job.state === 'admitting') return;
+    const t = this.#track(job);
+    const now = this.#now();
+    const runDir = job.runDir;
+
+    // 程序自己的记录
+    const declared = this.store.sources(job.id).filter((s) => s.kind === 'dir').map((s) => s.path);
+    const poll = t.adapters.poll(runDir, [...declared, ...((job.spec as RunSpec).logs ?? [])]);
+    for (const src of poll.declaredSources) {
+      const abs = isAbsolute(src.path) ? src.path : resolve(cwdOf(job), src.path);
+      let kind = 'file';
+      try {
+        if (statSync(abs).isDirectory()) kind = 'dir';
+      } catch {
+        // 文件可能稍后才出现
+      }
+      this.store.setSource(job.id, src.name, abs, kind);
+    }
+    if (poll.selfReport !== undefined) t.selfReport = poll.selfReport;
+    if (poll.nonfinite === true) t.nonfinite = true;
+    if (poll.metrics !== undefined || poll.progress !== undefined || poll.phase !== undefined || poll.selfReport !== undefined) {
+      const data: { progress?: unknown; metrics?: unknown; phase?: string; selfReport?: unknown } = {};
+      if (poll.progress !== undefined) data.progress = poll.progress;
+      if (poll.metrics !== undefined) data.metrics = { ...((this.store.metrics(job.id)?.metrics as Record<string, number> | undefined) ?? {}), ...poll.metrics };
+      if (poll.phase !== undefined) data.phase = poll.phase;
+      if (poll.selfReport !== undefined) data.selfReport = poll.selfReport;
+      this.store.saveMetrics(job.id, data);
+    }
+    for (const log of poll.logEvents) {
+      const event = this.store.appendEvent(this.#event(job, EventTypes.jobLog, log.level === 'error' ? 'warn' : 'info', `job:${job.id}:${log.key}`, {
+        name: job.name,
+        level: log.level,
+        phase: log.phase,
+        msg: log.msg,
+      }));
+      this.store.publish(event);
+    }
+
+    if (job.kind === 'watch') {
+      await this.#reconcileWatch(job, t, now);
+      return;
+    }
+
+    // 运行目录证据
+    const exitFile = runDir === undefined ? undefined : readJsonIfComplete<RunExitFile>(join(runDir, RUN_FILES.exit));
+    const startFile = runDir === undefined ? undefined : readJsonIfComplete<RunStartFile>(join(runDir, RUN_FILES.start));
+    let aliveAgeMs: number | undefined;
+    if (runDir !== undefined) {
+      try {
+        aliveAgeMs = now - statSync(join(runDir, RUN_FILES.alive)).mtimeMs;
+      } catch {
+        aliveAgeMs = undefined;
+      }
+    }
+    if (startFile !== undefined && job.startedAt === undefined) {
+      const startedAt = Date.parse(startFile.startedAt);
+      const ev = this.store.commitJobEvent(
+        job.id,
+        { startedAt: Number.isFinite(startedAt) ? startedAt : now },
+        this.#event(job, EventTypes.jobStarted, 'info', `job:${job.id}:started`, { name: job.name, host: startFile.host, slurm: startFile.slurm }),
+      );
+      void ev;
+    }
+
+    // 调度器证据
+    const spec = job.spec as RunSpec;
+    const launcher = this.#launchers.get(spec.launcher);
+    if (launcher === undefined) return;
+    const probeEvery = launcher.name === 'local' ? 0 : (this.config.probeIntervalMs ?? 20_000);
+    if (job.handle !== undefined && (now - t.lastProbeAt >= probeEvery || exitFile !== undefined)) {
+      try {
+        t.evidence = await launcher.probe(job.handle);
+        t.lastProbeAt = now;
+      } catch {
+        // 查询失败：保留上一次证据
+      }
+    }
+
+    const exit: ExitEvidence | undefined =
+      exitFile === undefined
+        ? undefined
+        : { exitCode: exitFile.exitCode, signal: exitFile.signal, termination: exitFile.termination, childAlive: exitFile.childAlive };
+    const result = decideVerdict({
+      exit,
+      self: t.selfReport,
+      scheduler: t.evidence,
+      aliveAgeMs,
+      stopRequested: job.stopRequested,
+      schedulerHasAccounting: launcher.hasAccounting,
+      sinceStartMs: now - (job.startedAt ?? job.createdAt),
+    });
+    if (result.state === 'waiting') {
+      t.settleSince = undefined;
+      return;
+    }
+    // 落盘窗口：exit 记录出现后再等一会儿读完最终日志
+    const settleMs = this.config.settleMs ?? 10_000;
+    if (exit !== undefined && settleMs > 0) {
+      t.settleSince ??= now;
+      if (now - t.settleSince < settleMs) return;
+      const final = t.adapters.poll(runDir, declared);
+      if (final.selfReport !== undefined) t.selfReport = final.selfReport;
+      if (final.nonfinite === true) t.nonfinite = true;
+      const again = decideVerdict({
+        exit,
+        self: t.selfReport,
+        scheduler: t.evidence,
+        aliveAgeMs,
+        stopRequested: job.stopRequested,
+        schedulerHasAccounting: launcher.hasAccounting,
+        sinceStartMs: now - (job.startedAt ?? job.createdAt),
+      });
+      if (again.state !== 'waiting') Object.assign(result, again);
+    }
+    this.#finish(job, result as { state: JobState; verdict?: StoredJob['verdict']; exitCode?: number; reason?: string }, t);
+  }
+
+  async #reconcileWatch(job: StoredJob, t: Tracking, now: number): Promise<void> {
+    const watch = job.spec as WatchSpec;
+    if (watch.slurm === undefined) return; // 只看文件的 watch 由用户停止
+    if (now - t.lastProbeAt < (this.config.probeIntervalMs ?? 20_000)) return;
+    t.lastProbeAt = now;
+    const id = watch.slurm.arrayTaskId === undefined ? watch.slurm.jobId : `${watch.slurm.jobId}_${watch.slurm.arrayTaskId}`;
+    const outcome = jobOutcome(await this.#slurm.accounting([id]), id);
+    if (!outcome.terminal) return;
+    const ok = outcome.state === 'COMPLETED' && (outcome.exitCode ?? 0) === 0;
+    const result: { state: JobState; verdict: StoredJob['verdict']; exitCode?: number; reason: string } = {
+      state: ok ? 'completed' : outcome.state === 'CANCELLED' ? 'killed' : 'failed',
+      verdict: 'scheduler_only',
+      reason: `sacct State=${outcome.state}`,
+    };
+    if (outcome.exitCode !== undefined) result.exitCode = outcome.exitCode;
+    t.evidence = { alive: false, ...(outcome.state === undefined ? {} : { finalState: outcome.state }) };
+    this.#finish(job, result, t);
+  }
+
+  #finish(
+    job: StoredJob,
+    result: { state: JobState; verdict?: StoredJob['verdict']; exitCode?: number; reason?: string },
+    t: Tracking | undefined,
+  ): void {
+    const now = this.#now();
+    let failure: ReturnType<typeof classifyFailure> | undefined;
+    if (result.state === 'failed' || result.state === 'lost') {
+      failure = classifyFailure({
+        verdict: result.verdict,
+        schedulerState: t?.evidence.finalState,
+        logTail: this.#logTail(job, 200),
+        nonfiniteMetric: t?.nonfinite ?? false,
+        selfSummary: t?.selfReport?.summary,
+        exitCode: result.exitCode,
+      });
+    }
+    const severity: Severity = result.state === 'failed' || result.state === 'lost' ? 'error' : result.state === 'killed' ? 'warn' : 'info';
+    const metrics = this.store.metrics(job.id);
+    const patch: Parameters<ExecStore['patchJob']>[1] = { state: result.state, endedAt: now };
+    if (result.verdict !== undefined) patch.verdict = result.verdict;
+    if (result.exitCode !== undefined) patch.exitCode = result.exitCode;
+    if (failure !== undefined) {
+      patch.failure = failure.failure;
+      patch.failureEvidence = failure.evidence;
+    }
+    const summary = t?.selfReport?.summary ?? result.reason;
+    if (summary !== undefined) patch.summary = summary;
+    const spec = job.spec as RunSpec & WatchSpec;
+    this.store.commitJobEvent(
+      job.id,
+      patch,
+      this.#event(job, EventTypes.jobTerminal, severity, `job:${job.id}:terminal`, {
+        name: job.name,
+        category: job.category,
+        state: result.state,
+        verdict: result.verdict,
+        exitCode: result.exitCode,
+        reason: result.reason,
+        failure: failure?.failure,
+        evidence: failure?.evidence,
+        summary,
+        selfReport: t?.selfReport,
+        runDir: job.runDir,
+        launcher: spec.launcher ?? 'watch',
+        handle: job.handle,
+        attempt: job.attempt,
+        durationMs: now - (job.startedAt ?? job.createdAt),
+        metrics: metrics?.metrics,
+        schedulerState: t?.evidence.finalState,
+      }),
+    );
+    this.#tracking.delete(job.id);
+  }
+
+  #event(job: StoredJob, type: string, severity: Severity, dedupeKey: string, payload: Record<string, unknown>): NewEvent {
+    const subject: AoEvent['subject'] = { job: job.id };
+    if (job.brief !== undefined) subject.brief = job.brief;
+    if (job.matrix !== undefined) subject.matrix = job.matrix.id;
+    return { type, severity, dedupeKey, subject, payload: dropUndefined(payload), owner: job.owner, user: job.user };
+  }
+
+  #logTail(job: StoredJob, lines: number): string[] {
+    const out: string[] = [];
+    for (const s of this.store.sources(job.id)) {
+      if (s.kind !== 'file') continue;
+      try {
+        const text = readRange(s.path, -64 * 1024, 64 * 1024).text;
+        out.push(...stripAnsi(collapseCarriageReturns(text)).split('\n').slice(-lines));
+      } catch {
+        // 不存在
+      }
+    }
+    return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // 查询
+
+  jobDetail(id: string): Record<string, unknown> {
+    const job = this.store.getJob(id);
+    if (job === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${id}`);
+    const files: string[] = [];
+    if (job.runDir !== undefined) {
+      try {
+        files.push(...readdirSync(job.runDir));
+      } catch {
+        // 目录不可读
+      }
+    }
+    return {
+      job,
+      metrics: this.store.metrics(id),
+      sources: this.store.sources(id).map((s) => ({ source: s.source, path: s.path, kind: s.kind })),
+      adapters: this.#tracking.get(id)?.adapters.kinds() ?? [],
+      runFiles: files,
+      exec: this.config.origin,
+    };
+  }
+
+  readLog(id: string, source: string | undefined, offset: number | undefined, maxBytes: number | undefined): Record<string, unknown> {
+    const job = this.store.getJob(id);
+    if (job === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${id}`);
+    const sources = this.store.sources(id).filter((s) => s.kind === 'file');
+    const chosen = source === undefined ? (sources.find((s) => s.source === 'stdout') ?? sources[0]) : sources.find((s) => s.source === source);
+    if (chosen === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown log source ${source ?? ''}; available: ${sources.map((s) => s.source).join(', ')}`);
+    try {
+      const r = readRange(chosen.path, offset ?? -16_384, Math.min(maxBytes ?? 16_384, 262_144));
+      return { source: chosen.source, path: chosen.path, text: collapseCarriageReturns(stripAnsi(r.text)), nextOffset: r.nextOffset, size: r.size, eof: r.eof };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { source: chosen.source, path: chosen.path, text: '', nextOffset: 0, size: 0, eof: true };
+      throw error;
+    }
+  }
+
+  info(): Record<string, unknown> {
+    return {
+      origin: this.config.origin,
+      host: hostname(),
+      pid: process.pid,
+      launchers: this.launcherNames(),
+      fs: this.store.opened.fs,
+      journalMode: this.store.opened.journalMode,
+      runsRoot: this.config.runsRoot,
+      maxActiveSchedulerJobs: this.config.maxActiveSchedulerJobs,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // RPC
+
+  handlers(): Map<string, Handler> {
+    const h = new Map<string, Handler>();
+    h.set('exec.info', () => this.info());
+    h.set('exec.submit', async (p) => this.submit(p as SubmitRequest));
+    h.set('exec.attach', (p) => this.attach(p as AttachRequest));
+    h.set('exec.stop', async (p) => {
+      const { id, approved } = p as { id: string; approved?: boolean };
+      return this.stopJob(id, approved === true);
+    });
+    h.set('exec.forget', (p) => {
+      const { id } = p as { id: string };
+      const job = this.store.getJob(id);
+      if (job !== undefined && !isTerminal(job.state)) throw new RpcError(RpcErrorCode.conflict, 'only terminal jobs can be forgotten');
+      this.store.forgetJob(id);
+      return { ok: true };
+    });
+    h.set('exec.jobs', (p) => this.store.listJobs((p ?? {}) as { active?: boolean; limit?: number }));
+    h.set('exec.job', (p) => this.jobDetail((p as { id: string }).id));
+    h.set('exec.logs', (p) => {
+      const { id, source, offset, maxBytes } = p as { id: string; source?: string; offset?: number; maxBytes?: number };
+      return this.readLog(id, source, offset, maxBytes);
+    });
+    h.set('events.since', (p) => {
+      const { sinceSeq, limit } = p as { sinceSeq: number; limit?: number };
+      return this.store.eventsSince(sinceSeq, limit ?? 500);
+    });
+    h.set('events.subscribe', (p, ctx) => subscribe(this.store, ctx.peer, (p as { sinceSeq?: number }).sinceSeq ?? 0));
+    return h;
+  }
+}
+
+/**
+ * 订阅：先补发 sinceSeq 之后的历史，再推送新事件。推送用通知 `events.push`，
+ * 订阅者按 seq 自己去重（补发与实时推送可能重叠）。
+ */
+export function subscribe(store: { eventsSince(seq: number, limit?: number): AoEvent[]; onEvent(l: (e: AoEvent) => void): () => void }, peer: RpcPeer, sinceSeq: number): { ok: true } {
+  const previous = peer.state.get('unsubscribe') as (() => void) | undefined;
+  previous?.();
+  let cursor = sinceSeq;
+  const flush = (): void => {
+    for (;;) {
+      const batch = store.eventsSince(cursor, 500);
+      if (batch.length === 0) return;
+      cursor = batch[batch.length - 1]?.seq ?? cursor;
+      peer.notify('events.push', batch);
+    }
+  };
+  const unsubscribe = store.onEvent(() => flush());
+  peer.state.set('unsubscribe', unsubscribe);
+  peer.once('close', unsubscribe);
+  setImmediate(flush);
+  return { ok: true };
+}
+
+function cwdOf(job: StoredJob): string {
+  const spec = job.spec as RunSpec;
+  return typeof spec.cwd === 'string' ? spec.cwd : (job.runDir ?? process.cwd());
+}
+
+function dropUndefined(o: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+}

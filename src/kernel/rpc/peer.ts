@@ -1,0 +1,278 @@
+// 角色之间、扩展与 hub 之间的 JSON-RPC 2.0（按行分隔的 JSON），运行在任意 Duplex 上：
+// 本地 Unix socket / Windows 命名管道，或 SSH 子进程的 stdio（design.md §3.2）。
+
+import { createServer, connect, type Server, type Socket } from 'node:net';
+import { createHash } from 'node:crypto';
+import { existsSync, unlinkSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import type { Duplex } from 'node:stream';
+
+export const PROTOCOL_VERSION = 1;
+const MAX_LINE_BYTES = 16 * 1024 * 1024;
+
+export class RpcError extends Error {
+  readonly code: number;
+  readonly data: unknown;
+  constructor(code: number, message: string, data?: unknown) {
+    super(message);
+    this.code = code;
+    this.data = data;
+  }
+}
+
+export const RpcErrorCode = {
+  parse: -32700,
+  invalidRequest: -32600,
+  methodNotFound: -32601,
+  invalidParams: -32602,
+  internal: -32603,
+  closed: -32000,
+  timeout: -32001,
+  denied: -32003,
+  conflict: -32009,
+} as const;
+
+export interface CallContext {
+  peer: RpcPeer;
+}
+
+export type Handler = (params: unknown, ctx: CallContext) => unknown;
+
+interface PendingCall {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout | undefined;
+}
+
+type Message = {
+  jsonrpc?: string;
+  id?: number | string | null;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: { code: number; message: string; data?: unknown };
+};
+
+/** 一条连接的一端。双方都可以发请求、发通知。 */
+export class RpcPeer extends EventEmitter {
+  readonly name: string;
+  readonly #stream: Duplex;
+  readonly #handlers: ReadonlyMap<string, Handler>;
+  readonly #pending = new Map<number, PendingCall>();
+  readonly #notificationHandlers = new Map<string, Set<(params: unknown) => void>>();
+  #nextId = 1;
+  #buffer = '';
+  #closed = false;
+  /** 连接上挂的任意状态（例如订阅、会话标识）。 */
+  readonly state = new Map<string, unknown>();
+  readonly closed: Promise<void>;
+
+  constructor(stream: Duplex, handlers: ReadonlyMap<string, Handler> = new Map(), name = 'peer') {
+    super();
+    this.name = name;
+    this.#stream = stream;
+    this.#handlers = handlers;
+    stream.setEncoding?.('utf8');
+    let resolveClosed!: () => void;
+    this.closed = new Promise((resolve) => {
+      resolveClosed = resolve;
+    });
+    stream.on('data', (chunk: string | Buffer) => this.#onData(typeof chunk === 'string' ? chunk : chunk.toString('utf8')));
+    const onEnd = (): void => {
+      this.#shutdown(new RpcError(RpcErrorCode.closed, `connection ${this.name} closed`));
+      resolveClosed();
+    };
+    stream.on('end', onEnd);
+    stream.on('close', onEnd);
+    stream.on('error', (error: Error) => {
+      this.emit('transportError', error);
+      onEnd();
+    });
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  call<T = unknown>(method: string, params?: unknown, options: { timeoutMs?: number } = {}): Promise<T> {
+    if (this.#closed) return Promise.reject(new RpcError(RpcErrorCode.closed, `connection ${this.name} closed`));
+    const id = this.#nextId++;
+    return new Promise<T>((resolve, reject) => {
+      const timeoutMs = options.timeoutMs ?? 60_000;
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              this.#pending.delete(id);
+              reject(new RpcError(RpcErrorCode.timeout, `${method} timed out after ${timeoutMs}ms`));
+            }, timeoutMs)
+          : undefined;
+      timer?.unref();
+      this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
+      this.#send({ jsonrpc: '2.0', id, method, params });
+    });
+  }
+
+  notify(method: string, params?: unknown): void {
+    if (this.#closed) return;
+    this.#send({ jsonrpc: '2.0', method, params });
+  }
+
+  onNotification(method: string, handler: (params: unknown) => void): () => void {
+    let set = this.#notificationHandlers.get(method);
+    if (set === undefined) {
+      set = new Set();
+      this.#notificationHandlers.set(method, set);
+    }
+    set.add(handler);
+    return () => set.delete(handler);
+  }
+
+  close(): void {
+    this.#shutdown(new RpcError(RpcErrorCode.closed, `connection ${this.name} closed`));
+    this.#stream.end();
+    this.#stream.destroy();
+  }
+
+  #send(message: Message): void {
+    try {
+      this.#stream.write(`${JSON.stringify(message)}\n`);
+    } catch (error) {
+      this.emit('transportError', error);
+    }
+  }
+
+  #onData(chunk: string): void {
+    this.#buffer += chunk;
+    if (this.#buffer.length > MAX_LINE_BYTES && !this.#buffer.includes('\n')) {
+      this.emit('transportError', new Error('rpc line too long'));
+      this.close();
+      return;
+    }
+    let newline = this.#buffer.indexOf('\n');
+    while (newline >= 0) {
+      const line = this.#buffer.slice(0, newline).trim();
+      this.#buffer = this.#buffer.slice(newline + 1);
+      if (line.length > 0) this.#onLine(line);
+      newline = this.#buffer.indexOf('\n');
+    }
+  }
+
+  #onLine(line: string): void {
+    let message: Message;
+    try {
+      message = JSON.parse(line) as Message;
+    } catch {
+      // SSH 横幅等非 JSON 行忽略
+      this.emit('noise', line);
+      return;
+    }
+    if (message.method !== undefined) {
+      if (message.id === undefined || message.id === null) {
+        for (const handler of this.#notificationHandlers.get(message.method) ?? []) {
+          try {
+            handler(message.params);
+          } catch (error) {
+            this.emit('handlerError', error);
+          }
+        }
+        return;
+      }
+      void this.#handleRequest(message.id, message.method, message.params);
+      return;
+    }
+    if (typeof message.id === 'number') {
+      const pending = this.#pending.get(message.id);
+      if (pending === undefined) return;
+      this.#pending.delete(message.id);
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
+      if (message.error !== undefined) {
+        pending.reject(new RpcError(message.error.code, message.error.message, message.error.data));
+      } else {
+        pending.resolve(message.result);
+      }
+    }
+  }
+
+  async #handleRequest(id: number | string, method: string, params: unknown): Promise<void> {
+    const handler = this.#handlers.get(method);
+    if (handler === undefined) {
+      this.#send({ jsonrpc: '2.0', id, error: { code: RpcErrorCode.methodNotFound, message: `unknown method ${method}` } });
+      return;
+    }
+    try {
+      const result = await handler(params, { peer: this });
+      this.#send({ jsonrpc: '2.0', id, result: result ?? null });
+    } catch (error) {
+      const rpc =
+        error instanceof RpcError
+          ? error
+          : new RpcError(RpcErrorCode.internal, error instanceof Error ? error.message : String(error));
+      this.#send({ jsonrpc: '2.0', id, error: { code: rpc.code, message: rpc.message, data: rpc.data } });
+    }
+  }
+
+  #shutdown(error: RpcError): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const pending of this.#pending.values()) {
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.#pending.clear();
+    this.emit('close');
+  }
+}
+
+/** 角色进程的本地监听地址：POSIX 为 service root 下的 socket，Windows 为命名管道。 */
+export function socketAddress(serviceRoot: string, role: string): string {
+  if (process.platform === 'win32') {
+    const hash = createHash('sha256').update(serviceRoot).digest('hex').slice(0, 12);
+    return `\\\\.\\pipe\\pi-ao-${hash}-${role}`;
+  }
+  return `${serviceRoot}/${role}.sock`;
+}
+
+export interface RpcServer {
+  server: Server;
+  peers: Set<RpcPeer>;
+  close(): Promise<void>;
+}
+
+/** 在本地地址上监听。调用前应已持有单实例锁，因此可以安全删除残留的 socket 文件。 */
+export function listen(address: string, handlers: ReadonlyMap<string, Handler>, onPeer?: (peer: RpcPeer) => void): Promise<RpcServer> {
+  if (process.platform !== 'win32' && existsSync(address)) unlinkSync(address);
+  const peers = new Set<RpcPeer>();
+  const server = createServer((socket: Socket) => {
+    const peer = new RpcPeer(socket, handlers, 'client');
+    peers.add(peer);
+    peer.once('close', () => peers.delete(peer));
+    onPeer?.(peer);
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(address, () => {
+      server.off('error', reject);
+      resolve({
+        server,
+        peers,
+        close: () =>
+          new Promise<void>((done) => {
+            for (const peer of peers) peer.close();
+            server.close(() => done());
+          }),
+      });
+    });
+  });
+}
+
+/** 连接本地角色进程。 */
+export function connectLocal(address: string, handlers: ReadonlyMap<string, Handler> = new Map(), name = 'local'): Promise<RpcPeer> {
+  return new Promise((resolve, reject) => {
+    const socket = connect(address);
+    socket.once('error', reject);
+    socket.once('connect', () => {
+      socket.off('error', reject);
+      resolve(new RpcPeer(socket, handlers, name));
+    });
+  });
+}

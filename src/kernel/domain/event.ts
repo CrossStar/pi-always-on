@@ -1,0 +1,66 @@
+// 内核事件模型（design.md §3.4、§4.3）。事件不可变；投递状态记在 hub 的投递表里。
+
+export type Severity = 'info' | 'warn' | 'error' | 'approval';
+
+export interface EventSubject {
+  job?: string;
+  matrix?: string;
+  brief?: string;
+  timer?: string;
+  approval?: string;
+}
+
+export interface AoEvent {
+  /** 产生方内单调递增的序号；跨角色传递时由接收方重新编号。 */
+  seq: number;
+  /** 全局唯一，跨角色去重。 */
+  id: string;
+  /** 产生方 peer 名，例如 "moon"、"hub"。 */
+  origin: string;
+  /** 同一 origin 内的去重键。 */
+  dedupeKey: string;
+  /** 带包名前缀，例如 research.job.terminal、kernel.timer.due。 */
+  type: string;
+  severity: Severity;
+  subject: EventSubject;
+  /** 只放摘要和指针，不放日志正文。 */
+  payload: Record<string, unknown>;
+  /** 提交它的会话或客户端（路由用）。 */
+  owner: string;
+  user: string;
+  createdAt: number;
+}
+
+export type NewEvent = Omit<AoEvent, 'seq' | 'id' | 'origin' | 'createdAt'> & { createdAt?: number };
+
+export const EventTypes = {
+  jobStarted: 'research.job.started',
+  jobTerminal: 'research.job.terminal',
+  jobAlert: 'research.job.alert',
+  jobLog: 'research.job.log',
+  matrixProgress: 'research.matrix.progress',
+  matrixDone: 'research.matrix.done',
+  resourceReminder: 'research.resource.reminder',
+  timerDue: 'kernel.timer.due',
+  approvalRequest: 'kernel.approval.request',
+  approvalAnswer: 'kernel.approval.answer',
+  userMessage: 'kernel.user.message',
+  external: 'kernel.external',
+} as const;
+
+/** 哪些事件需要唤醒一个 LLM 消费者（其余只进摘要）。 */
+export function wantsWake(event: Pick<AoEvent, 'type' | 'severity' | 'payload'>): boolean {
+  if (event.severity === 'error' || event.severity === 'approval') return true;
+  switch (event.type) {
+    case EventTypes.jobTerminal:
+    case EventTypes.matrixDone:
+    case EventTypes.timerDue:
+    case EventTypes.approvalAnswer:
+    case EventTypes.userMessage:
+      return true;
+    case EventTypes.jobAlert:
+      return event.severity === 'warn';
+    default:
+      return false;
+  }
+}

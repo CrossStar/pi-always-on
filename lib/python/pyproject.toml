@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ao-log"
+version = "1.0.0"
+description = "Zero-dependency structured run logging (ao.log.v1): human run.log + events.jsonl"
+readme = { text = "See the module docstring of ao_log.py.", content-type = "text/plain" }
+requires-python = ">=3.8"
+dependencies = []
+
+[project.optional-dependencies]
+pretty = ["tqdm"]
+
+[tool.setuptools]
+py-modules = ["ao_log"]

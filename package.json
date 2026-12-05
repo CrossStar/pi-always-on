@@ -1,19 +1,36 @@
 {
   "name": "pi-always-on",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Always-on agent substrate for pi: durable jobs, event inbox, timers, memory, permissions and outbox, local and over SSH.",
   "type": "module",
   "private": true,
   "license": "ISC",
   "keywords": ["pi-package", "pi-extension", "pi", "always-on", "background-jobs", "slurm"],
+  "bin": {
+    "pi-always-on": "dist/runtime/cli.mjs"
+  },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/**/*.test.ts"
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "node scripts/build.mjs",
+    "test": "tsx --test 'tests/**/*.test.ts'",
+    "check": "npm run typecheck && npm run test"
   },
   "pi": {
-    "extensions": []
+    "extensions": ["./extensions/pi-always-on.ts"]
   },
   "engines": {
     "node": ">=22.13.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=1.8.0",
+    "@earendil-works/pi-tui": ">=1.8.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.0"
   }
 }
