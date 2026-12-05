@@ -104,7 +104,7 @@ export function renderListView(s: ListViewState, theme: PanelTheme, width: numbe
 
   // 范围标签：当前范围高亮，其余淡色
   const tabs = SCOPES.map((sc) => (sc.id === s.scope ? theme.bold(theme.fg('accent', `[${sc.label}]`)) : theme.fg('muted', ` ${sc.label} `))).join(' ');
-  lines.push(`${theme.fg('muted', '范围')} ${tabs}  ${theme.fg('dim', 'Tab 切换')}`);
+  lines.push(`${theme.fg('muted', '范围')} ${tabs}  ${theme.fg('dim', '←→ 切换')}`);
   lines.push(rule(theme, width));
 
   if (s.approvals.length > 0) {
@@ -115,7 +115,7 @@ export function renderListView(s: ListViewState, theme: PanelTheme, width: numbe
   }
 
   if (s.jobs.length === 0) {
-    lines.push(theme.fg('muted', s.scope === 'task' ? '  本任务还没有作业。按 Tab 查看本项目或全部作业。' : '  没有作业。'));
+    lines.push(theme.fg('muted', s.scope === 'task' ? '  本任务还没有作业。按 → 查看本项目或全部作业。' : '  没有作业。'));
   } else {
     const showOwner = s.scope !== 'task';
     // 列宽：状态 8 · 名称自适应 · 类别 4 · 用时 7 · 机器 12 · 说明 余下
@@ -153,7 +153,7 @@ export function renderListView(s: ListViewState, theme: PanelTheme, width: numbe
   lines.push(
     footer(theme, [
       hasJob ? [['↑↓', '选择'], ['Enter', '详情'], ['l', '日志']] : [],
-      [['Tab', '范围'], ['a', s.approvals.length > 0 ? `审批(${s.approvals.length})` : '审批'], ['r', '刷新']],
+      [['←→', '范围'], ['a', s.approvals.length > 0 ? `审批(${s.approvals.length})` : '审批'], ['r', '刷新']],
       [['?', s.debug ? '隐藏调试' : '调试'], ['Esc', '关闭']],
     ]),
   );

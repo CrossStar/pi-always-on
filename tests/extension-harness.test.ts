@@ -537,6 +537,13 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   c.handleInput('\t');
   await tick();
   assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
+  // ←→ 也能切换：← 回到“全部”，→ 再回到“本任务”
+  c.handleInput('\u001b[D');
+  await tick();
+  assert.match(checkWidth(80)[1] ?? '', /\[全部\]/);
+  c.handleInput('\u001b[C');
+  await tick();
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
 
   // ? 调试：列表显示完整 id
   c.handleInput('?');
@@ -558,6 +565,12 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   assert.match(lines[2] ?? '', /\[stdout\]/);
   assert.ok(lines.includes('line two'));
   c.handleInput('\t');
+  await tick();
+  assert.match(checkWidth(80)[2] ?? '', /\[stderr\]/);
+  c.handleInput('\u001b[D');
+  await tick();
+  assert.match(checkWidth(80)[2] ?? '', /\[stdout\]/);
+  c.handleInput('\u001b[C');
   await tick();
   assert.match(checkWidth(80)[2] ?? '', /\[stderr\]/);
   // Esc：日志 → 详情 → 列表

@@ -160,7 +160,7 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
       const sources = logSources.map((x) => (x === logSource ? theme.bold(theme.fg('accent', `[${x}]`)) : theme.fg('muted', x))).join(' ');
       const follow = logScroll > 0 ? theme.fg('warning', `已暂停跟随（向上 ${logScroll} 行）`) : theme.fg('success', '● 跟随最新');
       return frame(width, '日志', follow, [`${theme.fg('muted', '来源')} ${sources || theme.fg('muted', '—')}`, ...slice], [
-        [['↑↓', '滚动'], ['Tab', '切换来源']],
+        [['↑↓', '滚动'], ['←→', '切换来源']],
         [['Esc', '返回详情']],
       ]);
     };
@@ -198,6 +198,9 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         message = '';
         const up = keybindings.matches(data, 'tui.select.up');
         const down = keybindings.matches(data, 'tui.select.down');
+        // ←→：列表里切换范围，日志里切换来源（Tab 仍然可用，等同于 →）
+        const left = data === '\u001b[D' || data === '\u001bOD' || keybindings.matches(data, 'tui.editor.cursorLeft');
+        const right = data === '\u001b[C' || data === '\u001bOC' || keybindings.matches(data, 'tui.editor.cursorRight') || data === '\t';
         if (keybindings.matches(data, 'tui.select.cancel')) {
           if (view === 'list') {
             clearInterval(timer);
@@ -223,8 +226,8 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
             void loadDetail().then(loadLogs);
           } else if (data === 'a') view = 'approvals';
           else if (data === 'r') void loadList();
-          else if (data === '\t') {
-            scopeIndex = (scopeIndex + 1) % scopes.length;
+          else if (left || right) {
+            scopeIndex = (scopeIndex + (right ? 1 : scopes.length - 1)) % scopes.length;
             selected = 0;
             void loadList();
           }
@@ -236,9 +239,9 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         } else if (view === 'logs') {
           if (up) logScroll += 1;
           else if (down) logScroll = Math.max(0, logScroll - 1);
-          else if (data === '\t' && logSources.length > 0) {
-            const i = logSources.indexOf(logSource ?? '');
-            logSource = logSources[(i + 1) % logSources.length];
+          else if ((left || right) && logSources.length > 0) {
+            const i = Math.max(0, logSources.indexOf(logSource ?? ''));
+            logSource = logSources[(i + (right ? 1 : logSources.length - 1)) % logSources.length];
             logScroll = 0;
             void loadLogs();
           }

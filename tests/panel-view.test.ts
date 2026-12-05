@@ -20,13 +20,13 @@ test('panel list: title, scope tabs, header row, Chinese states, contextual foot
   assert.match(text, /⚠ 需要你决定 {2}重跑 seed2 {3}a 去处理/);
   assert.match(text, /状态 +作业 +类别 +用时 +机器 +说明/);
   assert.match(text, /› ✗ 失败 +seed3 +正式 .*资源不足/);
-  assert.match(lines.at(-1)!, /↑↓ 选择 {2}Enter 详情 {2}l 日志 {2}│ {2}Tab 范围 {2}a 审批\(1\)/);
+  assert.match(lines.at(-1)!, /↑↓ 选择 {2}Enter 详情 {2}l 日志 {2}│ {2}←→ 范围 {2}a 审批\(1\)/);
   for (const l of lines) assert.ok(visibleWidth(l) <= 100, l);
 });
 
 test('panel list: empty task scope explains what to do; notes translate verdicts', () => {
   const lines = renderListView({ jobs: [], approvals: [], selected: 0, scope: 'task', debug: false, message: '', now }, theme, 80);
-  assert.match(lines.join('\n'), /本任务还没有作业。按 Tab 查看本项目或全部作业。/);
+  assert.match(lines.join('\n'), /本任务还没有作业。按 → 查看本项目或全部作业。/);
   assert.doesNotMatch(lines.at(-1)!, /Enter/);
   assert.equal(jobNote({ verdict: 'stopped' } as never), '手动停止');
   assert.equal(jobNote({ verdict: 'consistent' } as never), '');
