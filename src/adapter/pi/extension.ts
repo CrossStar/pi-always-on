@@ -406,11 +406,42 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     },
   });
 
+  pi.registerTool({
+    name: 'ao_timer',
+    label: 'ao timer',
+    description:
+      'Set a durable timer that wakes this task (or session) later with an <ao-events> message: in="30m"/"2h"/"1d" for a one-off follow-up, or cron="0 9 * * *" for a recurring check. Survives restarts. action=list shows timers, action=cancel removes one.',
+    promptSnippet: 'Schedule a durable follow-up or recurring wake-up for this task',
+    parameters: Type.Object({
+      action: Type.Optional(lit(['create', 'list', 'cancel'])),
+      text: Type.Optional(Type.String({ description: 'What to check or do when the timer fires' })),
+      in: Type.Optional(Type.String()),
+      cron: Type.Optional(Type.String()),
+      tz: Type.Optional(Type.String()),
+      id: Type.Optional(Type.String()),
+    }),
+    async execute(_id, params) {
+      const p = params as { action?: string; text?: string; in?: string; cron?: string; tz?: string; id?: string };
+      const c = need();
+      if (p.action === 'list') {
+        const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string }[]>('timers.list', { scope: 'task' });
+        return text(list.map((t) => `${t.id} ${t.kind} due ${new Date(t.dueAt).toISOString()}${t.cron === undefined ? '' : ` cron "${t.cron}"`} · ${t.text}`).join('\n') || 'No timers.');
+      }
+      if (p.action === 'cancel') {
+        await c.call('timers.cancel', { id: p.id });
+        return text(`Cancelled ${p.id}.`);
+      }
+      if (p.text === undefined) throw new Error('text is required');
+      const t = await c.call<{ id: string; dueAt: number }>('timers.create', { text: p.text, in: p.in, cron: p.cron, tz: p.tz });
+      return text(`Timer ${t.id} set; first due ${new Date(t.dueAt).toISOString()}. End the turn; it will arrive as an <ao-events> message.`);
+    },
+  });
+
   // ---------------------------------------------------------------------------
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | approvals | approve <id> | deny <id> | briefs | away | back | peers | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -544,6 +575,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             }
             const m = await c.call<{ name: string; status: string; pausedReason?: string; cells: { key: string; state: string; attempts: number; jobId?: string }[] }>('research.matrix.get', { id: rest[0] });
             ctx.ui.notify(`${m.name} · ${m.status}${m.pausedReason === undefined ? '' : `（${m.pausedReason}）`}\n${m.cells.map((x) => `  ${x.key.padEnd(16)} ${x.state}${x.attempts > 1 ? ` · 第 ${x.attempts} 次` : ''}${x.jobId === undefined ? '' : ` · ${x.jobId}`}`).join('\n')}`, 'info');
+            return;
+          }
+          case 'timers': {
+            const list = await c.call<{ id: string; kind: string; dueAt: number; cron?: string; text: string; owner: string }[]>('timers.list', { scope: rest[0] === 'all' ? 'all' : 'task' });
+            ctx.ui.notify(list.map((t) => `${t.id} ${t.kind} ${new Date(t.dueAt).toLocaleString()}${t.cron === undefined ? '' : ` (${t.cron})`} · ${t.text}`).join('\n') || '没有定时器', 'info');
             return;
           }
           case 'briefs': {

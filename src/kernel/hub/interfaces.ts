@@ -56,6 +56,8 @@ export interface HubPack {
   init?(ctx: PackContext): void;
   /** 包自己的 RPC 方法（方法名须以 `<包名>.` 开头）；第三个参数为调用方会话的上下文。 */
   handlers?(ctx: PackContext): Map<string, PackHandler>;
+  /** 提交前准备（例如按交代单展开监控规则）；返回修改后的参数。 */
+  prepare?(method: string, params: Record<string, unknown>, ctx: PackContext): Record<string, unknown>;
   /** hub 周期任务中调用（例如矩阵补位、阶段推进）。 */
   tick?(ctx: PackContext, now: number): Promise<void>;
 }
@@ -70,20 +72,32 @@ export interface CallerInfo {
 
 export type PackHandler = (params: unknown, caller: CallerInfo) => unknown;
 
+/** 卡片类型（决定飞书卡片颜色与是否带按钮，design.md §14.4）。 */
+export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' | 'info' | 'report' | 'progress' | 'status';
+
 export interface Card {
   severity: Severity;
   title: string;
   body: string;
+  /** 卡片类型；省略时按 severity 推断。 */
+  kind?: CardKind;
   /** 运维审批卡片上的按钮；研究类审批不带按钮。 */
   actions?: { label: string; value: Record<string, unknown> }[];
   /** 可复制的 pi 命令。 */
   hint?: string;
+  /** 所属任务（用于按任务组织话题）；省略表示总览类卡片。 */
+  taskKey?: string;
+  /** 审批卡对应的审批及其当前状态（用于处理后原地更新）。 */
+  approval?: { id: string; kind: 'ops' | 'research'; status: string; via?: string; answeredAt?: number; expiresAt?: number };
+  /** 提示渠道这是重要事项（可加急）。 */
+  urgent?: boolean;
 }
 
 export interface Channel {
   readonly name: string;
   send(card: Card, message: Outgoing): Promise<string | undefined>;
-  update?(ref: string, card: Card): Promise<void>;
+  /** 原地更新已发送的卡片；若渠道改为补发新卡，返回新的 ref。 */
+  update?(ref: string, card: Card): Promise<string | void>;
   /** 卡片按钮回调与用户消息。 */
   onAction?(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void;
   onMessage?(cb: (user: string, text: string) => Promise<void>): void;

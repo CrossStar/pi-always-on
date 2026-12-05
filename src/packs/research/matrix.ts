@@ -113,6 +113,8 @@ function toCell(r: Row): CellRow {
 
 export class MatrixScheduler {
   #db: DatabaseSync | undefined;
+  /** 逐格提交前对 spec 的处理（例如展开监控规则）。 */
+  prepareSpec: (spec: RunSpec, brief: string | undefined) => RunSpec = (spec) => spec;
   /** 每个 exec 的容量缓存（避免每 tick 都 squeue）。 */
   readonly #capacity = new Map<string, { at: number; active: number | undefined; cap: number | undefined }>();
 
@@ -220,8 +222,9 @@ export class MatrixScheduler {
   }
 
   async #submitCell(ctx: PackContext, m: MatrixRow, cell: CellRow): Promise<boolean> {
-    const spec: RunSpec = { ...m.base, env: { ...(m.base.env ?? {}), ...(cell.def.env ?? {}), AO_CELL: cell.key, AO_MATRIX: m.name } };
+    let spec: RunSpec = { ...m.base, env: { ...(m.base.env ?? {}), ...(cell.def.env ?? {}), AO_CELL: cell.key, AO_MATRIX: m.name } };
     if (cell.def.command !== undefined) spec.command = cell.def.command;
+    spec = this.prepareSpec(spec, m.brief);
     const request: Record<string, unknown> = {
       name: `${m.name}[${cell.key}]`,
       category: m.category,

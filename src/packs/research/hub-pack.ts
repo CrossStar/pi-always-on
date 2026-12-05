@@ -3,6 +3,7 @@
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import type { AdmissionDecision, AdmissionRequest, CallerInfo, HubPack, PackContext, PackHandler } from '../../kernel/hub/interfaces.ts';
 import { MatrixScheduler, type CellDef, type StageDef } from './matrix.ts';
+import { expandWatch, type WatchRule } from './domain/watch.ts';
 import { autoRetryAllowed, type FailureClass, type JobCategory, type RunSpec } from './domain/job.ts';
 import { inferCategory } from './exec/adapters.ts';
 
@@ -47,6 +48,25 @@ export class ResearchHubPack implements HubPack {
 
   init(ctx: PackContext): void {
     this.matrices.init(ctx);
+    this.matrices.prepareSpec = (spec, brief) => this.#withWatch(spec, brief, ctx);
+  }
+
+  /** 按交代单的 watchPreset / watch 展开监控规则写进 spec.watch（design.md §10.1）。 */
+  #withWatch(spec: RunSpec, brief: string | undefined, ctx: PackContext): RunSpec {
+    if (spec.watch !== undefined || brief === undefined) return spec;
+    const duty = ctx.store.duty(brief);
+    if (duty === undefined) return spec;
+    const f = duty.fields as ResearchBriefFields & { watch?: WatchRule[] };
+    if (f.watchPreset === undefined && (f.watch?.length ?? 0) === 0) return spec;
+    const rules = expandWatch(f.watchPreset, f.watch);
+    return rules.length === 0 ? spec : { ...spec, watch: rules };
+  }
+
+  prepare(method: string, params: Record<string, unknown>, ctx: PackContext): Record<string, unknown> {
+    if (method !== 'run.submit') return params;
+    const spec = params['spec'] as RunSpec | undefined;
+    if (spec === undefined) return params;
+    return { ...params, spec: this.#withWatch(spec, typeof params['brief'] === 'string' ? params['brief'] : undefined, ctx) };
   }
 
   async tick(ctx: PackContext, now: number): Promise<void> {

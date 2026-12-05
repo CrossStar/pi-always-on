@@ -308,6 +308,10 @@ export class HubStore {
     return (this.#st.get('SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?').all(seq, limit) as Row[]).map(rowToEvent);
   }
 
+  eventsSinceTime(sinceMs: number, limit = 5_000): AoEvent[] {
+    return (this.#st.get('SELECT * FROM events WHERE created_at >= ? ORDER BY seq LIMIT ?').all(sinceMs, limit) as Row[]).map(rowToEvent);
+  }
+
   eventsForOwner(owner: string, sinceSeq: number, limit = 200): AoEvent[] {
     return (this.#st.get('SELECT * FROM events WHERE owner = ? AND seq > ? ORDER BY seq LIMIT ?').all(owner, sinceSeq, limit) as Row[]).map(rowToEvent);
   }

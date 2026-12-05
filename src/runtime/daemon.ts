@@ -12,6 +12,7 @@ import { HubService } from '../kernel/hub/service.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
+import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
 import { runtimePaths } from './paths.ts';
 
@@ -79,6 +80,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         logLibDir: paths.logLibDir,
         tickMs: config.exec.tickMs,
         settleMs: config.exec.settleMs,
+        monitor: createMonitor({ runsRoot: config.exec.runsRoot }),
       };
       if (config.exec.maxActiveSchedulerJobs !== undefined) execConfig.maxActiveSchedulerJobs = config.exec.maxActiveSchedulerJobs;
       exec = new ExecService(execConfig);
