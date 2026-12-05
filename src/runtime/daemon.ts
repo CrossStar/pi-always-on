@@ -16,7 +16,7 @@ import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
-import { runtimePaths } from './paths.ts';
+import { currentBundleSha, runtimePaths } from './paths.ts';
 import { loadSecrets } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
 import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
@@ -81,7 +81,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   const agentLinks: { close(): void }[] = [];
   const common = (role: string): Map<string, Handler> =>
     new Map<string, Handler>([
-      ['daemon.info', () => ({ role, version: VERSION, host: hostname(), pid: process.pid, home, roles: config.roles })],
+      ['daemon.info', () => ({ role, version: VERSION, bundle: currentBundleSha(), host: hostname(), pid: process.pid, home, roles: config.roles })],
       ['daemon.shutdown', () => {
         setImmediate(() => void daemon.shutdown('requested'));
         return { ok: true };

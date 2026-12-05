@@ -8,7 +8,7 @@ import { connect } from 'node:net';
 import { defaultHome, expandHome, loadConfig } from '../kernel/common/config.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
 import { hhmmss, makeLogger, startDaemon } from './daemon.ts';
-import { runtimePaths } from './paths.ts';
+import { currentBundleSha, runtimePaths } from './paths.ts';
 import { findNode } from './node-path.ts';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
@@ -153,7 +153,19 @@ async function main(argv: string[]): Promise<number> {
         mkdirSync(home, { recursive: true, mode: 0o700 });
         writeFileSync(configPath, `${JSON.stringify({ roles: [role], origin: hostname().split('.')[0] }, null, 2)}\n`, { mode: 0o600 });
       }
-      const peer = await ensureDaemon(home, role);
+      let peer = await ensureDaemon(home, role);
+      // 升级：hub 部署了新 bundle，但远端还跑着旧版本的 daemon。让旧进程退出，换成本 bundle 的 daemon。
+      // exec 重启是安全的：作业由独立的 ao-exec 进程托管，状态在数据库里。
+      const mine = currentBundleSha();
+      const info = await peer.call<{ bundle?: string; pid: number }>('daemon.info').catch(() => undefined);
+      if (mine !== undefined && info !== undefined && info.bundle !== mine) {
+        process.stderr.write(`${hhmmss()} [bridge] restarting ${role} daemon pid ${info.pid}: bundle ${String(info.bundle ?? 'unknown').slice(0, 12)} -> ${mine.slice(0, 12)}\n`);
+        await peer.call('daemon.shutdown').catch(() => undefined);
+        peer.close();
+        const deadline = Date.now() + 30_000;
+        while (Date.now() < deadline && pidAlive(info.pid)) await new Promise((r) => setTimeout(r, 100));
+        peer = await ensureDaemon(home, role);
+      }
       peer.close();
       const socket = connect(socketAddress(home, role));
       await new Promise<void>((resolve, reject) => {

@@ -7,7 +7,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -59,6 +59,9 @@ test('a copied bundle without package.json starts as exec and runs a job (remote
       }
     }
     assert.doesNotMatch(output, /package root/);
+    // daemon.info 报告自己所属 bundle 的指纹：bridge 和扩展据此发现“部署了新版本但还在跑旧进程”
+    const info = await peer.call<{ bundle?: string }>('daemon.info');
+    assert.equal(info.bundle, readFileSync(join(dest, 'BUNDLE_SHA256'), 'utf8').trim());
     const job = await peer.call<{ id: string }>('exec.submit', {
       name: 'hello',
       category: 'check',

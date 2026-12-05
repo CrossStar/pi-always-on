@@ -9,7 +9,7 @@ import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts
 import { loadConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { sshOpener } from '../kernel/hub/peers.ts';
-import { runtimePaths } from '../runtime/paths.ts';
+import { currentBundleSha, runtimePaths } from '../runtime/paths.ts';
 import { findNode } from '../runtime/node-path.ts';
 
 export interface HelloParams {
@@ -55,7 +55,8 @@ export class HubClient extends EventEmitter {
     }
     this.target = 'local';
     try {
-      return await connectLocal(socketAddress(this.home, 'hub'), new Map(), 'hub');
+      const peer = await connectLocal(socketAddress(this.home, 'hub'), new Map(), 'hub');
+      return await this.#upgradeIfStale(peer);
     } catch {
       startLocalDaemon(this.home);
       const deadline = Date.now() + 15_000;
@@ -70,6 +71,26 @@ export class HubClient extends EventEmitter {
       }
       throw new Error(`hub did not start: ${lastError instanceof Error ? lastError.message : String(lastError)}; see ${join(this.home, 'logs', 'daemon.log')}`);
     }
+  }
+
+  #upgradeChecked = false;
+
+  /**
+   * pi update 之后本机 daemon 仍在跑旧代码：发现版本不一致就让它退出并换成当前安装的版本（每个客户端只检查一次）。
+   * 作业由独立的 ao-exec 进程托管，重启 daemon 不影响正在运行的作业。
+   */
+  async #upgradeIfStale(peer: RpcPeer): Promise<RpcPeer> {
+    if (this.#upgradeChecked) return peer;
+    this.#upgradeChecked = true;
+    const mine = currentBundleSha();
+    const info = await peer.call<{ bundle?: string; pid: number }>('daemon.info', {}, { timeoutMs: 5_000 }).catch(() => undefined);
+    if (mine === undefined || info === undefined || info.bundle === mine) return peer;
+    this.emit('warning', { message: `检测到引擎已更新，正在重启 daemon（${String(info.bundle ?? '旧版本').slice(0, 8)} → ${mine.slice(0, 8)}），正在运行的作业不受影响` });
+    await peer.call('daemon.shutdown', {}, { timeoutMs: 5_000 }).catch(() => undefined);
+    peer.close();
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && pidAlive(info.pid)) await new Promise((r) => setTimeout(r, 100));
+    throw new Error('restarting daemon'); // 交给 #open 的启动分支
   }
 
   /** 连接并登记会话；返回 hello 的结果（含离线摘要）。 */
@@ -157,4 +178,13 @@ export function startLocalDaemon(home: string): void {
   });
   child.unref();
   closeSync(out); // 子进程已持有自己的副本
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }

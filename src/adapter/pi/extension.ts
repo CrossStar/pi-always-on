@@ -10,7 +10,7 @@ import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
-import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, type JobSummary } from './format.ts';
+import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 
@@ -111,29 +111,32 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     const ctx = current;
     const c = client;
     if (ctx === undefined || c === undefined || !ctx.hasUI) return;
+    const paint: Paint = (color, text) => ctx.ui.theme.fg(color, text);
+    const base = { target: c.target, presence, ...(task === undefined ? {} : { task: { title: task.title, observer: task.observer } }) };
     if (c.state !== 'connected') {
-      ctx.ui.setStatus('ao', statusLine({ connected: false, target: c.target, running: 0, failedRecent: 0, approvals: 0, presence }));
+      ctx.ui.setStatus('ao', statusLine({ ...base, connected: false, running: 0, failedRecent: 0, approvals: 0 }, paint));
       ctx.ui.setWidget('ao', undefined);
       return;
     }
     try {
-      const groups = await c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 50, scope: 'task' });
-      const approvals = await c.call<{ title: string; id: string }[]>('approvals.list', { status: 'pending', scope: 'task' });
+      const [groups, approvals, peers] = await Promise.all([
+        c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 50, scope: 'task' }),
+        c.call<{ title: string; id: string }[]>('approvals.list', { status: 'pending', scope: 'task' }),
+        c.call<{ name: string; connected: boolean }[]>('peers.list').catch(() => []),
+      ]);
       const jobs = groups.flatMap((g) => g.jobs.map((j) => ({ ...j, exec: g.exec })));
       const running = jobs.filter((j) => j.state === 'running' || j.state === 'admitting');
       const hour = Date.now() - 3_600_000;
       const failedRecent = jobs.filter((j) => (j.state === 'failed' || j.state === 'lost') && (j.endedAt ?? 0) > hour).length;
-      const taskLabel = task === undefined ? '' : `${task.observer ? '👁 ' : ''}${task.title}  `;
-      ctx.ui.setStatus('ao', taskLabel + statusLine({ connected: true, target: c.target, running: running.length, failedRecent, approvals: approvals.length, presence }));
-      const lines: string[] = [];
-      const formal = running.filter((j) => j.category === 'formal');
-      if (formal.length > 0) lines.push(`ao │ 正式实验运行中 ${formal.length} 个：${formal.slice(0, 3).map((j) => j.name).join('、')}${formal.length > 3 ? ' …' : ''}`);
-      if (approvals.length > 0) lines.push(`ao │ ⚠ 待审批 ${approvals.length} 项：${approvals[0]?.title ?? ''}   /ao approvals`);
-      ctx.ui.setWidget('ao', lines.length > 0 ? lines.slice(0, 3) : undefined);
+      const offlineExecs = peers.filter((p) => !p.connected).map((p) => p.name);
+      ctx.ui.setStatus('ao', statusLine({ ...base, connected: true, running: running.length, failedRecent, approvals: approvals.length, offlineExecs }, paint));
+      const formal = running.filter((j) => j.category === 'formal').map((j) => ({ name: j.name, ...(j.startedAt === undefined ? {} : { startedAt: j.startedAt }) }));
+      ctx.ui.setWidget('ao', statusWidget({ approvals, formal, now: Date.now() }, paint));
     } catch {
       // 保持上一次显示
     }
   };
+
 
   // ---------------------------------------------------------------------------
   // 生命周期
