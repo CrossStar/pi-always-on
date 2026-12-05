@@ -522,21 +522,21 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
     return lines;
   };
   let lines = checkWidth(80);
-  assert.match(lines[0] ?? '', /本任务/);
+  assert.match(lines[1] ?? '', /\[本任务\]/);
   assert.ok(lines.some((l) => l.includes('j_0123') || l.includes('panel-job')));
   checkWidth(20);
 
   // Tab 切换范围
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /本项目/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本项目\]/);
   assert.equal(calls.filter((x) => x.method === 'jobs.list').at(-1)?.params['scope'], 'project');
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /全部/);
+  assert.match(checkWidth(80)[1] ?? '', /\[全部\]/);
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /本任务/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
 
   // ? 调试：列表显示完整 id
   c.handleInput('?');
@@ -548,22 +548,23 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   await tick();
   lines = checkWidth(80);
   assert.match(lines[0] ?? '', /详情/);
-  assert.ok(lines.some((l) => l.includes('exit 3')));
+  assert.ok(lines.some((l) => /退出码 *3/.test(l)));
   assert.ok(lines.some((l) => l.includes('stdout · stderr')));
   // l 日志，Tab 切换来源
   c.handleInput('l');
   await tick();
   lines = checkWidth(80);
-  assert.match(lines[0] ?? '', /日志 stdout/);
+  assert.match(lines[0] ?? '', /日志/);
+  assert.match(lines[2] ?? '', /\[stdout\]/);
   assert.ok(lines.includes('line two'));
   c.handleInput('\t');
   await tick();
-  assert.match(checkWidth(80)[0] ?? '', /日志 stderr/);
+  assert.match(checkWidth(80)[2] ?? '', /\[stderr\]/);
   // Esc：日志 → 详情 → 列表
   c.handleInput('\u001b');
   assert.match(checkWidth(80)[0] ?? '', /详情/);
   c.handleInput('\u001b');
-  assert.match(checkWidth(80)[0] ?? '', /本任务/);
+  assert.match(checkWidth(80)[1] ?? '', /\[本任务\]/);
   // 从列表直接 l 进日志
   c.handleInput('l');
   await tick();

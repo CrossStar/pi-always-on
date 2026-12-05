@@ -4,6 +4,7 @@ import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
 import type { HubClient } from '../../client/hub-client.ts';
 import { duration, shortJob, type JobSummary } from './format.ts';
+import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, renderListView, rule, titleBar, type KeyHint } from './panel-view.ts';
 
 type View = 'list' | 'detail' | 'logs' | 'approvals';
 
@@ -20,9 +21,9 @@ interface ApprovalRow {
 interface Theme {
   fg(color: string, text: string): string;
   bold(text: string): string;
+  bg?(color: string, text: string): string;
 }
 
-const STATE_COLOR: Record<string, string> = { running: 'accent', completed: 'success', failed: 'error', lost: 'error', killed: 'warning', admitting: 'dim' };
 const RANK: Record<string, number> = { failed: 1, lost: 1, running: 2, admitting: 2, killed: 3, completed: 4 };
 
 export async function openPanel(ctx: ExtensionContext, client: HubClient): Promise<void> {
@@ -44,7 +45,6 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     let logScroll = 0;
     let debug = false;
     const scopes = ['task', 'project', 'all'] as const;
-    const scopeNames: Record<string, string> = { task: '本任务', project: '本项目', all: '全部' };
     let scopeIndex = 0;
     let message = '';
     let cache: { width: number; lines: string[] } | undefined;
@@ -102,81 +102,89 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     }, 2_000);
     timer.unref();
 
-    const header = (tabs: string): string => theme.fg('accent', theme.bold(`ao ─ ${tabs}`));
+    const rows = (): number => Math.max(8, (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ?? 30);
+    const field = (label: string, value: string): string => `${theme.fg('muted', cell(label, 6))}${value}`;
+    const frame = (width: number, title: string, right: string, body: string[], keys: (readonly KeyHint[])[]): string[] =>
+      [titleBar(theme, title, right, width), rule(theme, width), ...body, ...(message.length > 0 ? [theme.fg('error', message)] : []), rule(theme, width), footer(theme, keys)].map((l) =>
+        truncateToWidth(l, width),
+      );
 
-    const renderList = (width: number): string[] => {
-      const now = Date.now();
-      const lines = [header(`${scopeNames[scopes[scopeIndex] ?? 'task'] ?? ''}  需要你(${approvals.length})  作业(${jobs.length})   Tab 范围 · a 审批 · Enter 详情 · l 日志 · r 刷新 · ? 调试 · Esc 关闭`)];
-      if (approvals.length > 0) lines.push(theme.fg('warning', `⚠ ${approvals.length} 项待审批：${approvals[0]?.title ?? ''}${approvals.length > 1 ? ' …' : ''}（按 a 处理）`));
-      if (jobs.length === 0) lines.push(theme.fg('dim', '  （暂无任务）'));
-      jobs.forEach((j, i) => {
-        const age = j.endedAt !== undefined ? duration(j.endedAt - (j.startedAt ?? j.createdAt)) : duration(now - (j.startedAt ?? j.createdAt));
-        const extra = j.failure !== undefined ? ` ${j.failure}` : j.verdict !== undefined && j.verdict !== 'consistent' ? ` ${j.verdict}` : '';
-        const id = debug ? j.id : shortJob(j.id);
-        const owner = scopes[scopeIndex] === 'task' ? '' : `  ${theme.fg('dim', (j as JobSummary & { ownerLabel?: string }).ownerLabel ?? '')}`;
-        const row = `${i === selected ? '› ' : '  '}${theme.fg(STATE_COLOR[j.state] ?? 'dim', j.state.padEnd(9))} ${id}  ${j.name}  ${theme.fg('dim', j.category)}  ${age}${extra}  ${theme.fg('dim', j.exec)}${owner}`;
-        lines.push(row);
-      });
-      if (message.length > 0) lines.push(theme.fg('error', message));
-      return lines.map((l) => truncateToWidth(l, width));
-    };
+    const renderList = (width: number): string[] =>
+      renderListView(
+        { jobs, approvals, selected, scope: scopes[scopeIndex] ?? 'task', debug, message, now: Date.now(), maxRows: rows() - 10 },
+        theme,
+        width,
+      );
 
     const renderDetail = (width: number): string[] => {
-      const lines = [header('详情   l 日志 · Esc 返回')];
       const d = detail;
-      if (d === undefined) return [...lines, theme.fg('dim', '加载中…')];
+      if (d === undefined) return frame(width, '作业详情', '', [theme.fg('muted', '加载中…')], [[['Esc', '返回']]]);
       const j = d['job'] as JobSummary;
       const m = d['metrics'] as { progress?: { done?: number; total?: number; eta?: number }; metrics?: Record<string, number>; phase?: string } | undefined;
       const now = Date.now();
-      lines.push(theme.bold(`${j.name}   ${debug ? j.id : shortJob(j.id)} · ${j.category} · 第 ${j.attempt} 次 · ${j.state}`));
-      lines.push(`位置   exec@${String(d['exec'])} · ${j.spec.launcher ?? j.kind}${j.handle?.['slurmJobId'] !== undefined ? ` · Slurm ${String(j.handle['slurmJobId'])}` : ''}`);
-      lines.push(`时间   ${j.endedAt !== undefined ? `结束于 ${duration(now - j.endedAt)} 前，用时 ${duration(j.endedAt - (j.startedAt ?? j.createdAt))}` : `已运行 ${duration(now - (j.startedAt ?? j.createdAt))}`}`);
+      const v = STATE_VIEW[j.state] ?? { icon: '·', label: j.state, color: 'muted' };
+      const body: string[] = [];
+      body.push(`${theme.bold(j.name)}  ${theme.fg(v.color, `${v.icon} ${v.label}`)}${jobNote(j).length > 0 ? theme.fg(j.failure !== undefined ? 'error' : 'muted', ` · ${jobNote(j)}`) : ''}`);
+      body.push('');
+      body.push(field('类别', `${CATEGORY_LABEL[j.category] ?? j.category}${j.attempt > 1 ? theme.fg('muted', ` · 第 ${j.attempt} 次尝试`) : ''}`));
+      body.push(field('机器', `${String(d['exec'])} ${theme.fg('muted', `· ${j.spec.launcher ?? j.kind}`)}${j.handle?.['slurmJobId'] !== undefined ? theme.fg('muted', ` · Slurm ${String(j.handle['slurmJobId'])}`) : ''}`));
+      body.push(field('时间', j.endedAt !== undefined ? `用时 ${duration(j.endedAt - (j.startedAt ?? j.createdAt))}${theme.fg('muted', ` · ${duration(now - j.endedAt)} 前结束`)}` : `已运行 ${duration(now - (j.startedAt ?? j.createdAt))}`));
       if (m?.progress !== undefined) {
         const p = m.progress;
         const frac = p.total !== undefined && p.total > 0 ? Math.min(1, (p.done ?? 0) / p.total) : undefined;
-        const bar = frac === undefined ? '' : `${'▰'.repeat(Math.round(frac * 10))}${'▱'.repeat(10 - Math.round(frac * 10))} `;
-        lines.push(`进度   ${bar}${p.done ?? '?'}/${p.total ?? '?'}${p.eta === undefined ? '' : ` · ETA ${duration(p.eta * 1000)}`}`);
+        const bar = frac === undefined ? '' : `${theme.fg('accent', '▰'.repeat(Math.round(frac * 20)))}${theme.fg('dim', '▱'.repeat(20 - Math.round(frac * 20)))} `;
+        body.push(field('进度', `${bar}${p.done ?? '?'}/${p.total ?? '?'}${p.eta === undefined ? '' : theme.fg('muted', ` · 预计还要 ${duration(p.eta * 1000)}`)}`));
       }
-      if (m?.phase !== undefined) lines.push(`阶段   ${m.phase}`);
-      if (m?.metrics !== undefined) lines.push(`指标   ${Object.entries(m.metrics).slice(0, 8).map(([k, v]) => `${k} ${Number.isInteger(v) ? v : v.toPrecision(4)}`).join('   ')}`);
-      if (j.verdict !== undefined) lines.push(`判定   ${theme.fg(j.state === 'completed' ? 'success' : 'error', `${j.state} · ${j.verdict}`)}${j.exitCode === undefined ? '' : ` · exit ${j.exitCode}`}`);
-      if (j.failure !== undefined) lines.push(`类别   ${j.failure} · ${j.failureEvidence ?? ''}`);
-      if (j.summary !== undefined) lines.push(`摘要   ${j.summary}`);
-      if (j.brief !== undefined) lines.push(`委托   ${j.brief}${j.matrix === undefined ? '' : ` · 矩阵 ${j.matrix.id}[${j.matrix.cell}]`}`);
-      lines.push(`日志   ${logSources.join(' · ') || '—'}`);
-      if (j.runDir !== undefined) lines.push(`目录   ${j.runDir}`);
+      if (m?.phase !== undefined) body.push(field('阶段', m.phase));
+      if (m?.metrics !== undefined) body.push(field('指标', Object.entries(m.metrics).slice(0, 8).map(([k, val]) => `${theme.fg('muted', k)} ${Number.isInteger(val) ? val : val.toPrecision(4)}`).join('   ')));
+      if (j.exitCode !== undefined) body.push(field('退出码', String(j.exitCode)));
+      if (j.failureEvidence !== undefined) body.push(field('证据', theme.fg('error', j.failureEvidence)));
+      if (j.summary !== undefined) body.push(field('摘要', j.summary));
+      if (j.brief !== undefined) body.push(field('交代单', `${j.brief}${j.matrix === undefined ? '' : ` · 矩阵 ${j.matrix.id}[${j.matrix.cell}]`}`));
+      body.push(field('日志', logSources.join(theme.fg('dim', ' · ')) || theme.fg('muted', '—')));
+      if (j.runDir !== undefined) body.push(field('目录', theme.fg('muted', j.runDir)));
       if (debug) {
-        lines.push(theme.fg('dim', `handle ${JSON.stringify(j.handle ?? {})}`));
-        lines.push(theme.fg('dim', `command ${typeof j.spec.command === 'string' ? j.spec.command : (j.spec.command ?? []).join(' ')}`));
-        lines.push(theme.fg('dim', `adapters ${JSON.stringify(d['adapters'] ?? [])}`));
+        body.push('');
+        body.push(theme.fg('dim', `id ${j.id} · verdict ${j.verdict ?? '-'} · handle ${JSON.stringify(j.handle ?? {})}`));
+        body.push(theme.fg('dim', `command ${typeof j.spec.command === 'string' ? j.spec.command : (j.spec.command ?? []).join(' ')}`));
+        body.push(theme.fg('dim', `adapters ${JSON.stringify(d['adapters'] ?? [])}`));
       }
-      return lines.map((l) => truncateToWidth(l, width));
+      return frame(width, '作业详情', theme.fg('muted', shortJob(j.id)), body, [[['l', '看日志']], [['?', debug ? '隐藏调试' : '调试'], ['Esc', '返回列表']]]);
     };
 
     const renderLogs = (width: number): string[] => {
-      const rows = Math.max(5, (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ?? 30) - 4;
+      const height = rows() - 6;
       const all = logText.split('\n');
       const end = Math.max(0, all.length - logScroll);
-      const slice = all.slice(Math.max(0, end - rows), end);
-      return [
-        header(`日志 ${logSource ?? ''}   Tab 切换来源（${logSources.join('/')}）· ↑↓ 滚动 · Esc 返回${logScroll > 0 ? ' · 已暂停跟随' : ' · 跟随中'}`),
-        ...slice.map((l) => truncateToWidth(l, width)),
-      ];
+      const slice = all.slice(Math.max(0, end - height), end);
+      const sources = logSources.map((x) => (x === logSource ? theme.bold(theme.fg('accent', `[${x}]`)) : theme.fg('muted', x))).join(' ');
+      const follow = logScroll > 0 ? theme.fg('warning', `已暂停跟随（向上 ${logScroll} 行）`) : theme.fg('success', '● 跟随最新');
+      return frame(width, '日志', follow, [`${theme.fg('muted', '来源')} ${sources || theme.fg('muted', '—')}`, ...slice], [
+        [['↑↓', '滚动'], ['Tab', '切换来源']],
+        [['Esc', '返回详情']],
+      ]);
     };
 
     const renderApprovals = (width: number): string[] => {
-      const lines = [header('审批   y 同意 · 1/2… 选项 · n 拒绝 · Esc 返回（研究类审批只在 pi 中处理）')];
-      if (approvals.length === 0) lines.push(theme.fg('dim', '  （没有待审批事项）'));
+      const body: string[] = [];
+      if (approvals.length === 0) body.push(theme.fg('muted', '  没有待审批的事项。'));
       approvals.forEach((a, i) => {
-        lines.push(`${i === approvalSel ? '› ' : '  '}${theme.fg(a.kind === 'research' ? 'accent' : 'warning', a.kind === 'research' ? '研究' : '运维')}  ${a.title}  ${theme.fg('dim', `${a.risk} · ${debug ? a.id : shortJob(a.id)}`)}`);
-        if (i === approvalSel) {
-          for (const ev of a.evidence.slice(0, 4)) lines.push(theme.fg('dim', `      证据 ${ev}`));
+        const sel = i === approvalSel;
+        const kind = a.kind === 'research' ? theme.fg('accent', '研究') : theme.fg('warning', '运维');
+        body.push(`${sel ? theme.fg('accent', '›') : ' '} ${kind}  ${sel ? theme.bold(a.title) : a.title}  ${theme.fg('dim', debug ? a.id : shortJob(a.id))}`);
+        if (sel) {
+          for (const ev of a.evidence.slice(0, 4)) body.push(`      ${theme.fg('muted', '证据')} ${ev}`);
           const choices = (a as unknown as { action?: { choices?: { label: string }[] } }).action?.choices ?? [];
-          if (choices.length > 0) lines.push(theme.fg('accent', `      选项 ${choices.map((c, k) => `${k + 1} ${c.label}`).join(' · ')}`));
+          if (choices.length > 0) body.push(`      ${theme.fg('muted', '选项')} ${choices.map((c, k) => `${theme.fg('accent', String(k + 1))} ${c.label}`).join('   ')}`);
+          if (a.kind === 'research') body.push(`      ${theme.fg('muted', '研究类决定会改变实验结论或目标，请看清证据再批（飞书和手机上只能拒绝）')}`);
         }
       });
-      if (message.length > 0) lines.push(theme.fg('error', message));
-      return lines.map((l) => truncateToWidth(l, width));
+      const sel = approvals[approvalSel];
+      const hasChoices = ((sel as unknown as { action?: { choices?: unknown[] } } | undefined)?.action?.choices?.length ?? 0) > 0;
+      return frame(width, '待审批', approvals.length > 0 ? theme.fg('warning', `${approvals.length} 项`) : '', body, [
+        approvals.length > 0 ? [['↑↓', '选择'], ...(hasChoices ? ([['1-9', '选择选项']] as KeyHint[]) : ([['y', '同意']] as KeyHint[])), ['n', '拒绝']] : [],
+        [['Esc', '返回列表']],
+      ]);
     };
 
     return {
