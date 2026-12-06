@@ -286,7 +286,17 @@ export class Autonomy {
   // ---------------------------------------------------------------------------
   // 周期推进
 
+  /**
+   * 记账用的时间：最近一次 tick 的时间（hub 每 2 秒 tick 一次），没有 tick 过时用系统时间。
+   * 事件处理里不直接用 Date.now()，否则与 tick 的时间线不一致（测试里的“某个夜晚”会和真实日期混在一起）。
+   */
+  #lastTick: number | undefined;
+  #now(): number {
+    return this.#lastTick ?? Date.now();
+  }
+
   async tick(ctx: PackContext, now: number): Promise<void> {
+    this.#lastTick = now;
     const st = this.#state();
     const p = this.profile();
     if (p === undefined) return;
@@ -434,7 +444,7 @@ export class Autonomy {
 
   #endWindow(ctx: PackContext, owner: string, user: string): void {
     const st = this.#state();
-    const used = this.#gpuHours(Date.now());
+    const used = this.#gpuHours(this.#now());
     const rows = this.#db.prepare('SELECT action, count(*) AS c FROM research_autonomy_log WHERE at >= ? GROUP BY action').all(st.window_start ?? 0) as { action: string; c: number }[];
     this.#update({ active: 0, armed: 0 });
     this.log('window.end', { gpuHours: used });
@@ -453,7 +463,7 @@ export class Autonomy {
     const tracked = jobs[jobId];
     const profile = this.profile()?.profile;
     if (event.type === EventTypes.jobTerminal && tracked !== undefined && tracked.endedAt === undefined) {
-      const ended = Date.now();
+      const ended = this.#now();
       const hours = (tracked.gpus * Math.max(0, ended - tracked.startedAt)) / 3_600_000;
       tracked.endedAt = ended;
       this.#update({ jobs: JSON.stringify(jobs), gpu_hours: this.#state().gpu_hours + hours });
@@ -485,7 +495,7 @@ export class Autonomy {
         const job = await ctx.call<{ id: string }>(event.origin, 'exec.submit', req);
         ctx.store.indexJob(job.id, event.origin);
         if (j.matrix !== undefined) this.#matrices.rebindCell(j.matrix.id, j.matrix.cell, job.id);
-        this.#trackJob(job.id, { kind: 'oom', gpus: gpusOf(j.spec), startedAt: Date.now(), oomStep: step });
+        this.#trackJob(job.id, { kind: 'oom', gpus: gpusOf(j.spec), startedAt: this.#now(), oomStep: step });
         this.log('oom.adjust', { job: jobId, next: job.id, overrides, note: '只改引擎参数，等效 batch 不变' });
       } catch (error) {
         this.log('oom.error', { job: jobId, error: error instanceof Error ? error.message : String(error) });

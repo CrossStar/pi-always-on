@@ -3,7 +3,7 @@
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
 import type { HubClient } from '../../client/hub-client.ts';
-import { duration, shortJob, type JobSummary } from './format.ts';
+import { compareJobs, duration, shortJob, type JobSummary } from './format.ts';
 import { renderTerminalText } from './term-render.ts';
 import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, renderListView, rule, titleBar, type KeyHint } from './panel-view.ts';
 
@@ -25,7 +25,6 @@ interface Theme {
   bg?(color: string, text: string): string;
 }
 
-const RANK: Record<string, number> = { failed: 1, lost: 1, running: 2, admitting: 2, killed: 3, completed: 4 };
 
 export async function openPanel(ctx: ExtensionContext, client: HubClient): Promise<void> {
   if (ctx.mode !== 'tui') {
@@ -75,7 +74,7 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
       try {
         const groups = await client.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 100, scope: scopes[scopeIndex] });
         jobs = groups.flatMap((g) => g.jobs.map((j) => ({ ...j, exec: g.exec })));
-        jobs.sort((a, b) => (RANK[a.state] ?? 5) - (RANK[b.state] ?? 5) || b.createdAt - a.createdAt);
+        jobs.sort(compareJobs);
         approvals = (await client.call<ApprovalRow[]>('approvals.list', { status: 'pending', scope: scopes[scopeIndex] })) ?? [];
         selected = Math.min(selected, Math.max(0, jobs.length - 1));
         approvalSel = Math.min(approvalSel, Math.max(0, approvals.length - 1));

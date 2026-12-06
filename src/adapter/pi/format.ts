@@ -82,15 +82,24 @@ export function eventOneLiner(events: readonly AoEvent[]): string {
 }
 
 /** ao_inspect 不带 id：作业列表（给模型）。 */
+/** 作业的展示顺序：正在运行（含提交中、排队）在前，然后是失败/失联、已停止、已完成；同组内最近的在前。 */
+const JOB_RANK: Record<string, number> = { running: 0, admitting: 0, pending: 0, failed: 1, lost: 1, killed: 2, completed: 3 };
+
+export function compareJobs(a: Pick<JobSummary, 'state' | 'createdAt' | 'startedAt' | 'endedAt'>, b: Pick<JobSummary, 'state' | 'createdAt' | 'startedAt' | 'endedAt'>): number {
+  const rank = (JOB_RANK[a.state] ?? 4) - (JOB_RANK[b.state] ?? 4);
+  if (rank !== 0) return rank;
+  const t = (j: typeof a): number => j.endedAt ?? j.startedAt ?? j.createdAt;
+  return t(b) - t(a);
+}
+
 export function renderJobList(groups: { exec: string; jobs: JobSummary[]; error?: string }[], now = Date.now()): string {
   const lines: string[] = [];
-  for (const g of groups) {
-    if (g.error !== undefined) lines.push(`[${g.exec}] unreachable: ${g.error}`);
-    for (const j of g.jobs.slice(0, 30)) {
-      const age = j.endedAt !== undefined ? `ended ${duration(now - j.endedAt)} ago` : `running ${duration(now - (j.startedAt ?? j.createdAt))}`;
-      const extra = [j.verdict, j.failure, j.exitCode === undefined ? undefined : `exit=${j.exitCode}`].filter((x) => x !== undefined).join(' ');
-      lines.push(`${j.id} [${g.exec}] ${j.name} ${j.category} ${j.state}${extra.length > 0 ? ` (${extra})` : ''} · ${age}`);
-    }
+  for (const g of groups) if (g.error !== undefined) lines.push(`[${g.exec}] unreachable: ${g.error}`);
+  const all = groups.flatMap((g) => g.jobs.map((j) => ({ ...j, exec: g.exec }))).sort(compareJobs);
+  for (const j of all.slice(0, 30)) {
+    const age = j.endedAt !== undefined ? `ended ${duration(now - j.endedAt)} ago` : `running ${duration(now - (j.startedAt ?? j.createdAt))}`;
+    const extra = [j.verdict, j.failure, j.exitCode === undefined ? undefined : `exit=${j.exitCode}`].filter((x) => x !== undefined).join(' ');
+    lines.push(`${j.id} [${j.exec}] ${j.name} ${j.category} ${j.state}${extra.length > 0 ? ` (${extra})` : ''} · ${age}`);
   }
   return lines.length === 0 ? 'No jobs.' : lines.join('\n');
 }

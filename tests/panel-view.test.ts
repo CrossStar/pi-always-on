@@ -32,3 +32,20 @@ test('panel list: empty task scope explains what to do; notes translate verdicts
   assert.equal(jobNote({ verdict: 'consistent' } as never), '');
   assert.equal(jobNote({ failure: 'infra', verdict: 'consistent' } as never), '节点或集群故障');
 });
+
+test('job order: running first, then failures, stopped, completed; newest first within a group', async () => {
+  const { compareJobs } = await import('../src/adapter/pi/format.ts');
+  const js = [
+    { id: 'done-old', state: 'completed', createdAt: 1, endedAt: 10 },
+    { id: 'failed', state: 'failed', createdAt: 2, endedAt: 20 },
+    { id: 'run-old', state: 'running', createdAt: 3, startedAt: 3 },
+    { id: 'killed', state: 'killed', createdAt: 4, endedAt: 40 },
+    { id: 'done-new', state: 'completed', createdAt: 5, endedAt: 50 },
+    { id: 'run-new', state: 'running', createdAt: 6, startedAt: 6 },
+    { id: 'queued', state: 'admitting', createdAt: 7 },
+  ] as never[];
+  assert.deepEqual(
+    [...js].sort(compareJobs).map((j: { id: string }) => j.id),
+    ['queued', 'run-new', 'run-old', 'failed', 'killed', 'done-new', 'done-old'],
+  );
+});
