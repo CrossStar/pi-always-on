@@ -426,7 +426,8 @@ export class Autonomy {
     const st = this.#state();
     let running = 0;
     for (const j of Object.values(this.#jobs()) as (AutoJob & { endedAt?: number })[]) {
-      if (j.endedAt === undefined) running += (j.gpus * (now - j.startedAt)) / 3_600_000;
+      // 时长不能为负：开始时间与 now 可能来自不同时钟（时钟回拨、测试里注入的 now），负数会把预算“退”回去
+      if (j.endedAt === undefined) running += (j.gpus * Math.max(0, now - j.startedAt)) / 3_600_000;
     }
     return st.gpu_hours + running;
   }
@@ -453,7 +454,7 @@ export class Autonomy {
     const profile = this.profile()?.profile;
     if (event.type === EventTypes.jobTerminal && tracked !== undefined && tracked.endedAt === undefined) {
       const ended = Date.now();
-      const hours = (tracked.gpus * (ended - tracked.startedAt)) / 3_600_000;
+      const hours = (tracked.gpus * Math.max(0, ended - tracked.startedAt)) / 3_600_000;
       tracked.endedAt = ended;
       this.#update({ jobs: JSON.stringify(jobs), gpu_hours: this.#state().gpu_hours + hours });
       this.log('job.end', { job: jobId, state: event.payload['state'], failure: event.payload['failure'] }, hours);
