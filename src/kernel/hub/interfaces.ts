@@ -171,6 +171,8 @@ export interface Channel {
 export interface AgentPort {
   status(): Record<string, unknown>;
   ask(owner: string, question: string): Promise<string>;
+  /** 支持工作区对话（W3）：agent.post 的消息作为 kernel.agent.post 事件交给 agent 队列。 */
+  readonly workspace?: boolean;
   /** 刷新缓存的宿主状态（异机宿主经 RPC 查询）。 */
   refresh?(): Promise<void>;
 }

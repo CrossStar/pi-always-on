@@ -14,6 +14,7 @@ import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parse
 import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
+import { DEFAULT_REQUEST_WINDOW_MS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 
 export interface HubConfig {
@@ -33,6 +34,10 @@ export interface HubConfig {
   agentSnapshotDir?: string;
   /** 接任时下发给 agent 宿主的配置（模型、预算、限额）。 */
   agentHostConfig?: Record<string, unknown>;
+  /** 同上，但每次接任时重算（例如没有单独配置 agent 模型时用 docs.models.set 设的模型）；优先于 agentHostConfig。 */
+  agentHostConfigFn?: () => Record<string, unknown> | undefined;
+  /** 工作区 agent 的 cite 窗口：用户的消息在这么久之内才算“刚要求过”（毫秒，默认 30 分钟，W3）。 */
+  agentRequestWindowMs?: number;
   /** 会话离线多久后，它负责的事件转给 agent（毫秒）。 */
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
@@ -65,7 +70,7 @@ export type Scope = 'task' | 'session' | 'project' | 'all';
 
 const CLAIM_RECLAIM_MS = 120_000;
 
-export class HubService {
+export class HubService implements WorkspaceHub {
   readonly store: HubStore;
   /** 图形客户端的事件订阅（gateway.md §4.3）。 */
   readonly feed: ClientFeed;
@@ -89,6 +94,8 @@ export class HubService {
   agent: AgentPort | undefined;
   /** 值班令牌与宿主在线状态（§12.4）。 */
   readonly agentDuty: AgentDuty;
+  /** 后台 agent 的工作区动作（W3）。 */
+  readonly workspace: WorkspaceActions;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -110,9 +117,10 @@ export class HubService {
       enabled: () => this.config.agentEnabled === true,
       ...(config.agentOfflineReminderMs === undefined ? {} : { offlineReminderMs: config.agentOfflineReminderMs }),
       ...(config.agentSnapshotDir === undefined ? {} : { snapshotDir: config.agentSnapshotDir }),
-      hostConfig: () => this.config.agentHostConfig,
+      hostConfig: () => this.config.agentHostConfigFn?.() ?? this.config.agentHostConfig,
       log: (line) => this.#log(line),
     });
+    this.workspace = new WorkspaceActions(this);
     for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open);
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
@@ -297,6 +305,13 @@ export class HubService {
         this.#log(`[pack] ${pack.name} onEvent failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    // agent 在工作区里设的提醒到点：叫醒这个工作区的 agent（W3；命令定时器只跑命令）
+    if (event.type === EventTypes.timerDue && event.subject.timer !== undefined && event.payload['error'] === undefined && this.agent?.workspace === true) {
+      const task = this.store.kvGet('agent-timer', event.subject.timer);
+      if (task !== undefined && task === event.owner && event.payload['kind'] !== 'command') {
+        this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:${event.id}`, subject: { timer: event.subject.timer }, payload: { timer: event.subject.timer, text: event.payload['text'] }, owner: task, user: event.user });
+      }
+    }
   }
 
   /** 有图形客户端在前台：用户就在电脑前，不再往手机推（gateway.md §4.2）。 */
@@ -307,6 +322,8 @@ export class HubService {
 
   #consumerFor(event: AoEvent, presence: Presence | 'offline'): string {
     // 任务的事件始终进任务队列：换会话、换主驾驶都不用搬动（D35）
+    // 例外：发给后台 agent 的工作区消息只交给 agent（宿主离线时留在队列里，上线后认领，W3）
+    if (event.type === EventTypes.agentPost) return 'agent';
     if (isTaskId(event.owner)) return `task:${event.owner}`;
     // 图形客户端不认领队列：它名下的事件按离线处理（交给 agent 或进摘要）
     if (presence !== 'offline' && this.#sessions.get(event.owner)?.ui !== true) return `session:${event.owner}`;
@@ -629,6 +646,9 @@ export class HubService {
   }
 
   #grantMapping(action: Record<string, unknown>): GrantMapping | undefined {
+    // 内核的动作：agent 设定时（提议授权与取消定时器没有对应的授权类别，总是问）
+    if (action['type'] === 'timer.create') return { action: 'timer.create' };
+    if (action['type'] === 'grant.create' || action['type'] === 'timer.cancel') return undefined;
     for (const pack of this.#packs) {
       try {
         const m = pack.grantFor?.(action, this.#ctx());
@@ -902,11 +922,128 @@ export class HubService {
   }
 
   async executeAction(action: Record<string, unknown>): Promise<unknown> {
+    const result = await this.#executeAction(action);
+    // 工作区 agent 发起的动作（直接做、审批通过、授权自动批准都走这里）：登记作业、在对话里记卡片
+    const ws = action['ws'];
+    if (typeof ws === 'string' && isTaskId(ws)) {
+      const r = result as { id?: unknown } | undefined;
+      if (action['type'] === 'submit' && typeof r?.id === 'string') this.store.indexJob(r.id, this.resolveExec(String(action['exec'])));
+      if (action['type'] === 'timer.create' && typeof r?.id === 'string') this.store.kvSet('agent-timer', r.id, ws);
+      try {
+        const c = resultCard(action, result);
+        if (c !== undefined) this.say(ws, 'agent', c.text, c.card);
+      } catch (error) {
+        this.#log(`[conversation] ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return result;
+  }
+
+  async #executeAction(action: Record<string, unknown>): Promise<unknown> {
+    // 内核自己的动作（工作区 agent 的定时器与授权提议，W3）
+    switch (action['type']) {
+      case 'timer.create': {
+        const t = (action['timer'] ?? {}) as { text: string; in?: string; at?: number; cron?: string; tz?: string; command?: TimerCommand };
+        const req: Parameters<Timers['create']>[0] = { owner: String(action['owner']), user: String(action['user']), kind: t.command !== undefined ? 'command' : t.cron === undefined ? 'followup' : 'schedule', text: t.text };
+        if (t.command !== undefined) req.command = t.command;
+        if (t.in !== undefined) req.in = t.in;
+        if (t.at !== undefined) req.at = t.at;
+        if (t.cron !== undefined) req.cron = t.cron;
+        if (t.tz !== undefined) req.tz = t.tz;
+        return this.timers.create(req);
+      }
+      case 'timer.cancel': {
+        const raw = String(action['timer']);
+        const id = resolveId(raw, this.timers.list().map((x) => x.id)) ?? raw;
+        const row = this.timers.get(id);
+        if (row === undefined || row.owner !== action['owner']) throw new Error(`timer ${raw} does not belong to this workspace`);
+        this.timers.setStatus(id, 'done');
+        return { ok: true, id };
+      }
+      case 'grant.create': {
+        const owner = String(action['owner']);
+        const g = action['grant'] as { action: string; scope: unknown; maxUses?: number; expiresAt?: number; condition?: Record<string, unknown> };
+        const created = this.grants.create({
+          owner,
+          action: g.action,
+          scope: parseGrantScope(g.scope),
+          createdBy: 'approval',
+          ...(g.maxUses === undefined ? {} : { maxUses: g.maxUses }),
+          ...(g.expiresAt === undefined ? {} : { expiresAt: g.expiresAt }),
+          ...(g.condition === undefined ? {} : { condition: g.condition }),
+          ...(typeof action['note'] === 'string' ? { note: action['note'].slice(0, 500) } : {}),
+        });
+        this.feed.changed('grant', created.id);
+        if (isTaskId(owner)) this.say(owner, 'system', `新的授权 ${created.id}：${grantSummary(created, this.#grantLabel(created.action))}`, { type: 'grant-created', grant: created.id, action: created.action });
+        return this.grantView(created);
+      }
+      default:
+        break;
+    }
     for (const pack of this.#packs) {
       const r = pack.executeAction?.(action, this.#ctx());
       if (r !== undefined) return r;
     }
     throw new Error(`no pack handles action ${String(action['type'])}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // 工作区 agent 用到的 hub 能力（WorkspaceHub，W3）
+
+  /** 工作区文件与命令所在的 exec：hub 所在机器的 exec，没有时为默认 exec。 */
+  workspaceExec(): string {
+    return this.config.localExec ?? this.config.defaultExec;
+  }
+
+  /** 用户此刻在场：任务主驾驶在场，或有图形客户端在前台。 */
+  userPresent(task: string): boolean {
+    return this.presenceOf(task) === 'present' || this.#uiPresent();
+  }
+
+  grantLabel(action: string): string {
+    return this.#grantLabel(action);
+  }
+
+  grantActionIds(): string[] {
+    return this.grantActions().map((a) => a.id);
+  }
+
+  admitFor(method: string, params: Record<string, unknown>, owner: string): AdmissionDecision {
+    return this.#admit(method, params, owner);
+  }
+
+  prepareFor(method: string, params: Record<string, unknown>): Record<string, unknown> {
+    let out = params;
+    for (const pack of this.#packs) if (pack.prepare !== undefined) out = pack.prepare(method, out, this.#ctx());
+    return out;
+  }
+
+  /** 发起审批（先找授权）；与会话侧的审批同一条路径。 */
+  requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> } {
+    return this.#request(req);
+  }
+
+  requestWindowMs(): number {
+    return this.config.agentRequestWindowMs ?? DEFAULT_REQUEST_WINDOW_MS;
+  }
+
+  /** 作业 ID（可以是短 ID）所在的 exec。 */
+  async locateJob(rawId: string): Promise<{ exec: string; id: string }> {
+    const known = this.store.execForJob(rawId);
+    if (known !== undefined) return { exec: known, id: rawId };
+    for (const exec of this.links.keys()) {
+      try {
+        const jobs = await this.callExec<{ id: string }[]>(exec, 'exec.jobs', { limit: 1_000 });
+        const id = resolveId(rawId, jobs.map((j) => j.id));
+        if (id !== undefined) {
+          this.store.indexJob(id, exec);
+          return { exec, id };
+        }
+      } catch {
+        // 该 exec 不可达
+      }
+    }
+    throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${rawId}`);
   }
 
   async #onChannelAction(value: Record<string, unknown>, _user: string): Promise<string | undefined> {
@@ -1384,24 +1521,7 @@ export class HubService {
       }
       return out;
     });
-    const locate = async (rawId: string): Promise<{ exec: string; id: string }> => {
-      const known = this.store.execForJob(rawId);
-      if (known !== undefined) return { exec: known, id: rawId };
-      // 短 ID：在各 exec 的作业列表里解析
-      for (const exec of this.links.keys()) {
-        try {
-          const jobs = await this.callExec<{ id: string }[]>(exec, 'exec.jobs', { limit: 1_000 });
-          const id = resolveId(rawId, jobs.map((j) => j.id));
-          if (id !== undefined) {
-            this.store.indexJob(id, exec);
-            return { exec, id };
-          }
-        } catch {
-          // 该 exec 不可达
-        }
-      }
-      throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${rawId}`);
-    };
+    const locate = (rawId: string): Promise<{ exec: string; id: string }> => this.locateJob(rawId);
     h.set('jobs.get', async (p) => {
       const { exec, id } = await locate((p as { id: string }).id);
       return { exec, ...(await this.callExec<Record<string, unknown>>(exec, 'exec.job', { id })) };
@@ -1537,6 +1657,17 @@ export class HubService {
       const via = cls === 'remote-device' ? 'phone' : cls === 'local-ui' ? 'desk' : 'pi';
       const message = this.say(task, 'user', text);
       const agent = this.agent;
+      if (agent !== undefined && agent.workspace === true) {
+        // 工作区 agent（W3）：消息作为事件交给 agent 队列，宿主认领后在这个工作区的对话里处理；
+        // 回答与卡片经 agent.message 推送。用户可以发完就走，宿主暂时离线时上线后再处理。
+        const t = this.store.task(task)!;
+        this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:msg:${message.id}`, subject: {}, payload: { message: message.id, text, via }, owner: task, user: t.user });
+        if (!this.agentDuty.online) {
+          const note = this.say(task, 'system', '后台 agent 暂时不在线：消息已保存，它上线后会接着处理。');
+          return { message, agent: true, note };
+        }
+        return { message, agent: true };
+      }
       if (agent !== undefined) {
         // 回答经 agent.message 推送；这里不等
         void agent.ask(task, text).then(

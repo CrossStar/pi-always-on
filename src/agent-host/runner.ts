@@ -90,6 +90,11 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     task: (id) => api.task(id),
     duty: (id) => api.duty(id),
     dutyNote: (id, text) => api.dutyNote(id, text),
+    wsInfo: (task) => api.wsInfo(task),
+    wsMessages: (p) => api.wsMessages(p),
+    wsSay: (p) => api.wsSay(p),
+    wsFiles: (p) => api.wsFiles(p),
+    wsAct: (p) => api.wsAct(p),
   };
 
   function serial(fn: () => Promise<void>): Promise<void> {
@@ -124,7 +129,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
 
   async function startHost(config: Record<string, unknown> | undefined): Promise<void> {
     const merged = { ...(o.config ?? {}), ...(config ?? {}) } as Omit<AgentHostConfig, 'storageDir'>;
-    if (merged.models?.default?.model === undefined) throw new Error('no agent models configured (hub.agent.models.default)');
+    if (merged.models?.default?.model === undefined) throw new Error('no agent models configured (hub.agent.models.default, or a model chosen with docs.models.set)');
     lastConfig = config;
     state = 'starting';
     const h = createAgentHost({ ...merged, storageDir: o.storageDir }, view, o.deps ?? {});

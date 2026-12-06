@@ -104,9 +104,9 @@ logs.unfollow { stream }
 | 审批 | `approvals.list` · `approvals.answer` | 信任等级在 `approvals.answer` 内检查 |
 | 交代单 | `duties.list/get/create/update` | 表单向导生成交代单 |
 | 定时器 | `timers.list/create/cancel` | |
-| agent | `agent.status` · `agent.ask` · `agent.history` · `agent.post` | 按任务的对话记录用于客户端的聊天界面（W2） |
+| agent | `agent.status` · `agent.ask` · `agent.history` · `agent.post` | 按任务的对话记录用于客户端的聊天界面（W2）。W3：启用后台 agent 时 `agent.post` 的消息交给该工作区的 agent，它用工作区工具做事，回复与卡片（`batch`、`job`、`timer`、`file`、`approval`、`grant`）经 `agent.message` 推送；宿主侧另有 `agent.wsInfo/wsMessages/wsSay/wsFiles/wsAct`（带值班令牌，风险判定在 hub，design.md §12.8） |
 | 自主 | `research.autonomy.status/draft/confirm/off` | `confirm` 只允许 `local-ui` |
-| 文档批处理 | `docs.files.list/read` · `docs.batch.create/list/get/resume` · `docs.review.set` · `docs.models.providers/get/set/test` | docs 包（framework.md F1）；包的方法名以包名为前缀；`docs.models.*` 是 docs 包自己的模型设置（国内 OpenAI 兼容厂商，key 写 `secrets.env`），与后台 agent 的 `setup.models.*` 分开 |
+| 文档批处理 | `docs.files.list/read` · `docs.batch.create/list/get/resume` · `docs.review.set` · `docs.models.providers/get/set/test` | docs 包（framework.md F1）；包的方法名以包名为前缀；`docs.models.*` 是 docs 包自己的模型设置（国内 OpenAI 兼容厂商，key 写 `secrets.env`），与后台 agent 的 `setup.models.*` 分开；没有单独配置 agent 模型时，后台 agent 借用这里设的模型（W3） |
 | 早报 | `digest.get` · `reports.latest` **新** | |
 | 配置 | `setup.*` **新**，见 §6 | 只允许 `local-ui` |
 | 协议 | `api.describe` **新** | 返回 api 版本、方法列表和 schema 哈希 |

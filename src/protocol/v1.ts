@@ -441,12 +441,52 @@ export const AgentMessage = Type.Object({
   task: Str,
   role: Lits(['user', 'agent', 'system'] as const),
   text: Str,
-  /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence 等。 */
+  /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence、job、timer、file 等。 */
   card: Opt(OpenObject),
   at: Ms,
 });
 
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
+
+// 工作区（W3）
+const AgentMessageLine = Type.Object({ id: Int, role: Lits(['user', 'agent', 'system'] as const), text: Str, card: Opt(OpenObject), at: Ms });
+const WorkspaceInfo = Type.Object({
+  task: Str,
+  title: Str,
+  project: Opt(Str),
+  exec: Str,
+  present: Bool,
+  grants: Type.Array(Type.Object({ id: Str, action: Str, label: Str, remaining: Opt(Int), expiresAt: Opt(Ms) })),
+  duties: Type.Array(Type.Object({ id: Str, title: Str, fields: OpenObject })),
+  requestWindowMinutes: Int,
+  outputDirs: StrList,
+});
+const Command = Type.Union([Str, StrList]);
+const WsAction = Type.Union([
+  Type.Object({ kind: Type.Literal('batch.create'), name: Str, instruction: Str, schema: OpenObject, dir: Opt(Str), files: Opt(StrList) }),
+  Type.Object({ kind: Type.Literal('batch.resume'), batch: Str, onlyFailed: Opt(Bool) }),
+  Type.Object({ kind: Type.Literal('run.submit'), name: Str, category: JobCategory, command: Command, cwd: Opt(Str), launcher: Opt(Str) }),
+  Type.Object({ kind: Type.Literal('job.stop'), job: Str }),
+  Type.Object({
+    kind: Type.Literal('timer.create'),
+    text: Str,
+    in: Opt(Str),
+    at: Opt(Ms),
+    cron: Opt(Str),
+    tz: Opt(Str),
+    command: Opt(Type.Object({ command: Command, cwd: Opt(Str), category: Opt(Lits(['prep', 'check', 'analysis'] as const)) })),
+  }),
+  Type.Object({ kind: Type.Literal('timer.cancel'), timer: Str }),
+  Type.Object({ kind: Type.Literal('file.write'), path: Str, content: Str }),
+  Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
+]);
+const WsActResult = Type.Object({
+  status: Lits(['done', 'approval', 'denied', 'failed'] as const),
+  text: Str,
+  via: Opt(Str),
+  result: Opt(Type.Unknown()),
+  approval: Opt(Str),
+});
 const PendingApproval = Type.Object({ pendingApproval: Str });
 
 // ---------------------------------------------------------------------------
@@ -675,6 +715,20 @@ export const METHODS = {
     Nullable(Type.Object({ id: Str, title: Str, fields: OpenObject, notes: Type.Array(Type.Object({ at: Ms, by: Str, text: Str })) })),
   ),
   'agent.dutyNote': m(Type.Object({ token: Opt(Int), id: Str, text: Str }), Ok),
+  // 工作区（W3）：任务对话与工具；风险判定在 hub（直接做 / 依据授权 / 发审批卡）
+  'agent.wsInfo': m(Type.Object({ token: Opt(Int), task: Str }), WorkspaceInfo),
+  'agent.wsMessages': m(Type.Object({ token: Opt(Int), task: Str, after: Opt(Int), limit: Opt(Int) }), Type.Array(AgentMessageLine)),
+  'agent.wsSay': m(Type.Object({ token: Opt(Int), task: Str, text: Str, role: Opt(Lits(['agent', 'system'] as const)), card: Opt(OpenObject) }), Ok),
+  'agent.wsFiles': m(
+    Type.Object({ token: Opt(Int), task: Str, op: Lits(['list', 'read'] as const), path: Opt(Str), maxChars: Opt(Int) }),
+    OpenObject,
+    'list 返回 { dir, entries }，read 返回 { path, text, truncated, … }；路径限工作区文件夹或用户在对话里给过的绝对路径',
+  ),
+  'agent.wsAct': m(
+    Type.Object({ token: Opt(Int), task: Str, action: WsAction, cite: Opt(Type.Object({ message: Int, quote: Str })) }),
+    WsActResult,
+    'spend：在场或 cite 有效→直接做，否则先找授权再发审批；redo：cite 或授权；stop：只看授权；写文件只到 输出/ outputs/；提议授权总是审批',
+  ),
 
   // 科研包（research.*）：只对已 session.hello 的连接开放
   'research.autonomy.draft': m(Type.Object({ profile: AutonomyProfile }), Type.Object({ hash: Str, errors: StrList, summary: Str })),

@@ -50,7 +50,7 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   });
   /** 只读：宿主配置中的模型列表（`agent doctor` 用）与 hub 时间。 */
   h.set('agent.config', () => {
-    const cfg = hub.config.agentHostConfig as { models?: { default?: { model?: string }; roles?: Record<string, { model?: string }>; fallback?: string[] } } | undefined;
+    const cfg = (hub.config.agentHostConfigFn?.() ?? hub.config.agentHostConfig) as { models?: { default?: { model?: string }; roles?: Record<string, { model?: string }>; fallback?: string[] } } | undefined;
     const models = new Set<string>();
     if (cfg?.models?.default?.model !== undefined) models.add(cfg.models.default.model);
     for (const r of Object.values(cfg?.models?.roles ?? {})) if (r.model !== undefined) models.add(r.model);
@@ -78,6 +78,15 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
     await ops.dutyNote(String(p['id']), String(p['text']));
     return { ok: true };
   });
+  // 工作区（W3）
+  guarded('agent.wsInfo', (p) => ops.wsInfo(String(p['task'])));
+  guarded('agent.wsMessages', (p) => ops.wsMessages({ task: String(p['task']), ...(typeof p['after'] === 'number' ? { after: p['after'] } : {}), ...(typeof p['limit'] === 'number' ? { limit: p['limit'] } : {}) }));
+  guarded('agent.wsSay', async (p) => {
+    await ops.wsSay(p as unknown as Parameters<AgentOps['wsSay']>[0]);
+    return { ok: true };
+  });
+  guarded('agent.wsFiles', (p) => ops.wsFiles(p as unknown as Parameters<AgentOps['wsFiles']>[0]));
+  guarded('agent.wsAct', (p) => ops.wsAct(p as unknown as Parameters<AgentOps['wsAct']>[0]));
 
   // 会话侧：迁移宿主（/ao agent move）。宿主连接不能调用。
   h.set('agent.move', async (params, ctx) => {

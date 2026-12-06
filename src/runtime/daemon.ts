@@ -177,12 +177,13 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           log(`[hub] feishu channel disabled: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      const docsPack = new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting) });
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
         execs,
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
-        packs: [new ResearchHubPack(), new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting) })],
+        packs: [new ResearchHubPack(), docsPack],
         channels,
         agentEnabled: config.hub.agentEnabled,
         idleAwayMs: config.hub.idleAwayMinutes * 60_000,
@@ -193,8 +194,17 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (config.hub.quietHours !== undefined) hubConfig.quietHours = config.hub.quietHours;
       if (config.hub.reports !== undefined) hubConfig.reports = config.hub.reports;
       hubConfig.agentSnapshotDir = join(home, 'agent-snapshots');
-      const agentHostConfig = hubAgentHostConfig(config.hub.agent);
-      if (agentHostConfig !== undefined) hubConfig.agentHostConfig = agentHostConfig;
+      // 每次接任时重算：没有 hub.agent.models 时用 docs.models.set 设的模型（运行中改了也生效）
+      hubConfig.agentHostConfigFn = () => {
+        let docsModel: ReturnType<DocsHubPack['configuredModel']>;
+        try {
+          docsModel = docsPack.configuredModel();
+        } catch {
+          docsModel = undefined;
+        }
+        return hubAgentHostConfig(config.hub.agent, docsModel);
+      };
+      if (config.hub.agent?.requestWindowMinutes !== undefined) hubConfig.agentRequestWindowMs = config.hub.agent.requestWindowMinutes * 60_000;
       if (config.hub.agent?.offlineReminderMinutes !== undefined) hubConfig.agentOfflineReminderMs = config.hub.agent.offlineReminderMinutes * 60_000;
       hub = new HubService(hubConfig);
       hubRef = hub;
@@ -326,11 +336,11 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (agentCfg?.enabled === true) {
         hub.agent = hub.agentDuty.port();
         const where = agentCfg.host ?? 'self';
-        if (agentCfg.models === undefined) log('[agent] WARNING hub.agent.models.default is not set; hosts cannot start');
+        if (hub.config.agentHostConfigFn?.() === undefined) log('[agent] WARNING no agent model: set hub.agent.models.default, or choose a model with docs.models.set (the agent then uses it); hosts cannot start');
         if (where === 'self' || where === config.origin) {
           try {
             agent = await startInProcessAgent(hub, { config, version: VERSION, log });
-            log(`[agent] in-process host started (model ${agentCfg.models?.default.model ?? '?'})`);
+            log(`[agent] in-process host started (model ${String((hub.config.agentHostConfigFn?.()?.['models'] as { default?: { model?: string } } | undefined)?.default?.model ?? '?')})`);
           } catch (error) {
             log(`[agent] FAILED to start: ${error instanceof Error ? error.message : String(error)} (events go to digests)`);
             agent = undefined;

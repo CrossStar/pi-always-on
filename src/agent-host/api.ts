@@ -4,8 +4,10 @@
 
 import type { AoEvent, Severity } from '../kernel/domain/event.ts';
 import type { AttachResult } from '../kernel/hub/agent-duty.ts';
+import type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
 
 export type { AttachResult } from '../kernel/hub/agent-duty.ts';
+export type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
 
 export interface AgentClaim {
   batchId: string;
@@ -45,6 +47,18 @@ export interface AgentHubApi {
   task(id: string): Promise<{ id: string; title: string; project?: string } | undefined>;
   duty(id: string): Promise<{ id: string; title: string; fields: Record<string, unknown>; notes: { at: number; by: string; text: string }[] } | undefined>;
   dutyNote(id: string, text: string): Promise<void>;
+
+  // 工作区（W3）：任务的对话与工具；风险判定全在 hub（kernel/hub/agent-actions.ts）
+  /** 工作区概况：文件夹、用户是否在场、有效授权、交代单。 */
+  wsInfo(task: string): Promise<WorkspaceInfo>;
+  /** 对话里 after 之后的消息（正序）。 */
+  wsMessages(params: { task: string; after?: number; limit?: number }): Promise<WorkspaceMessage[]>;
+  /** 在对话里说一句（agent 的回答，或系统说明）；经 agent.message 推给界面与手机。 */
+  wsSay(params: { task: string; text: string; role?: 'agent' | 'system'; card?: Record<string, unknown> }): Promise<void>;
+  /** 列目录 / 读文字（限工作区文件夹，或用户在对话里给过的绝对路径）。 */
+  wsFiles(params: { task: string; op: 'list' | 'read'; path?: string; maxChars?: number }): Promise<Record<string, unknown>>;
+  /** 有副作用的工作区动作：hub 按风险等级判定（直接做 / 依据授权 / 发审批卡）。 */
+  wsAct(params: { task: string; action: WsAction; cite?: WsCite }): Promise<WsActResult>;
 }
 
 /** hub → 宿主请求的处理函数。 */
@@ -81,6 +95,16 @@ export interface DutyHubApi extends AgentHubApi {
   close(): void;
 }
 
+/** 自定义 OpenAI 兼容的模型服务（例如国内厂商或自建网关）：key 从宿主的环境变量 keyEnv 读取，不离开宿主。 */
+export interface CustomProviderConfig {
+  id: string;
+  name?: string;
+  /** OpenAI 兼容的 baseUrl（一般以 /v1 结尾）。 */
+  baseUrl: string;
+  keyEnv: string;
+  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[];
+}
+
 /** 按角色配置的模型（D30）。 */
 export interface ModelChoice {
   model: string; // "provider/model"
@@ -97,6 +121,8 @@ export interface AgentHostConfig {
   /** pi-durable 存储目录（必须在本地盘）。 */
   storageDir: string;
   models: AgentModelsConfig;
+  /** 自定义 OpenAI 兼容的模型服务；模型写成 "<id>/<model>"。 */
+  providers?: CustomProviderConfig[];
   /** 每日花费上限（美元）；超出后只做规则处理。 */
   dailyBudgetUsd?: number;
   /** 每个任务每日唤醒上限。 */

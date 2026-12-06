@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxResponseStep } from '@earendil-works/pi-ai/providers/faux';
 
-import type { AgentClaim, AgentHostConfig, AgentHubApi, ApprovalAnswer } from '../src/agent-host/api.ts';
+import type { AgentClaim, AgentHostConfig, AgentHubApi, ApprovalAnswer, WorkspaceInfo, WorkspaceMessage, WsActResult } from '../src/agent-host/api.ts';
 import { createAgentHost, projectRelativePath } from '../src/agent-host/host.ts';
 import { NETWORK_FS_MAGIC, networkFsName } from '../src/agent-host/fs-check.ts';
 import type { AoEvent, Severity } from '../src/kernel/domain/event.ts';
@@ -88,6 +88,20 @@ class FakeAgentHubApi implements AgentHubApi {
   }
   async dutyNote(id: string, text: string): Promise<void> {
     this.notes.push({ id, text });
+  }
+  // 工作区（W3）：值班测试用不到
+  async wsInfo(task: string): Promise<WorkspaceInfo> {
+    return { task, title: '复现 GRPO', exec: 'moon', present: false, grants: [], duties: [], requestWindowMinutes: 30, outputDirs: ['输出', 'outputs'] };
+  }
+  async wsMessages(): Promise<WorkspaceMessage[]> {
+    return [];
+  }
+  async wsSay(): Promise<void> {}
+  async wsFiles(): Promise<Record<string, unknown>> {
+    return {};
+  }
+  async wsAct(): Promise<WsActResult> {
+    return { status: 'denied', text: 'not in this test' };
   }
 }
 

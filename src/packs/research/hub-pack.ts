@@ -82,6 +82,9 @@ type RetryPlan = {
 const RESEARCH_GRANT_ACTIONS: readonly GrantActionDef[] = [
   { id: 'submit.smoke', label: '无人值守提交 smoke 作业' },
   { id: 'submit.explore', label: '无人值守提交探索作业' },
+  { id: 'submit.check', label: '无人值守提交检查作业' },
+  { id: 'submit.analysis', label: '无人值守提交分析作业' },
+  { id: 'submit.prep', label: '无人值守提交准备作业' },
 ];
 
 export class ResearchHubPack implements HubPack {

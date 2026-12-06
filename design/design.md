@@ -828,6 +828,29 @@ interface BackgroundAgent {
 - `/ao agent status`：宿主位置、在线状态、今日花费、待处理事件数。
 - 在飞书中回复机器人消息，也能向后台 agent 提问。
 
+### 12.8 工作区对话与工作区工具（W3，D37）
+
+ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区对话里说一句话就可以离开，后台 agent 继续做事。
+
+- **投递**：`agent.post` 存下用户消息后发一条 `kernel.agent.post` 事件，只交给 `agent` 队列（不进 pi 的任务收件箱）。宿主离线时留在队列里，上线后认领；hub 回一条系统行“暂时不在线”。宿主在 `pumpOnce` 里把这类事件分出来，进该任务的**工作区对话**（每个任务一条 pi-durable 对话，chat 角色的模型），输入里带工作区概况（文件夹、用户在不在、有效授权、交代单）、上次以来的对话记录（含卡片与系统行）和新消息；requestId = 事件 ID，按 SeenDoc 去重。agent 设的提醒（`ws_timer` 的 followup / cron）到点时同样发 `kernel.agent.post` 叫醒它。
+- **回答**：一轮结束时宿主把回答经 `agent.wsSay` 记进 `agent_messages`，hub 推 `agent.message` 给订阅的界面，并经中继密封推给手机；没能回答时记一条系统行。预算用完、唤醒次数到上限、宿主暂停时不调用模型，每天每种原因在对话里说明一次。
+- **工具**（`src/agent-host/host.ts`，都经 `agent.ws*` 调 hub）：`ws_files`（列目录 / 读文字）、`ws_batch`（start / resume / redo；fields → JSON schema）、`ws_run`（submit 需 category / stop）、`ws_timer`（create / cancel，可带命令）、`ws_write`（只写 `<文件夹>/输出/` 或 `outputs/`）、`ws_brief`（read / propose），外加只读的 `ao_inspect`。
+- **风险判定全在 hub**（`src/kernel/hub/agent-actions.ts`，宿主绕不过去）：
+
+| 动作 | 风险 | 规则 |
+|---|---|---|
+| 列目录、读文件、读交代与授权 | read | 直接做；路径限工作区文件夹，或用户在对话里给过的绝对路径（或其至少两级的上级目录） |
+| 开始 / 续跑批量处理、提交作业、设定时、取消定时 | spend | 用户在场（主驾驶在场或图形客户端在前台）→ 直接做；否则 cite 有效 → 直接做；否则走审批：先找授权（`docs.batch`、`submit.<类别>`、`timer.create`），有就用掉一次并记 `kernel.grant.used`，没有就发审批卡 |
+| 只重做失败项 | reversible | cite 有效 → 直接做；否则审批（授权 `docs.redo`） |
+| 停止作业 | irreversible | 只看授权 `stop`，否则审批；在场与 cite 都不算；只能停本工作区的作业 |
+| 写文件 | reversible | 只写进输出目录，扩展名 txt/md/csv/tsv/json，≤ 2 MB；exec 按真实路径核对（拒绝指出去的符号链接），`wx` 打开，重名加“ (1)” |
+| 提议授权 | 放宽 | 总是发研究类审批（只能在 pi / 桌面批，手机不能放宽）；批准后建授权并在对话里记一行 |
+| 对外发送 | external | 暂无工具；以后的一律每次问 |
+
+  **cite**：agent 引用一条用户消息（ID + 原话片段）。hub 核对：属于本任务、role 为 user、在窗口内（默认 30 分钟，`hub.agent.requestWindowMinutes`）、片段确实在原文里、这条消息还没被用来做过同一类动作。“是否正好是这件事”由模型判断（系统提示要求用户没有明确要求时不要 cite），hub 只核对能核对的部分，依据记为 `via = request:<消息 ID>`。
+  提交作业即使在场或 cite 有效也照样过包的准入（无人值守的正式作业仍要审批）。所有执行都走 `hub.executeAction`——与审批通过、授权自动批准同一条路径——执行后在对话里记卡片：`job`、`timer`、`file`、`batch`（续跑；开始批次的卡片来自 `docs.batch.started` 事件），审批卡来自 `kernel.approval.request` 事件。
+- **模型**：pi-ai 内置 deepseek、moonshotai(-cn)（Kimi）、qwen-token-plan(-cn)、zai / zai-coding-cn（智谱）、minimax-cn 等 provider，key 取各自的环境变量；内置目录里没有的 OpenAI 兼容服务用 `hub.agent.providers`（`createProvider` + `openai-completions`）注册。没有配置 `hub.agent.models` 时，hub 下发的宿主配置借用 `docs.models.set` 设的模型（provider 名 `ao-docs`，key 仍在宿主环境变量 `AO_LLM_API_KEY_<厂商>` 里，不随配置下发）。
+
 ### 12.7 LLM 参与点与模型可替换（D30）
 
 **系统中只有以下几处调用 LLM，其余全部是确定性代码：**

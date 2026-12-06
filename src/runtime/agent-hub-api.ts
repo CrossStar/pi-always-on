@@ -87,6 +87,17 @@ export function agentOps(hub: HubService): AgentOps {
     dutyNote: async (id, text) => {
       hub.store.updateDuty(id, { note: { by: 'agent', text } });
     },
+    // 工作区（W3）：风险判定在 hub.workspace
+    wsInfo: async (task) => hub.workspace.info(task),
+    wsMessages: async ({ task, after, limit }) => hub.workspace.messages(task, after, limit),
+    wsSay: async ({ task, text, role, card }) => {
+      if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);
+      const t = String(text ?? '').trim();
+      if (t.length === 0) return;
+      hub.say(task, role === 'system' ? 'system' : 'agent', t.slice(0, 20_000), card);
+    },
+    wsFiles: async ({ task, op, path, maxChars }) => hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars),
+    wsAct: async ({ task, action, cite }) => hub.workspace.act(task, action, cite),
   };
 }
 
@@ -165,6 +176,11 @@ export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = 
     task: g(ops.task),
     duty: g(ops.duty),
     dutyNote: g(ops.dutyNote),
+    wsInfo: g(ops.wsInfo),
+    wsMessages: g(ops.wsMessages),
+    wsSay: g(ops.wsSay),
+    wsFiles: g(ops.wsFiles),
+    wsAct: g(ops.wsAct),
     onAvailable: (cb) => on('agent.available', () => cb()),
     onApprovalAnswered: (cb) => on('agent.approvalAnswered', (a) => cb(a as ApprovalAnswer)),
     onRevoked: (cb) => on('agent.revoked', (p) => cb(p as { token: number; host: string })),

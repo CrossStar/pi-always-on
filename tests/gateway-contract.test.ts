@@ -441,6 +441,22 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   await host.call('agent.task', { token, id: 't_missing' });
   await host.call('agent.duty', { token, id: dutyId });
   await host.call('agent.dutyNote', { token, id: dutyId, text: 'agent 备注' });
+  // 工作区（W3）
+  const info = await host.call<{ task: string; outputDirs: string[] }>('agent.wsInfo', { token, task: taskId });
+  assert.equal(info.task, taskId);
+  await host.call('agent.wsSay', { token, task: taskId, text: '契约回答' });
+  await host.call('agent.wsSay', { token, task: taskId, text: '契约系统行', role: 'system' });
+  const lines = await host.call<{ role: string }[]>('agent.wsMessages', { token, task: taskId, after: 0, limit: 5 });
+  assert.ok(lines.length >= 2);
+  await host.call('agent.wsFiles', { token, task: taskId, op: 'list' });
+  await host.call('agent.wsFiles', { token, task: taskId, op: 'read', path: 'notes.txt' });
+  await host.callError('agent.wsFiles', { token, task: taskId, op: 'read', path: '/etc/passwd' }, /outside the workspace folder/);
+  const wrote = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: '输出/契约.md', content: '# 契约\n' } });
+  assert.equal(wrote.status, 'done');
+  await host.callError('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: 'notes.txt', content: 'x' } }, /only allowed under/);
+  const proposed = await host.call<{ status: string; approval?: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'grant.propose', action: 'docs.redo', maxUses: 2, reason: '格式错误时自动重做' } });
+  assert.equal(proposed.status, 'approval');
+  await main.call('approvals.answer', { id: proposed.approval, decision: 'denied' });
   await host.call('agent.notify', { token, owner: taskId, severity: 'info', title: 'agent 通知', body: '契约' });
   const req = await host.call<{ id: string }>('agent.requestApproval', { token, owner: taskId, title: 'agent 想做点事', action: { type: 'noop' }, evidence: ['契约'] });
   await main.call('approvals.answer', { id: req.id, decision: 'denied' });

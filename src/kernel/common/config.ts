@@ -55,6 +55,10 @@ export interface AoConfig {
       host?: string;
       storageDir?: string;
       models?: { default: { model: string; thinking?: string }; roles?: Record<string, { model: string; thinking?: string }>; fallback?: string[] };
+      /** 自定义 OpenAI 兼容模型服务（W3）：模型写成 "<id>/<model>"，key 在宿主的环境变量 keyEnv 里。 */
+      providers?: { id: string; name?: string; baseUrl: string; keyEnv: string; models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[] }[];
+      /** 工作区 agent 的 cite 窗口（分钟，默认 30，W3）。 */
+      requestWindowMinutes?: number;
       dailyBudgetUsd?: number;
       maxWakesPerTaskPerDay?: number;
       runTimeoutMinutes?: number;
