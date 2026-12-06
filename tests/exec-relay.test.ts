@@ -208,6 +208,14 @@ test('extension gating: the computer is the user\'s own machine (no remote-compu
   assert.equal(run.status, 'done', JSON.stringify(run));
   const files = await h.workspace.files(task, 'list', undefined, undefined);
   assert.ok((files['entries'] as unknown[]).length > 0);
+  // 工作区记住自己的机器：tasks.create { exec }，未知的机器直接拒绝
+  const pinned = ((await client.call('tasks.create', { title: '指定机器', project: pcDir, exec: 'pc' })) as { id: string }).id;
+  assert.equal(h.store.task(pinned)?.exec, 'pc');
+  assert.equal(h.workspaceExec(pinned), 'pc');
+  const listed = (await client.call('tasks.list', { scope: 'all' })) as Rec[];
+  assert.equal(listed.find((t) => t['id'] === pinned)?.['exec'], 'pc');
+  await assert.rejects(client.call('tasks.create', { title: 'x', exec: 'nope' }), /unknown exec "nope"/);
+  await client.call('tasks.use', { task, takeover: true }); // tasks.create rebinds the session; later tests use the first task
   // ssh 机器仍属于“远程计算”扩展
   await assert.rejects(client.call('peers.add', { name: 'gpu', ssh: 'gpu-host' }), /扩展“远程计算”未启用/);
   await assert.rejects(h.workspace.act(task, { kind: 'run.submit', name: 'x', category: 'analysis', command: 'ls', exec: 'gpu' }, undefined), /扩展“远程计算”未启用/);

@@ -218,6 +218,8 @@ const TaskViewProps = {
   id: Str,
   title: Str,
   project: Opt(Str),
+  /** 工作区文件所在的机器（exec 名）。 */
+  exec: Opt(Str),
   worktree: Bool,
   branch: Opt(Str),
   status: Lits(['active', 'closed'] as const),
@@ -653,7 +655,7 @@ export const METHODS = {
   'logs.unfollow': m(Type.Object({ stream: Str }), Ok),
 
   // 任务（D35）
-  'tasks.create': m(Type.Object({ title: Str, project: Opt(Str), worktree: Opt(Bool), branch: Opt(Str) }), TaskBinding),
+  'tasks.create': m(Type.Object({ title: Str, project: Opt(Str), exec: Opt(Str), worktree: Opt(Bool), branch: Opt(Str) }), TaskBinding),
   'tasks.use': m(Type.Object({ task: Str, takeover: Opt(Bool) }), TaskBinding),
   'tasks.leave': m(Empty, Ok),
   'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),

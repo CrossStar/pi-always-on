@@ -111,7 +111,7 @@ export interface WorkspaceHub {
   readonly conversation: Conversation;
   /** 产出（V3）。 */
   readonly artifacts: ArtifactStore;
-  workspaceExec(): string;
+  workspaceExec(task: string): string;
   /** exec 名是否指本机（V4）。 */
   isLocalExec(name: string): boolean;
   /** 用户自己的机器：本机或经中继主动连出的电脑（T3），不属于“远程计算”扩展。 */
@@ -244,7 +244,7 @@ export class WorkspaceActions {
     const out: WorkspaceInfo = {
       task: t.id,
       title: t.title,
-      exec: this.#hub.workspaceExec(),
+      exec: this.#hub.workspaceExec(t.id),
       present: this.#hub.userPresent(t.id),
       grants: this.#hub.activeGrants(t.id).map((g) => {
         const r: WorkspaceInfo['grants'][number] = { id: g.id, action: g.action, label: this.#hub.grantLabel(g.action) };
@@ -281,7 +281,7 @@ export class WorkspaceActions {
   async files(taskId: string, op: 'list' | 'read', rawPath: string | undefined, maxChars: number | undefined): Promise<Record<string, unknown>> {
     const t = this.#task(taskId);
     const path = scopedPath(rawPath, t.project, this.#hub.conversation.userTexts(t.id));
-    const exec = this.#hub.workspaceExec();
+    const exec = this.#hub.workspaceExec(t.id);
     if (op === 'list') return this.#hub.callExec(exec, 'exec.docs.files.list', { dir: path });
     const limit = Math.max(200, Math.min(maxChars ?? 8_000, 32_000));
     if (DOCS_FORMATS.test(path)) return this.#hub.callExec(exec, 'exec.docs.files.read', { path, maxChars: limit });
@@ -361,7 +361,7 @@ export class WorkspaceActions {
 
   async #plan(t: Task, a: WsAction): Promise<Plan> {
     const ws = t.id;
-    const exec = this.#hub.workspaceExec();
+    const exec = this.#hub.workspaceExec(t.id);
     const userTexts = (): string[] => this.#hub.conversation.userTexts(t.id);
     switch (a.kind) {
       case 'batch.create': {

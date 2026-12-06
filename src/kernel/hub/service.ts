@@ -1271,9 +1271,10 @@ export class HubService implements WorkspaceHub {
   // -------------------------------------------------------------------------
   // 工作区 agent 用到的 hub 能力（WorkspaceHub，W3）
 
-  /** 工作区文件与命令所在的 exec：hub 所在机器的 exec，没有时为默认 exec。 */
-  workspaceExec(): string {
-    return this.config.localExec ?? this.config.defaultExec;
+  /** 工作区文件与命令所在的 exec：工作区记录的机器；没有记录时为 hub 所在机器的 exec，再退到默认 exec。 */
+  workspaceExec(task?: string): string {
+    const own = task === undefined ? undefined : this.store.task(task)?.exec;
+    return own ?? this.config.localExec ?? this.config.defaultExec;
   }
 
   /** 用户此刻在场：任务主驾驶在场，或有图形客户端在前台。 */
@@ -1411,8 +1412,8 @@ export class HubService implements WorkspaceHub {
       const note = `${table.note ?? ''}${cut ? `（只列出前 ${MAX_TABLE_ROWS} 行）` : ''}`.trim();
       const action: Record<string, unknown> =
         existing === undefined
-          ? { type: 'artifact.create', ws: task, exec: this.workspaceExec(), artType: 'table', title: table.title, payload, ...(batch === undefined ? {} : { batch }) }
-          : { type: 'artifact.update', ws: task, exec: this.workspaceExec(), id: existing.id, payload };
+          ? { type: 'artifact.create', ws: task, exec: this.workspaceExec(task), artType: 'table', title: table.title, payload, ...(batch === undefined ? {} : { batch }) }
+          : { type: 'artifact.update', ws: task, exec: this.workspaceExec(task), id: existing.id, payload };
       if (note.length > 0) action['note'] = note;
       if (t?.project !== undefined) action['project'] = t.project;
       try {
@@ -1593,6 +1594,7 @@ export class HubService implements WorkspaceHub {
       id: t.id,
       title: t.title,
       project: t.project,
+      exec: this.workspaceExec(t.id),
       worktree: t.worktree,
       branch: t.branch,
       status: t.status,
@@ -1826,9 +1828,11 @@ export class HubService implements WorkspaceHub {
     // 任务（D35）
     h.set('tasks.create', (p, { peer }) => {
       const { id, state } = this.#session(peer);
-      const { title, project, worktree, branch } = p as { title: string; project?: string; worktree?: boolean; branch?: string };
+      const { title, project, worktree, branch, exec: execIn } = p as { title: string; project?: string; worktree?: boolean; branch?: string; exec?: string };
       if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
-      const task = this.store.createTask({ title: title.trim(), project: project ?? state.cwd, worktree: worktree === true, branch, user: state.user, driver: id });
+      const exec = execIn === undefined ? undefined : this.resolveExec(execIn);
+      if (exec !== undefined && !this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${execIn}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
+      const task = this.store.createTask({ title: title.trim(), project: project ?? state.cwd, exec, worktree: worktree === true, branch, user: state.user, driver: id });
       const bound = this.#bind(id, task, true);
       this.feed.changed('task', task.id);
       return bound;

@@ -60,12 +60,16 @@ export const HUB_MIGRATIONS: readonly string[] = [
      payload TEXT NOT NULL, note TEXT, at INTEGER NOT NULL, path TEXT, batch TEXT, PRIMARY KEY(id, version));
    CREATE INDEX artifacts_task ON artifacts(task, at);
    CREATE INDEX artifacts_batch ON artifacts(batch);`,
+  // 工作区所在的机器（托管值守：文件在用户电脑的执行节点上，而不是 hub 自己）
+  `ALTER TABLE tasks ADD COLUMN exec TEXT;`,
 ];
 
 export interface Task {
   id: string;
   title: string;
   project: string | undefined;
+  /** 工作区文件所在的 exec；未设置时用 hub 自己的 exec，再退到默认 exec。 */
+  exec: string | undefined;
   worktree: boolean;
   branch: string | undefined;
   user: string;
@@ -217,6 +221,7 @@ function rowToTask(r: Row): Task {
     id: s(r['id']),
     title: s(r['title']),
     project: o(r['project'], String),
+    exec: o(r['exec'], String),
     worktree: n(r['worktree']) === 1,
     branch: o(r['branch'], String),
     user: s(r['user']),
@@ -491,12 +496,12 @@ export class HubStore {
   }
 
   // tasks -------------------------------------------------------------------
-  createTask(t: { title: string; project: string | undefined; worktree: boolean; branch: string | undefined; user: string; driver: string }): Task {
+  createTask(t: { title: string; project: string | undefined; exec?: string | undefined; worktree: boolean; branch: string | undefined; user: string; driver: string }): Task {
     const id = newId('t');
     const now = Date.now();
     this.#st
-      .get("INSERT INTO tasks(id, title, project, worktree, branch, user, driver, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?, 'active', ?, ?)")
-      .run(id, t.title, t.project ?? null, t.worktree ? 1 : 0, t.branch ?? null, t.user, t.driver, now, now);
+      .get("INSERT INTO tasks(id, title, project, exec, worktree, branch, user, driver, status, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?, 'active', ?, ?)")
+      .run(id, t.title, t.project ?? null, t.exec ?? null, t.worktree ? 1 : 0, t.branch ?? null, t.user, t.driver, now, now);
     return this.task(id)!;
   }
 
