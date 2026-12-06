@@ -408,7 +408,7 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
 - **锚点**：PDF 块 `p<页>b<序号>`（带 bbox，pt）；Word 段落 `p12`、表格行 `t2r3`（没有页码，page 为 null）；Excel 每张工作表一页（label 为表名），单元格 `Sheet1!B3`（值取文件里缓存的计算结果）；PPT 每张幻灯片一页，形状 `s3sh2`、表格行 `s3t1r2`。
 - **扫描件不做本地 OCR**：几乎没有文字层的 PDF 页（`images: auto`）和图片文件渲染成图片（约 150 dpi，长边 ≤ 1600 px，单张 ≤ 约 1.5 MB，PNG / JPEG 取小的），存到工作区的 `.ao/pages/<文件 sha1 前 16 位>-p<页>.<png|jpg>`，在页里给出 `image: { path, width, height, mime, bytes }`；交给**能看图的模型**读。工作区 agent 调 `core_docs__doc_read` 时，hub 把这些图片（最多 8 张、共 8 MB）读出来，模型能看图时作为图片内容给它，不能看图时只说明“这些页读不到”。批量处理遇到扫描页而选中的模型不能看图时，该份直接失败（`errorKind: 'vision'`：“这份资料是扫描件/图片，需要能看图的模型（在 设置 › 模型 里选择支持图片的模型）”），不会只发文字让模型编造。
 - **填写**：模板不动，输出只能写到工作区的 `输出/` 或 `outputs/` 下，重名加序号；Excel 用 openpyxl 打开（`.xlsm` 的宏不保留），公式、样式、合并单元格、列宽都保留，已有公式的单元格默认不覆盖（列在 `skipped_formulas`），工作簿设为打开时完全重算（`fullCalcOnLoad`）。`recalc: true` 且机器上装了 LibreOffice 时无界面重算一份临时副本并读回 `read` 的单元格，没有时 `recalc: "skipped"`（Excel / WPS 打开即重算）。
-- **依赖**（uv 按清单装，固定版本）：`pymupdf==2.2`、`openpyxl==3.1.5`、`python-docx==1.2.0`、`python-pptx==1.0.2`、`docxtpl==0.20.2`（Linux x86_64 / Windows 都有轮子；不指定 Python 版本，用机器上已有的 ≥ 3.10）。首次运行下载约 30 秒、uv 缓存约 300 MB（本机实测：空缓存装 doc_read 的依赖 30.7 s，docxtpl 再 2.6 s；有缓存时启动约 0.1 s）。
+- **依赖**（uv 按清单装，固定版本）：`pymupdf==2.2`、`openpyxl==3.1.5`、`python-docx==1.2.0`、`python-pptx==1.0.2`、`docxtpl==0.20.2`（Linux x86_64 / Windows 都有轮子；Linux / macOS 不指定 Python 版本，用机器上已有的 ≥ 3.11；Windows 固定用 uv 托管的 Python 3.12（`UV_PYTHON` / `UV_PYTHON_PREFERENCE=managed`，装在 `<home>/python`；PATH 上的 Python 可能是商店占位程序或太新的版本，缺依赖的轮子），见 §4.19）。首次运行下载约 30 秒、uv 缓存约 300 MB（本机实测：空缓存装 doc_read 的依赖 30.7 s，docxtpl 再 2.6 s；有缓存时启动约 0.1 s）。
 - **两条运行路径**：工作区 agent 经 P1 的插件机制（`exec.tool.run`，插件按哈希同步到执行节点，uv 缓存 `<home>/cache/uv`）；批量处理的 `ao-batch` 是执行节点上的独立进程，直接运行 bundle 里的 `plugins/core-docs`（同样的 uv 命令，缓存同为 `<home>/cache/uv`）。
 
 **带来源的抽取（批量处理）**：schema 字段 `"x-source": true`（工作区 agent 的 `ws_batch` 字段 `source: true`）。发给模型的 schema 里这个字段换成 `{ value, source: { page, quote } | null }`，提示要求逐字摘录（图片页照图上的字转写）；用户消息按页标出 `[第 N 页]`、`[工作表 X]`，扫描页附图片。结果：`output.<字段>` 为值，`sources.<字段> = { file, path, page, quote, verified }`。`verified`：`true` 摘录（NFKC、去空白后）在该页文字层里找到（在别的文字页找到时改正页码）；`false` 哪里都找不到；`null` 来自页面图片，无法机器核对。审阅改过的字段不再沿用来源。批次结束时自动生成的表格产出带单元格来源（下面的 `TableData.sources`）。
@@ -525,6 +525,24 @@ ao-desk `design/plugins.md` §3 C5、C9。
   - `ws_scenarios`（`scenarios`）`{ tool, base, axes: [{ path, values, labels? }], outputs?, target?, save?, title? }`：最多 4 个轴、120 个组合的输出矩阵。
 - **core-docs 新工具**：`fill_mapped`（按 `*.map.json` 把 JSON 结果填进 Excel / Word 模板；`plugin_template: "<插件>/<模板 id>"` 时 hub 在执行时补上模板字节与映射，工作区模板旁放同名 .map.json；返回 `tag` 供交付关卡）、`data_values`（从 xlsx / csv 取单元格或按 key 取一列）。
 - **数值阈值触发器**：`watch: { value: "价格库/*.xlsx", column: "单价", key?: ["设备", "规格"], latest?: "日期", cell?: "Sheet1!C3", sheet?, threshold: 0.05, every? }`（`ws_trigger` 的 value / cell / column / key / latest / threshold 参数，`triggers.create` 同）：按 every（默认 1h）用 data_values 读值，任一值相对基线变化超过阈值触发一次；没触发时基线不动（只补新行），触发后以当前值为基线。插件自己的检查工具（`watch.tool`）照旧。
+
+### 4.19 Windows 本机模式（桌面应用内置）
+
+ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 WSL。约定：
+
+- **运行时目录**：`dist\` + `node_modules\`（只含运行需要的依赖）+ `package.json`，由 `scripts/runtime-pack.mjs` 生成（要用 **Windows 的 node** 运行，这样装进来的是 win32 的包）：
+  ```bat
+  node scripts\runtime-pack.mjs --out C:\build\engine-runtime [--no-feishu]
+  ```
+  它构建 dist、`npm ci --omit=dev --ignore-scripts`、删掉运行时不用的部分（esbuild、@xterm、类型声明、source map、README），写 `RUNTIME.json`。实测 Node 22 / Windows x64：约 69 MB（dist 7.6 MB + node_modules 61 MB，修剪前 147 MB）。
+- **启动**：`node.exe <runtime>\dist\runtime\cli.mjs daemon --home %LOCALAPPDATA%\ao-desk\engine --log`（`--log` 把输出追加写到 `<home>\logs\daemon.log`；不加时写 stdout，调用方要自己接）。已经在运行时第二个实例因单实例锁退出（退出码 1）；也可以用 `start`（没在运行才拉起，打印 daemon 信息）与 `stop`。被强行结束后，下一次启动接管残留的锁并重写 `gateway.json`（残留的 `gateway.json` 以其中的 pid 是否存活为准）。子进程（作业、shell、uv、taskkill）都不弹窗口。
+- **网关**：`<home>\gateway.json`（url、token、pid）；`tasks.create` 不给 project 时文件夹是 `%USERPROFILE%\ao-desk\<标题>`。本机 RPC 是命名管道 `\\.\pipe\pi-ao-<home 小写后的哈希>-<角色>`。
+- **工作区 agent 的命令**：有 Git for Windows 时用它的 `bash.exe`（从 PATH 上的 git.exe 推出安装目录，或 `Program Files\Git`；`System32\bash.exe` 是 WSL 启动器，不用）；没有时用 Windows PowerShell 5.1（`-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand`，输出 UTF-8）。`AO_SHELL=powershell | bash | <路径>` 可以指定。工具名仍是 `bash`，工作区输入里的 `<shell kind="powershell">` 告诉模型要写 PowerShell；风险分级按 PowerShell 的词法与别名（`Remove-Item -Recurse`、`Stop-Process`、`iwr | iex`、`Set-ExecutionPolicy`、`reg add`、`format`、`schtasks`、`netsh` …），见 `src/kernel/hub/shell-policy.ts`。
+- **路径**：工作区工具只接受带盘符的路径（大小写不敏感，`/` 与 `\` 都行）；UNC（`\\server\share`）与设备路径（`\\?\`）一律拒绝。
+- **作业**：字符串命令经 `cmd /d /s /c` 运行，先 `chcp 65001` 再嵌一层 cmd，内建命令的输出也是 UTF-8；Python 子进程默认 `PYTHONUTF8=1`。`job.stop` 用 `taskkill /T` 结束整棵进程树。
+- **uv**：依次找 `AO_UV`（桌面应用设为自带的 uv.exe）、PATH、`<home>\bin`、`%LOCALAPPDATA%\ao-desk\bin\uv.exe`。
+- **凭据**：`secrets.env` 在 Windows 上没有权限位可查，靠 `%LOCALAPPDATA%` 的用户 ACL。
+- **端到端检查**：`node scripts\windows-smoke.mjs --home <空目录> [--runtime <运行时目录>] [--shell powershell]`——daemon 启停与锁、网关建任务与上传、作业的日志 / 退出码 / 结束进程树、工作区工具与路径限制、shell、core-docs（doc_read 读 PDF、docx_fill）、docs 批处理（ao-batch，假模型服务）、后台 agent（pi-durable）回答，最后打印 SUCCEEDED / FAILED。
 
 ## 5. 速查
 
@@ -712,6 +730,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
+| Windows 本机模式（§4.19）：Windows 原生 daemon（无 WSL）、PowerShell / Git Bash shell 与分级、UTF-8 输出、uv 固定 Python、运行时打包 | ✅ 真实 Windows 11 + Node 22.23.5（win-x64 zip）：`scripts/windows-smoke.mjs` 8 个阶段全过（PowerShell 与 Git Bash 各一遍，修剪后的运行时目录也跑过）；测试套件在 Windows 上 362 过 / 34 跳过 / 0 失败 |
 
 仓库外的改动（已执行，记录在 `design/patches/`）：
 - moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明）。

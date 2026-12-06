@@ -9,7 +9,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -173,7 +173,7 @@ test('manifest: datasets are validated (schema, seed file, agentWritable)', () =
     ['price-cache', undefined, true, ['item']],
   ]);
   const dir = mkdtempSync(join(tmpdir(), 'ao-ds-bad-'));
-  execFileSync('cp', ['-r', `${FIXTURE}/.`, dir]);
+  cpSync(FIXTURE, dir, { recursive: true });
   const bad = JSON.parse(JSON.stringify(m)) as Rec;
   const list = bad['datasets'] as Rec[];
   list[0]!['seed'] = 'data/没有.csv';

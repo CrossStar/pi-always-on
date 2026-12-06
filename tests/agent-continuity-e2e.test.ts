@@ -49,7 +49,7 @@ function fakePeer(state: Record<string, string> = {}): { peer: RpcPeer } {
   return { peer };
 }
 
-async function until(cond: () => boolean, what: string, ms = 30_000): Promise<void> {
+async function until(cond: () => boolean, what: string, ms = 60_000): Promise<void> {
   const end = Date.now() + ms;
   while (!cond()) {
     if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);

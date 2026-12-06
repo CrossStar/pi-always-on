@@ -286,7 +286,7 @@ test('ao_run submits; nothing is claimed while busy; one followUp batch when idl
   assert.match(content, new RegExp(`batch="${batchId}"`));
 
   // 收据未出现前：再提交一个作业，pump 不会重发也不会认领新批次
-  const r2 = await tool.execute('call2', { name: 'harness-ok', command: ['true'], category: 'analysis' }, undefined, undefined, fc.ctx);
+  const r2 = await tool.execute('call2', { name: 'harness-ok', command: [process.execPath, '-e', ''], category: 'analysis' }, undefined, undefined, fc.ctx);
   const m2 = /Submitted (\S+) /.exec(textOf(r2));
   assert.ok(m2);
   const job2 = m2[1] ?? '';

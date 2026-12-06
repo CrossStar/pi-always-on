@@ -16,6 +16,7 @@ import { connectLocal, socketAddress, type Handler } from '../src/kernel/rpc/pee
 import { devicesCommand, sameCode } from '../src/runtime/devices-cli.ts';
 import { FakeRelay } from './fixtures/fake-relay.ts';
 import { Device, Ui, until, wait } from './fixtures/relay-clients.ts';
+import { fakeHome } from './fixtures/tools.ts';
 
 interface Env {
   relay: FakeRelay;
@@ -120,10 +121,9 @@ test('owner device over the relay: auth.hello, full methods, session.hello/prese
     assert.equal((await desk.call('session.presence', { presence: 'present' })).error, undefined);
 
     // 不给 project：在 hub 的本机 exec 上建 <home>/ao-desk/<标题>（测试里 home 指向临时目录）
-    const realHome = process.env['HOME'];
-    process.env['HOME'] = mkdtempSync(join(tmpdir(), 'ao-relay-owner-home-'));
+    const restoreHome = fakeHome(mkdtempSync(join(tmpdir(), 'ao-relay-owner-home-')));
     const created = await desk.call('tasks.create', { title: '电脑任务' });
-    process.env['HOME'] = realHome;
+    restoreHome();
     assert.equal(created.error, undefined, JSON.stringify(created.error));
     const task = created.result as { id: string };
     assert.equal(typeof task.id, 'string');

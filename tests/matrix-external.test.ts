@@ -11,6 +11,11 @@ import { fileURLToPath } from 'node:url';
 import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../src/kernel/rpc/peer.ts';
 import type { AoEvent } from '../src/kernel/domain/event.ts';
+import { findPython } from './fixtures/tools.ts';
+
+/** matrix.py 用本机的 Python 3（Windows 上没有 python3 这个名字）。 */
+const PY = findPython() ?? ['python3'];
+const noPython = findPython() === undefined ? 'no Python 3 interpreter (python3 / python / py -3) found' : false;
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
@@ -99,12 +104,12 @@ interface MatrixView {
   cells: { key: string; state: string; attempts: number }[];
 }
 
-test('external matrix mirrors manifest cells, finishes with matrix.done, and retryCells re-runs only failed cells', async () => {
+test('external matrix mirrors manifest cells, finishes with matrix.done, and retryCells re-runs only failed cells', { skip: noPython }, async () => {
   const cwd = fakeProject();
   const created = (await client.call('research.matrix.create', {
     name: 'grid',
     mode: 'external',
-    spec: { command: ['python3', 'tools/matrix.py', 'grid', '--jobs', '2'], cwd, launcher: 'local' },
+    spec: { command: [...PY, 'tools/matrix.py', 'grid', '--jobs', '2'], cwd, launcher: 'local' },
   })) as { id: string; mode: string; extJob?: string; category: string };
   assert.equal(created.mode, 'external');
   assert.equal(created.category, 'formal');
@@ -150,7 +155,7 @@ test('external matrix mirrors manifest cells, finishes with matrix.done, and ret
 
   // 审批通过后执行的动作（这里直接执行）：只补跑失败的格子
   const retried = (await daemon.hub!.executeAction({ type: 'retryCells', exec: 'local', cwd, matrix: 'grid', matrixId: created.id, jobId: firstJob })) as { id: string; spec: { command: string[] }; attempt: number; category: string };
-  assert.deepEqual(retried.spec.command, ['python3', 'tools/matrix.py', 'grid', '--jobs', '2', '--retry-failed']);
+  assert.deepEqual(retried.spec.command, [...PY, 'tools/matrix.py', 'grid', '--jobs', '2', '--retry-failed']);
   assert.equal(retried.attempt, 2);
   assert.equal(retried.category, 'formal');
   const final = await waitFor(async () => {
@@ -167,7 +172,7 @@ test('external matrix mirrors manifest cells, finishes with matrix.done, and ret
 test('external matrix refuses a smoke command', async () => {
   const cwd = fakeProject();
   await assert.rejects(
-    client.call('research.matrix.create', { name: 'grid', mode: 'external', spec: { command: ['python3', 'tools/matrix.py', 'grid', '--smoke'], cwd, launcher: 'local' } }),
+    client.call('research.matrix.create', { name: 'grid', mode: 'external', spec: { command: [...PY, 'tools/matrix.py', 'grid', '--smoke'], cwd, launcher: 'local' } }),
     /formal/,
   );
 });

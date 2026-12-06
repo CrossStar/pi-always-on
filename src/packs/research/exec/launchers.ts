@@ -224,7 +224,7 @@ export class TemplateLauncher implements Launcher {
     const args = [...rest, req.aoExec.node, ...aoExecArgs(req)];
     const env = { ...childEnv(req), PI_AO_EXEC_ECHO: '0' };
     const { code, output } = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
-      const p = spawn(file, args, { cwd: req.spec.cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const p = spawn(file, args, { cwd: req.spec.cwd, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let output = '';
       p.stdout.on('data', (d: Buffer) => (output += d.toString('utf8')));
       p.stderr.on('data', (d: Buffer) => (output += d.toString('utf8')));
@@ -251,7 +251,7 @@ export class TemplateLauncher implements Launcher {
     const [file, ...args] = stop.map((a) => fill(a, vars));
     if (file === undefined) return;
     await new Promise<void>((resolve) => {
-      const p = spawn(file, args, { stdio: 'ignore' });
+      const p = spawn(file, args, { stdio: 'ignore', windowsHide: true });
       p.once('exit', () => resolve());
       p.once('error', () => resolve());
     });

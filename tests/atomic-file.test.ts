@@ -27,7 +27,7 @@ test('writeFileAtomic writes string and bytes, replaces existing, leaves no temp
   assert.deepEqual(leftovers(dir), []);
 });
 
-test('writeFileAtomic applies mode on POSIX', { skip: process.platform === 'win32' }, () => {
+test('writeFileAtomic applies mode on POSIX', { skip: process.platform === 'win32' && 'POSIX permissions' }, () => {
   const dir = tmpDir();
   const target = path.join(dir, 'm');
   writeFileAtomic(target, 'x', { mode: 0o600 });

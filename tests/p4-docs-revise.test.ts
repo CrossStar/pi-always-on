@@ -28,6 +28,7 @@ import { findUv, runPluginTool } from '../src/packs/docs/pytool.ts';
 import { readZipEntry } from '../src/packs/docs/extract.ts';
 import { createAgentHost } from '../src/agent-host/host.ts';
 import { inProcessAgentHubApi } from '../src/runtime/agent-hub-api.ts';
+import { uvPythonEnv } from '../src/kernel/plugins/runtime.ts';
 
 type Rec = Record<string, unknown>;
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,7 +46,7 @@ const zipText = (file: string, entry: string): string =>
 before(() => {
   if (UV === undefined) return;
   ws = mkdtempSync(join(tmpdir(), 'ao-p4-docs-'));
-  execFileSync(UV, ['run', '--no-project', '--quiet', '--with', 'python-docx==1.2.0', '--with', 'openpyxl==3.1.5', 'python', join(root, 'tests', 'fixtures', 'p4_docs_fixtures.py'), ws], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 600_000 });
+  execFileSync(UV, ['run', '--no-project', '--quiet', '--with', 'python-docx==1.2.0', '--with', 'openpyxl==3.1.5', 'python', join(root, 'tests', 'fixtures', 'p4_docs_fixtures.py'), ws], { env: { ...process.env, ...uvPythonEnv(process.env) }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 600_000 });
 });
 
 after(async () => {
@@ -236,7 +237,7 @@ test('workspace agent (faux model): revises a Word report through core_docs__doc
   exec.start();
   cleanups.push(() => exec.close());
   mkdirSync(join(execHome, 'cache'), { recursive: true });
-  symlinkSync(execFileSync(UV!, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), 'dir');
+  symlinkSync(execFileSync(UV!, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), process.platform === 'win32' ? 'junction' : 'dir');
   const runtime = new PluginRuntime({ home: execHome });
   const hub = new HubService({
     dbPath: join(hubHome, 'hub.db'),

@@ -3,7 +3,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HubService } from '../src/kernel/hub/service.ts';
@@ -14,6 +14,7 @@ import { writeOutput } from '../src/packs/docs/exec.ts';
 import { artifactPayload, codeFileName, MAX_FILE_BYTES, tableCsv, validateChart, validateTable } from '../src/kernel/hub/artifacts.ts';
 import { readProjectFileBase64 } from '../src/packs/research/exec/files.ts';
 import { unzip } from '../src/kernel/hub/office/zip.ts';
+import { linkForTest } from './fixtures/tools.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -228,8 +229,10 @@ test('file artifacts from the folder: bytes stored per version (update re-reads)
     await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: '../外面.pdf' }, undefined), /outside the workspace folder/);
     await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: '/etc/passwd' }, undefined), /outside the workspace folder/);
     writeFileSync(join(s.dir, 'secret.txt'), 'secret');
-    symlinkSync(join(s.dir, 'secret.txt'), join(s.project, 'link.txt'));
-    await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: 'link.txt' }, undefined), /resolves outside the project/);
+    // Windows 上没有建符号链接的权限时跳过这一条
+    if (linkForTest(join(s.dir, 'secret.txt'), join(s.project, 'link.txt'))) {
+      await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: 'link.txt' }, undefined), /resolves outside the project/);
+    }
     await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: '没有.pdf' }, undefined), /cannot read 没有.pdf/);
     await assert.rejects(s.hub.workspace.act(s.task, { kind: 'artifact.create', type: 'file', path: '报告' }, undefined), /not a regular file/);
     writeFileSync(join(s.project, 'big.bin'), Buffer.alloc(MAX_FILE_BYTES + 1));

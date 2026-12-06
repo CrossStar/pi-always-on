@@ -1,7 +1,7 @@
 // 测试用：定位平台相关的外部解释器，找不到时由调用方以明确原因跳过测试。
 
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync, symlinkSync } from 'node:fs';
 
 /** 找一个 bash >= 4.2（lib/bash/ao_log.sh 的要求）。macOS 的 /bin/bash 是 3.2，需要 Homebrew 的 bash。 */
 export function findModernBash(): string | undefined {
@@ -32,4 +32,43 @@ export function findPython(): string[] | undefined {
     if (r.status === 0 && r.stdout.trim() === '3') return argv;
   }
   return undefined;
+}
+
+/**
+ * 临时把用户目录（os.homedir()）指向 dir：POSIX 看 HOME，Windows 看 USERPROFILE，两个都设；返回恢复函数
+ * （原来没有的变量删掉，不留下字符串 "undefined"）。
+ */
+export function fakeHome(dir: string): () => void {
+  const saved = { HOME: process.env['HOME'], USERPROFILE: process.env['USERPROFILE'] };
+  process.env['HOME'] = dir;
+  process.env['USERPROFILE'] = dir;
+  return () => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  };
+}
+
+/**
+ * 测试里建符号链接：目录在 Windows 上用 junction（不需要管理员或开发者模式）；文件的符号链接在 Windows 上没有权限时
+ * 返回 false（调用方跳过依赖它的断言）。
+ */
+export function linkForTest(target: string, path: string): boolean {
+  const dir = statSync(target).isDirectory();
+  if (process.platform !== 'win32') {
+    symlinkSync(target, path, dir ? 'dir' : 'file');
+    return true;
+  }
+  if (dir) {
+    symlinkSync(target, path, 'junction');
+    return true;
+  }
+  try {
+    symlinkSync(target, path, 'file');
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') return false;
+    throw error;
+  }
 }

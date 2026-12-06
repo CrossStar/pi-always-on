@@ -126,7 +126,7 @@ test('sinceSeq replays missed events after a reconnect, without duplicates; scop
   const s1 = await first.call<{ seq: number }>('events.subscribe', {});
   first.close();
   const cwd = mkdtempSync(join(tmpdir(), 'ao-gw-cwd-'));
-  const r = (await pi.call('run.submit', { name: 'missed', category: 'analysis', spec: { command: ['true'], cwd, launcher: 'local' } })) as { job: { id: string } };
+  const r = (await pi.call('run.submit', { name: 'missed', category: 'analysis', spec: { command: [process.execPath, '-e', ''], cwd, launcher: 'local' } })) as { job: { id: string } };
   // 等它在 hub 落地（pi 会话离开：事件进摘要，仍然有 seq）
   const deadline = Date.now() + 20_000;
   for (;;) {

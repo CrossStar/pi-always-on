@@ -97,7 +97,13 @@ export function agentOps(hub: HubService): AgentOps {
       hub.store.updateDuty(id, { note: { by: 'agent', text } });
     },
     // 工作区（W3）：风险判定在 hub.workspace
-    wsInfo: async (task) => hub.workspace.info(task),
+    // shell：bash 工具在工作区所在机器上实际用的 shell（Windows 上可能是 PowerShell），写进 agent 的输入
+    wsInfo: async (task) => {
+      const info = hub.workspace.info(task);
+      if (info.project === undefined) return info;
+      const shell = await hub.tools.shellOf(task).catch(() => undefined);
+      return shell === undefined || shell.guessed === true ? info : { ...info, shell: { kind: shell.kind, label: shell.label } };
+    },
     wsMessages: async ({ task, after, limit }) => hub.workspace.messages(task, after, limit),
     wsSay: async ({ task, text, role, card }) => {
       if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);

@@ -32,6 +32,7 @@ import { findUv } from '../src/kernel/plugins/runtime.ts';
 import { WsExecEnv } from '../src/agent-host/exec-env.ts';
 import type { AgentHubApi } from '../src/agent-host/api.ts';
 import type { Context } from '@earendil-works/chord/context';
+import { fakeHome } from './fixtures/tools.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 type Rec = Record<string, unknown>;
@@ -285,7 +286,9 @@ test('pi workspace tools over the relay (D46): read / write / edit / grep / find
   assert.ok(!escaped.ok && escaped.error.code === 'permission_denied');
   // bash：在电脑上的工作区文件夹里运行，输出经中继回来
   let out = '';
-  const run = await env.exec('python3 --version >/dev/null 2>&1; pwd; ls 代码', { onOutput: (t) => (out += t) }, ctx);
+  // Windows 上 shell 是 Git Bash（pwd 打印 /c/…）或 PowerShell：用 node 打印工作目录，两种 shell 都认 ; 与 ls
+  const cmd = process.platform === 'win32' ? 'node -e "console.log(process.cwd())"; ls 代码' : 'python3 --version >/dev/null 2>&1; pwd; ls 代码';
+  const run = await env.exec(cmd, { onOutput: (t) => (out += t) }, ctx);
   assert.ok(run.ok && run.value.exitCode === 0, JSON.stringify(run));
   assert.match(out, new RegExp(`${pcDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
   assert.match(out, /main\.py/);
@@ -325,8 +328,7 @@ test('default workspace folder over the relay: tasks.create without project from
   const ui = await connectLocal(socketAddress(hubHome, 'hub'));
   await ui.call('session.hello', { sessionId: 'ui:t3-desk', kind: 'ui', presence: 'present' });
   const home = mkdtempSync(join(tmpdir(), 'ao-t3-home-'));
-  const real = process.env['HOME'];
-  process.env['HOME'] = home; // 电脑的 daemon 在同一进程里：它的用户目录指向临时目录
+  const restoreHome = fakeHome(home); // 电脑的 daemon 在同一进程里：它的用户目录指向临时目录
   try {
     const t = (await ui.call('tasks.create', { title: '电脑上的新工作区', exec: 'pc' })) as { id: string };
     const want = join(home, 'ao-desk', '电脑上的新工作区');
@@ -335,7 +337,7 @@ test('default workspace folder over the relay: tasks.create without project from
     const up = (await ui.call('files.upload', { task: t.id, name: 'a.txt', data: Buffer.from('hi').toString('base64') })) as { path: string };
     assert.equal(readFileSync(join(want, up.path), 'utf8'), 'hi');
   } finally {
-    process.env['HOME'] = real;
+    restoreHome();
     ui.close();
   }
 });

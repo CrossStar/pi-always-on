@@ -1,6 +1,8 @@
 // 凭据文件：<home>/secrets.env（KEY=VALUE 每行一条，# 开头为注释）。
 // daemon 常由 pi 扩展在后台拉起，继承不到某个终端里 export 的变量；凭据放在这里最稳。
 // 已存在的环境变量优先；文件权限比 600 宽时拒绝读取（不放宽凭据的可见范围）。
+// Windows：没有 POSIX 权限位，不检查也不设置；保护靠 home 所在目录的 ACL——桌面应用把 home 放在
+// %LOCALAPPDATA%\ao-desk\engine，继承用户配置文件目录的权限（只有本人、SYSTEM 与管理员可读）。home 放在共享目录时要自己收紧 ACL。
 
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';

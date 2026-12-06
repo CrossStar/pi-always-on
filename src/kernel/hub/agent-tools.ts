@@ -10,7 +10,7 @@
 
 import { posix, win32 } from 'node:path';
 import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
-import { classifyCommand } from './shell-policy.ts';
+import { classifyCommand, type ShellMode } from './shell-policy.ts';
 import { checkTarget, webFetch, webSearch, WebError, type WebConfig, type WebDeps } from '../net/web.ts';
 import type { ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
@@ -76,6 +76,17 @@ function inside(p: typeof posix, path: string, root: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
 }
 
+/** 工作区所在机器的 shell（exec.agent.home 报告的；见 kernel/exec/shell.ts）。 */
+export interface WorkspaceShell {
+  kind: ShellMode;
+  label: string;
+  /** 没问到 exec、按文件夹写法猜的（只用于分级，不写进给 agent 的说明）。 */
+  guessed?: true;
+}
+
+/** shell 探测结果的缓存时间（exec 改 AO_SHELL 要重启 daemon，缓存只需避免每条命令多一次往返）。 */
+const SHELL_CACHE_MS = 10 * 60_000;
+
 interface ShellSession {
   task: string;
   exec: string;
@@ -90,6 +101,7 @@ export class WorkspaceTools {
   readonly #config: () => AgentToolsConfig | undefined;
   readonly #web: WebDeps;
   readonly #sessions = new Map<string, ShellSession>();
+  readonly #shells = new Map<string, { shell: WorkspaceShell; at: number }>();
 
   constructor(hub: ToolsHub, opts: { config: () => AgentToolsConfig | undefined; web: WebDeps }) {
     this.#hub = hub;
@@ -150,6 +162,39 @@ export class WorkspaceTools {
     }
   }
 
+  /**
+   * 工作区所在机器运行命令用的 shell。问不到时（离线、旧版本 exec）按文件夹的写法猜：Windows 路径按 PowerShell 的规则分级
+   * （更严：Windows 自带命令与 PowerShell 的规则都看），其余按 bash。
+   */
+  async shellOf(task: string): Promise<WorkspaceShell> {
+    const exec = this.#hub.workspaceExec(task);
+    const known = this.#shells.get(exec);
+    if (known !== undefined && Date.now() - known.at < SHELL_CACHE_MS) return known.shell;
+    try {
+      // exec 不在线时别让每次唤醒都卡住：5 秒问不到就按文件夹写法猜
+      let timer: NodeJS.Timeout | undefined;
+      const h = await Promise.race([
+        this.#hub.callExec<{ platform?: unknown; shell?: { kind?: unknown; label?: unknown } }>(exec, 'exec.agent.home', {}),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), 5_000);
+          timer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(timer));
+      const kind = h.shell?.kind;
+      const shell: WorkspaceShell =
+        kind === 'powershell' || kind === 'bash' || kind === 'sh'
+          ? { kind, label: typeof h.shell?.label === 'string' ? h.shell.label : kind }
+          : h.platform === 'win32'
+            ? { kind: 'powershell', label: 'Windows PowerShell 5.1' }
+            : { kind: 'bash', label: 'bash' };
+      this.#shells.set(exec, { shell, at: Date.now() });
+      return shell;
+    } catch {
+      const project = this.#hub.store.task(task)?.project;
+      return project !== undefined && pathMod(project) === (win32 as unknown as typeof posix) ? { kind: 'powershell', label: 'PowerShell', guessed: true } : { kind: 'bash', label: 'bash', guessed: true };
+    }
+  }
+
   /** 文件操作。写类操作在对话里记卡片（tool = 'write' | 'edit'）。 */
   async fs(task: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
     const op = req['op'] as FsOp;
@@ -163,7 +208,8 @@ export class WorkspaceTools {
     const out = await this.#exec<Record<string, unknown>>(task, `exec.agent.fs.${op}`, params);
     if (op === 'write' && out['ok'] === true) {
       const tool = req['tool'] === 'edit' ? 'edit' : 'write';
-      const rel = r.path === r.folder ? '.' : inside(pathMod(r.folder), r.path, r.folder) ? pathMod(r.folder).relative(r.folder, r.path) : r.path;
+      // 卡片里的相对路径一律用 /（与其他卡片、产出路径一致；Windows 工作区的 win32.relative 给的是 \）
+      const rel = r.path === r.folder ? '.' : inside(pathMod(r.folder), r.path, r.folder) ? pathMod(r.folder).relative(r.folder, r.path).replace(/\\/g, '/') : r.path;
       this.#hub.say(task, 'agent', `${tool === 'edit' ? '修改了' : '写入了'} ${rel}`, { type: 'tool', tool, path: rel, size: out['size'] });
     }
     return out;
@@ -204,7 +250,8 @@ export class WorkspaceTools {
     const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
     const present = this.#hub.userPresent(task);
     const mode = present ? pol.bashPresent : pol.bashAway;
-    const verdict = classifyCommand(command, { roots });
+    const shell = await this.shellOf(task);
+    const verdict = classifyCommand(command, { roots, shell: shell.kind });
     if (mode === 'deny') return { status: 'denied', risky: verdict.risky, reasons: verdict.reasons, text: `运行命令已关闭（hub.agent.toolPolicy.${present ? 'bashPresent' : 'bashAway'} = deny）` };
     const needs = mode === 'ask-all' || (mode === 'ask-risky' && verdict.risky);
     let via = present ? 'present' : verdict.risky ? 'direct' : 'low-risk';
@@ -244,7 +291,7 @@ export class WorkspaceTools {
     if (out['ok'] !== true) return { status: 'failed', text: String(out['message'] ?? 'command could not start'), code: out['code'] };
     const id = String(out['id']);
     this.#sessions.set(id, { task, exec, command, via, risky: verdict.risky, startedAt: Date.now() });
-    return { status: 'started', id, via, risky: verdict.risky, reasons: verdict.reasons, cwd: folder, timeoutSec };
+    return { status: 'started', id, via, risky: verdict.risky, reasons: verdict.reasons, cwd: folder, timeoutSec, shell: shell.kind };
   }
 
   /** web_search / web_fetch（在 hub 上执行）。 */

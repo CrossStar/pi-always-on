@@ -28,6 +28,7 @@ import { FakeRelay } from './fixtures/fake-relay.ts';
 import { createIdentity } from '../src/kernel/relay/protocol/crypto.ts';
 import { parseInvite, sealJoin } from '../src/kernel/relay/protocol/messages.ts';
 import { RelayConnection } from '../src/kernel/relay/protocol/connection.ts';
+import { fakeHome as fakeHomeDir } from './fixtures/tools.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
@@ -275,13 +276,12 @@ test('sessions and tasks: hello, presence, takeover (task.observer), duplicate s
   await other.call('session.hello', { sessionId: 'ui:closer', kind: 'ui', presence: 'away' });
   // 图形客户端不给 project：在工作区所在的机器上建 <home>/ao-desk/<标题>（测试里 home 指向临时目录）
   const fakeHome = mkdtempSync(join(tmpdir(), 'ao-contract-home-'));
-  const realHome = process.env['HOME'];
-  process.env['HOME'] = fakeHome;
+  const restoreHome = fakeHomeDir(fakeHome);
   let scratch: { id: string; project?: string };
   try {
     scratch = await other.call<{ id: string; project?: string }>('tasks.create', { title: '临时任务' });
   } finally {
-    process.env['HOME'] = realHome;
+    restoreHome();
   }
   assert.ok(existsSync(join(fakeHome, 'ao-desk', '临时任务')), 'default folder created on the exec');
   await other.call('tasks.close', { task: scratch.id });

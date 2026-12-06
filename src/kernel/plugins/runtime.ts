@@ -26,6 +26,9 @@ const ENV_KEEP = [
   'PATH', 'Path', 'HOME', 'USERPROFILE', 'SYSTEMROOT', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'TMPDIR',
   'LANG', 'LC_ALL', 'LC_CTYPE', 'APPDATA', 'LOCALAPPDATA', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  // Windows：Python 与常用库会读这些（平台信息、CPU 数、用户目录）
+  'USERNAME', 'USERDOMAIN', 'COMPUTERNAME', 'HOMEDRIVE', 'HOMEPATH', 'PROGRAMDATA', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432',
+  'ALLUSERSPROFILE', 'PUBLIC', 'OS', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS',
 ];
 
 export interface PluginRuntimeConfig {
@@ -77,15 +80,45 @@ function executable(p: string): boolean {
   }
 }
 
-/** 找 uv：先 PATH，再 <home>/bin。 */
+/**
+ * 找 uv：AO_UV（桌面应用设为它自带的 uv.exe）、PATH、<home>/bin；Windows 上再找 %LOCALAPPDATA%\ao-desk\bin\uv.exe
+ * （桌面应用的安装位置）。
+ */
 export function findUv(home: string, env: NodeJS.ProcessEnv): string | undefined {
+  const explicit = env['AO_UV'];
+  if (explicit !== undefined && explicit.length > 0 && executable(explicit)) return explicit;
   const names = process.platform === 'win32' ? ['uv.exe', 'uv'] : ['uv'];
   const path = env['PATH'] ?? env['Path'] ?? '';
   for (const dir of path.split(delimiter).filter((d) => d.length > 0)) {
     for (const n of names) if (executable(join(dir, n))) return join(dir, n);
   }
   for (const n of names) if (executable(join(home, 'bin', n))) return join(home, 'bin', n);
+  const local = env['LOCALAPPDATA'];
+  if (process.platform === 'win32' && local !== undefined && local.length > 0 && executable(join(local, 'ao-desk', 'bin', 'uv.exe'))) return join(local, 'ao-desk', 'bin', 'uv.exe');
   return undefined;
+}
+
+/** Windows 上工具默认用的 Python（插件清单没写 python_version 时）：依赖（pymupdf、onnxruntime …）都有这个版本的 wheel。 */
+export const WINDOWS_DEFAULT_PYTHON = '3.12';
+
+/**
+ * uv 运行 Python 工具时补上的环境变量（exec.tool.run 与 ao-batch 的读资料共用；env 里已有的不覆盖，UV_CACHE_DIR 除外）：
+ * 缓存与托管的 Python 放在 <home> 下；输出用 UTF-8（Windows 上 Python 默认按 GBK 等代码页写）。
+ * Windows 上另外固定 Python 版本并优先用 uv 托管的 Python：PATH 上的 Python 可能是商店占位程序或太新的版本（没有依赖的 wheel）。
+ */
+export function uvToolEnv(home: string, env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = { UV_CACHE_DIR: join(home, 'cache', 'uv'), PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', ...uvPythonEnv(env) };
+  if (env['UV_PYTHON_INSTALL_DIR'] === undefined) out['UV_PYTHON_INSTALL_DIR'] = join(home, 'python');
+  return out;
+}
+
+/** 只含 Windows 上固定 Python 版本的部分（没有 home 时也要）。 */
+export function uvPythonEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (platform !== 'win32') return out;
+  if (env['UV_PYTHON'] === undefined) out['UV_PYTHON'] = WINDOWS_DEFAULT_PYTHON;
+  if (env['UV_PYTHON_PREFERENCE'] === undefined) out['UV_PYTHON_PREFERENCE'] = 'managed';
+  return out;
 }
 
 export function uvMissingMessage(home: string): string {
@@ -236,7 +269,16 @@ export class PluginRuntime {
   #childEnv(dir: string, req: ToolRunRequest): NodeJS.ProcessEnv {
     const src = this.#env();
     const env: NodeJS.ProcessEnv = {};
-    for (const k of ENV_KEEP) if (src[k] !== undefined) env[k] = src[k];
+    // Windows 的 process.env 不分大小写：PATH 与 Path、SYSTEMROOT 与 SystemRoot 是同一个变量，只取一次（重复的键会让子进程环境块出现两份）
+    const seen = new Set<string>();
+    for (const k of ENV_KEEP) {
+      if (src[k] === undefined) continue;
+      if (process.platform === 'win32') {
+        if (seen.has(k.toUpperCase())) continue;
+        seen.add(k.toUpperCase());
+      }
+      env[k] = src[k];
+    }
     for (const [k, v] of Object.entries(src)) if (k.startsWith('UV_') && v !== undefined) env[k] = v;
     // daemon 的代理设置（config.proxy → AO_PROXY）：uv 下载依赖时用
     const proxy = src['AO_PROXY'];
@@ -245,11 +287,8 @@ export class PluginRuntime {
       env['HTTP_PROXY'] = proxy;
       env['ALL_PROXY'] = proxy;
     }
-    env['UV_CACHE_DIR'] = join(this.#cfg.home, 'cache', 'uv');
-    env['UV_PYTHON_INSTALL_DIR'] ??= join(this.#cfg.home, 'python');
+    Object.assign(env, uvToolEnv(this.#cfg.home, env));
     env['UV_NO_PROGRESS'] = '1';
-    env['PYTHONIOENCODING'] = 'utf-8';
-    env['PYTHONUTF8'] = '1';
     env['PYTHONDONTWRITEBYTECODE'] = '1';
     env['AO_WORKSPACE'] = resolve(req.cwd);
     env['AO_PLUGIN_DIR'] = dir;

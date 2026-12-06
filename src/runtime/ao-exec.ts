@@ -205,15 +205,34 @@ class Tee {
   }
 }
 
+/** Windows 上作业输出的编码：Python 按 UTF-8 写 stdout（否则按 GBK 等代码页，日志按 UTF-8 读出乱码）。已设置的不覆盖。 */
+function windowsUtf8Env(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  if (out['PYTHONUTF8'] === undefined) out['PYTHONUTF8'] = '1';
+  if (out['PYTHONIOENCODING'] === undefined) out['PYTHONIOENCODING'] = 'utf-8';
+  return out;
+}
+
+/**
+ * cmd /c 的命令行：先把（隐藏的）控制台代码页切到 UTF-8，再由一个新的 cmd 运行脚本。cmd 在解析一行时就定下了输出编码，
+ * 同一行里 chcp 之后的 echo 仍按旧代码页（GBK 等）输出，所以要嵌一层；之后启动的程序也看到 UTF-8 代码页。
+ * 脚本里的双引号是奇数个时外层的引号会配错，这时不嵌套（输出可能是本地代码页）。
+ */
+export function windowsUtf8Script(comspec: string, script: string): string {
+  if ((script.match(/"/g)?.length ?? 0) % 2 !== 0) return `"${script}"`;
+  const inner = /\s/.test(comspec) ? `"${comspec}"` : comspec;
+  return `"chcp 65001 >nul & ${inner} /d /s /c "${script}""`;
+}
+
 function spawnChild(args: AoExecArgs, env: NodeJS.ProcessEnv): ChildProcess {
   const windows = process.platform === 'win32';
   const stdio: StdioOptions = [process.stdin.isTTY === true ? 'inherit' : 'ignore', 'pipe', 'pipe'];
-  const common = { env, stdio, detached: !windows, windowsHide: true } as const;
+  const common = { env: windows ? windowsUtf8Env(env) : env, stdio, detached: !windows, windowsHide: true } as const;
   if (args.shell) {
     const script = args.command[0] ?? '';
     if (windows) {
       const comspec = env['ComSpec'] ?? env['COMSPEC'] ?? 'cmd.exe';
-      return spawn(comspec, ['/d', '/s', '/c', `"${script}"`], { ...common, windowsVerbatimArguments: true });
+      return spawn(comspec, ['/d', '/s', '/c', windowsUtf8Script(comspec, script)], { ...common, windowsVerbatimArguments: true });
     }
     // 优先 bash：日志库 ao_log.sh 依赖 bash；没有 bash 时退回 /bin/sh
     const shell = ['/bin/bash', '/usr/bin/bash'].find((p) => fs.existsSync(p)) ?? '/bin/sh';

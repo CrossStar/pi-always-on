@@ -87,6 +87,8 @@ export interface WorkspaceInfo {
   pluginPrompt?: string;
   /** 生效的工作规则（C7，进系统提示，总长有上限）。没有时省略。 */
   rulesPrompt?: string;
+  /** bash 工具实际用的 shell（工作区所在的机器报告的）：Windows 上没有 Git Bash 时是 PowerShell。问不到时省略。 */
+  shell?: { kind: 'bash' | 'sh' | 'powershell' | 'cmd'; label: string };
 }
 
 export interface WorkspaceMessage {
@@ -270,8 +272,8 @@ export function scopedPath(raw: string | undefined, project: string | undefined,
   if (isAbsolute(p)) {
     const norm = resolve(p);
     if (project !== undefined && inside(norm, resolve(project))) return norm;
-    // 用户给过的路径：它本身或它的某个上级目录（至少两级，避免 "/" 之类）出现在用户的消息里
-    for (let cur = norm; cur.split(/[\\/]/).filter((x) => x.length > 0).length >= 2; cur = resolve(cur, '..')) {
+    // 用户给过的路径：它本身或它的某个上级目录（至少两级，避免 "/" 之类；盘符不算一级）出现在用户的消息里
+    for (let cur = norm; cur.replace(/^[A-Za-z]:/, '').split(/[\\/]/).filter((x) => x.length > 0).length >= 2; cur = resolve(cur, '..')) {
       if (userTexts.some((t) => t.includes(cur))) return norm;
     }
     throw bad(`${p} is outside the workspace folder${project === undefined ? '' : ` ${project}`} and the user has not given this path in the conversation`);

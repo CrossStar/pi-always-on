@@ -51,15 +51,16 @@ export function createPiTools(o: PiToolsOptions): ToolRegistration[] {
   };
 
   const BashParams = obj({
-    command: str({ description: 'Bash command to execute (runs in the workspace folder on the machine that holds it)' }),
+    command: str({ description: 'Command to execute (runs in the workspace folder on the machine that holds it; bash syntax, or PowerShell syntax when the workspace says shell kind="powershell")' }),
     timeout: opt(num({ description: 'Timeout in seconds (optional; default and maximum set by the owner)' })),
   });
   type BashCheckpoint = { approvalId: string };
   const bash = defineTool<typeof BashParams, JsonValue, BashCheckpoint>({
     name: 'bash',
     description:
-      'Execute a bash command in the workspace folder (on the machine that holds the workspace). Returns combined stdout and stderr; output is truncated to the last 2000 lines or 50KB. ' +
-      'When the user is away, risky commands (deleting recursively or outside the workspace, git push / reset --hard, sudo, installs, ssh / scp to other hosts, curl | sh, writing outside the workspace …) ' +
+      'Execute a shell command in the workspace folder (on the machine that holds the workspace). Returns combined stdout and stderr; output is truncated to the last 2000 lines or 50KB. ' +
+      'The shell is bash on Linux and macOS and on Windows computers with Git Bash; on other Windows computers it is Windows PowerShell 5.1 (the workspace input then has <shell kind="powershell">): use PowerShell syntax there. ' +
+      'When the user is away, risky commands (deleting recursively or outside the workspace, git push / reset --hard, sudo, installs, ssh / scp to other hosts, curl | sh, Stop-Process, iwr | iex, registry edits, writing outside the workspace …) ' +
       'wait for the user to approve; the call returns when they answer. Do not try to get around a denial with a different command.',
     parameters: BashParams,
     outputLimits: { retain: 'tail' },

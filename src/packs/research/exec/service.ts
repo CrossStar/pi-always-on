@@ -863,7 +863,7 @@ export function subscribe(store: { eventsSince(seq: number, limit?: number): AoE
 /** 工作目录当前 git 分支是否为 agent/*（自主改代码的独立分支，D29）。 */
 function onAgentBranch(cwd: string): boolean {
   try {
-    const branch = execFileSync('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000 }).trim();
+    const branch = execFileSync('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000, windowsHide: true }).trim();
     return branch.startsWith('agent/');
   } catch {
     return false;

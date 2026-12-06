@@ -237,10 +237,12 @@ export class RpcPeer extends EventEmitter {
  * /var/folders/…/T/ 临时目录）退回到 /tmp 下由 uid + service root 哈希命名的短路径。
  */
 export function socketAddress(serviceRoot: string, role: string): string {
-  const hash = createHash('sha256').update(serviceRoot).digest('hex').slice(0, 12);
   if (process.platform === 'win32') {
+    // Windows 路径不区分大小写：同一个 home 写成 C:\Users\… 与 c:\users\… 必须得到同一条命名管道
+    const hash = createHash('sha256').update(serviceRoot.toLowerCase()).digest('hex').slice(0, 12);
     return `\\\\.\\pipe\\pi-ao-${hash}-${role}`;
   }
+  const hash = createHash('sha256').update(serviceRoot).digest('hex').slice(0, 12);
   const preferred = `${serviceRoot}/${role}.sock`;
   if (Buffer.byteLength(preferred) <= MAX_SOCKET_PATH_BYTES) return preferred;
   const uid = typeof process.getuid === 'function' ? process.getuid() : 0;

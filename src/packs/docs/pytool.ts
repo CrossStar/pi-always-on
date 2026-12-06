@@ -1,6 +1,6 @@
 // 在执行节点本地直接运行内置插件的 Python 工具（D45）：给 ao-batch 读资料用（它是 exec 上的独立进程，不经 hub 同步插件，
 // 直接用 bundle 里的 plugins/core-docs）。工作区 agent 调用插件工具走 P1 的 exec.tool.run（kernel/plugins/runtime.ts）。
-// 与 exec.tool.run 一致：uv 先找 PATH、<home>/bin，再找 ~/.local/bin；uv 缓存放 <home>/cache/uv（两条路共用已下载的依赖）。
+// 与 exec.tool.run 一致：uv 先找 AO_UV、PATH、<home>/bin（Windows 再找 %LOCALAPPDATA%\ao-desk\bin），再找 ~/.local/bin；uv 缓存放 <home>/cache/uv（两条路共用已下载的依赖）。
 // uv run --no-project [--python <版本>] --with <依赖>… python <插件目录>/<工具>.py；stdin 一个 JSON，stdout 一个 JSON。
 // 工作目录与 AO_WORKSPACE 为工作区文件夹，AO_PLUGIN_DIR 为插件目录，AO_SETTINGS 为插件设置（JSON）。
 
@@ -8,7 +8,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { findUv as findRuntimeUv } from '../../kernel/plugins/runtime.ts';
+import { findUv as findRuntimeUv, uvPythonEnv, uvToolEnv } from '../../kernel/plugins/runtime.ts';
 
 export interface PluginToolSpec {
   name: string;
@@ -39,7 +39,7 @@ export function readPluginManifest(dir: string): PluginManifest {
   return JSON.parse(readFileSync(file, 'utf8')) as PluginManifest;
 }
 
-/** 找 uv：AO_UV、PATH、<home>/bin、~/.local/bin（uv 官方安装脚本的位置）、~/.cargo/bin。 */
+/** 找 uv：AO_UV、PATH、<home>/bin、%LOCALAPPDATA%\ao-desk\bin（Windows）、~/.local/bin（uv 官方安装脚本的位置）、~/.cargo/bin。 */
 export function findUv(env: NodeJS.ProcessEnv = process.env, aoHome?: string): string | undefined {
   const exe = process.platform === 'win32' ? 'uv.exe' : 'uv';
   const explicit = env['AO_UV'];
@@ -90,7 +90,17 @@ export function runPluginTool(o: RunToolOptions): Promise<Record<string, unknown
   return new Promise((resolve, reject) => {
     const child = spawn(uv, args, {
       cwd: o.workspace,
-      env: { ...env, ...(o.aoHome !== undefined && env['UV_CACHE_DIR'] === undefined ? { UV_CACHE_DIR: join(o.aoHome, 'cache', 'uv') } : {}), AO_WORKSPACE: o.workspace, AO_PLUGIN_DIR: o.pluginDir, AO_SETTINGS: JSON.stringify(o.settings ?? {}), AO_UV: uv, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      env: {
+        ...env,
+        // 与 exec.tool.run 共用缓存与托管的 Python（uvToolEnv）；没有 home 时只设 UTF-8 输出
+        ...(o.aoHome !== undefined ? { ...uvToolEnv(o.aoHome, env), ...(env['UV_CACHE_DIR'] === undefined ? {} : { UV_CACHE_DIR: env['UV_CACHE_DIR'] }) } : uvPythonEnv(env)),
+        AO_WORKSPACE: o.workspace,
+        AO_PLUGIN_DIR: o.pluginDir,
+        AO_SETTINGS: JSON.stringify(o.settings ?? {}),
+        AO_UV: uv,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+      },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });

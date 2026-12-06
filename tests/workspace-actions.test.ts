@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HubService } from '../src/kernel/hub/service.ts';
@@ -17,6 +17,7 @@ import { writeOutput } from '../src/packs/docs/exec.ts';
 import { citeProblem, outputTarget, scopedPath, WorkspaceActions } from '../src/kernel/hub/agent-actions.ts';
 import { customProvider } from '../src/agent-host/providers.ts';
 import { DOCS_MODEL_PROVIDER, hubAgentHostConfig } from '../src/runtime/agent-role.ts';
+import { linkForTest } from './fixtures/tools.ts';
 
 type Rec = Record<string, unknown>;
 
@@ -280,9 +281,11 @@ test('pure rules: scopedPath, outputTarget, citeProblem; writeOutput refuses sym
   assert.equal(scopedPath(undefined, root, []), root);
   assert.equal(scopedPath('作文/a.txt', root, []), join(root, '作文', 'a.txt'));
   assert.throws(() => scopedPath('../x', root, []), /must not contain/);
-  assert.throws(() => scopedPath('/data/class3/a.txt', root, []), /outside the workspace folder/);
-  assert.equal(scopedPath('/data/class3/a.txt', root, ['作文在 /data/class3 里']), '/data/class3/a.txt', 'a path the user gave (or its parent)');
-  assert.throws(() => scopedPath('/data/other', root, ['看 /data 下面']), /outside/, 'single-segment ancestors do not count');
+  // 用户给过的绝对路径（按 hub 所在系统的写法）
+  const given = process.platform === 'win32' ? { file: 'C:\\data\\class3\\a.txt', dir: 'C:\\data\\class3', other: 'C:\\data\\other', top: 'C:\\data' } : { file: '/data/class3/a.txt', dir: '/data/class3', other: '/data/other', top: '/data' };
+  assert.throws(() => scopedPath(given.file, root, []), /outside the workspace folder/);
+  assert.equal(scopedPath(given.file, root, [`作文在 ${given.dir} 里`]), given.file, 'a path the user gave (or its parent)');
+  assert.throws(() => scopedPath(given.other, root, [`看 ${given.top} 下面`]), /outside/, 'single-segment ancestors do not count');
   assert.deepEqual(outputTarget('outputs/r/表.csv', root), { sub: 'outputs', rel: 'r/表.csv' });
   assert.throws(() => outputTarget('输出/a.csv', undefined), /no folder/);
   const m = { id: 1, task: 't_a', role: 'user' as const, text: '批改这个文件夹', at: 1_000 };
@@ -293,11 +296,11 @@ test('pure rules: scopedPath, outputTarget, citeProblem; writeOutput refuses sym
 
   const outside = mkdtempSync(join(tmpdir(), 'ao-w3-outside-'));
   mkdirSync(join(root, '输出'));
-  symlinkSync(outside, join(root, '输出', 'link'));
+  linkForTest(outside, join(root, '输出', 'link'));
   assert.throws(() => writeOutput({ project: root, sub: '输出', path: 'link/x.csv', content: 'a' }), /resolves outside/);
   assert.equal(existsSync(join(outside, 'x.csv')), false);
   const root2 = mkdtempSync(join(tmpdir(), 'ao-w3-root2-'));
-  symlinkSync(outside, join(root2, 'outputs'));
+  linkForTest(outside, join(root2, 'outputs'));
   assert.throws(() => writeOutput({ project: root2, sub: 'outputs', path: 'x.csv', content: 'a' }), /outside the workspace folder/);
   writeFileSync(join(root, '输出', 'keep.md'), 'mine');
   const w = writeOutput({ project: root, sub: '输出', path: 'keep.md', content: 'agent' });

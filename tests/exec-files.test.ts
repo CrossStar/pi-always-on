@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { appendLedger, readProjectFile, resolveInProject } from '../src/packs/research/exec/files.ts';
+import { linkForTest } from './fixtures/tools.ts';
 
 test('reads inside the project only', () => {
   const root = mkdtempSync(join(tmpdir(), 'ao-files-'));
@@ -13,8 +14,8 @@ test('reads inside the project only', () => {
   assert.throws(() => readProjectFile(root, '/etc/hostname'), /outside/);
   const outside = mkdtempSync(join(tmpdir(), 'ao-out-'));
   writeFileSync(join(outside, 'secret'), 'x');
-  symlinkSync(join(outside, 'secret'), join(root, 'link'));
-  assert.throws(() => readProjectFile(root, 'link'), /outside/);
+  // Windows 上没有建符号链接的权限时跳过这一条
+  if (linkForTest(join(outside, 'secret'), join(root, 'link'))) assert.throws(() => readProjectFile(root, 'link'), /outside/);
   writeFileSync(join(root, 'big.txt'), 'x'.repeat(1000));
   const r = readProjectFile(root, 'big.txt', 10);
   assert.equal(r.text.length, 10);

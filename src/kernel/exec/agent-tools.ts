@@ -5,12 +5,13 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
-import { homedir } from 'node:os';
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { RpcError, RpcErrorCode, type Handler } from '../rpc/peer.ts';
 import { globMatcher, IgnoreRules } from '../common/glob.ts';
+import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
 export const AGENT_READ_CHUNK_MAX = 4 * 1024 * 1024;
@@ -58,6 +59,8 @@ function errnoFail(e: unknown, path: string): FsFail {
 
 class Outside extends Error {}
 
+const WIN_DRIVE_PATH = /^[A-Za-z]:[\\/]/;
+
 function within(path: string, root: string): boolean {
   if (path === root) return true;
   const rel = relative(root, path);
@@ -89,7 +92,9 @@ function realOrAncestor(path: string): string {
 export function confine(raw: unknown, roots: unknown): string {
   if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) throw new Outside('path is required');
   if (!isAbsolute(raw)) throw new Outside(`path must be absolute (got ${raw})`);
-  const list = Array.isArray(roots) ? roots.filter((r): r is string => typeof r === 'string' && isAbsolute(r)) : [];
+  // Windows：只接受带盘符的路径；\\server\share（UNC）、\\?\ 与 \\.\（设备路径）一律拒绝，\x 这种“当前盘的根”也不接受
+  if (process.platform === 'win32' && !WIN_DRIVE_PATH.test(raw)) throw new Outside(`${raw}: only paths with a drive letter (C:\\…) are allowed; network (UNC) and device paths are refused`);
+  const list = Array.isArray(roots) ? roots.filter((r): r is string => typeof r === 'string' && isAbsolute(r) && (process.platform !== 'win32' || WIN_DRIVE_PATH.test(r))) : [];
   if (list.length === 0) throw new Outside('no allowed folders');
   const abs = resolve(raw);
   const lexical = list.some((r) => within(abs, resolve(r)));
@@ -454,7 +459,7 @@ export function fsGrep(p: { path?: unknown; roots?: unknown; pattern?: unknown; 
 }
 
 // ---------------------------------------------------------------------------------------------
-// 命令：bash（POSIX，或 Windows 上的 Git Bash；都没有时 cmd.exe），进程组 / 进程树整体结束
+// 命令：bash（POSIX，或 Windows 上的 Git Bash；没有 Git Bash 时 Windows PowerShell，见 shell.ts），进程组 / 进程树整体结束
 
 interface ShellSession {
   id: string;
@@ -471,16 +476,6 @@ interface ShellSession {
   timer: ReturnType<typeof setTimeout> | undefined;
 }
 
-function shellProgram(): { file: string; args: (cmd: string) => string[] } {
-  if (process.platform !== 'win32') {
-    const file = existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
-    return { file, args: (cmd) => ['-c', cmd] };
-  }
-  const candidates = [process.env['AO_BASH'], 'C:\\Program Files\\Git\\bin\\bash.exe', 'C:\\Program Files (x86)\\Git\\bin\\bash.exe'].filter((x): x is string => typeof x === 'string' && x.length > 0);
-  for (const c of candidates) if (existsSync(c)) return { file: c, args: (cmd) => ['-c', cmd] };
-  return { file: process.env['ComSpec'] ?? 'cmd.exe', args: (cmd) => ['/d', '/s', '/c', cmd] };
-}
-
 function killTree(child: ChildProcess): void {
   if (child.pid === undefined) return;
   try {
@@ -495,8 +490,20 @@ function killTree(child: ChildProcess): void {
   }
 }
 
+/** Windows 上子进程的输出编码：Python 用 UTF-8（否则按 GBK 等代码页写，hub 按 UTF-8 解出乱码）。已设置的不覆盖。 */
+const WINDOWS_UTF8_ENV: Record<string, string> = Object.fromEntries(
+  Object.entries({ PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' }).filter(([k]) => process.env[k] === undefined),
+);
+
 export class AgentShells {
   readonly #sessions = new Map<string, ShellSession>();
+  #shell: ShellProgram | undefined;
+
+  /** 这台机器上用的 shell（第一次用到时探测，之后不变；改 AO_SHELL 要重启 daemon）。 */
+  shell(): ShellProgram {
+    this.#shell ??= findShell();
+    return this.#shell;
+  }
 
   start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown }): Record<string, unknown> | FsFail {
     if (typeof p.command !== 'string' || p.command.trim().length === 0) return fsFail('invalid', 'command is required');
@@ -508,11 +515,17 @@ export class AgentShells {
       if (!statSync(cwd).isDirectory()) return fsFail('not_directory', `${cwd} is not a directory`);
       const extra: Record<string, string> = {};
       if (typeof p.env === 'object' && p.env !== null) for (const [k, v] of Object.entries(p.env)) if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) extra[k] = v;
-      const prog = shellProgram();
+      const prog = this.shell();
       const id = `sh_${randomBytes(6).toString('hex')}`;
-      const child = spawn(prog.file, prog.args(command), {
+      // 很长的 PowerShell 命令放不进命令行：写成 .ps1（UTF-8 带 BOM，5.1 才按 UTF-8 读），结束后删掉
+      let script: string | undefined;
+      if (prog.kind === 'powershell' && !fitsEncoded(command)) {
+        script = join(tmpdir(), `ao-agent-${id}.ps1`);
+        writeFileSync(script, `\uFEFF${command}`, 'utf8');
+      }
+      const child = spawn(prog.file, shellArgs(prog, command, script), {
         cwd,
-        env: { ...process.env, PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...extra },
+        env: { ...process.env, PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...(process.platform === 'win32' ? WINDOWS_UTF8_ENV : {}), ...extra },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
         windowsHide: true,
@@ -541,6 +554,7 @@ export class AgentShells {
       child.stderr?.on('data', (b: Buffer) => push(decErr.write(b)));
       const finish = (code: number | undefined): void => {
         if (s.done) return;
+        if (script !== undefined) rmSync(script, { force: true });
         push(decOut.end());
         push(decErr.end());
         s.done = true;
@@ -563,7 +577,7 @@ export class AgentShells {
         }, timeoutMs);
         s.timer.unref?.();
       }
-      return { ok: true, id, cwd, shell: basename(prog.file) };
+      return { ok: true, id, cwd, shell: basename(prog.file), shellKind: prog.kind };
     });
   }
 
@@ -625,7 +639,10 @@ export class AgentShells {
 export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<string, Handler> {
   const h = new Map<string, Handler>();
   // 这台机器的用户目录（hub 在这里建工作区的默认文件夹 <home>/ao-desk/<标题>）
-  h.set('exec.agent.home', () => ({ ok: true, home: homedir(), sep, platform: process.platform }));
+  h.set('exec.agent.home', () => {
+    const sh = shells.shell();
+    return { ok: true, home: homedir(), sep, platform: process.platform, shell: { kind: sh.kind, label: sh.label, file: sh.file } };
+  });
   h.set('exec.agent.fs.stat', (p) => fsStat((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.read', (p) => fsRead((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.write', (p) => fsWrite((p ?? {}) as Record<string, unknown>));

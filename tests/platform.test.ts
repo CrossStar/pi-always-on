@@ -12,7 +12,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,7 @@ import { TableData } from '../src/protocol/v1.ts';
 import { createAgentHost, type AgentHost } from '../src/agent-host/host.ts';
 import { inProcessAgentHubApi } from '../src/runtime/agent-hub-api.ts';
 import type { Artifact } from '../src/kernel/hub/artifacts.ts';
+import { fakeHome } from './fixtures/tools.ts';
 
 type Rec = Record<string, unknown>;
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -209,7 +210,7 @@ before(async () => {
   if (UV !== undefined) {
     // uv 缓存链接到本机已有的缓存，不再下载一遍依赖
     mkdirSync(join(execHome, 'cache'), { recursive: true });
-    symlinkSync(execFileSync(UV, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), 'dir');
+    symlinkSync(execFileSync(UV, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), process.platform === 'win32' ? 'junction' : 'dir');
   }
   const runtime = new PluginRuntime({ home: execHome });
   hub = new HubService({
@@ -268,7 +269,7 @@ test('platform built-ins: core-docs is always on, hidden from plugins.list, cann
   assert.ok(err instanceof RpcError && err.code === RpcErrorCode.invalidParams && /平台能力/.test(err.message));
   // 同 id 的插件不能装来覆盖平台能力
   const shadow = mkdtempSync(join(tmpdir(), 'ao-platform-shadow-'));
-  execFileSync('cp', ['-r', `${FIXTURE}/.`, shadow]);
+  cpSync(FIXTURE, shadow, { recursive: true });
   const m = JSON.parse(readFileSync(join(shadow, 'plugin.json'), 'utf8')) as Rec;
   m['id'] = 'core-docs';
   m['x-platform'] = true;
@@ -277,7 +278,7 @@ test('platform built-ins: core-docs is always on, hidden from plugins.list, cann
   await assert.rejects(call(pi, 'plugins.install', { source: shadow }), /平台能力，不能用安装的插件覆盖/);
   // 安装的插件写 x-platform 不生效：仍是普通插件
   const other = mkdtempSync(join(tmpdir(), 'ao-platform-other-'));
-  execFileSync('cp', ['-r', `${FIXTURE}/.`, other]);
+  cpSync(FIXTURE, other, { recursive: true });
   const o = JSON.parse(readFileSync(join(other, 'plugin.json'), 'utf8')) as Rec;
   o['id'] = 'sneaky';
   o['x-platform'] = true;
@@ -431,15 +432,14 @@ test('threshold trigger (value watch): a price column keyed by device, latest by
 
 test('tasks.create without a project: the client gets <home>/ao-desk/<title> on the exec (unique); folder-less workspaces get an actionable Chinese error from files.*', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ao-platform-home-'));
-  const real = process.env['HOME'];
-  process.env['HOME'] = home;
+  const restoreHome = fakeHome(home);
   let a: { id: string };
   let b: { id: string };
   try {
     a = await call<{ id: string }>(ui, 'tasks.create', { title: '新 项目/一期' });
     b = await call<{ id: string }>(ui, 'tasks.create', { title: '新 项目/一期' });
   } finally {
-    process.env['HOME'] = real;
+    restoreHome();
   }
   assert.equal(hub.store.task(a.id)?.project, join(home, 'ao-desk', '新 项目_一期'));
   assert.equal(hub.store.task(b.id)?.project, join(home, 'ao-desk', '新 项目_一期 (2)'));

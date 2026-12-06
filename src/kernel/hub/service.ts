@@ -1842,9 +1842,13 @@ export class HubService implements WorkspaceHub {
           replace = true;
         }
         const w = (await this.#executeAction({ type: 'docs.files.write', exec: action['exec'], project, sub, path: rel, content: file.content, ...('encoding' in file ? { encoding: file.encoding } : {}), ...(replace ? { replace: true } : {}) })) as { path?: unknown };
-        const abs = String(w.path ?? '');
-        const root = project.endsWith('/') ? project : `${project}/`;
-        const relPath = abs.startsWith(root) ? abs.slice(root.length) : `${sub}/${abs.split('/').pop() ?? rel}`;
+        // exec 返回的是它那边的绝对路径：Windows 电脑上是 C:\…\输出\x.docx（盘符大小写不定），记录里一律用 / 分隔的相对路径
+        const abs = String(w.path ?? '').replace(/\\/g, '/');
+        const winPath = /^[A-Za-z]:[\\/]/.test(project);
+        const fwd = project.replace(/\\/g, '/');
+        const root = fwd.endsWith('/') ? fwd : `${fwd}/`;
+        const within = winPath ? abs.toLowerCase().startsWith(root.toLowerCase()) : abs.startsWith(root);
+        const relPath = within ? abs.slice(root.length) : `${sub}/${abs.split('/').pop() ?? rel}`;
         this.artifacts.setPath(row.id, row.version, relPath);
         out['path'] = relPath;
       } catch (error) {

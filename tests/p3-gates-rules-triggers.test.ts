@@ -10,7 +10,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -211,7 +211,7 @@ test('manifest: gates and triggers are validated (tool in the plugin, deliver:<k
   ]);
   assert.deepEqual(m.triggers?.map((t) => t.watch), [{ tool: 'price_watch', every: '1h' }, { glob: '评审意见/*.docx' }]);
   const dir = mkdtempSync(join(tmpdir(), 'ao-p3-bad-'));
-  execFileSync('cp', ['-r', `${FIXTURE}/.`, dir]);
+  cpSync(FIXTURE, dir, { recursive: true });
   const bad = JSON.parse(JSON.stringify(m)) as Rec;
   (bad['gates'] as Rec[])[0]!['check'] = { tool: 'missing_tool' };
   (bad['gates'] as Rec[])[1]!['on'] = 'publish';

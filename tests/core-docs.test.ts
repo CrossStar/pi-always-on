@@ -24,6 +24,7 @@ import { readItem, runBatch, VISION_REQUIRED, type BatchManifest } from '../src/
 import { readZipEntry } from '../src/packs/docs/extract.ts';
 import { docReadOutput } from '../src/agent-host/host.ts';
 import { FakeLlm } from './fixtures/fake-llm.ts';
+import { uvPythonEnv } from '../src/kernel/plugins/runtime.ts';
 
 type Rec = Record<string, unknown>;
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -41,7 +42,7 @@ before(() => {
   if (UV === undefined) return;
   ws = mkdtempSync(join(tmpdir(), 'ao-core-docs-'));
   const t0 = Date.now();
-  execFileSync(UV, ['run', '--no-project', '--quiet', ...FIXTURE_DEPS.flatMap((d) => ['--with', d]), 'python', join(root, 'tests', 'fixtures', 'core_docs_fixtures.py'), ws], { stdio: ['ignore', 'ignore', 'inherit'], timeout: 900_000 });
+  execFileSync(UV, ['run', '--no-project', '--quiet', ...FIXTURE_DEPS.flatMap((d) => ['--with', d]), 'python', join(root, 'tests', 'fixtures', 'core_docs_fixtures.py'), ws], { env: { ...process.env, ...uvPythonEnv(process.env) }, stdio: ['ignore', 'ignore', 'inherit'], timeout: 900_000 });
   process.stderr.write(`[core-docs] fixtures ready in ${((Date.now() - t0) / 1000).toFixed(1)}s\n`);
 });
 
@@ -228,7 +229,7 @@ test('workspace agent: core-docs is a platform capability (always on, hidden fro
   cleanups.push(() => exec.close());
   // exec.tool.run 的 uv 缓存在 <exec home>/cache/uv：测试里链接到本机已有的缓存，不再下载一遍
   mkdirSync(join(execHome, 'cache'), { recursive: true });
-  symlinkSync(execFileSync(UV!, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), 'dir');
+  symlinkSync(execFileSync(UV!, ['cache', 'dir'], { encoding: 'utf8' }).trim(), join(execHome, 'cache', 'uv'), process.platform === 'win32' ? 'junction' : 'dir');
   const runtime = new PluginRuntime({ home: execHome });
   const hub = new HubService({
     dbPath: join(hubHome, 'hub.db'),

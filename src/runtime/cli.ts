@@ -1,9 +1,9 @@
 // pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
 
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { connect } from 'node:net';
 import { defaultHome, expandHome, loadConfig } from '../kernel/common/config.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
@@ -64,6 +64,8 @@ async function main(argv: string[]): Promise<number> {
   const home = flags['home'] !== undefined ? resolve(expandHome(flags['home'])) : defaultHome();
   switch (command) {
     case 'daemon': {
+      // --log [FILE]：日志（含 stderr）追加写到文件（默认 <home>/logs/daemon.log），供桌面应用这类直接拉起 daemon、不接管 stdout 的调用方
+      if (flags['log'] !== undefined) redirectOutput(flags['log'] === 'true' ? join(home, 'logs', 'daemon.log') : resolve(flags['log']));
       const log = makeLogger();
       let daemon;
       try {
@@ -229,7 +231,7 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(
         [
           'usage: pi-always-on <command> [--home DIR]',
-          '  daemon   run roles in the foreground',
+          '  daemon [--log [FILE]]  run roles in the foreground; --log appends output to FILE (default <home>/logs/daemon.log)',
           '  start    start the daemon in the background if needed',
           '  stop     ask the daemon to stop',
           '  status   show role status and peers',
@@ -274,6 +276,24 @@ if (invokedDirectly) {
       process.exit(1);
     },
   );
+}
+
+/** 把 stdout / stderr 改为同步追加写到文件（日志行不丢、不会因为没人读管道而阻塞）。 */
+function redirectOutput(file: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const fd = openSync(file, 'a', 0o600);
+  for (const stream of [process.stdout, process.stderr]) {
+    stream.write = ((chunk: string | Uint8Array, encoding?: BufferEncoding | ((error?: Error | null) => void), cb?: (error?: Error | null) => void): boolean => {
+      try {
+        writeSync(fd, typeof chunk === 'string' ? Buffer.from(chunk, typeof encoding === 'string' ? encoding : 'utf8') : chunk);
+      } catch {
+        // 磁盘满等：丢掉这一行，不让日志拖垮 daemon
+      }
+      const done = typeof encoding === 'function' ? encoding : cb;
+      done?.();
+      return true;
+    }) as typeof stream.write;
+  }
 }
 
 function pidAlive(pid: number): boolean {
