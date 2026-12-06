@@ -166,7 +166,7 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 }
 ```
 
-模型凭据用环境变量里的 API key（可以写进 `~/.pi/always-on/secrets.env`）；不支持 pi 的 OAuth 登录。
+模型凭据用环境变量里的 API key（可以写进 `~/.pi/always-on/secrets.env`）；不支持 pi 的 OAuth 登录。用国内模型见 §4.11。
 
 - `/ao agent` 查看状态，`/ao agent ask <问题>` 直接问它；
 - `/ao agent move <机器>` 把它连同对话记录迁到另一台机器，`ao agent doctor` 检查某台机器能不能当宿主。
@@ -215,11 +215,49 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 一个任务就是 ao-desk 里的一个工作区。人离开时事情照常进行，出问题按交代单和授权处理，回来时看到发生了什么（design.md §11.6、§13.4，决策 D36）。目前由图形客户端和手机经网关调用。
 
-- **常设授权**：`grants.create { task?, action, scope?, condition?, maxUses?, expiresAt? | expiresIn?, note? }`，例如“这个任务的 infra 失败最多自动重跑 3 次，今晚有效”：`{ action: 'retry.infra', maxUses: 3, expiresIn: '10h', condition: { failure: 'infra' } }`。类别见 `grants.actions`（`retry.infra`、`retry.format`、`resume.checkpoint`、`stop`、`submit.formal`、`docs.redo`、`external.send`，科研包另有 `submit.smoke`、`submit.explore`）；`scope` 默认 `{ task }`，也可以是 `{ matrix }` 或 `{ project }`。hub 发起运维审批或执行自动策略前先找适用的有效授权，找到就用掉一次、直接执行，并记一条 `kernel.grant.used`（时间线：“依据授权 g_3 自动原样重跑「train」（剩 2 次）”）；用完或到期时通知一次。交代单 `retryInfra: "auto"` 和自主模式照旧生效，并同样记录为隐含授权。新建和放宽只能在 pi 或桌面客户端；手机只能看、收紧（`grants.update` 减次数、提前到期）和撤销（`grants.revoke`）。
+- **常设授权**：`grants.create { task?, action, scope?, condition?, maxUses?, expiresAt? | expiresIn?, note? }`，例如“这个任务的 infra 失败最多自动重跑 3 次，今晚有效”：`{ action: 'retry.infra', maxUses: 3, expiresIn: '10h', condition: { failure: 'infra' } }`。类别见 `grants.actions`（`retry.infra`、`retry.format`、`resume.checkpoint`、`stop`、`submit.formal`、`docs.redo`、`timer.create`、`external.send`，科研包另有 `submit.smoke`、`submit.explore`、`submit.check`、`submit.analysis`、`submit.prep`，docs 包另有 `docs.batch`）；`scope` 默认 `{ task }`，也可以是 `{ matrix }` 或 `{ project }`。hub 发起运维审批或执行自动策略前先找适用的有效授权，找到就用掉一次、直接执行，并记一条 `kernel.grant.used`（时间线：“依据授权 g_3 自动原样重跑「train」（剩 2 次）”）；用完或到期时通知一次。交代单 `retryInfra: "auto"` 和自主模式照旧生效，并同样记录为隐含授权。新建和放宽只能在 pi 或桌面客户端；手机只能看、收紧（`grants.update` 减次数、提前到期）和撤销（`grants.revoke`）。
 - **审批超时**：审批带 `onTimeout`：`deny`（默认，按拒绝处理）、`pause`（暂停相关矩阵、审批继续等你）、`remind`（再提醒一次并延长一次）。在交代单里写 `"onTimeout": "pause"`（可加 `"approvalTimeoutMs"`）即对该任务之后的审批生效。
 - **值守**：`tasks.watch { task }` 列出等你的审批、批次、矩阵、进行中的作业与监控（有 ETA 时给出预计完成时间）、定时器，每项带“下一步”和“出问题时怎么办”。`tasks.list` 的每个任务带 `approvals`（待审批数）和 `activity`（`idle` / `running` / `needs-you`）。
-- **对话**：`agent.history { task }` 读任务对话（问答、系统行“你离开了 / 你回来了”、agent 做了事的卡片：审批、依据授权的自动处理、批次开始与结束）；`agent.post { task, text }` 给任务的 agent 发消息，回答经 `agent.message` 推送。没有启用后台 agent 时留言进任务收件箱，并回一条系统说明。
+- **对话**：`agent.history { task }` 读任务对话（问答、系统行“你离开了 / 你回来了”、agent 做了事的卡片：审批、依据授权的自动处理、批次开始与结束、作业、定时器、导出的文件）；`agent.post { task, text }` 给任务的 agent 发消息，回答经 `agent.message` 推送。启用后台 agent 时它会在这个工作区里做事（§4.11）；没有启用时留言进任务收件箱，并回一条系统说明。
 - **离开摘要**：`tasks.away { task, since? }` 返回离开以来（默认从最近一次离开算起）的条目：完成、自动重做、等你、定时器、失败。
+
+### 4.11 工作区 agent：说完就走（用自己的国内模型 key）
+
+在 ao-desk 的工作区对话里说“按我的标准批改这个文件夹”，然后关掉电脑：后台 agent 在值守机器上开始批量处理，结果卡片和回复推到手机（design.md §12.8，D37）。
+
+**启用**（hub 所在机器的 `config.json`）。最省事的做法是先在 ao-desk 设置里选好文档处理用的模型（`docs.models.set`，key 写进 `secrets.env`），然后：
+
+```jsonc
+"hub": { "agent": { "enabled": true, "dailyBudgetUsd": 5 } }   // 不写 models：agent 借用 docs 模型
+```
+
+agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从宿主进程的环境变量 `AO_LLM_API_KEY_<厂商>` 读取，不写进配置、不下发、不进日志。也可以单独给 agent 指定模型：
+
+```jsonc
+"hub": { "agent": {
+  "enabled": true,
+  // pi-ai 内置：deepseek/…（DEEPSEEK_API_KEY）、moonshotai-cn/…（Kimi）、qwen-token-plan-cn/…、zai/…（智谱）等
+  "models": { "default": { "model": "deepseek/deepseek-v4-pro" }, "roles": { "chat": { "model": "dashscope/qwen-plus" } } },
+  // 内置目录里没有的 OpenAI 兼容服务：自己登记，key 放在宿主的环境变量（secrets.env）里
+  "providers": [{ "id": "dashscope", "baseUrl": "https://dashscope.aliyuncs.com/compatible-mode/v1", "keyEnv": "DASHSCOPE_API_KEY", "models": ["qwen-plus"] }],
+  "requestWindowMinutes": 30
+} }
+```
+
+自己登记的模型没有单价，花费按 0 记，所以 `dailyBudgetUsd` 只对报告花费的 provider 起作用；每个工作区每天的唤醒次数上限（`maxWakesPerTaskPerDay`，默认 48）照常生效。宿主在别的机器上时，key 要在那台机器的 `secrets.env` 里。
+
+**它能做什么**（风险判定在 hub，宿主绕不过去）：
+
+| 工具 | 风险 | 什么时候直接做 |
+|---|---|---|
+| `ws_files` 列目录 / 读文件，`ws_brief read`，`ao_inspect` | read | 直接做；路径限工作区文件夹，或你在对话里给过的绝对路径 |
+| `ws_batch start/resume`、`ws_run submit`（要给类别）、`ws_timer create/cancel` | spend | 你在场时；你不在时，有匹配授权（`docs.batch`、`submit.<类别>`、`timer.create`）就做并记一次使用；或者你**本人**在这段对话里 30 分钟内明确要求了正是这件事（agent 引用你的那条消息和原话，hub 核对；每条消息每类动作只算一次）；否则发审批卡 |
+| `ws_batch redo`（只重做失败项） | reversible | 有授权 `docs.redo`，或你刚明确要求；否则审批 |
+| `ws_run stop` | irreversible | 只看授权 `stop`，否则审批 |
+| `ws_write` | reversible | 只写进 `<文件夹>/输出/` 或 `outputs/`（csv、md、txt、tsv、json），不覆盖已有文件（重名加“ (1)”） |
+| `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
+
+提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
 
 ## 5. 速查
 
@@ -379,6 +417,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
 | 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
 | 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
+| 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

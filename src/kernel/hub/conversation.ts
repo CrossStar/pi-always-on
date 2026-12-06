@@ -49,6 +49,25 @@ export class Conversation {
     return { messages: rows.slice(0, n).map(toMessage).reverse(), more };
   }
 
+  /** 一条消息（不存在时 undefined）。 */
+  get(id: number): AgentMessage | undefined {
+    const r = this.#db.prepare('SELECT * FROM agent_messages WHERE id = ?').get(id) as Row | undefined;
+    return r === undefined ? undefined : toMessage(r);
+  }
+
+  /** id 之后的消息（正序，最多 limit 条，取最新的）。 */
+  after(task: string, after: number, limit = 30): AgentMessage[] {
+    const n = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.#db.prepare('SELECT * FROM agent_messages WHERE task = ? AND id > ? ORDER BY id DESC LIMIT ?').all(task, after, n) as Row[];
+    return rows.map(toMessage).reverse();
+  }
+
+  /** 用户在这个任务对话里说过的话（最近 limit 条）：判断“用户给过的路径”。 */
+  userTexts(task: string, limit = 200): string[] {
+    const rows = this.#db.prepare("SELECT text FROM agent_messages WHERE task = ? AND role = 'user' ORDER BY id DESC LIMIT ?").all(task, limit) as Row[];
+    return rows.map((r) => String(r['text']));
+  }
+
   /** 最近一次在场状态变化（系统行的 card.type = presence）。 */
   lastPresence(task: string, presence?: 'present' | 'away'): AgentMessage | undefined {
     const rows = this.#db

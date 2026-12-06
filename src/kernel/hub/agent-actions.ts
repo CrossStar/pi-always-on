@@ -1,0 +1,479 @@
+// 后台 agent 的工作区动作（W3；ao-desk design/workspace.md §5）：agent 宿主经 agent.ws* 调用，hub 在这里按风险等级判定。
+// 风险等级与默认处理（判定都在 hub，宿主绕不过去）：
+//   read（列目录、读文件、读交代与授权）          直接做；路径限工作区文件夹，或用户在对话里给过的绝对路径
+//   spend（批量处理、续跑、提交作业、设定时、取消定时） 用户在场 → 直接做；
+//                                               否则用户本人在这段对话里、N 分钟内（默认 30）明确要求过这件事（cite）→ 直接做；
+//                                               否则走审批：先找匹配的长期授权（用掉一次、记 kernel.grant.used），没有就发审批卡
+//   reversible（重做失败项）                     cite 有效 → 直接做；否则审批（授权 docs.redo 可自动批准）
+//   reversible（写文件）                         只写进 <文件夹>/输出/ 或 <文件夹>/outputs/，不覆盖已有文件 → 直接做
+//   irreversible（停止作业）                     只看授权（stop），没有就发审批卡；在场与 cite 都不算
+//   owner（提议新授权）                          总是发审批卡（研究类：只能在主设备上批，手机不能放宽）
+//   external（对外发送）                         目前没有这类工具；以后加的一律每次问
+// cite 规则：agent 引用一条用户消息（ID + 原文片段）。hub 核对：属于本任务、是用户发的、在窗口内、片段确实出现在原文里，
+// 且这条消息还没被用来做过同一类动作（每条消息每类动作最多一次）。“是否正好是这件事”由模型判断，hub 只做可核对的部分，
+// 依据写进卡片与审计（via = request:<消息 ID>）。
+// 所有执行都经 hub.executeAction（与审批通过后、授权自动批准时同一条路径），执行后在对话里记一张卡片。
+
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
+import { parseDelay } from './timers.ts';
+import type { AgentMessage, Conversation, MessageRole } from './conversation.ts';
+import type { AdmissionDecision, ApprovalRequest } from './interfaces.ts';
+import type { Grant } from './grants.ts';
+import type { Approval, HubStore, Risk, Task } from './store.ts';
+
+/** 工作区的出口目录名（只往这里写）。 */
+export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
+/** 默认的 cite 窗口：用户的消息在这么久之内才算“刚要求过”。 */
+export const DEFAULT_REQUEST_WINDOW_MS = 30 * 60_000;
+const WRITE_EXTS = /\.(txt|md|csv|tsv|json)$/i;
+const MAX_WRITE_BYTES = 2 * 1024 * 1024;
+const DOCS_FORMATS = /\.(txt|md|docx)$/i;
+const JOB_CATEGORIES = ['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'];
+
+// ---------------------------------------------------------------------------------------------
+// 宿主与 hub 之间的数据形状（agent-host/api.ts 引用这里）
+
+export interface WorkspaceInfo {
+  task: string;
+  title: string;
+  project?: string;
+  /** 文件与命令所在的 exec。 */
+  exec: string;
+  /** 用户此刻是否在场（任务主驾驶在场，或图形客户端在前台）。 */
+  present: boolean;
+  grants: { id: string; action: string; label: string; remaining?: number; expiresAt?: number }[];
+  duties: { id: string; title: string; fields: Record<string, unknown> }[];
+  /** cite 窗口（分钟）。 */
+  requestWindowMinutes: number;
+  outputDirs: string[];
+}
+
+export interface WorkspaceMessage {
+  id: number;
+  role: MessageRole;
+  text: string;
+  card?: Record<string, unknown>;
+  at: number;
+}
+
+export type WsAction =
+  | { kind: 'batch.create'; name: string; instruction: string; schema: Record<string, unknown>; dir?: string; files?: string[] }
+  | { kind: 'batch.resume'; batch: string; onlyFailed?: boolean }
+  | { kind: 'run.submit'; name: string; category: string; command: string | string[]; cwd?: string; launcher?: string }
+  | { kind: 'job.stop'; job: string }
+  | { kind: 'timer.create'; text: string; in?: string; at?: number; cron?: string; tz?: string; command?: { command: string | string[]; cwd?: string; category?: string } }
+  | { kind: 'timer.cancel'; timer: string }
+  | { kind: 'file.write'; path: string; content: string }
+  | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string };
+
+export type WsKind = WsAction['kind'];
+export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'grant.propose'];
+
+/** 引用的用户消息：ID 与原文片段。 */
+export interface WsCite {
+  message: number;
+  quote: string;
+}
+
+export interface WsActResult {
+  /** done：已执行；approval：已发审批卡，等用户；denied：被规则拒绝；failed：执行出错。 */
+  status: 'done' | 'approval' | 'denied' | 'failed';
+  text: string;
+  /** 执行依据：present | request:<消息 ID> | grant:<授权 ID> | direct。 */
+  via?: string;
+  result?: unknown;
+  approval?: string;
+}
+
+/** 门：direct（规则本身就是保护）、spend、reversible、irreversible、owner（只能本人放宽）。 */
+type Gate = 'direct' | 'spend' | 'reversible' | 'irreversible' | 'owner';
+
+interface Plan {
+  gate: Gate;
+  risk: Risk;
+  action: Record<string, unknown>;
+  title: string;
+  evidence: string[];
+}
+
+/** hub 提供给工作区动作的能力（HubService 实现）。 */
+export interface WorkspaceHub {
+  readonly store: HubStore;
+  readonly conversation: Conversation;
+  workspaceExec(): string;
+  userPresent(task: string): boolean;
+  activeGrants(owner: string): Grant[];
+  grantLabel(action: string): string;
+  grantActionIds(): string[];
+  admitFor(method: string, params: Record<string, unknown>, owner: string): AdmissionDecision;
+  prepareFor(method: string, params: Record<string, unknown>): Record<string, unknown>;
+  requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> };
+  executeAction(action: Record<string, unknown>): Promise<unknown>;
+  callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
+  locateJob(raw: string): Promise<{ exec: string; id: string }>;
+  requestWindowMs(): number;
+}
+
+function bad(message: string): RpcError {
+  return new RpcError(RpcErrorCode.invalidParams, message);
+}
+
+function inside(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+/**
+ * 工作区里的路径：相对路径按文件夹解析（不许 ..）；绝对路径要在文件夹里，或是用户在对话里给过的路径（或其下）。
+ */
+export function scopedPath(raw: string | undefined, project: string | undefined, userTexts: readonly string[]): string {
+  if (raw === undefined || raw.trim() === '') {
+    if (project === undefined) throw bad('this workspace has no folder; give an absolute path the user mentioned');
+    return resolve(project);
+  }
+  const p = raw.trim();
+  if (p.includes('\0')) throw bad('invalid path');
+  if (isAbsolute(p)) {
+    const norm = resolve(p);
+    if (project !== undefined && inside(norm, resolve(project))) return norm;
+    // 用户给过的路径：它本身或它的某个上级目录（至少两级，避免 "/" 之类）出现在用户的消息里
+    for (let cur = norm; cur.split(/[\\/]/).filter((x) => x.length > 0).length >= 2; cur = resolve(cur, '..')) {
+      if (userTexts.some((t) => t.includes(cur))) return norm;
+    }
+    throw bad(`${p} is outside the workspace folder${project === undefined ? '' : ` ${project}`} and the user has not given this path in the conversation`);
+  }
+  if (project === undefined) throw bad('this workspace has no folder; relative paths need one');
+  const parts = p.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
+  if (parts.includes('..')) throw bad(`path ${p} must not contain ".."`);
+  return parts.length === 0 ? resolve(project) : join(resolve(project), ...parts);
+}
+
+/** 写文件的目标：必须落在 <文件夹>/输出/ 或 <文件夹>/outputs/ 之下，扩展名为 txt/md/csv/tsv/json。 */
+export function outputTarget(raw: string, project: string | undefined): { sub: string; rel: string } {
+  if (project === undefined) throw bad('this workspace has no folder, so there is no outputs directory to write to');
+  if (typeof raw !== 'string' || raw.trim() === '' || raw.includes('\0')) throw bad('path is required');
+  let p = raw.trim();
+  if (isAbsolute(p)) {
+    const norm = resolve(p);
+    const root = resolve(project);
+    if (!inside(norm, root)) throw bad(`writes are only allowed under ${join(root, OUTPUT_DIRS[0])} or ${join(root, OUTPUT_DIRS[1])}`);
+    p = relative(root, norm);
+  }
+  const parts = p.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
+  if (parts.includes('..')) throw bad(`path ${raw} must not contain ".."`);
+  const sub = parts[0];
+  if (sub === undefined || !(OUTPUT_DIRS as readonly string[]).includes(sub) || parts.length < 2) {
+    throw bad(`writes are only allowed under ${OUTPUT_DIRS.map((d) => `${d}/`).join(' or ')} of the workspace folder (e.g. ${OUTPUT_DIRS[0]}/成绩表.csv)`);
+  }
+  const rel = parts.slice(1).join('/');
+  if (!WRITE_EXTS.test(rel)) throw bad('only .txt, .md, .csv, .tsv and .json files can be written');
+  return { sub, rel };
+}
+
+/** cite 是否成立；不成立时返回原因。 */
+export function citeProblem(msg: AgentMessage | undefined, task: string, quote: string, now: number, windowMs: number): string | undefined {
+  if (msg === undefined || msg.task !== task) return 'the cited message is not in this conversation';
+  if (msg.role !== 'user') return 'the cited message was not written by the user';
+  if (now - msg.at > windowMs) return `the cited message is older than ${Math.round(windowMs / 60_000)} minutes`;
+  const q = quote.trim();
+  if (q.length < 2) return 'quote the user\'s words that ask for this action';
+  if (!msg.text.includes(q)) return 'the quote does not appear in the cited message';
+  return undefined;
+}
+
+function str(v: unknown, what: string, max = 2_000): string {
+  if (typeof v !== 'string' || v.trim().length === 0) throw bad(`${what} is required`);
+  return v.trim().slice(0, max);
+}
+
+function commandText(c: string | string[]): string {
+  return typeof c === 'string' ? c : c.join(' ');
+}
+
+// ---------------------------------------------------------------------------------------------
+
+export class WorkspaceActions {
+  readonly #hub: WorkspaceHub;
+  readonly #now: () => number;
+
+  constructor(hub: WorkspaceHub, now: () => number = Date.now) {
+    this.#hub = hub;
+    this.#now = now;
+  }
+
+  #task(id: string): Task {
+    const t = this.#hub.store.task(id);
+    if (t === undefined) throw bad(`unknown task ${id}`);
+    return t;
+  }
+
+  info(taskId: string): WorkspaceInfo {
+    const t = this.#task(taskId);
+    const out: WorkspaceInfo = {
+      task: t.id,
+      title: t.title,
+      exec: this.#hub.workspaceExec(),
+      present: this.#hub.userPresent(t.id),
+      grants: this.#hub.activeGrants(t.id).map((g) => {
+        const r: WorkspaceInfo['grants'][number] = { id: g.id, action: g.action, label: this.#hub.grantLabel(g.action) };
+        if (g.maxUses !== undefined) r.remaining = Math.max(0, g.maxUses - g.used);
+        if (g.expiresAt !== undefined) r.expiresAt = g.expiresAt;
+        return r;
+      }),
+      duties: this.#hub.store
+        .duties('active')
+        .filter((d) => d.task === t.id)
+        .slice(0, 3)
+        .map((d) => ({ id: d.id, title: d.title, fields: d.fields })),
+      requestWindowMinutes: Math.round(this.#hub.requestWindowMs() / 60_000),
+      outputDirs: [...OUTPUT_DIRS],
+    };
+    if (t.project !== undefined) out.project = t.project;
+    return out;
+  }
+
+  messages(taskId: string, after: number | undefined, limit: number | undefined): WorkspaceMessage[] {
+    this.#task(taskId);
+    return this.#hub.conversation.after(taskId, after ?? 0, limit ?? 30).map((m) => {
+      const r: WorkspaceMessage = { id: m.id, role: m.role, text: m.text, at: m.at };
+      if (m.card !== undefined) r.card = m.card;
+      return r;
+    });
+  }
+
+  /** 列目录 / 读文字（read 级，直接做）。 */
+  async files(taskId: string, op: 'list' | 'read', rawPath: string | undefined, maxChars: number | undefined): Promise<Record<string, unknown>> {
+    const t = this.#task(taskId);
+    const path = scopedPath(rawPath, t.project, this.#hub.conversation.userTexts(t.id));
+    const exec = this.#hub.workspaceExec();
+    if (op === 'list') return this.#hub.callExec(exec, 'exec.docs.files.list', { dir: path });
+    const limit = Math.max(200, Math.min(maxChars ?? 8_000, 32_000));
+    if (DOCS_FORMATS.test(path)) return this.#hub.callExec(exec, 'exec.docs.files.read', { path, maxChars: limit });
+    // 其他文本文件：按项目根读（exec 侧再做一次越界检查）
+    const root = t.project !== undefined && inside(path, resolve(t.project)) ? resolve(t.project) : resolve(path, '..');
+    const r = await this.#hub.callExec<{ text: string; size: number; truncated: boolean }>(exec, 'exec.fileRead', { project: root, path: relative(root, path).split(sep).join('/'), maxBytes: limit });
+    return { path, text: r.text, size: r.size, truncated: r.truncated };
+  }
+
+  // -------------------------------------------------------------------------------------------
+
+  async #plan(t: Task, a: WsAction): Promise<Plan> {
+    const ws = t.id;
+    const exec = this.#hub.workspaceExec();
+    const userTexts = (): string[] => this.#hub.conversation.userTexts(t.id);
+    switch (a.kind) {
+      case 'batch.create': {
+        const name = str(a.name, 'name', 80);
+        const instruction = str(a.instruction, 'instruction', 8_000);
+        if (typeof a.schema !== 'object' || a.schema === null) throw bad('schema is required');
+        const params: Record<string, unknown> = { exec, name, instruction, schema: a.schema };
+        let where: string;
+        if (Array.isArray(a.files) && a.files.length > 0) {
+          const files = a.files.slice(0, 2_000).map((f) => ({ path: scopedPath(String(f), t.project, userTexts()) }));
+          params['files'] = files;
+          where = `${files.length} 个文件`;
+        } else {
+          const dir = scopedPath(a.dir, t.project, userTexts());
+          params['dir'] = dir;
+          where = dir;
+        }
+        return {
+          gate: 'spend',
+          risk: 'spend',
+          action: { type: 'docs.batch.create', ws, owner: t.id, user: t.user, params },
+          title: `开始批量处理「${name}」（${where}）`,
+          evidence: [`要求：${instruction.slice(0, 300)}`, `输出字段：${Object.keys((a.schema as { properties?: Record<string, unknown> }).properties ?? {}).join('、')}`],
+        };
+      }
+      case 'batch.resume': {
+        const batch = str(a.batch, 'batch', 120);
+        const onlyFailed = a.onlyFailed === true;
+        return {
+          gate: onlyFailed ? 'reversible' : 'spend',
+          risk: onlyFailed ? 'reversible' : 'spend',
+          action: { type: 'docs.batch.resume', ws, batch, onlyFailed },
+          title: onlyFailed ? `重做批次 ${batch} 失败的条目` : `续跑批次 ${batch} 未完成的条目`,
+          evidence: [`批次 ${batch}`],
+        };
+      }
+      case 'run.submit': {
+        const name = str(a.name, 'name', 80);
+        if (!JOB_CATEGORIES.includes(a.category)) throw bad(`category must be one of ${JOB_CATEGORIES.join(', ')}`);
+        if ((typeof a.command !== 'string' && !Array.isArray(a.command)) || a.command.length === 0) throw bad('command is required');
+        const cwd = scopedPath(a.cwd, t.project, userTexts());
+        const request: Record<string, unknown> = {
+          name,
+          category: a.category,
+          spec: { command: a.command, cwd, launcher: a.launcher ?? 'local' },
+          owner: t.id,
+          user: t.user,
+        };
+        return {
+          gate: 'spend',
+          risk: 'spend',
+          action: { type: 'submit', ws, exec, request: this.#hub.prepareFor('run.submit', request) },
+          title: `提交作业「${name}」（${a.category}）`,
+          evidence: [commandText(a.command).slice(0, 600), `目录 ${cwd}`],
+        };
+      }
+      case 'job.stop': {
+        const { exec: jexec, id } = await this.#hub.locateJob(str(a.job, 'job', 120));
+        const detail = await this.#hub.callExec<{ job?: { owner?: string; name?: string } }>(jexec, 'exec.job', { id });
+        if (detail.job?.owner !== t.id) throw bad(`job ${id} does not belong to this workspace`);
+        const name = detail.job.name ?? id;
+        return {
+          gate: 'irreversible',
+          risk: 'irreversible',
+          action: { type: 'stop', ws, exec: jexec, jobId: id, name },
+          title: `停止作业「${name}」`,
+          evidence: [`作业 ${id}`],
+        };
+      }
+      case 'timer.create': {
+        const text = str(a.text, 'text', 500);
+        if (a.in === undefined && a.at === undefined && a.cron === undefined) throw bad('timer needs in, at or cron');
+        if (a.in !== undefined) parseDelay(a.in);
+        const timer: Record<string, unknown> = { text };
+        for (const k of ['in', 'at', 'cron', 'tz'] as const) if (a[k] !== undefined) timer[k] = a[k];
+        let what = a.cron !== undefined ? `按 ${a.cron}` : a.in !== undefined ? `${a.in} 后` : new Date(a.at ?? 0).toISOString();
+        if (a.command !== undefined) {
+          const c = a.command;
+          if ((typeof c.command !== 'string' && !Array.isArray(c.command)) || c.command.length === 0) throw bad('command must be a non-empty string or argv array');
+          const category = c.category ?? 'check';
+          if (!['prep', 'check', 'analysis'].includes(category)) throw bad('scheduled commands can only be prep, check or analysis');
+          timer['command'] = { command: c.command, cwd: scopedPath(c.cwd, t.project, userTexts()), category, exec };
+          what += `运行 ${commandText(c.command).slice(0, 120)}`;
+        }
+        return {
+          gate: 'spend',
+          risk: 'spend',
+          action: { type: 'timer.create', ws, owner: t.id, user: t.user, timer },
+          title: `设定时：${text}（${what}）`,
+          evidence: [what],
+        };
+      }
+      case 'timer.cancel': {
+        const id = str(a.timer, 'timer', 120);
+        return { gate: 'spend', risk: 'spend', action: { type: 'timer.cancel', ws, owner: t.id, timer: id }, title: `取消定时器 ${id}`, evidence: [`定时器 ${id}`] };
+      }
+      case 'file.write': {
+        const { sub, rel } = outputTarget(a.path, t.project);
+        if (typeof a.content !== 'string') throw bad('content must be text');
+        if (Buffer.byteLength(a.content, 'utf8') > MAX_WRITE_BYTES) throw bad('content is larger than 2 MB');
+        return {
+          gate: 'direct',
+          risk: 'reversible',
+          action: { type: 'docs.files.write', ws, exec, project: resolve(t.project!), sub, path: rel, content: a.content },
+          title: `写文件 ${sub}/${rel}`,
+          evidence: [],
+        };
+      }
+      case 'grant.propose': {
+        if (!this.#hub.grantActionIds().includes(a.action)) throw bad(`action must be one of ${this.#hub.grantActionIds().join(', ')}`);
+        const reason = str(a.reason, 'reason', 600);
+        const grant: Record<string, unknown> = { action: a.action, scope: { task: t.id } };
+        if (a.maxUses !== undefined) {
+          if (!Number.isInteger(a.maxUses) || a.maxUses < 1) throw bad('maxUses must be a positive integer');
+          grant['maxUses'] = a.maxUses;
+        }
+        if (a.expiresIn !== undefined) grant['expiresAt'] = this.#now() + parseDelay(a.expiresIn);
+        if (a.condition !== undefined) grant['condition'] = a.condition;
+        const label = this.#hub.grantLabel(a.action);
+        const extra = [a.maxUses === undefined ? '' : `最多 ${a.maxUses} 次`, a.expiresIn === undefined ? '' : `${a.expiresIn} 内有效`].filter((x) => x.length > 0).join('，');
+        return {
+          gate: 'owner',
+          risk: 'reversible',
+          action: { type: 'grant.create', ws, owner: t.id, grant, note: `agent 提议：${reason}` },
+          title: `新增授权：${label}（本工作区${extra.length > 0 ? `，${extra}` : ''}）`,
+          evidence: [reason],
+        };
+      }
+      default:
+        throw bad(`unknown action kind ${String((a as { kind?: unknown }).kind)}`);
+    }
+  }
+
+  /** 按风险等级判定并执行（或发审批卡）。 */
+  async act(taskId: string, action: WsAction, cite: WsCite | undefined): Promise<WsActResult> {
+    const t = this.#task(taskId);
+    const plan = await this.#plan(t, action);
+    const run = async (via: string): Promise<WsActResult> => {
+      try {
+        const result = await this.#hub.executeAction(plan.action);
+        return { status: 'done', via, result, text: `已完成：${plan.title}` };
+      } catch (error) {
+        return { status: 'failed', via, text: `执行失败：${plan.title}：${error instanceof Error ? error.message : String(error)}` };
+      }
+    };
+    if (plan.gate === 'direct') return run('direct');
+    const ask = (risk: Risk, title: string, kind: 'ops' | 'research' = 'ops'): Promise<WsActResult> => this.#ask(t, plan, risk, title, kind);
+    if (plan.gate === 'owner') return ask(plan.risk, plan.title, 'research');
+
+    let via: string | undefined;
+    let note: string | undefined;
+    if (plan.gate === 'spend' && this.#hub.userPresent(t.id)) via = 'present';
+    else if (plan.gate !== 'irreversible' && cite !== undefined) {
+      const key = `${cite.message}:${action.kind}`;
+      const problem = this.#hub.store.kvGet('agent-cite', key) !== undefined ? 'the cited message was already used for this kind of action' : citeProblem(this.#hub.conversation.get(cite.message), t.id, String(cite.quote ?? ''), this.#now(), this.#hub.requestWindowMs());
+      if (problem === undefined) via = `request:${cite.message}`;
+      else note = problem;
+    }
+    if (via !== undefined) {
+      // 提交作业：在场或用户要求过也照样过准入（例如无人值守的正式作业仍要审批）
+      if (plan.action['type'] === 'submit') {
+        const request = plan.action['request'] as Record<string, unknown>;
+        const d = this.#hub.admitFor('run.submit', { ...request, exec: plan.action['exec'] }, t.id);
+        if (d.decision === 'deny') return { status: 'denied', text: `准入拒绝：${d.reason}` };
+        if (d.decision === 'ask') return ask(d.approval.risk, d.approval.title);
+      }
+      if (via.startsWith('request:')) this.#hub.store.kvSet('agent-cite', `${cite!.message}:${action.kind}`, String(this.#now()));
+      return run(via);
+    }
+    const r = await ask(plan.risk, plan.title);
+    return note === undefined ? r : { ...r, text: `${r.text}（cite 未采用：${note}）` };
+  }
+
+  async #ask(t: Task, plan: Plan, risk: Risk, title: string, kind: 'ops' | 'research'): Promise<WsActResult> {
+    const r = this.#hub.requestOps({ kind, risk, title, action: plan.action, evidence: plan.evidence.length > 0 ? plan.evidence : [title], requestedBy: 'agent', owner: t.id, user: t.user });
+    if (r.grant !== undefined && r.done !== undefined) {
+      const result = (await r.done) as { error?: unknown } | undefined;
+      if (result !== null && typeof result === 'object' && 'error' in result && result.error !== undefined) {
+        return { status: 'failed', via: `grant:${r.grant.id}`, approval: r.approval.id, text: `依据授权 ${r.grant.id} 执行失败：${String(result.error)}` };
+      }
+      return { status: 'done', via: `grant:${r.grant.id}`, approval: r.approval.id, result, text: `已依据授权 ${r.grant.id} 完成：${title}` };
+    }
+    return {
+      status: 'approval',
+      approval: r.approval.id,
+      text: `已请用户决定（审批 ${r.approval.id}）：${title}。批准后由 hub 直接执行，不需要你再做；现在结束这一轮，告诉用户在等他决定。`,
+    };
+  }
+}
+
+/** 工作区动作执行后在对话里的卡片（undefined：由事件卡片代表，或没有卡片）。 */
+export function resultCard(action: Record<string, unknown>, result: unknown): { text: string; card: Record<string, unknown> } | undefined {
+  const r = (result ?? {}) as Record<string, unknown>;
+  switch (action['type']) {
+    case 'docs.batch.resume': {
+      const reset = Array.isArray(r['reset']) ? r['reset'].length : undefined;
+      const card: Record<string, unknown> = { type: 'batch', batch: String(r['id'] ?? action['batch']), state: 'started', job: r['jobId'] };
+      if (action['onlyFailed'] === true && reset !== undefined) card['total'] = reset;
+      return { text: action['onlyFailed'] === true ? `重做批次失败的 ${reset ?? 0} 份` : '续跑批次未完成的条目', card };
+    }
+    case 'submit': {
+      const req = (action['request'] ?? {}) as Record<string, unknown>;
+      const name = String(req['name'] ?? r['name'] ?? '作业');
+      return { text: `已提交作业「${name}」`, card: { type: 'job', job: String(r['id'] ?? ''), name, exec: action['exec'], category: req['category'] } };
+    }
+    case 'stop':
+      return { text: `已停止作业「${String(action['name'] ?? action['jobId'])}」`, card: { type: 'job', job: String(action['jobId']), name: action['name'], state: 'stopped' } };
+    case 'timer.create':
+      return { text: `已设定时：${String(r['text'] ?? '')}`, card: { type: 'timer', timer: String(r['id'] ?? ''), text: r['text'], next: r['dueAt'], ...(r['cron'] === undefined ? {} : { cron: r['cron'] }) } };
+    case 'timer.cancel':
+      return { text: `已取消定时器 ${String(action['timer'])}`, card: { type: 'timer', timer: String(action['timer']), state: 'cancelled' } };
+    case 'docs.files.write':
+      return { text: `已写入 ${String(r['path'] ?? '')}`, card: { type: 'file', path: String(r['path'] ?? '') } };
+    default:
+      return undefined;
+  }
+}

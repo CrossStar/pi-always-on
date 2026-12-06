@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { newId } from '../../kernel/common/ids.ts';
-import type { CallerInfo, EventLine, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
 import { chatJson, describeKind, keyEnvFor, LlmError, PROVIDERS, type ErrorKind } from './llm.ts';
@@ -115,6 +115,8 @@ function bad(message: string): RpcError {
 
 export class DocsHubPack implements HubPack {
   readonly name = 'docs';
+  /** docs 包增加的授权类别（docs.redo 由内核定义）。 */
+  readonly grantActions = [{ id: 'docs.batch', label: '无人值守时开始或续跑批量处理' }] as const;
   readonly #cfg: DocsHubConfig;
   #db: DatabaseSync | undefined;
 
@@ -364,6 +366,31 @@ export class DocsHubPack implements HubPack {
     const out: Record<string, unknown> = { batch: b.id, item, status: p.status, updatedAt: now };
     if (p.edits !== undefined) out['edits'] = p.edits;
     return out;
+  }
+
+  // -------------------------------------------------------------------------
+  // 工作区 agent 的动作（W3）：直接做、审批通过或授权自动批准后由 hub 调用
+
+  executeAction(action: Record<string, unknown>, ctx: PackContext): Promise<unknown> | undefined {
+    switch (action['type']) {
+      case 'docs.batch.create': {
+        const caller: CallerInfo = { sessionId: 'agent', owner: String(action['owner']), user: String(action['user']), cwd: undefined };
+        return this.createBatch((action['params'] ?? {}) as Record<string, unknown>, caller, ctx);
+      }
+      case 'docs.batch.resume':
+        return this.resumeBatch(String(action['batch']), action['onlyFailed'] === true, ctx);
+      case 'docs.files.write':
+        return ctx.call(String(action['exec']), 'exec.docs.files.write', { project: action['project'], sub: action['sub'], path: action['path'], content: action['content'] });
+      default:
+        return undefined;
+    }
+  }
+
+  /** 工作区动作 → 授权类别：开始 / 续跑批次用 docs.batch，只重做失败项用 docs.redo。 */
+  grantFor(action: Record<string, unknown>): GrantMapping | undefined {
+    if (action['type'] === 'docs.batch.create') return { action: 'docs.batch' };
+    if (action['type'] === 'docs.batch.resume') return action['onlyFailed'] === true ? { action: 'docs.redo' } : { action: 'docs.batch' };
+    return undefined;
   }
 
   // -------------------------------------------------------------------------

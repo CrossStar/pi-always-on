@@ -22,6 +22,7 @@ export const GRANT_ACTIONS: readonly GrantActionDef[] = [
   { id: 'stop', label: '停止作业' },
   { id: 'submit.formal', label: '无人值守提交正式作业' },
   { id: 'docs.redo', label: '重做失败的条目' },
+  { id: 'timer.create', label: '无人值守时设定时' },
   { id: 'external.send', label: '对外发送' },
 ];
 

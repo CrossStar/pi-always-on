@@ -348,6 +348,7 @@ export class AgentDuty {
 
   port(): AgentPort & { refresh(): Promise<void> } {
     return {
+      workspace: true,
       status: () => ({ ...(this.#hostStatus ?? {}), duty: this.info() }),
       refresh: async () => {
         const c = this.#attachedLive();

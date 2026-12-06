@@ -1,8 +1,8 @@
 // docs 包在 exec 上的方法（framework.md §3）：浏览文件、预览文字、准备批次目录、读条目结果、重置失败条目。
 // 批次目录在 <home>/batches/<批次 ID>/，ao-batch 作业以它为工作目录运行。
 
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, sep } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { RpcError, RpcErrorCode, type Handler } from '../../kernel/rpc/peer.ts';
 import { DEFAULT_MAX_INPUT_CHARS, labelOf, manifestErrors, readItem, readManifest, resetFailed, type BatchFile, type BatchManifest, type BatchModel } from './batch.ts';
@@ -174,6 +174,50 @@ export class DocsExec {
       if (!existsSync(join(dir, 'batch.json'))) throw bad(`unknown batch ${batchId}`);
       return { removed: resetFailed(dir) };
     });
+    h.set('exec.docs.files.write', (p) => writeOutput((p ?? {}) as { project?: unknown; sub?: unknown; path?: unknown; content?: unknown }));
     return h;
   }
+}
+
+/** 工作区的出口目录（W3）：只写这两个。 */
+const OUTPUT_DIRS = ['输出', 'outputs'];
+
+/**
+ * 把文字写进 <project>/<输出|outputs>/<path>（W3：后台 agent 导出表格、生成文档）。
+ * 不覆盖已有文件（重名时加序号）；按真实路径核对，符号链接指向出口目录之外时拒绝。
+ */
+export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknown; content?: unknown }): { path: string; bytes: number } {
+  const { project, sub, path, content } = p;
+  if (typeof project !== 'string' || !isAbsolute(project)) throw bad('project must be an absolute path');
+  if (typeof sub !== 'string' || !OUTPUT_DIRS.includes(sub)) throw bad(`sub must be one of ${OUTPUT_DIRS.join(', ')}`);
+  if (typeof path !== 'string' || path.length === 0 || path.includes('\0')) throw bad('path is required');
+  if (typeof content !== 'string') throw bad('content must be text');
+  const parts = path.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
+  if (parts.length === 0 || parts.includes('..')) throw bad(`invalid path ${path}`);
+  if (!/\.(txt|md|csv|tsv|json)$/i.test(parts[parts.length - 1]!)) throw bad('only .txt, .md, .csv, .tsv and .json files can be written');
+  if (!existsSync(project) || !statSync(project).isDirectory()) throw bad(`${project} is not a directory`);
+  const realProject = realpathSync(project);
+  const outDir = join(project, sub);
+  mkdirSync(outDir, { recursive: true });
+  const realOut = realpathSync(outDir);
+  if (realOut !== join(realProject, sub)) throw bad(`${outDir} resolves outside the workspace folder`);
+  const parent = join(outDir, ...parts.slice(0, -1));
+  mkdirSync(parent, { recursive: true });
+  const realParent = realpathSync(parent);
+  if (realParent !== realOut && !realParent.startsWith(`${realOut}${sep}`)) throw bad(`${parent} resolves outside ${outDir}`);
+  const file = parts[parts.length - 1]!;
+  const dot = file.lastIndexOf('.');
+  const stem = file.slice(0, dot);
+  const ext = file.slice(dot);
+  for (let i = 0; i < 1_000; i += 1) {
+    const target = join(parent, i === 0 ? file : `${stem} (${i})${ext}`);
+    try {
+      // wx：已存在就失败（不覆盖，也不跟随已有的符号链接）
+      writeFileSync(target, content, { encoding: 'utf8', flag: 'wx', mode: 0o644 });
+      return { path: target, bytes: Buffer.byteLength(content, 'utf8') };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw bad(error instanceof Error ? error.message : String(error));
+    }
+  }
+  throw bad(`too many files named ${file}`);
 }

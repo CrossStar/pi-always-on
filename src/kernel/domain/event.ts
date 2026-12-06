@@ -53,6 +53,8 @@ export const EventTypes = {
   /** 使用中的授权用完或到期。 */
   grantEnded: 'kernel.grant.ended',
   userMessage: 'kernel.user.message',
+  /** 用户在工作区对话里发给后台 agent 的消息（或 agent 设的定时器到点）：只交给 agent 的工作区对话（W3）。 */
+  agentPost: 'kernel.agent.post',
   external: 'kernel.external',
 } as const;
 
@@ -67,6 +69,7 @@ export function wantsWake(event: Pick<AoEvent, 'type' | 'severity' | 'payload'>)
     case EventTypes.timerDue:
     case EventTypes.approvalAnswer:
     case EventTypes.userMessage:
+    case EventTypes.agentPost:
       return true;
     case EventTypes.jobAlert:
       return event.severity === 'warn';
