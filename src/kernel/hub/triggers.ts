@@ -5,6 +5,9 @@
 //     真的变了（新增、修改、删除）才算；只是 touch 不算。电脑离线时跳过，重新上线后的第一次快照与离线前比较。
 //   - 插件工具（watch.tool，例如“设备价格超过阈值”）：按 every（默认 1h）运行一个 read / compute 工具，输入
 //     { trigger, previous, workspace }，输出 { changed, summary, data? }；data 下次作为 previous 传回。
+//   - 数值阈值（watch.value，平台能力）：按 every（默认 1h）用平台的 core-docs data_values 读数据文件（xlsx / csv，可带通配）里的
+//     单元格或某一列（key 区分各行，latest 取同一 key 的最新一行），与基线比较，任一值的相对变化超过 threshold 就触发；
+//     没触发时基线不动（只补新出现的行，避免小幅变化逐次累积而漏报），触发后以当前值为新基线。
 //   - 网址（watch.url）：按 every（不少于 1h，默认 6h）GET，带 ETag / Last-Modified，按可读文字的哈希判断变化；
 //     走出站代理，SSRF 防护同 web_fetch（每一跳核对，hub.agent.web.allowPrivate 放开）。
 //   - 定时：已有（ws_timer）。
@@ -26,7 +29,7 @@ import type { MessageRole } from './conversation.ts';
 import type { AgentNotice } from './interfaces.ts';
 import type { Severity } from '../domain/event.ts';
 
-export type TriggerKind = 'glob' | 'tool' | 'url';
+export type TriggerKind = 'glob' | 'tool' | 'url' | 'value';
 export type TriggerStatus = 'active' | 'paused';
 
 export interface Trigger {
@@ -112,7 +115,11 @@ function sha(s: string): string {
 }
 
 function kindOf(w: TriggerWatch): TriggerKind {
-  return 'glob' in w ? 'glob' : 'tool' in w ? 'tool' : 'url';
+  return 'glob' in w ? 'glob' : 'tool' in w ? 'tool' : 'value' in w ? 'value' : 'url';
+}
+
+function fmtNum(x: number): string {
+  return Number.isInteger(x) ? String(x) : String(Math.round(x * 10_000) / 10_000);
 }
 
 function names(list: string[], max = 8): string {
@@ -147,7 +154,7 @@ export class TriggerEngine {
     const c = this.#cfg();
     const given = w.every === undefined ? undefined : parseDelay(w.every);
     if ('glob' in w) return Math.max(1_000, given ?? c.pollMs ?? 60_000);
-    if ('tool' in w) return Math.max(c.minToolEveryMs ?? 60_000, given ?? c.defaultToolEveryMs ?? 3_600_000);
+    if ('tool' in w || 'value' in w) return Math.max(c.minToolEveryMs ?? 60_000, given ?? c.defaultToolEveryMs ?? 3_600_000);
     return Math.max(c.minUrlEveryMs ?? 3_600_000, given ?? c.defaultUrlEveryMs ?? 6 * 3_600_000);
   }
 
@@ -275,7 +282,7 @@ export class TriggerEngine {
       return typeof r === 'string' ? r : undefined;
     });
     if (typeof watch === 'string') throw new TriggerError(`watch ${watch}`);
-    if ('glob' in watch && t.project === undefined) throw new TriggerError('this workspace has no folder to watch; set one first');
+    if (('glob' in watch || 'value' in watch) && t.project === undefined) throw new TriggerError('this workspace has no folder to watch; set one first');
     if ('url' in watch && watch.every !== undefined && parseDelay(watch.every) < (this.#cfg().minUrlEveryMs ?? 3_600_000)) {
       throw new TriggerError(`a URL is checked at most every ${Math.round((this.#cfg().minUrlEveryMs ?? 3_600_000) / 60_000)} minutes; use every: "1h" or longer`);
     }
@@ -423,6 +430,37 @@ export class TriggerEngine {
       if (!out.changed) return { changed: false, next };
       const summary = clip(typeof out.summary === 'string' && out.summary.trim() !== '' ? out.summary.trim() : '数据有变化', 1_000);
       return { changed: true, summary, sig: sha(JSON.stringify([summary, out.data ?? null])), next };
+    }
+    if ('value' in w) {
+      if (task.project === undefined) throw new TriggerError('this workspace has no folder');
+      const exec = this.#hub.workspaceExec(t.task);
+      if (this.#hub.execOffline(exec)) return 'skipped';
+      const input: Record<string, unknown> = { path: w.value };
+      for (const k of ['sheet', 'cell', 'column', 'key', 'latest'] as const) if (w[k] !== undefined) input[k] = w[k];
+      const r = await this.#hub.plugins.runTool({ exec, task: t.task, plugin: 'core-docs', tool: 'data_values', input, cwd: task.project });
+      if (!r.ok) throw new TriggerError(`读取 ${w.value} 失败：${r.error ?? 'unknown error'}`);
+      const now = ((r.output ?? {}) as { values?: Record<string, unknown> }).values ?? {};
+      const values: Record<string, number> = {};
+      for (const [k, v] of Object.entries(now)) if (typeof v === 'number' && Number.isFinite(v)) values[k] = v;
+      const prev = (s.data as { values?: Record<string, number> } | undefined)?.values;
+      if (s.baseline !== true || prev === undefined) return { changed: false, next: { data: { values } } };
+      const changes: { key: string; old: number; now: number; rate: number }[] = [];
+      for (const [k, v] of Object.entries(values)) {
+        const old = prev[k];
+        if (old === undefined) continue;
+        const rate = old === 0 ? (v === 0 ? 0 : Infinity) : (v - old) / Math.abs(old);
+        if (Math.abs(rate) > w.threshold) changes.push({ key: k, old, now: v, rate });
+      }
+      if (changes.length === 0) {
+        // 基线不动，只补新出现的键
+        const kept: Record<string, number> = { ...prev };
+        for (const [k, v] of Object.entries(values)) if (kept[k] === undefined) kept[k] = v;
+        return { changed: false, next: { data: { values: kept } } };
+      }
+      const th = Math.round(w.threshold * 10_000) / 100;
+      const parts = changes.slice(0, 8).map((c) => `${c.key} ${fmtNum(c.old)}→${fmtNum(c.now)}（${Number.isFinite(c.rate) ? `${c.rate > 0 ? '+' : ''}${Math.round(c.rate * 1000) / 10}%` : '原值为 0'}）`);
+      const summary = `${changes.length} 项变化超过 ${th}%：${parts.join('；')}${changes.length > 8 ? ` 等` : ''}`;
+      return { changed: true, summary, sig: sha(JSON.stringify(changes.map((c) => [c.key, c.now]))), next: { data: { values } } };
     }
     const { cfg, deps } = this.#hub.web();
     const r = await webPoll(w.url, { ...(s.etag === undefined ? {} : { etag: s.etag }), ...(s.lastModified === undefined ? {} : { lastModified: s.lastModified }) }, cfg, deps);

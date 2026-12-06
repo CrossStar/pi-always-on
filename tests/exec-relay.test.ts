@@ -321,6 +321,25 @@ test('plugins over the relay (D44): the hub syncs the plugin to the computer by 
   await client.call('plugins.disable', { task, id: 'hello-calc' });
 });
 
+test('default workspace folder over the relay: tasks.create without project from a client makes <home>/ao-desk/<title> on the computer', async () => {
+  const ui = await connectLocal(socketAddress(hubHome, 'hub'));
+  await ui.call('session.hello', { sessionId: 'ui:t3-desk', kind: 'ui', presence: 'present' });
+  const home = mkdtempSync(join(tmpdir(), 'ao-t3-home-'));
+  const real = process.env['HOME'];
+  process.env['HOME'] = home; // 电脑的 daemon 在同一进程里：它的用户目录指向临时目录
+  try {
+    const t = (await ui.call('tasks.create', { title: '电脑上的新工作区', exec: 'pc' })) as { id: string };
+    const want = join(home, 'ao-desk', '电脑上的新工作区');
+    assert.ok(existsSync(want) && statSync(want).isDirectory(), 'created on the computer');
+    assert.equal(hub.hub!.store.task(t.id)?.project, want);
+    const up = (await ui.call('files.upload', { task: t.id, name: 'a.txt', data: Buffer.from('hi').toString('base64') })) as { path: string };
+    assert.equal(readFileSync(join(want, up.path), 'utf8'), 'hi');
+  } finally {
+    process.env['HOME'] = real;
+    ui.close();
+  }
+});
+
 test('triggers over the relay (P3 C8): the hub watches a folder on the computer by snapshot; a new file fires once with what changed', async () => {
   const h = hub.hub!;
   assert.equal(h.workspaceExec(task), 'pc');

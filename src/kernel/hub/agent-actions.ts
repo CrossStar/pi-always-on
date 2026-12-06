@@ -49,6 +49,7 @@ import { failureLines, type DeliverResult } from './gates.ts';
 import type { AgentPluginView, PluginStore } from '../plugins/store.ts';
 import type { DatasetStore } from '../datasets/store.ts';
 import { schemaErrors, type ToolRunResult } from '../plugins/runtime.ts';
+import { PLATFORM_OP_TITLE, PLATFORM_OPS, type PlatformOp } from './platform.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
 export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
@@ -150,7 +151,9 @@ export type WsAction =
     }
   | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string }
   /** 运行本工作区启用的插件工具（D44）：read / compute 直接做，write 同 spend（在场、cite、授权 plugin.write、否则审批）。 */
-  | { kind: 'plugin.tool'; plugin: string; tool: string; input: Record<string, unknown> };
+  | { kind: 'plugin.tool'; plugin: string; tool: string; input: Record<string, unknown> }
+  /** 平台通用工具（参数表、两表对比、对标、敏感性、情景）：计算与只写 输出/ 下的结果和产出，直接做。 */
+  | { kind: 'platform'; op: PlatformOp; args: Record<string, unknown> };
 
 export type DatasetOp = 'list' | 'describe' | 'query' | 'stats' | 'create' | 'upsert' | 'delete';
 export const DATASET_OPS: readonly DatasetOp[] = ['list', 'describe', 'query', 'stats', 'create', 'upsert', 'delete'];
@@ -176,6 +179,7 @@ export const WS_KINDS: readonly WsKind[] = [
   'trigger.list',
   'trigger.remove',
   'dataset',
+  'platform',
 ];
 
 /** 引用的用户消息：ID 与原文片段。 */
@@ -796,6 +800,26 @@ export class WorkspaceActions {
         // 插件声明 agentWritable 的数据集：直接写（插件自己维护的表）
         if (d?.agentWritable === true && op !== 'create') return { gate: 'direct', risk: 'reversible', action, title, evidence };
         return { gate: 'spend', risk: 'reversible', action, title, evidence };
+      }
+      case 'platform': {
+        const op = a.op;
+        if (!PLATFORM_OPS.includes(op)) throw bad(`op must be one of ${PLATFORM_OPS.join(', ')}`);
+        const args = a.args ?? {};
+        if (typeof args !== 'object' || args === null || Array.isArray(args)) throw bad('args must be a JSON object');
+        let detail = '';
+        if (op === 'sensitivity' || op === 'scenarios') {
+          if (typeof args['tool'] !== 'string' || args['tool'].trim() === '') throw bad('tool is required: a plugin tool that declares a model, written <plugin>__<tool>');
+          if (t.project === undefined) throw bad('this workspace has no folder; plugin tools run inside the workspace folder');
+          try {
+            detail = `：${this.#hub.plugins.modelTool(t.id, args['tool'].trim()).tool.title}`;
+          } catch (error) {
+            throw bad(error instanceof Error ? error.message : String(error));
+          }
+        } else if (op === 'benchmark' && typeof args['dataset'] === 'string') detail = `：${args['dataset']}`;
+        else if (op === 'params_table' && typeof args['schema'] === 'string') detail = `：${args['schema']}`;
+        const action: Record<string, unknown> = { type: 'platform', ws, exec, op, args };
+        if (t.project !== undefined) action['project'] = resolve(t.project);
+        return { gate: 'direct', risk: 'read', action, title: `${PLATFORM_OP_TITLE[op]}${detail}`, evidence: [] };
       }
       default:
         throw bad(`unknown action kind ${String((a as { kind?: unknown }).kind)}`);

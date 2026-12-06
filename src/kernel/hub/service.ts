@@ -30,6 +30,7 @@ import { DELIVER_ACTION, DeliveryGates } from './gates.ts';
 import { RuleError, RuleStore, ruleText, type Rule, type RuleStatus } from './rules.ts';
 import { TriggerEngine, TriggerError, type TriggerConfig } from './triggers.ts';
 import { RULE_ACCEPT } from './interfaces.ts';
+import { PlatformTools, type PlatformConfig } from './platform.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -51,6 +52,8 @@ export interface HubConfig {
   persistExtensions?: (snapshot: Record<string, { enabled: boolean }>) => void;
   /** 插件（D44）：安装目录在 <home>/plugins（默认 home 为 hub.db 所在目录）；builtinDirs 是内置插件所在的目录。 */
   plugins?: { home?: string; builtinDirs?: string[]; defaultEnabled?: string[] };
+  /** 平台通用工具（敏感性 / 情景分析的运行上限与并发）。 */
+  platform?: PlatformConfig;
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
   agentEnabled?: boolean;
   /** agent 宿主离线多久后提醒并改走摘要（毫秒，默认 15 分钟，§16.4）。 */
@@ -153,6 +156,8 @@ export class HubService implements WorkspaceHub {
   readonly triggers: TriggerEngine;
   /** 数据集（P4 C9）：用户级、跨工作区。 */
   readonly datasets: DatasetStore;
+  /** 平台通用工具（参数表、两表对比、对标、敏感性与情景）。 */
+  readonly platform: PlatformTools;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -233,6 +238,16 @@ export class HubService implements WorkspaceHub {
     });
     this.rules = new RuleStore(this.store.db);
     this.datasets = new DatasetStore(this.store.db, join(config.plugins?.home ?? dirname(config.dbPath), 'datasets'));
+    this.platform = new PlatformTools(
+      {
+        plugins: this.plugins,
+        datasets: this.datasets,
+        artifacts: this.artifacts,
+        callExec: (exec, method, params, timeoutMs) => this.callExec(exec, method, params, timeoutMs),
+        executeAction: (action) => this.executeAction(action),
+      },
+      config.platform ?? {},
+    );
     this.triggers = new TriggerEngine(
       {
         store: this.store,
@@ -1305,6 +1320,19 @@ export class HubService implements WorkspaceHub {
   }
 
   /** 参数里的任务（ID、前缀或标题）；省略时为调用方会话绑定的任务。 */
+  /**
+   * 插件工具的输入里由 hub 补的部分：平台的 fill_mapped 用插件模板（plugin_template: "<插件>/<模板 id>"）时，
+   * 取出模板文件与它声明的映射（_template / _map），执行时才补，审批记录里不带模板字节。
+   */
+  #pluginInput(action: Record<string, unknown>): unknown {
+    const input = action['input'];
+    if (action['plugin'] !== 'core-docs' || action['tool'] !== 'fill_mapped' || typeof input !== 'object' || input === null) return input;
+    const ref = (input as Record<string, unknown>)['plugin_template'];
+    if (typeof ref !== 'string' || ref.trim() === '') return input;
+    const t = this.plugins.templateFor(String(action['ws']), ref.trim());
+    return { ...input, _template: { name: t.name, data: t.data.toString('base64') }, ...(t.map === undefined ? {} : { _map: t.map }) };
+  }
+
   /** 插件仓库的错误（清单不合格、没有这个插件……）转成参数错误。 */
   #plugin<T>(fn: () => T): T {
     const wrap = (error: unknown): never => {
@@ -1317,6 +1345,37 @@ export class HubService implements WorkspaceHub {
     } catch (error) {
       return wrap(error);
     }
+  }
+
+  /**
+   * 工作区的默认文件夹：在 exec（工作区所在的机器）上建 <用户目录>/ao-desk/<标题>（标题去掉文件名里不能用的字符；
+   * 已存在时加 (2)、(3)…）。本地、ssh 与中继拨出的电脑都经 exec.agent.home / fs.stat / fs.mkdir。
+   */
+  async #defaultFolder(exec: string, title: string): Promise<string> {
+    let h: { home?: unknown; sep?: unknown };
+    try {
+      h = await this.callExec<{ home?: unknown; sep?: unknown }>(exec, 'exec.agent.home', {});
+    } catch (error) {
+      if (error instanceof RpcError && error.code === RpcErrorCode.execOffline) throw new RpcError(error.code, `${exec} 现在不在线，建不了工作区文件夹：等它上线，或给出 project（已有的文件夹）`);
+      const msg = error instanceof Error ? error.message : String(error);
+      if (/method not found|unknown method/i.test(msg)) throw new RpcError(RpcErrorCode.invalidParams, `${exec} 上的引擎版本较旧，不能自动建工作区文件夹：升级它，或给出 project（已有的文件夹）`);
+      throw error;
+    }
+    if (typeof h.home !== 'string' || h.home === '') throw new RpcError(RpcErrorCode.internal, `${exec} 没有返回用户目录`);
+    const home = h.home;
+    const sep = h.sep === '\\' ? '\\' : '/';
+    const name = folderName(title);
+    const base = [home.replace(/[\\/]+$/, ''), 'ao-desk'].join(sep);
+    for (let i = 1; i <= 200; i += 1) {
+      const path = `${base}${sep}${i === 1 ? name : `${name} (${i})`}`;
+      const st = await this.callExec<Record<string, unknown>>(exec, 'exec.agent.fs.stat', { path, roots: [home] });
+      if (st['ok'] === true) continue;
+      const r = await this.callExec<Record<string, unknown>>(exec, 'exec.agent.fs.mkdir', { path, roots: [home] });
+      if (r['ok'] !== true) throw new RpcError(RpcErrorCode.invalidParams, `在 ${exec} 上建文件夹 ${path} 失败：${String(r['message'] ?? r['error'] ?? '')}`);
+      this.#log(`[tasks] created workspace folder ${path} on ${exec}`);
+      return String(r['path'] ?? path);
+    }
+    throw new RpcError(RpcErrorCode.conflict, `${base} 里已有太多叫“${name}”的文件夹`);
   }
 
   #taskParam(raw: unknown, peer: RpcPeer): string {
@@ -1448,7 +1507,7 @@ export class HubService implements WorkspaceHub {
             task: String(action['ws']),
             plugin: String(action['plugin']),
             tool: String(action['tool']),
-            input: action['input'],
+            input: this.#pluginInput(action),
             cwd: String(action['cwd']),
           }),
         );
@@ -1465,6 +1524,10 @@ export class HubService implements WorkspaceHub {
         return this.#proposeRule(action);
       case 'dataset':
         return this.#datasetAction(action);
+      case 'platform':
+        // 平台通用工具：参数错误原样交给 agent（执行失败卡片里是这条说明）
+        this.syncDatasets();
+        return this.platform.run(action);
       case RULE_ACCEPT: {
         const rule = this.rules.get(String(action['rule']));
         if (rule === undefined) throw new Error(`rule ${String(action['rule'])} no longer exists`);
@@ -2001,7 +2064,7 @@ export class HubService implements WorkspaceHub {
     const ownerOnly = (peer: RpcPeer, what: string): void => {
       if (!isOwnerLevel(peer)) throw new RpcError(RpcErrorCode.denied, `${what} is owner-only (pi, the desktop client or an owner device)`);
     };
-    h.set('plugins.list', () => this.#plugin(() => this.plugins.list()));
+    h.set('plugins.list', (p) => this.#plugin(() => this.plugins.list({ includeHidden: (p as { includeHidden?: unknown } | undefined)?.includeHidden === true })));
     h.set('plugins.get', (p) => this.#plugin(() => this.plugins.get(String((p as { id?: unknown } | undefined)?.id ?? ''))));
     h.set('plugins.install', async (p, { peer }) => {
       ownerOnly(peer, 'installing a plugin');
@@ -2210,13 +2273,16 @@ export class HubService implements WorkspaceHub {
     });
 
     // 任务（D35）
-    h.set('tasks.create', (p, { peer }) => {
+    h.set('tasks.create', async (p, { peer }) => {
       const { id, state } = this.#session(peer);
       const { title, project, worktree, branch, exec: execIn } = p as { title: string; project?: string; worktree?: boolean; branch?: string; exec?: string };
       if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
       const exec = execIn === undefined ? undefined : this.resolveExec(execIn);
       if (exec !== undefined && !this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${execIn}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
-      const task = this.store.createTask({ title: title.trim(), project: project ?? state.cwd, exec, worktree: worktree === true, branch, user: state.user, driver: id });
+      // 没给文件夹：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器上建 <home>/ao-desk/<标题>
+      let folder = typeof project === 'string' && project.trim() !== '' ? project.trim() : state.ui ? undefined : state.cwd;
+      if (folder === undefined) folder = await this.#defaultFolder(exec ?? this.workspaceExec(), title.trim());
+      const task = this.store.createTask({ title: title.trim(), project: folder, exec, worktree: worktree === true, branch, user: state.user, driver: id });
       const bound = this.#bind(id, task, true);
       this.feed.changed('task', task.id);
       return bound;
@@ -2266,7 +2332,7 @@ export class HubService implements WorkspaceHub {
       const tid = typeof raw === 'string' ? (resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw) : '';
       const t = this.store.task(tid);
       if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${String(raw)}`);
-      if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'this workspace has no folder');
+      if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, `工作区「${t.title}」没有文件夹，不能列出或添加文件：新建工作区时选一个文件夹（不选会自动在工作区所在的机器上建 ~/ao-desk/<标题>），或在终端里用 pi 进入一个目录后再建`);
       return { task: t.id, exec: this.workspaceExec(t.id), project: t.project, sep: /^[A-Za-z]:\\|\\/.test(t.project) && !t.project.includes('/') ? '\\' : '/' };
     };
     const relPath = (raw: unknown): string[] => {
@@ -2876,4 +2942,17 @@ function kernelDutyErrors(fields: Record<string, unknown>): string[] {
   const ms = fields['approvalTimeoutMs'];
   if (ms !== undefined && (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 60_000)) errors.push('approvalTimeoutMs must be a number of milliseconds ≥ 60000');
   return errors;
+}
+
+/** 工作区标题 → 文件夹名：去掉文件名里不能用的字符（Windows 也能用），最长 60 个字符。 */
+export function folderName(title: string): string {
+  let s = title
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/^[. ]+|[. ]+$/g, '');
+  if (s.length > 60) s = s.slice(0, 60).trim();
+  if (s === '' || /^_+$/.test(s)) s = '工作区';
+  if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(s)) s = `${s}_`;
+  return s;
 }

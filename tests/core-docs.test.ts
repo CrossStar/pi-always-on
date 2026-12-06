@@ -212,7 +212,7 @@ test('sourced batch over a PDF: x-source fields come back as values + sources; t
   assert.match(image?.image_url?.url ?? '', /^data:image\/(png|jpeg);base64,/);
 });
 
-test('workspace agent: core-docs is enabled by default; doc_read through the plugin runtime attaches the scanned page bytes; docReadOutput gives image content only to a vision model', { skip }, async () => {
+test('workspace agent: core-docs is a platform capability (always on, hidden from plugins.list, cannot be disabled); doc_read through the plugin runtime attaches the scanned page bytes; docReadOutput gives image content only to a vision model', { skip }, async () => {
   const hubHome = mkdtempSync(join(tmpdir(), 'ao-core-docs-hub-'));
   const execHome = mkdtempSync(join(tmpdir(), 'ao-core-docs-exec-'));
   const exec = new ExecService({
@@ -238,7 +238,7 @@ test('workspace agent: core-docs is enabled by default; doc_read through the plu
     agentEnabled: false,
     tickMs: 100,
     reports: { daily: null, weekly: null },
-    plugins: { builtinDirs: [join(root, 'plugins')], defaultEnabled: ['core-docs'] },
+    plugins: { builtinDirs: [join(root, 'plugins')] },
   });
   await hub.start();
   cleanups.push(() => hub.close());
@@ -259,9 +259,12 @@ test('workspace agent: core-docs is enabled by default; doc_read through the plu
   const blind = docReadOutput(out as never, false).output;
   assert.ok(!blind.some((p) => p.type === 'image'));
   assert.match(blind.map((p) => (p.type === 'text' ? p.text : '')).join(''), /当前模型不能看图/);
-  // 停用后不再自动启用
-  await call('plugins.disable', { task, id: 'core-docs' });
-  assert.ok(!(hub.workspace.info(task) as unknown as { plugins?: { id: string }[] }).plugins?.some((p) => p.id === 'core-docs'));
+  // 平台能力：不能停用，插件列表默认不列出
+  await assert.rejects(call('plugins.disable', { task, id: 'core-docs' }), /平台能力.*不能停用/);
+  assert.ok((hub.workspace.info(task) as unknown as { plugins?: { id: string }[] }).plugins?.some((p) => p.id === 'core-docs'));
+  assert.ok(!(await call<{ id: string }[]>('plugins.list')).some((p) => p.id === 'core-docs'), 'hidden from plugins.list');
+  const all = await call<{ id: string; platform?: boolean; enabledIn: string[] }[]>('plugins.list', { includeHidden: true });
+  assert.equal(all.find((p) => p.id === 'core-docs')?.platform, true);
 });
 
 test('table sources (TableData.sources): parallel to rows, null rows, verified null for images; validated and schema-checked', () => {

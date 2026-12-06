@@ -1,0 +1,50 @@
+{
+  "id": "model-demo",
+  "name": "利润模型（测试）",
+  "version": "0.1.0",
+  "description": "平台能力测试用：声明了 model 的计算工具、参数数据结构、带映射的 Excel 模板、对标数据集。",
+  "tools": [
+    {
+      "name": "profit",
+      "title": "利润测算",
+      "description": "profit = volume × (price × (1 − 折价) − cost)；scenario.market = weak 时折价 10%。",
+      "run": { "node": "tools/profit.mjs" },
+      "input": {
+        "type": "object",
+        "properties": {
+          "params": { "type": "object" },
+          "scenario": { "type": "object" }
+        }
+      },
+      "risk": "compute",
+      "model": {
+        "inputs": [
+          { "path": "params.price", "label": "单价", "unit": "元/kW" },
+          { "path": "params.cost", "label": "单位成本", "unit": "元/kW" },
+          { "path": "params.volume", "label": "销量", "unit": "kW", "default": 100 }
+        ],
+        "outputs": [
+          { "path": "indicators.profit", "label": "利润", "unit": "元", "better": "higher" },
+          { "path": "indicators.margin", "label": "利润率", "unit": "%", "better": "higher", "scale": 100 }
+        ]
+      }
+    }
+  ],
+  "schemas": [{ "id": "params", "title": "利润模型参数表", "file": "schemas/params.json" }],
+  "templates": [{ "id": "report", "title": "利润汇总表", "file": "templates/report.xlsx", "map": "templates/report.map.json" }],
+  "datasets": [
+    {
+      "id": "unit-costs",
+      "title": "单位造价库",
+      "schema": {
+        "columns": [
+          { "key": "project", "label": "项目", "type": "text" },
+          { "key": "kind", "label": "类型", "type": "text" },
+          { "key": "unit_cost", "label": "单位造价", "type": "number", "unit": "元/kW" }
+        ],
+        "key": ["project"]
+      },
+      "seed": "data/bench.csv"
+    }
+  ]
+}

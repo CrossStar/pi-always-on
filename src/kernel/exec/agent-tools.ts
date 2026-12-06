@@ -6,7 +6,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { RpcError, RpcErrorCode, type Handler } from '../rpc/peer.ts';
 import { globMatcher, IgnoreRules } from '../common/glob.ts';
@@ -623,6 +624,8 @@ export class AgentShells {
 /** exec 的 RPC 方法表（daemon 把它与科研包、docs 包的方法合在一起）。 */
 export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<string, Handler> {
   const h = new Map<string, Handler>();
+  // 这台机器的用户目录（hub 在这里建工作区的默认文件夹 <home>/ao-desk/<标题>）
+  h.set('exec.agent.home', () => ({ ok: true, home: homedir(), sep, platform: process.platform }));
   h.set('exec.agent.fs.stat', (p) => fsStat((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.read', (p) => fsRead((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.write', (p) => fsWrite((p ?? {}) as Record<string, unknown>));

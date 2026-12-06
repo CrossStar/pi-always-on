@@ -3,6 +3,8 @@
 // - 安装的插件：<hub home>/plugins/<id>/<version>/（plugins.install：本机目录、.zip 或 git 地址；同一 id 只留最后装的版本，
 //   与内置插件同 id 时安装的优先）；
 // - 按工作区启用（plugin_tasks 表，与设置一起存在 hub.db）；
+// - 平台能力：内置插件的清单写了 "x-platform": true（例如 core-docs）——每个工作区都启用、不能停用、不能被安装的同 id 插件覆盖，
+//   plugins.list 默认不列出（includeHidden 时列出，带 platform: true）；工具名仍是 <插件>__<工具>；
 // - 运行工具：先把插件文件按内容哈希同步到工作区所在的执行节点（exec.plugin.status / put，经现有 exec RPC，
 //   本地、ssh bridge 与中继执行节点都一样；中继链路会自动分段），再调 exec.tool.run。
 // 内核模块：不依赖领域包。
@@ -27,6 +29,7 @@ import {
   type PluginManifest,
   type PluginTool,
   type PluginTrigger,
+  type ToolModel,
   type ToolRisk,
 } from './manifest.ts';
 import type { ToolRunResult } from './runtime.ts';
@@ -59,6 +62,8 @@ interface Loaded {
   manifest: PluginManifest;
   dir: string;
   builtin: boolean;
+  /** 平台能力：内置且清单写了 x-platform。 */
+  platform: boolean;
 }
 
 export interface PluginToolView {
@@ -73,6 +78,8 @@ export interface PluginView {
   version: string;
   description?: string;
   builtin: boolean;
+  /** 平台能力（只在 plugins.list { includeHidden: true } 里出现）：每个工作区都启用，不能停用。 */
+  platform?: boolean;
   tools: PluginToolView[];
   skills: { file: string; title: string; always: boolean; when?: string }[];
   schemas: { id: string; title: string }[];
@@ -90,12 +97,21 @@ export interface AgentPluginView {
   name: string;
   version: string;
   description?: string;
-  tools: { name: string; tool: string; title: string; description: string; input: Record<string, unknown>; risk: ToolRisk }[];
+  tools: { name: string; tool: string; title: string; description: string; input: Record<string, unknown>; risk: ToolRisk; model?: ToolModel }[];
   skills: { file: string; title: string; always: boolean; when?: string }[];
+  /** 平台能力（不是用户装的插件）。 */
+  platform?: boolean;
 }
 
 function bad(message: string): PluginError {
   return new PluginError([message], '插件操作失败');
+}
+
+/** '<插件>/<id>'（也接受 '<插件>:<id>'）→ [插件, id]。 */
+function splitRef(ref: string): [string, string] {
+  const m = /^([a-z][a-z0-9-]*)[/:](.+)$/.exec(ref.trim());
+  if (m === null) throw bad(`${ref} 应写成 <插件>/<id>，例如 power-econ/params`);
+  return [m[1]!, m[2]!];
 }
 
 /** 简单的 semver 比较（只比主、次、修订号，预发布版本排在正式版之前）。 */
@@ -148,7 +164,8 @@ export class PluginStore {
     const problems: { dir: string; error: string }[] = [];
     const tryLoad = (dir: string, builtin: boolean): Loaded | undefined => {
       try {
-        return { manifest: loadManifest(dir), dir, builtin };
+        const manifest = loadManifest(dir);
+        return { manifest, dir, builtin, platform: builtin && manifest.platform === true };
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         problems.push({ dir, error: msg });
@@ -177,6 +194,10 @@ export class PluginStore {
           if (l.manifest.id !== d.name) {
             problems.push({ dir: l.dir, error: `plugin.json 的 id ${l.manifest.id} 与目录名 ${d.name} 不一致` });
             continue;
+          }
+          if (map.get(l.manifest.id)?.platform === true) {
+            problems.push({ dir: l.dir, error: `${l.manifest.id} 是平台能力，不能用安装的插件覆盖` });
+            break;
           }
           map.set(l.manifest.id, l); // 安装的优先于同 id 的内置插件
           break;
@@ -208,6 +229,22 @@ export class PluginStore {
     return this.#all().has(id);
   }
 
+  /** 是不是平台能力（内置 + x-platform）。 */
+  isPlatform(id: string): boolean {
+    return this.#all().get(id)?.platform === true;
+  }
+
+  /** 平台能力的 ID。 */
+  platformIds(): string[] {
+    return [...this.#all().values()].filter((l) => l.platform).map((l) => l.manifest.id);
+  }
+
+  /** 工作区是否启用了这个插件（平台能力总是启用）。 */
+  #enabledIn(task: string, id: string): boolean {
+    const l = this.#all().get(id);
+    return l !== undefined && (l.platform || this.#settingsRow(task, id) !== undefined);
+  }
+
   #enabledRows(): { task: string; plugin: string; settings: Record<string, unknown> }[] {
     return (this.#cfg.db.prepare('SELECT task, plugin, settings FROM plugin_tasks ORDER BY at').all() as { task: string; plugin: string; settings: string }[]).map((r) => ({
       task: r.task,
@@ -223,6 +260,7 @@ export class PluginStore {
       name: m.name,
       version: m.version,
       builtin: l.builtin,
+      ...(l.platform ? { platform: true } : {}),
       tools: (m.tools ?? []).map((t) => ({ name: t.name, title: t.title, risk: t.risk })),
       skills: (m.skills ?? []).map((s) => ({ file: s.file, title: skillTitle(s.file), always: s.always === true, ...(s.when === undefined ? {} : { when: s.when }) })),
       schemas: (m.schemas ?? []).map((s) => ({ id: s.id, title: s.title })),
@@ -245,15 +283,19 @@ export class PluginStore {
     for (const l of this.#all().values()) {
       const ds = l.manifest.datasets ?? [];
       if (ds.length === 0) continue;
-      if (l.builtin && !rows.some((r) => r.plugin === l.manifest.id)) continue;
+      if (l.builtin && !l.platform && !rows.some((r) => r.plugin === l.manifest.id)) continue;
       out.push({ plugin: l.manifest.id, datasets: ds, readSeed: (file) => readFileSync(join(l.dir, ...file.split('/')), 'utf8') });
     }
     return out;
   }
 
-  list(): PluginView[] {
+  /** 插件列表；平台能力（core-docs 等）不列出，除非 includeHidden。 */
+  list(opts: { includeHidden?: boolean } = {}): PluginView[] {
     const rows = this.#enabledRows();
-    return [...this.#all().values()].sort((a, b) => a.manifest.id.localeCompare(b.manifest.id)).map((l) => this.#view(l, rows));
+    return [...this.#all().values()]
+      .filter((l) => opts.includeHidden === true || !l.platform)
+      .sort((a, b) => a.manifest.id.localeCompare(b.manifest.id))
+      .map((l) => this.#view(l, rows));
   }
 
   /** 清单与技能文档全文。 */
@@ -298,6 +340,7 @@ export class PluginStore {
         dir = src;
       }
       const manifest = loadManifest(dir);
+      if (this.#all().get(manifest.id)?.platform === true) throw bad(`${manifest.id} 是平台能力，不能用安装的插件覆盖（换一个 id）`);
       const target = join(this.installRoot, manifest.id);
       const staging = join(target, `.new-${randomBytes(3).toString('hex')}`);
       mkdirSync(target, { recursive: true });
@@ -401,6 +444,7 @@ export class PluginStore {
 
   disable(task: string, id: unknown): { ok: boolean; wasEnabled: boolean } {
     if (typeof id !== 'string' || id.length === 0) throw bad('id is required');
+    if (this.isPlatform(id)) throw bad(`${id} 是平台能力，每个工作区都启用，不能停用`);
     const r = this.#cfg.db.prepare('DELETE FROM plugin_tasks WHERE task = ? AND plugin = ?').run(task, id);
     return { ok: true, wasEnabled: Number(r.changes) > 0 };
   }
@@ -410,11 +454,13 @@ export class PluginStore {
     return r === undefined ? undefined : (JSON.parse(r.settings) as Record<string, unknown>);
   }
 
-  /** 工作区启用的插件（只含现在还在的插件）。 */
+  /** 工作区启用的插件（只含现在还在的插件；平台能力总在最前）。 */
   enabledFor(task: string): { id: string; settings: Record<string, unknown> }[] {
-    return (this.#cfg.db.prepare('SELECT plugin, settings FROM plugin_tasks WHERE task = ? ORDER BY at').all(task) as { plugin: string; settings: string }[])
-      .filter((r) => this.has(r.plugin))
-      .map((r) => ({ id: r.plugin, settings: this.effectiveSettings(task, r.plugin) }));
+    const ids = this.platformIds();
+    for (const r of this.#cfg.db.prepare('SELECT plugin FROM plugin_tasks WHERE task = ? ORDER BY at').all(task) as { plugin: string }[]) {
+      if (this.has(r.plugin) && !ids.includes(r.plugin)) ids.push(r.plugin);
+    }
+    return ids.map((id) => ({ id, settings: this.effectiveSettings(task, id) }));
   }
 
   /** 生效的设置：清单里的默认值 + 工作区设的值。 */
@@ -429,12 +475,60 @@ export class PluginStore {
   enabledTool(task: string, plugin: string, tool: string): { manifest: PluginManifest; tool: PluginTool } {
     this.ensureDefaults(task);
     const l = this.#all().get(plugin);
-    if (l === undefined || this.#settingsRow(task, plugin) === undefined) {
+    if (l === undefined || !this.#enabledIn(task, plugin)) {
       throw bad(`插件 ${plugin} 没有在这个工作区启用（已启用：${this.enabledFor(task).map((p) => p.id).join('、') || '无'}）`);
     }
     const t = l.manifest.tools?.find((x) => x.name === tool);
     if (t === undefined) throw bad(`插件 ${plugin} 没有工具 ${tool}（有：${(l.manifest.tools ?? []).map((x) => x.name).join('、') || '无'}）`);
     return { manifest: l.manifest, tool: t };
+  }
+
+  /**
+   * 工作区里声明了 model 的插件工具（平台敏感性 / 情景分析用）：name 写成 <插件>__<工具>（agent 里的名字）或 <插件>.<工具>。
+   * 没启用、没有这个工具、没声明 model 时抛错（列出可用的模型工具）。
+   */
+  modelTool(task: string, name: string): { plugin: string; manifest: PluginManifest; tool: PluginTool; model: ToolModel; agentName: string } {
+    const models: string[] = [];
+    for (const { id } of this.enabledFor(task)) {
+      const m = this.#require(id).manifest;
+      for (const t of m.tools ?? []) {
+        const an = agentToolName(m.id, t.name);
+        if (t.model !== undefined) models.push(an);
+        if (an !== name && `${m.id}.${t.name}` !== name) continue;
+        if (t.model === undefined) throw bad(`${an} 没有声明 model（输入 / 输出），不能做敏感性或情景分析（可用的模型工具：${models.join('、') || '无'}）`);
+        return { plugin: m.id, manifest: m, tool: t, model: t.model, agentName: an };
+      }
+    }
+    throw bad(`${name} 不是本工作区启用的插件工具（写成 <插件>__<工具>；声明了 model 的：${models.join('、') || '无'}）`);
+  }
+
+  /** 插件里的数据结构（schemas 条目）：工作区启用了它时返回解析后的 JSON。ref 写成 <插件>/<schema id>。 */
+  schemaFor(task: string, ref: string): { plugin: string; id: string; title: string; schema: Record<string, unknown> } {
+    const [plugin, id] = splitRef(ref);
+    const l = this.#all().get(plugin);
+    if (l === undefined || !this.#enabledIn(task, plugin)) throw bad(`插件 ${plugin} 没有在这个工作区启用`);
+    const s = (l.manifest.schemas ?? []).find((x) => x.id === id);
+    if (s === undefined) throw bad(`插件 ${plugin} 没有数据结构 ${id}（有：${(l.manifest.schemas ?? []).map((x) => x.id).join('、') || '无'}）`);
+    const schema = JSON.parse(readFileSync(join(l.dir, ...s.file.split('/')), 'utf8')) as Record<string, unknown>;
+    return { plugin, id, title: s.title, schema };
+  }
+
+  /** 插件里的模板（templates 条目）：文件字节与映射（没有 map 时为 undefined）。ref 写成 <插件>/<模板 id>。 */
+  templateFor(task: string, ref: string): { plugin: string; id: string; title: string; name: string; data: Buffer; map?: Record<string, unknown> } {
+    const [plugin, id] = splitRef(ref);
+    const l = this.#all().get(plugin);
+    if (l === undefined || !this.#enabledIn(task, plugin)) throw bad(`插件 ${plugin} 没有在这个工作区启用`);
+    const t = (l.manifest.templates ?? []).find((x) => x.id === id);
+    if (t === undefined) throw bad(`插件 ${plugin} 没有模板 ${id}（有：${(l.manifest.templates ?? []).map((x) => x.id).join('、') || '无'}）`);
+    const out: { plugin: string; id: string; title: string; name: string; data: Buffer; map?: Record<string, unknown> } = {
+      plugin,
+      id,
+      title: t.title,
+      name: basename(t.file),
+      data: readFileSync(join(l.dir, ...t.file.split('/'))),
+    };
+    if (t.map !== undefined) out.map = JSON.parse(readFileSync(join(l.dir, ...t.map.split('/')), 'utf8')) as Record<string, unknown>;
+    return out;
   }
 
   // -------------------------------------------------------------------------
@@ -452,8 +546,17 @@ export class PluginStore {
         id: m.id,
         name: m.name,
         version: m.version,
-        tools: (m.tools ?? []).map((t) => ({ name: agentToolName(m.id, t.name), tool: t.name, title: t.title, description: t.description, input: t.input, risk: t.risk })),
+        tools: (m.tools ?? []).map((t) => ({
+          name: agentToolName(m.id, t.name),
+          tool: t.name,
+          title: t.title,
+          description: t.description,
+          input: t.input,
+          risk: t.risk,
+          ...(t.model === undefined ? {} : { model: t.model }),
+        })),
         skills: (m.skills ?? []).map((s) => ({ file: s.file, title: skillTitle(s.file), always: s.always === true, ...(s.when === undefined ? {} : { when: s.when }) })),
+        ...(l.platform ? { platform: true } : {}),
       };
       if (m.description !== undefined) v.description = m.description;
       plugins.push(v);
@@ -463,9 +566,19 @@ export class PluginStore {
       }
     }
     if (plugins.length === 0) return { plugins };
-    const lines: string[] = ['本工作区启用了这些插件（工具名为 <插件>__<工具>，在工作区文件夹里运行）：'];
+    const lines: string[] = ['本工作区可用的插件与平台能力（工具名为 <插件>__<工具>，在工作区文件夹里运行）：'];
     for (const p of plugins) {
-      lines.push(`- ${p.name}（${p.id} ${p.version}）${p.description === undefined ? '' : `：${p.description}`}${p.tools.length === 0 ? '' : `；工具：${p.tools.map((t) => `${t.name}（${t.title}）`).join('、')}`}`);
+      lines.push(
+        `- ${p.platform === true ? '【平台能力】' : ''}${p.name}（${p.id} ${p.version}）${p.description === undefined ? '' : `：${p.description}`}${p.tools.length === 0 ? '' : `；工具：${p.tools.map((t) => `${t.name}（${t.title}）`).join('、')}`}`,
+      );
+    }
+    const models = plugins.flatMap((p) => p.tools.filter((t) => t.model !== undefined));
+    if (models.length > 0) {
+      lines.push(
+        `声明了模型输入 / 输出的工具（可以用 ws_sensitivity 做敏感性与临界值、ws_scenarios 做情景矩阵）：${models
+          .map((t) => `${t.name}（输入 ${t.model!.inputs.map((i) => `${i.path}=${i.label}`).join('、')}；输出 ${t.model!.outputs.map((o) => `${o.path}=${o.label}`).join('、')}）`)
+          .join('；')}`,
+      );
     }
     let budget = SKILL_PROMPT_CHARS;
     for (const s of always) {
@@ -509,7 +622,7 @@ export class PluginStore {
   /** ws_skill read：只读本工作区启用的插件里清单声明过的技能文档。 */
   skill(task: string, plugin: string, file: string): { plugin: string; file: string; title: string; text: string; truncated: boolean } {
     const l = this.#all().get(plugin);
-    if (l === undefined || this.#settingsRow(task, plugin) === undefined) throw bad(`插件 ${plugin} 没有在这个工作区启用`);
+    if (l === undefined || !this.#enabledIn(task, plugin)) throw bad(`插件 ${plugin} 没有在这个工作区启用`);
     const s = (l.manifest.skills ?? []).find((x) => x.file === file);
     if (s === undefined) throw bad(`插件 ${plugin} 没有技能文档 ${file}（有：${(l.manifest.skills ?? []).map((x) => x.file).join('、') || '无'}）`);
     const text = this.#readSkill(l, s.file);

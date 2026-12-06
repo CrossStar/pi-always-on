@@ -592,11 +592,13 @@ export const Trigger = Type.Object({
   plugin: Opt(Str),
   declId: Opt(Str),
   title: Str,
-  kind: Lits(['glob', 'tool', 'url'] as const),
+  kind: Lits(['glob', 'tool', 'url', 'value'] as const),
   watch: Type.Union([
     Type.Object({ glob: Str, every: Opt(Str) }),
     Type.Object({ tool: Str, every: Opt(Str) }),
     Type.Object({ url: Str, every: Opt(Str) }),
+    // 数值阈值（平台能力）：数据文件里的单元格或列（key 区分行）相对基线变化超过 threshold（小数）时触发
+    Type.Object({ value: Str, threshold: Type.Number(), cell: Opt(Str), column: Opt(Str), key: Opt(StrList), latest: Opt(Str), sheet: Opt(Str), every: Opt(Str) }),
   ]),
   say: Str,
   everyMs: Int,
@@ -719,6 +721,8 @@ const WsAction = Type.Union([
     column: Opt(Str),
     groupBy: Opt(Str),
   }),
+  // 平台通用工具：参数表、两表对比、对标、敏感性、情景（args 按 op，见 src/kernel/hub/platform.ts）
+  Type.Object({ kind: Type.Literal('platform'), op: Lits(['params_table', 'compare', 'benchmark', 'sensitivity', 'scenarios'] as const), args: OpenObject }),
 ]);
 /** 工作区 agent 的模型（D46）。 */
 export const ThinkingLevel = Lits(['off', 'minimal', 'low', 'medium', 'high'] as const);
@@ -764,6 +768,8 @@ export const Plugin = Type.Object({
   description: Opt(Str),
   /** 随引擎发布的内置插件（不能删除）。 */
   builtin: Bool,
+  /** 平台能力（例如 core-docs）：每个工作区都启用、不能停用；只在 plugins.list { includeHidden: true } 里出现。 */
+  platform: Opt(Bool),
   tools: Type.Array(Type.Object({ name: Str, title: Str, risk: PluginRisk })),
   skills: Type.Array(Type.Object({ file: Str, title: Str, always: Bool, when: Opt(Str) })),
   schemas: Type.Array(Type.Object({ id: Str, title: Str })),
@@ -840,7 +846,11 @@ export const METHODS = {
   'extensions.list': m(Empty, Type.Array(Extension)),
   'extensions.set': m(Type.Object({ id: Str, enabled: Bool }), Extension, '写进 config.json 并立即生效；关闭只拒绝新的请求，已有作业照常运行与监控'),
   // 插件（D44）：list / get 手机也可读；install / remove / enable / disable 只限本人级调用方（pi、本机图形客户端、主设备）
-  'plugins.list': m(Empty, Type.Array(Plugin)),
+  'plugins.list': m(
+    Type.Object({ includeHidden: Opt(Bool) }),
+    Type.Array(Plugin),
+    '默认不列平台能力（core-docs 等：每个工作区都启用、不能停用，不当作插件给用户看）；includeHidden: true 时一并列出（platform: true）',
+  ),
   'plugins.get': m(
     Type.Object({ id: Str }),
     Type.Object({ ...Plugin.properties, manifest: OpenObject, skillTexts: Type.Array(Type.Object({ file: Str, title: Str, text: Str })) }),
@@ -857,7 +867,7 @@ export const METHODS = {
     Type.Object({ ...Plugin.properties, task: Str, settings: OpenObject }),
     '按工作区启用；再次调用可改设置（给出的键覆盖，值为 null 删除）；结果里的 settings 是生效的设置（含默认值）',
   ),
-  'plugins.disable': m(Type.Object({ task: Opt(Str), id: Str }), Type.Object({ ok: Bool, wasEnabled: Bool })),
+  'plugins.disable': m(Type.Object({ task: Opt(Str), id: Str }), Type.Object({ ok: Bool, wasEnabled: Bool }), '平台能力不能停用（-32602）'),
   // 网络代理（local-ui / pi）
   'setup.proxy.get': m(Empty, ProxyStatus),
   'setup.proxy.set': m(Type.Object({ proxy: Nullable(Str) }), ProxyStatus, 'proxy: http:// / socks5:// / socks5h:// 地址，"direct" 表示不用代理，null 表示交给环境变量'),
@@ -905,7 +915,11 @@ export const METHODS = {
   'logs.unfollow': m(Type.Object({ stream: Str }), Ok),
 
   // 任务（D35）
-  'tasks.create': m(Type.Object({ title: Str, project: Opt(Str), exec: Opt(Str), worktree: Opt(Bool), branch: Opt(Str) }), TaskBinding),
+  'tasks.create': m(
+    Type.Object({ title: Str, project: Opt(Str), exec: Opt(Str), worktree: Opt(Bool), branch: Opt(Str) }),
+    TaskBinding,
+    'project 省略时：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器（exec）上建 <用户目录>/ao-desk/<标题>（重名加 (2)、(3)…）',
+  ),
   'tasks.use': m(Type.Object({ task: Str, takeover: Opt(Bool) }), TaskBinding),
   'tasks.leave': m(Empty, Ok),
   'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),

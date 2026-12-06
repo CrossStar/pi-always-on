@@ -395,7 +395,7 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
 
 ### 4.15 读资料与按模板填写（core-docs，D45）
 
-内置插件 `plugins/core-docs/`（ao-desk `design/plugins.md` C3、C4）。**每个工作区默认启用**（读 PDF 是基础能力；工作区第一次用到插件时自动启用一次，之后用户停用就保持停用）。工具（agent 里的名字为 `core_docs__<工具>`）：
+内置插件 `plugins/core-docs/`（ao-desk `design/plugins.md` C3、C4）。**平台能力**（`x-platform`，见 4.18）：每个工作区都启用、不能停用、不列在插件里。工具（agent 里的名字为 `core_docs__<工具>`）：
 
 | 工具 | 输入 → 输出 | 风险 |
 |---|---|---|
@@ -507,7 +507,24 @@ ao-desk `design/plugins.md` §3 C5、C9。
 
 ### 工作区文件（客户端）
 
+`tasks.create` 不给 `project` 时：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器（`exec`，本机、ssh 或主动连出的电脑）上建 `<用户目录>/ao-desk/<标题>`（标题去掉文件名里不能用的字符，重名加 `(2)`…；经 `exec.agent.home` 与 `exec.agent.fs.*`）。没有文件夹的旧工作区，`files.*` 给出中文说明。
+
 `files.list { task, dir? }` 列出工作区文件夹（或子目录）的内容；`files.upload { task, dir?, name, data(base64), overwrite?, part?, parts? }` 把文件放进去（图形客户端的拖放添加、“添加文件”按钮）。都在工作区所在的机器上执行（本机、ssh、主动连入的电脑），路径限定在工作区文件夹内；重名自动改名；大文件分段上传（经中继时每段 ≤ 4 MB），最后一段完成后对话里记一行“添加了文件”，agent 看得到。上传只对本人级调用方（pi、本机图形客户端、主设备）。
+
+### 4.18 平台能力与领域插件
+
+平台是通用产品，领域内容（新能源技经、某个院的模板……）都在插件里，**默认不装、不启用**；参考插件见 ao-desk `examples/plugins/power-econ/` 与 `docs/plugin-guide.md`。
+
+- **平台内置插件**：清单写了 `"x-platform": true` 的内置插件（目前是 core-docs 0.3.0）是平台能力：每个工作区都启用（不看 `plugin_tasks`），`plugins.disable` 拒绝（-32602），安装同 id 的插件被拒绝（不能覆盖），`plugins.list` 默认不列出（`{ includeHidden: true }` 时列出并带 `platform: true`）。工具名不变（`core_docs__*`）。安装的插件写 `x-platform` 不生效。
+- **工具的 model 声明**（`plugin.json` 的 `tools[].model`，只给 read / compute 工具）：`{ "inputs": [{ "path": "params.price", "label": "单价", "unit"?, "default"? }], "outputs": [{ "path": "indicators.profit", "label": "利润", "unit"?, "better"?: "higher" | "lower", "scale"? }] }`。路径为输入 / 输出 JSON 里点分隔的路径；`default` 为输入里没有这个值时的基准值；`scale` 为显示时乘的系数（小数存的比例写 100、unit 写 %）。
+- **平台工具**（hub 侧计算，工作区 agent 在 pi 与 classic 两种工具集里都有，直接做；`title` 存为表格 / 图表产出、`save` 存成 `输出/` 下的 JSON；经 `agent.wsAct { kind: 'platform', op, args }`）：
+  - `ws_params`（op `params_table`）`{ schema?: "<插件>/<schema id>", fields?, values, base?, required?, save?, title?, artifact? }`：字段来自插件的数据结构（`title`、`x-unit`、`x-group`、`x-kind: "rate"`、`required` / `x-required`；缺 x-unit / x-group 时从 description 的“单位：…”“分组｜…”取）或给出的 fields；单位换算（金额、功率、电量、时长、质量、面积、比例；`元/W` → `元/kW` 这类复合单位）、枚举与必填核对、每个值的来源 → 表格产出的 `TableData.sources`；`save: true` 为 `输出/参数表.json`（`{ params: { 键: { value, source? } } }`）。
+  - `ws_compare`（`compare`）`{ a, b, a_label?, b_label?, key?, columns?, threshold?, sheet?, save?, title? }`：a / b 为行数组或工作区里的 .json / .csv / .xlsx（xlsx 经 core-docs xlsx_read）；按键、规整后的名称、包含依次对齐；偏差额、偏差率、超过阈值与一边缺项标出，合计行。
+  - `ws_benchmark`（`benchmark`）`{ dataset, where?, metrics: [{ column, value, label? }] | values: { 列: 值 }, save?, title? }`：直接查数据集，P25 / 中位数 / P75、分位、超出四分位标出。
+  - `ws_sensitivity`（`sensitivity`）`{ tool: "<插件>__<工具>", base, variables?, range?, outputs?, target?: { output, threshold: 数字 | 输出路径 }, search?, save?, title? }`：对声明了 model 的工具反复运行（`exec.tool.run`，并发 4、每次分析最多 300 次、相同输入只算一次），单因素变化表、敏感系数、龙卷风图（ChartSpec bar）；target 时从 0 起按 5% 一步向两边找变号、二分到 1e-5，得临界变化与临界取值（产出另有“（临界值）”表）。
+  - `ws_scenarios`（`scenarios`）`{ tool, base, axes: [{ path, values, labels? }], outputs?, target?, save?, title? }`：最多 4 个轴、120 个组合的输出矩阵。
+- **core-docs 新工具**：`fill_mapped`（按 `*.map.json` 把 JSON 结果填进 Excel / Word 模板；`plugin_template: "<插件>/<模板 id>"` 时 hub 在执行时补上模板字节与映射，工作区模板旁放同名 .map.json；返回 `tag` 供交付关卡）、`data_values`（从 xlsx / csv 取单元格或按 key 取一列）。
+- **数值阈值触发器**：`watch: { value: "价格库/*.xlsx", column: "单价", key?: ["设备", "规格"], latest?: "日期", cell?: "Sheet1!C3", sheet?, threshold: 0.05, every? }`（`ws_trigger` 的 value / cell / column / key / latest / threshold 参数，`triggers.create` 同）：按 every（默认 1h）用 data_values 读值，任一值相对基线变化超过阈值触发一次；没触发时基线不动（只补新行），触发后以当前值为基线。插件自己的检查工具（`watch.tool`）照旧。
 
 ## 5. 速查
 
@@ -689,6 +706,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | pi 工具集（D46）：工作区 agent 的 read / bash / edit / write / grep / find / ls / web_search / web_fetch（`exec.agent.*` 原语，本机 / ssh / 中继）、bash 分级与审批（授权 `shell.risky`）、SSRF 防护、`agent.model.get/set` 与默认 thinking | ✅ 分级器、原语、web（DuckDuckGo 样例页、本地 HTTP 服务、SSRF）单元测试；faux 模型端到端（读改写、命令、越界、审批批准 / 拒绝、授权、web_fetch、thinking=medium 到 pi-ai）；经中继的电脑上读写、大文件与命令；契约；**未连真实搜索服务与真实厂商的 thinking 参数** |
 | P3 交付关卡、规则记忆、监测与触发（D47，§4.16）：工具 / 模型清单关卡、“仍然交付”审批、规则提议与系统提示、文件 / 插件工具 / 网址触发器（`exec.agent.fs.snapshot`） | ✅ 单元、契约与 faux 模型端到端（关卡拦截与放行、清单检查、规则进提示与停用、触发叫醒一次、阈值、ETag 与 SSRF、连续叫醒上限）；中继电脑上的文件触发；**未连真实厂商** |
 | P4 修改已有文档与数据集（D48，§4.17）：docx_revise（修订 + 批注）/ docx_changes / xlsx_patch / review_parse / review_reply；数据集（`<home>/datasets/*.sqlite`、插件声明与 seed、`ws_dataset` 结构化查询与 stats、`datasets.*`、`dataset.write` 授权） | ✅ Python 工具测试（跨 run 的修订 XML、表格单元格、批注部件、not_found / ambiguous、修订稿续改、xlsx 公式保留与修改记录、意见拆条、回复表两种格式）；数据集单元、清单、风险判定（审批 / 授权 / cite / agentWritable）、手机只读、契约；faux 模型端到端（经插件工具在本机 exec 上修订 Word、ws_dataset 对标）；**生成的 docx 未用 Word / WPS / LibreOffice 实际打开核对** |
+| 平台与领域插件分工（§4.18）：平台内置插件（x-platform：总启用、隐藏、不能停用 / 覆盖）、model 声明、平台工具 ws_params / ws_compare / ws_benchmark / ws_sensitivity / ws_scenarios、core-docs fill_mapped / data_values、数值阈值触发器、tasks.create 默认文件夹 | ✅ 单元（单位换算、参数表、对比、二分临界值与缓存、清单）、本机 exec 上的 Node 模型工具与 Python 工具（uv）端到端、经中继在电脑上建默认文件夹、契约、faux 模型调用 ws_sensitivity；**power-econ 参考插件的数值对照在 ao-desk 插件测试里** |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |

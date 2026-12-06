@@ -39,7 +39,7 @@ import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
@@ -883,9 +883,15 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   const TriggerParams = obj({
     op: oneOf(['create', 'list', 'remove'], { description: 'create：新建触发器；list：列出本工作区的触发器（含插件声明的）；remove：删除（插件声明的不能删）' }),
     title: opt(str({ maxLength: 120, description: 'create：简短的名字，例如“评审意见放进来”' })),
-    glob: opt(str({ maxLength: 500, description: 'create（三选一）：工作区文件夹里的文件通配，例如 评审意见/*.docx；新增、修改、删除时触发' })),
-    url: opt(str({ maxLength: 500, description: 'create（三选一）：网页地址，内容变化时触发（至少每小时检查一次）' })),
-    tool: opt(str({ maxLength: 80, description: 'create（三选一）：插件的检查工具 <插件>__<工具>，返回 { changed, summary, data? }' })),
+    glob: opt(str({ maxLength: 500, description: 'create（四选一）：工作区文件夹里的文件通配，例如 评审意见/*.docx；新增、修改、删除时触发' })),
+    url: opt(str({ maxLength: 500, description: 'create（四选一）：网页地址，内容变化时触发（至少每小时检查一次）' })),
+    value: opt(str({ maxLength: 500, description: 'create（四选一）：数据文件（.xlsx / .csv，可带通配），例如 价格库/*.xlsx；配合 cell 或 column（+ key）与 threshold，值的相对变化超过阈值时触发' })),
+    cell: opt(str({ maxLength: 200, description: 'value：单元格，例如 Sheet1!C3（逗号分隔多个）' })),
+    column: opt(str({ maxLength: 100, description: 'value：数值列名，例如 单价' })),
+    key: opt(arr(str({ maxLength: 100 }), { maxItems: 5, description: 'value：区分各行的列，例如 ["设备", "规格"]' })),
+    latest: opt(str({ maxLength: 100, description: 'value：同一 key 有多行时取这一列最大的那行，例如 日期' })),
+    threshold: opt(num({ description: 'value：相对变化阈值（小数，0.05 即 5%）' })),
+    tool: opt(str({ maxLength: 80, description: 'create（四选一）：插件的检查工具 <插件>__<工具>，返回 { changed, summary, data? }' })),
     every: opt(str({ maxLength: 20, description: 'create：检查间隔，例如 1h、1d（网页默认 6h，工具默认 1h，文件默认 1 分钟）' })),
     say: opt(str({ maxLength: 2000, description: 'create：触发时你要做什么，例如“逐条按评审意见修改报告并列出修改位置”' })),
     id: opt(str({ maxLength: 120, description: 'remove：触发器 ID' })),
@@ -905,6 +911,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       if (args.glob !== undefined) watch['glob'] = args.glob;
       if (args.url !== undefined) watch['url'] = args.url;
       if (args.tool !== undefined) watch['tool'] = args.tool;
+      if (args.value !== undefined) watch['value'] = args.value;
+      for (const k of ['cell', 'column', 'key', 'latest', 'threshold'] as const) if (args[k] !== undefined) watch[k] = args[k];
       if (args.every !== undefined) watch['every'] = args.every;
       return act(api, { kind: 'trigger.create', title: args.title, say: args.say, watch }, undefined);
     },
@@ -971,6 +979,115 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  // 平台分析工具（参数表、两表对比、对标、敏感性、情景）：hub 侧计算，直接做
+  async function platform(api: ToolExecutionApi, op: 'params_table' | 'compare' | 'benchmark' | 'sensitivity' | 'scenarios', args: Record<string, unknown>): Promise<ReturnType<typeof text>> {
+    const task = wsTaskOf(api);
+    if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+    const clean: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args)) if (v !== undefined) clean[k] = v;
+    const r = await hub.wsAct({ task, action: { kind: 'platform', op, args: clean } });
+    if (r.status === 'done') return text(`${r.text}\n${renderPlatform(op, r.result)}`);
+    return text(`${r.text}${r.via === undefined ? '' : `（依据：${r.via}）`}`, r.status === 'denied' || r.status === 'failed');
+  }
+  const SaveParam = opt(str({ maxLength: 300, description: '把结果存成工作区 JSON（只能在 输出/ 下），例如 输出/敏感性分析.json；插件工具或 fill_mapped 可以读它' }));
+  const TitleParam = opt(str({ maxLength: 120, description: '存为产出（表格；敏感性另有龙卷风图与临界值表）的标题；同标题再存出新版本' }));
+  const TargetParam = opt(
+    obj({
+      output: str({ maxLength: 200, description: '模型输出路径，例如 indicators.equity_irr' }),
+      threshold: union([num(), str({ maxLength: 200 })], { description: '阈值：数字，或基准输出里的路径（例如 indicators.benchmark_irr）' }),
+    }),
+  );
+  const wsParams = defineTool({
+    name: 'ws_params',
+    description:
+      '整理参数表（平台能力）：字段清单来自插件的数据结构（schema: "<插件>/<id>"）或 fields；values 为 { 键: 值 | { value, unit?, source: { file, page?, quote? } } }（可与 base 指向的已有参数 JSON 合并）。' +
+      '统一单位（万元 / 元 / 亿元、kW / MW、kWh / 万kWh、% 与小数……换算到字段单位，比例存小数）、核对枚举与必填、逐条带来源；返回参数、缺项、没有来源的参数，默认存为表格产出（来源可点开）；save 存成 输出/ 下的 JSON（插件工具读它）。',
+    parameters: obj({
+      schema: opt(str({ maxLength: 120, description: '插件的数据结构 <插件>/<id>，例如 power-econ/params' })),
+      fields: opt(arr(map(unknown()), { maxItems: 500, description: '没有插件数据结构时自己给字段：[{ key, label?, type?: number|integer|text|bool|enum|rate, unit?, enum?, required?, group? }]' })),
+      values: opt(map(unknown(), { description: '取值：{ 键: 值 | { value, unit?, source } }；带单位的文字（"1.2 亿元"、"3.5%"）也行' })),
+      base: opt(str({ maxLength: 300, description: '工作区里已有的参数 JSON（例如 输出/参数表.json），values 覆盖它' })),
+      required: opt(arr(str({ maxLength: 80 }), { maxItems: 200, description: '另外要求必填的键' })),
+      save: SaveParam,
+      title: TitleParam,
+      artifact: opt(bool({ description: 'false：不存为产出（默认存）' })),
+    }),
+    async execute(args, api) {
+      return platform(api, 'params_table', args as Record<string, unknown>);
+    },
+  });
+  const TableInput = union([str({ maxLength: 300 }), arr(map(unknown()), { maxItems: 5000 })], { description: '行数组 [{ name, amount }…]，或工作区里的 .json / .csv / .xlsx 文件' });
+  const wsCompare = defineTool({
+    name: 'ws_compare',
+    description: '两表对比 / 偏差分析（平台能力）：按项目对齐（键、规整后的名称、包含），各数值列的 A、B、偏差额、偏差率，超过阈值或一边缺项的标出，合计行；例如估算 vs 概算、两版报价。',
+    parameters: obj({
+      a: TableInput,
+      b: TableInput,
+      a_label: opt(str({ maxLength: 40, description: 'A 的名称，例如 估算' })),
+      b_label: opt(str({ maxLength: 40, description: 'B 的名称，例如 概算' })),
+      key: opt(str({ maxLength: 80, description: '项目列（默认 name / 名称 / 项目 / 第一个文字列）' })),
+      columns: opt(arr(str({ maxLength: 80 }), { maxItems: 8, description: '要比的数值列（默认两表共有的数值列）' })),
+      threshold: opt(num({ description: '偏差率阈值（小数，默认 0.05）' })),
+      sheet: opt(str({ maxLength: 80, description: '.xlsx 的工作表（默认第一个）' })),
+      save: SaveParam,
+      title: TitleParam,
+    }),
+    async execute(args, api) {
+      return platform(api, 'compare', args as Record<string, unknown>);
+    },
+  });
+  const wsBenchmark = defineTool({
+    name: 'ws_benchmark',
+    description: '对标（平台能力）：本项目的指标与数据集（ws_dataset）里符合条件的行比较：样本数、P25 / 中位数 / P75、本项目所处分位，低于 P25 或高于 P75 的标出。',
+    parameters: obj({
+      dataset: str({ maxLength: 60, description: '数据集 id' }),
+      where: opt(map(unknown(), { description: '筛选条件（同 ws_dataset），例如 { 类型: "陆上风电" }' })),
+      metrics: opt(arr(obj({ column: str({ maxLength: 60 }), value: num(), label: opt(str({ maxLength: 80 })) }), { maxItems: 20, description: '[{ column: 数据集的数字列, value: 本项目的值, label? }]' })),
+      values: opt(map(num(), { description: '或 { 列: 本项目的值 }' })),
+      save: SaveParam,
+      title: TitleParam,
+    }),
+    async execute(args, api) {
+      return platform(api, 'benchmark', args as Record<string, unknown>);
+    },
+  });
+  const wsSensitivity = defineTool({
+    name: 'ws_sensitivity',
+    description:
+      '敏感性分析（平台能力）：反复运行一个声明了 model 的插件工具（tool: "<插件>__<工具>"，base 是它的输入），对 variables（模型输入路径，默认全部）逐个按 range（默认 ±5%、±10%）变化，' +
+      '给出各输出、变化量、敏感系数，龙卷风图（ChartSpec）；target 给出时用二分法求每个变量让输出达到阈值的临界变化幅度。相同输入只算一次，运行次数有上限。',
+    parameters: obj({
+      tool: str({ maxLength: 80, description: '声明了 model 的插件工具，例如 power_econ__fin_model' }),
+      base: opt(map(unknown(), { description: '基准输入（这个工具的输入 JSON）' })),
+      variables: opt(arr(str({ maxLength: 200 }), { maxItems: 20, description: '要变的输入路径（默认工具声明的全部 model.inputs）' })),
+      range: opt(arr(num(), { maxItems: 12, description: '相对变化，例如 [-0.1, -0.05, 0.05, 0.1]' })),
+      outputs: opt(arr(str({ maxLength: 200 }), { maxItems: 12, description: '要看的输出路径（默认全部 model.outputs）' })),
+      target: TargetParam,
+      search: opt(arr(num(), { maxItems: 2, description: '求临界值的搜索范围 [下限, 上限]（默认 [-0.6, 1]）' })),
+      save: SaveParam,
+      title: TitleParam,
+    }),
+    async execute(args, api) {
+      return platform(api, 'sensitivity', args as Record<string, unknown>);
+    },
+  });
+  const wsScenarios = defineTool({
+    name: 'ws_scenarios',
+    description: '情景分析（平台能力）：对声明了 model 的插件工具，按 axes（输入路径 × 取值，最多 4 个轴、120 个组合）逐个运行，给出各情景的输出矩阵；target 给出时标出是否达到。',
+    parameters: obj({
+      tool: str({ maxLength: 80, description: '声明了 model 的插件工具，例如 power_econ__fin_model' }),
+      base: opt(map(unknown(), { description: '基准输入' })),
+      axes: arr(obj({ path: str({ maxLength: 200 }), values: arr(unknown(), { maxItems: 20 }), labels: opt(arr(str({ maxLength: 80 }), { maxItems: 20 })) }), { maxItems: 4, description: '[{ path: "scenario.hours_basis", values: ["P50", "P75", "P90"], labels? }]' }),
+      outputs: opt(arr(str({ maxLength: 200 }), { maxItems: 12 })),
+      target: TargetParam,
+      save: SaveParam,
+      title: TitleParam,
+    }),
+    async execute(args, api) {
+      return platform(api, 'scenarios', args as Record<string, unknown>);
+    },
+  });
+
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
   // pi 工具集（D46）：read / bash / edit / write / grep / find / ls / web_search / web_fetch，经 hub 在工作区所在的机器上执行
@@ -989,7 +1106,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       }, context);
     },
   });
-  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill, wsRule, wsTrigger, wsDataset] as unknown as ToolRegistration[];
+  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill, wsRule, wsTrigger, wsDataset, wsParams, wsCompare, wsBenchmark, wsSensitivity, wsScenarios] as unknown as ToolRegistration[];
   const wsClassicTools: ToolRegistration[] = [wsFiles as unknown as ToolRegistration, ...wsDomainTools.slice(0, 3), wsWrite as unknown as ToolRegistration, ...wsDomainTools.slice(3)];
   /** 扩展里登记两种模式的全部工具；每个对话用 tools 过滤出本模式的（classic 去掉 pi 工具，pi 去掉 ws_files / ws_write）。 */
   const wsOwnTools: ToolRegistration[] = [...wsClassicTools, ...piTools];

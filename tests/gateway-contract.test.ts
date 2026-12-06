@@ -12,7 +12,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -273,7 +273,17 @@ test('sessions and tasks: hello, presence, takeover (task.observer), duplicate s
   // 会话绑定任务（恢复的绑定也走 TaskBinding）
   const other = await uiClient('contract-close');
   await other.call('session.hello', { sessionId: 'ui:closer', kind: 'ui', presence: 'away' });
-  const scratch = await other.call<{ id: string }>('tasks.create', { title: '临时任务' });
+  // 图形客户端不给 project：在工作区所在的机器上建 <home>/ao-desk/<标题>（测试里 home 指向临时目录）
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ao-contract-home-'));
+  const realHome = process.env['HOME'];
+  process.env['HOME'] = fakeHome;
+  let scratch: { id: string; project?: string };
+  try {
+    scratch = await other.call<{ id: string; project?: string }>('tasks.create', { title: '临时任务' });
+  } finally {
+    process.env['HOME'] = realHome;
+  }
+  assert.ok(existsSync(join(fakeHome, 'ao-desk', '临时任务')), 'default folder created on the exec');
   await other.call('tasks.close', { task: scratch.id });
   await other.call('tasks.list', { status: 'closed' });
   // 工作区文件：拖放添加与列出
@@ -638,6 +648,10 @@ test('workspace (W2): grants, tasks.watch, tasks.away, task conversation with ag
 test('plugins (D44): list, install, get, enable, agent.wsInfo / wsSkill / wsAct plugin.tool, disable, remove', async () => {
   const fixture = join(root, 'tests', 'fixtures', 'plugins', 'hello-calc');
   await main.call('plugins.list');
+  // 平台能力（core-docs）默认不列出，includeHidden 时带 platform: true
+  const hidden = await main.call<{ id: string; platform?: boolean }[]>('plugins.list', { includeHidden: true });
+  assert.ok(hidden.some((p) => p.id === 'core-docs' && p.platform === true));
+  assert.ok(!(await main.call<{ id: string }[]>('plugins.list')).some((p) => p.id === 'core-docs'));
   const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId } });
   const v = await main.call<{ id: string; builtin: boolean }>('plugins.install', { source: fixture });
   assert.equal(v.builtin, false);

@@ -229,8 +229,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack(), docsPack],
         // 插件（D44）：内置插件随 bundle 发布（dist/plugins，开发时为仓库的 plugins/），安装的在 <home>/plugins
-        // core-docs（读 PDF / 扫描件 / Office、按模板填写）是基础能力：每个工作区默认启用，可以停用（D45）
-        plugins: { home, builtinDirs: [paths.pluginsDir], defaultEnabled: ['core-docs'] },
+        // 清单写了 "x-platform": true 的内置插件（core-docs：读资料、按模板填写、取数）是平台能力：每个工作区都启用、不能停用、
+        // 不列在插件里；领域插件（例如 ao-desk/examples/plugins/power-econ）由用户自己安装，默认不启用
+        plugins: { home, builtinDirs: [paths.pluginsDir] },
         // 扩展开关（V4）：config.json 为准；没写时按迁移规则推断（配置里的远程执行端、launcher；hub 启动时再看包的状态）
         extensions: resolveExtensions(config, KNOWN_EXTENSIONS.map((e) => e.id)),
         persistExtensions: (snapshot) =>

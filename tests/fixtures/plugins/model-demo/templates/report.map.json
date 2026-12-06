@@ -1,0 +1,4 @@
+{
+  "cells": { "汇总!B1": "project", "汇总!B2": "indicators.profit", "汇总!B3": { "path": "indicators.margin", "format": "pct" } },
+  "tables": [{ "sheet": "明细", "start": "A2", "rows": "items", "columns": ["name", "amount", null], "maxRows": 5 }]
+}

@@ -1,8 +1,9 @@
 {
   "id": "core-docs",
-  "name": "资料读取与模板填写",
-  "version": "0.2.0",
-  "description": "内置插件：读 PDF / 图片 / Word / Excel / PPT（分页、分块、带锚点；扫描页给出图片交给能看图的模型）、盘点资料文件夹、按模板填写 Excel / Word 并保留公式与样式、读回 Excel 结果（design/plugins.md C3、C4）；按评审意见修改 Word（修订痕迹 + 批注）与 Excel（标出改动 + 修改记录）、拆分评审意见并生成回复表（C5）。",
+  "name": "资料读取、取数与模板填写",
+  "version": "0.3.0",
+  "x-platform": true,
+  "description": "平台能力（每个工作区都启用，不列在插件里）：读 PDF / 图片 / Word / Excel / PPT（分页、分块、带锚点；扫描页给出图片交给能看图的模型）、盘点资料文件夹、按模板填写 Excel / Word 并保留公式与样式、读回 Excel 结果（design/plugins.md C3、C4）；按评审意见修改 Word（修订痕迹 + 批注）与 Excel（标出改动 + 修改记录）、拆分评审意见并生成回复表（C5）；按映射（*.map.json）把 JSON 结果填进工作区或插件的模板（fill_mapped），从数据文件取数（data_values，数值阈值触发器也用它）。",
   "skills": [
     {
       "file": "skills/core-docs.md",
@@ -573,6 +574,102 @@
       },
       "risk": "write",
       "timeoutSec": 180
+    },
+    {
+      "name": "fill_mapped",
+      "title": "按映射填模板",
+      "description": "把一份 JSON 结果按映射（*.map.json）填进 Excel / Word 模板：Excel 的 cells（单元格 → 数据路径）与 tables（明细行，null 列保留模板公式），Word（docxtpl）的 context（占位符 → 路径，rows/fields 为重复行）；format 可为 pct / pp / n0 / n2 / n4 / text。模板来自工作区（template，旁边放同名 .map.json 或给 map）或插件（plugin_template: \"<插件>/<模板 id>\"，用插件声明的映射）；数据为 data_file（工作区里的 JSON，例如插件工具生成的结果）和 / 或 data。写到 输出/（不覆盖，重名加序号），返回 tag（插件模板的 id）供交付时选关卡。",
+      "run": {
+        "python": "tools/fill_mapped.py",
+        "deps": [
+          "openpyxl==3.1.5",
+          "python-docx==1.2.0",
+          "docxtpl==0.20.2"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "properties": {
+          "template": {
+            "type": "string",
+            "description": "工作区里的模板（.xlsx / .xlsm / .docx）"
+          },
+          "plugin_template": {
+            "type": "string",
+            "description": "插件模板：<插件>/<模板 id>，例如 power-econ/estimate（插件要在本工作区启用）"
+          },
+          "map": {
+            "type": [
+              "string",
+              "object"
+            ],
+            "description": "映射：工作区里的 .json 路径或对象；省略时用模板旁边的同名 .map.json / 插件声明的映射"
+          },
+          "data": {
+            "type": "object",
+            "description": "数据（与 data_file 合并，覆盖同名的顶层键）"
+          },
+          "data_file": {
+            "type": "string",
+            "description": "工作区里的 JSON 结果"
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件（输出/ 下，扩展名与模板相同；默认 输出/<模板名>）"
+          },
+          "tag": {
+            "type": "string",
+            "description": "交付标签（默认为插件模板的 id）"
+          }
+        }
+      },
+      "risk": "write",
+      "timeoutSec": 300
+    },
+    {
+      "name": "data_values",
+      "title": "从数据文件取数",
+      "description": "从 .xlsx / .xlsm / .csv（path 可带通配，例如 价格库/*.xlsx）里取数值：cell 取单元格（\"Sheet1!C3\"，逗号分隔多个），或 column 取一列的每一行，key 指定区分各行的列（例如 [\"设备\", \"规格\"]），latest 指定同一 key 有多行时取哪一列最大（例如 日期）。返回 { values: { 键: 数值 }, files, warnings }。平台的数值阈值触发器（ws_trigger value）也用它。",
+      "run": {
+        "python": "tools/data_values.py",
+        "deps": [
+          "openpyxl==3.1.5"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "cell": {
+            "type": "string"
+          },
+          "column": {
+            "type": "string"
+          },
+          "key": {
+            "type": [
+              "string",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "latest": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "read",
+      "timeoutSec": 120
     }
   ]
 }

@@ -8,7 +8,10 @@
 //   - gates（交付前检查关卡，P3 C6）：id、title、on（'deliver' 或 'deliver:<键>'，键为产出类型、文件扩展名或交付时给的标签）、
 //     check 为 { tool: 同一插件的工具名 } 或 { llm: 'skills/<清单>.md' }、block；
 //   - triggers（监测与触发，P3 C8）：id、title、watch 为 { glob }（别名 file）/ { tool, every? } / { url, every? }、say；
-//   - datasets（跨项目数据集，P4 C9）：id、title、schema（列与主键）、可选 seed（插件里的 .csv）、description、agentWritable。
+//   - datasets（跨项目数据集，P4 C9）：id、title、schema（列与主键）、可选 seed（插件里的 .csv）、description、agentWritable；
+//   - 工具的 model（可选，只给 read / compute 工具）：{ inputs: [{ path, label, unit?, default? }], outputs: [{ path, label, unit?, better?, scale? }] }，
+//     平台的敏感性 / 情景分析（ws_sensitivity / ws_scenarios）按它改输入、读输出；
+//   - "x-platform": true（只对随引擎发布的内置插件生效）：平台能力，每个工作区都启用、不能停用、不列在插件列表里。
 // 出错时抛 PluginError，message 列出全部问题（每条带字段路径），便于插件作者一次改完。
 
 import { createHash } from 'node:crypto';
@@ -28,26 +31,68 @@ const GATE_ID = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
 const GATE_ON = /^deliver(?::[^\s:]{1,60})?$/i;
 const EVERY = /^\d+(?:\.\d+)?\s*(s|m|h|d)$/;
 
+/** 数值阈值监测的附加字段（watch.value）。 */
+const VALUE_KEYS = ['sheet', 'cell', 'column', 'key', 'latest', 'threshold'] as const;
+
 /**
- * 触发器的 watch（插件清单与工作区触发器共用）：{ glob }（别名 file，相对工作区文件夹的通配）、{ tool, every? }、{ url, every? }。
+ * 触发器的 watch（插件清单与工作区触发器共用）：{ glob }（别名 file，相对工作区文件夹的通配）、{ tool, every? }、{ url, every? }、
+ * { value, threshold, cell? | column + key?, sheet?, latest?, every? }（数据文件里的数值变化超过阈值，平台能力）。
  * every 写成 30m、1h、1d；toolProblem 核对工具名。返回解析结果，不合格时返回问题描述。
  */
 export function parseWatch(w: unknown, toolProblem: (tool: string) => string | undefined): TriggerWatch | string {
-  if (!isObj(w)) return '必须是 { "glob": "评审意见/*.docx" }、{ "tool": "<工具>", "every": "1h" } 或 { "url": "https://…", "every": "1d" }';
-  for (const k of Object.keys(w)) if (!['glob', 'file', 'tool', 'url', 'every'].includes(k)) return `不认识的字段 ${k}`;
+  if (!isObj(w)) return '必须是 { "glob": "评审意见/*.docx" }、{ "tool": "<工具>", "every": "1h" }、{ "url": "https://…", "every": "1d" } 或 { "value": "价格库/*.xlsx", "column": "单价", "key": "设备", "threshold": 0.05 }';
+  for (const k of Object.keys(w)) if (!['glob', 'file', 'tool', 'url', 'value', 'every', ...VALUE_KEYS].includes(k)) return `不认识的字段 ${k}`;
   // "" / null 视为没填（模型的严格函数调用会把不用的可选参数填成空串）
-  const kinds = (['glob', 'file', 'tool', 'url'] as const).filter((k) => w[k] !== undefined && w[k] !== null && w[k] !== '');
-  if (kinds.length !== 1) return '必须恰好有 glob（或 file）、tool、url 之一';
+  const given = (k: string): boolean => w[k] !== undefined && w[k] !== null && w[k] !== '' && !(Array.isArray(w[k]) && (w[k] as unknown[]).length === 0);
+  const kinds = (['glob', 'file', 'tool', 'url', 'value'] as const).filter((k) => given(k));
+  if (kinds.length !== 1) return '必须恰好有 glob（或 file）、tool、url、value 之一';
+  if (kinds[0] !== 'value') {
+    const stray = VALUE_KEYS.filter((k) => given(k));
+    if (stray.length > 0) return `${stray.join('、')} 只用于 value（数值阈值监测）`;
+  }
   const every = w['every'] === '' || w['every'] === null ? undefined : w['every'];
   if (every !== undefined && (typeof every !== 'string' || !EVERY.test(every.trim()))) return 'every 必须形如 30m、1h、1d';
   const ev = typeof every === 'string' ? { every: every.trim() } : {};
   const kind = kinds[0]!;
   const v = w[kind];
   if (typeof v !== 'string' || v.trim() === '' || v.length > 500) return `${kind} 必须是非空字符串（≤ 500 字符）`;
-  if (kind === 'glob' || kind === 'file') {
+  if (kind === 'glob' || kind === 'file' || kind === 'value') {
     const g = v.trim();
-    if (g.includes('\0') || g.includes('\\') || g.startsWith('/') || /^[A-Za-z]:/.test(g) || g.split('/').includes('..')) return `${kind} 必须是相对工作区文件夹的通配（用 / 分隔，不能含 ..），例如 评审意见/*.docx`;
-    return { glob: g, ...ev };
+    if (g.includes('\0') || g.includes('\\') || g.startsWith('/') || /^[A-Za-z]:/.test(g) || g.split('/').includes('..')) return `${kind} 必须是相对工作区文件夹的通配（用 / 分隔，不能含 ..），例如 ${kind === 'value' ? '价格库/*.xlsx' : '评审意见/*.docx'}`;
+    if (kind !== 'value') return { glob: g, ...ev };
+    if (!/\.(xlsx|xlsm|csv)$/i.test(g)) return 'value 必须是 .xlsx / .xlsm / .csv 文件（可带通配），例如 价格库/*.xlsx';
+    const out: ValueWatch = { value: g, threshold: 0.05, ...ev };
+    const th = w['threshold'];
+    if (given('threshold')) {
+      if (typeof th !== 'number' || !Number.isFinite(th) || th <= 0) return 'threshold 必须是正数（相对变化，0.05 即 5%；写 5 也按 5% 理解）';
+      out.threshold = th >= 1 ? th / 100 : th;
+    }
+    const cell = w['cell'];
+    const column = w['column'];
+    if (given('cell') === given('column')) return 'value 需要 cell（单元格，例如 "Sheet1!C3"，可用 , 分隔多个）或 column（列名，配合 key 按行取值）之一';
+    if (given('cell')) {
+      if (typeof cell !== 'string' || cell.length > 500) return 'cell 必须是字符串，例如 "Sheet1!C3" 或 "C3,C4"';
+      if (/\.csv$/i.test(g)) return 'csv 文件用 column 与 key，不用 cell';
+      out.cell = cell.trim();
+    } else {
+      if (typeof column !== 'string' || column.length > 100) return 'column 必须是列名，例如 单价';
+      out.column = column.trim();
+      const key = w['key'];
+      if (given('key')) {
+        const keys = typeof key === 'string' ? [key] : key;
+        if (!Array.isArray(keys) || keys.length > 5 || !keys.every((x) => typeof x === 'string' && x.trim() !== '')) return 'key 必须是列名或列名数组（≤ 5 个），用来区分各行，例如 ["设备", "规格"]';
+        out.key = keys.map((x) => String(x).trim());
+      }
+      if (given('latest')) {
+        if (typeof w['latest'] !== 'string') return 'latest 必须是列名（同一 key 有多行时取这一列最大的，例如 日期）';
+        out.latest = w['latest'].trim();
+      }
+    }
+    if (given('sheet')) {
+      if (typeof w['sheet'] !== 'string') return 'sheet 必须是工作表名';
+      out.sheet = w['sheet'].trim();
+    }
+    return out;
   }
   if (kind === 'tool') {
     const prob = toolProblem(v.trim());
@@ -90,7 +135,34 @@ export interface PluginTool {
   output?: Record<string, unknown>;
   risk: ToolRisk;
   timeoutSec?: number;
+  /** 计算模型的输入与输出（平台的敏感性 / 情景分析按它调用这个工具）。 */
+  model?: ToolModel;
 }
+
+/** 模型输入：输入 JSON 里的路径（a.b.c），按相对变化改它；default 为输入里没有这个值时的基准值。 */
+export interface ModelInput {
+  path: string;
+  label: string;
+  unit?: string;
+  default?: number;
+}
+
+/** 模型输出：输出 JSON 里的路径；better 为 higher / lower（越大越好 / 越小越好）；scale 为显示时乘的系数（小数存的比例写 100、unit 写 %）。 */
+export interface ModelOutput {
+  path: string;
+  label: string;
+  unit?: string;
+  better?: 'higher' | 'lower';
+  scale?: number;
+}
+
+export interface ToolModel {
+  inputs: ModelInput[];
+  outputs: ModelOutput[];
+}
+
+/** 模型路径：点分隔的键（键里不能有空白与点；数组下标写数字），≤ 200 字符。 */
+export const MODEL_PATH = /^[^\s.]{1,80}(?:\.[^\s.]{1,80})*$/;
 
 export interface PluginSchemaRef {
   id: string;
@@ -126,7 +198,19 @@ export interface PluginGate {
   description?: string;
 }
 
-export type TriggerWatch = { glob: string; every?: string } | { tool: string; every?: string } | { url: string; every?: string };
+/** 数值阈值监测（平台能力）：数据文件里的单元格或列（按 key 区分行）相对上次的基线变化超过 threshold 时触发。 */
+export interface ValueWatch {
+  value: string;
+  threshold: number;
+  cell?: string;
+  column?: string;
+  key?: string[];
+  latest?: string;
+  sheet?: string;
+  every?: string;
+}
+
+export type TriggerWatch = { glob: string; every?: string } | { tool: string; every?: string } | { url: string; every?: string } | ValueWatch;
 
 export interface PluginTrigger {
   id: string;
@@ -152,6 +236,8 @@ export interface PluginManifest {
   name: string;
   version: string;
   description?: string;
+  /** 平台能力（清单里写 "x-platform": true；只对随引擎发布的内置插件生效）：每个工作区都启用、不能停用、不在插件列表里出现。 */
+  platform?: boolean;
   skills?: PluginSkill[];
   tools?: PluginTool[];
   schemas?: PluginSchemaRef[];
@@ -171,7 +257,53 @@ export class PluginError extends Error {
 }
 
 const TOP_KEYS = new Set(['id', 'name', 'version', 'description', 'skills', 'tools', 'schemas', 'templates', 'gates', 'triggers', 'datasets', 'settings']);
-const TOOL_KEYS = new Set(['name', 'title', 'description', 'run', 'input', 'output', 'risk', 'timeoutSec']);
+const TOOL_KEYS = new Set(['name', 'title', 'description', 'run', 'input', 'output', 'risk', 'timeoutSec', 'model']);
+
+/** 校验工具的 model 声明；问题写进 p。 */
+function parseModel(v: unknown, at: string, p: string[]): ToolModel | undefined {
+  if (!isObj(v)) {
+    p.push(`${at} 必须是 { "inputs": [{ "path", "label", "unit"? , "default"? }…], "outputs": [{ "path", "label", "unit"?, "better"? }…] }`);
+    return undefined;
+  }
+  for (const k of Object.keys(v)) if (!['inputs', 'outputs'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+  const out: ToolModel = { inputs: [], outputs: [] };
+  for (const side of ['inputs', 'outputs'] as const) {
+    const list = v[side];
+    if (!Array.isArray(list) || list.length === 0 || list.length > 50) {
+      p.push(`${at}.${side} 必须是非空数组（≤ 50 项）`);
+      continue;
+    }
+    const seen = new Set<string>();
+    list.forEach((x, i) => {
+      const w = `${at}.${side}[${i}]`;
+      if (!isObj(x)) return void p.push(`${w} 必须是对象`);
+      const allowed = side === 'inputs' ? ['path', 'label', 'unit', 'default'] : ['path', 'label', 'unit', 'better', 'scale'];
+      for (const k of Object.keys(x)) if (!allowed.includes(k) && !extKey(k)) p.push(`${w}：不认识的字段 ${k}`);
+      const path = x['path'];
+      if (typeof path !== 'string' || path.length > 200 || !MODEL_PATH.test(path)) p.push(`${w}.path 必须是点分隔的路径，例如 params.capacity_mw`);
+      else if (seen.has(path)) p.push(`${w}.path ${path} 重复`);
+      seen.add(String(path));
+      if (!str(x['label'], 80)) p.push(`${w}.label 必须是非空字符串（≤ 80 字符）`);
+      if (x['unit'] !== undefined && (typeof x['unit'] !== 'string' || x['unit'].length > 40)) p.push(`${w}.unit 必须是字符串（≤ 40 字符）`);
+      if (side === 'inputs') {
+        if (x['default'] !== undefined && !(typeof x['default'] === 'number' && Number.isFinite(x['default']))) p.push(`${w}.default 必须是数字`);
+        const m: ModelInput = { path: String(path), label: String(x['label'] ?? '') };
+        if (typeof x['unit'] === 'string') m.unit = x['unit'];
+        if (typeof x['default'] === 'number') m.default = x['default'];
+        out.inputs.push(m);
+      } else {
+        if (x['better'] !== undefined && x['better'] !== 'higher' && x['better'] !== 'lower') p.push(`${w}.better 必须是 higher 或 lower`);
+        if (x['scale'] !== undefined && !(typeof x['scale'] === 'number' && Number.isFinite(x['scale']) && x['scale'] !== 0)) p.push(`${w}.scale 必须是非 0 的数字`);
+        const m: ModelOutput = { path: String(path), label: String(x['label'] ?? '') };
+        if (typeof x['unit'] === 'string') m.unit = x['unit'];
+        if (x['better'] === 'higher' || x['better'] === 'lower') m.better = x['better'];
+        if (typeof x['scale'] === 'number') m.scale = x['scale'];
+        out.outputs.push(m);
+      }
+    });
+  }
+  return out;
+}
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -253,6 +385,8 @@ export function validateManifest(raw: unknown, dir: string): PluginManifest {
   if (raw['description'] !== undefined && (typeof raw['description'] !== 'string' || raw['description'].length > 2_000)) p.push('description 必须是字符串（≤ 2000 字符）');
   const out: PluginManifest = { id: String(id), name: String(raw['name'] ?? ''), version: String(raw['version'] ?? '') };
   if (typeof raw['description'] === 'string') out.description = raw['description'];
+  if (raw['x-platform'] !== undefined && typeof raw['x-platform'] !== 'boolean') p.push('x-platform 必须是布尔值');
+  if (raw['x-platform'] === true) out.platform = true;
 
   const list = (key: string): unknown[] | undefined => {
     const v = raw[key];
@@ -348,6 +482,11 @@ export function validateManifest(raw: unknown, dir: string): PluginManifest {
       };
       if (isObj(t['output'])) tool.output = t['output'];
       if (typeof t['timeoutSec'] === 'number') tool.timeoutSec = t['timeoutSec'];
+      if (t['model'] !== undefined) {
+        if (t['risk'] === 'write') p.push(`${label}.model：会改写文件的工具（risk write）不能声明为模型（敏感性分析要反复运行它）`);
+        const model = parseModel(t['model'], `${label}.model`, p);
+        if (model !== undefined) tool.model = model;
+      }
       out.tools!.push(tool);
     });
   }

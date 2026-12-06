@@ -1,0 +1,13 @@
+{
+  "title": "利润模型参数",
+  "type": "object",
+  "required": ["price", "cost"],
+  "properties": {
+    "price": { "type": ["number", "null"], "title": "单价", "x-unit": "元/kW", "x-group": "价格" },
+    "cost": { "type": ["number", "null"], "title": "单位成本", "x-unit": "元/kW", "x-group": "价格" },
+    "volume": { "type": ["number", "null"], "title": "销量", "x-unit": "kW", "x-group": "规模", "x-required": true },
+    "budget": { "type": ["number", "null"], "title": "预算", "x-unit": "万元", "x-group": "规模" },
+    "tax_rate": { "type": ["number", "null"], "title": "税率", "x-kind": "rate", "x-group": "税费" },
+    "region": { "type": ["string", "null"], "title": "地区", "enum": ["东部", "西部", null] }
+  }
+}

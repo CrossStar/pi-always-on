@@ -119,7 +119,13 @@ test('owner device over the relay: auth.hello, full methods, session.hello/prese
     assert.equal((await desk.call('session.presence', { presence: 'away' })).error, undefined);
     assert.equal((await desk.call('session.presence', { presence: 'present' })).error, undefined);
 
-    const task = (await desk.call('tasks.create', { title: '电脑任务' })).result as { id: string };
+    // 不给 project：在 hub 的本机 exec 上建 <home>/ao-desk/<标题>（测试里 home 指向临时目录）
+    const realHome = process.env['HOME'];
+    process.env['HOME'] = mkdtempSync(join(tmpdir(), 'ao-relay-owner-home-'));
+    const created = await desk.call('tasks.create', { title: '电脑任务' });
+    process.env['HOME'] = realHome;
+    assert.equal(created.error, undefined, JSON.stringify(created.error));
+    const task = created.result as { id: string };
     assert.equal(typeof task.id, 'string');
     // 先留一条消息（无 agent：事件进收件箱），然后订阅 sinceSeq 0 应补发
     assert.equal((await desk.call('agent.post', { task: task.id, text: '订阅前的留言' })).error, undefined);
