@@ -47,6 +47,14 @@ export function changedOf(e: AoEvent): { kind: ChangedKind; id: string }[] {
   return out;
 }
 
+/** 连接上的订阅数（peer.state）：中继渠道据此不再给已订阅的设备重复广播 agent.message。 */
+export const FEED_SUBSCRIPTIONS = 'feedSubscriptions';
+
+function markSubscribed(peer: RpcPeer, delta: number): void {
+  const n = Number(peer.state.get(FEED_SUBSCRIPTIONS) ?? 0) + delta;
+  peer.state.set(FEED_SUBSCRIPTIONS, Math.max(0, n));
+}
+
 export class ClientFeed {
   readonly #subs = new Map<string, Subscription>();
   readonly #store: { eventsSince(seq: number, limit?: number): AoEvent[]; latestSeq(): number };
@@ -77,6 +85,7 @@ export class ClientFeed {
       sub.cursor = Math.max(sub.cursor, latest);
     }
     this.#subs.set(id, sub);
+    markSubscribed(peer, 1);
     peer.once('close', () => this.#subs.delete(id));
     return { subscription: id, seq: latest };
   }
@@ -85,6 +94,7 @@ export class ClientFeed {
     const sub = this.#subs.get(id);
     if (sub === undefined || sub.peer !== peer) return { ok: false };
     this.#subs.delete(id);
+    markSubscribed(peer, -1);
     return { ok: true };
   }
 

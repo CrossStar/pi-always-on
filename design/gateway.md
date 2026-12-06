@@ -47,9 +47,10 @@
 | 类别 | 来源 | 权限 |
 |---|---|---|
 | `local-ui` | 本机桌面客户端（持有 `gateway.json` 中的 token） | 与 pi 终端相同：所有查询、提交、停止、两类审批、确认自主配置、修改配置 |
-| `remote-device` | 经中继接入的手机（§9） | 与飞书相同：查询、运维类审批、**收紧**权限（如关闭自主模式）、提问。研究类审批、放宽权限、修改配置一律拒绝 |
+| `remote-owner` | 经中继接入、配对时选为主设备（owner）的设备（§9.4） | 与 `local-ui` 相同，只有 `daemon.shutdown` 与 agent 宿主协议除外 |
+| `remote-device` | 经中继接入的普通设备（member，手机） | 与飞书相同：查询、运维类审批、**收紧**权限（如关闭自主模式）、提问。研究类审批、放宽权限、修改配置一律拒绝 |
 
-“放宽只能在本机”的原则（D33）保持不变，只是“本机”从“pi 终端”扩展为“pi 终端或本机桌面客户端”。
+“放宽只能由本人”（D33，T1 后为 D41）：本人级调用方是 pi 终端、本机桌面客户端和主设备；代码里统一用 `src/kernel/common/caller.ts` 的 `isOwnerLevel`。
 
 ## 4. 会话、在场与事件
 
@@ -230,7 +231,7 @@ setup.status → {
 
 - hub 维持一条到中继的**出站** WebSocket（不需要公网 IP）。
 - 中继看到的只有：hub 的公开 ID、设备的公开 ID、密文、以及“要推一条通知”的信号。
-- 来自中继的请求在 hub 内被当作 `remote-device` 类别的连接，走同一套 handler 和权限检查（§3.2）。
+- 来自中继的请求在 hub 内按设备角色当作 `remote-owner`（主设备）或 `remote-device`（普通设备）类别的连接，走同一套 handler 和权限检查（§3.2、§9.4）。
 
 实现（G6，`src/kernel/relay/`）：
 - `protocol/`：从 ao-desk `packages/relay-protocol` 原样复制的协议代码（WebCrypto；线上格式逐字节一致，改动先改 ao-desk）。
@@ -254,6 +255,23 @@ hub 所在电脑睡眠时，手机连不上：
 - 中继只能告诉手机“hub 离线”，不能代答任何内容。
 - 根本办法是把 hub 放到常开的地方（例如集群登录节点，见 ao-desk `design/client.md` 的“常开问题”）。
 
+### 9.4 设备角色（T1，D41）
+
+ao-desk `design/topology.md` §2：值守放在常开的服务器上，电脑和手机都经中继连接，按设备授权。
+
+- **角色**：`owner`（主设备）或 `member`（普通设备）。`setup.devices.pair { role? }`（默认 member）决定对方配对成功后的角色；`setup.devices.list` 显示 `role`；`setup.devices.update { id, role }` 改角色，设备当前会话按新角色重建。`relay_devices.role` 列，T1 之前配对的设备迁移为 member。
+- **谁能发起**：`setup.*` 只对本人级调用方开放（pi、local-ui、主设备），所以只有它们能发起（主设备）配对、确认、改角色、吊销。`devices.pairing { slot, device, name, platform, code, role }` 发给 local-ui 和在线的主设备；`setup.devices.wait { slot, timeoutMs? }` 长轮询同一内容（给 CLI 用）。
+- **第一台主设备（无界面的服务器）**：`pi-always-on devices pair --owner` 打印 `aodesk://pair?…` 链接（暂不画二维码），等设备扫码，显示确认码，终端里 y/N 确认；无终端时用 `--yes-code <code>`（不一致就拒绝）。`devices list`、`devices revoke <id 或唯一前缀>`、`devices role <id> owner|member`。走本机 hub socket（pi 级）。
+- **主设备（`remote-owner`）**：完整 handler 表，与 local-ui 相同；例外（-32003 `only available on the hub machine`）：`daemon.shutdown`（停了就无法远程拉起）与 agent 宿主协议（`agent.*` 中除 `agent.status/ask/history/post/move` 外，例如 `agent.hello/attach/claim/config/fileRead/snapshotRead/ws*`：这是宿主进程的通道，其中几项会读值守机器上的模型配置与文件）。研究类审批可以回答，via 按平台记为 `desk` 或 `phone`。不存在的方法返回 -32601（与本机网关相同）；普通设备仍一律 -32003。
+- **客户端约定**（电脑客户端在中继上用与本机网关相同的 GatewayClient）：
+  - `auth.hello { token, client, name }` 可选，令牌忽略（中继链路已用设备密钥认证），返回与本机网关相同的结构 `{ api, client: 'remote-owner' | 'remote-device', hub }`。它表示“客户端新开了一次连接”：hub 关掉这台设备的旧会话（旧连接的事件订阅、日志跟随、会话在场状态），换一条新的。普通设备上同样可用（无害）。
+  - 主设备自己发 `session.hello { sessionId, kind: 'ui', name, presence }`（例如 `ui:desktop-<deviceId>`）和 `session.presence`；hub 不再替它建“离开”的观察者会话（手机仍是 `device:<id>`、离开）。查询以外的方法需要先 `session.hello`。
+  - `events.subscribe { scope, sinceSeq }`（含断线补发）、`logs.follow` 与本机相同，`changed`、`event`、`logs.chunk/error`、`session.presence`、`agent.message` 都密封后经中继推送；`notification` 由 relay 渠道发给每台设备（与桌面渠道同一结构）。已订阅事件的设备会话从订阅收到 `agent.message`，relay 广播跳过它（不重复）；没订阅的设备（手机）照旧收到广播。
+  - **闲置**：中继不告诉 hub 设备何时下线。主设备 10 分钟（`OWNER_IDLE_MS`）没有发来任何信封时，hub 关掉它的会话（订阅、日志跟随清理，会话离线），以免向离线设备的信箱持续推送。客户端在打开期间至少每 2–3 分钟发一条请求（例如 `hub.info` 或 `session.presence { input: false }`）；重连中继后重新 `auth.hello` → `session.hello` → `events.subscribe { sinceSeq }`。
+- **消息大小**：引擎侧没有额外上限：RpcPeer 单行 16 MB，本机 WebSocket 实现 16 MB；密封后的帧约为 JSON 的 4/3（base64）再加几十字节。约 2 MB 的请求与回复经中继往返有测试；中继帧上限（ao-desk relay `maxFrameBytes`）需 ≥ 1.4 × 最大消息，4 MB 的 JSON 约 5.4 MB 帧。中继另有每连接 10 秒 200 帧的限速，hub 只有一条连接，主设备的日志跟随与事件推送都计入其中。
+- **TODO（暂缓）二次验证**：设计要求主设备在放宽权限、研究类决定、修改配置前做一次新鲜的二次验证（系统密码或生物识别，电脑上为系统密码）。目前只按角色授权；实现时需要设备端签名的短时凭据（例如对 `{method, params 哈希, 时间}` 用设备签名密钥签名，hub 用配对时的 `signPub` 验证并限定有效期），并在 `isOwnerLevel` 之外加 `requiresStepUp(method)`。
+- 测试：`tests/relay-owner.test.ts`。
+
 ## 10. 里程碑
 
 | 编号 | 内容 | 验收 |
@@ -264,6 +282,7 @@ hub 所在电脑睡眠时，手机连不上：
 | G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |
 | G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |
 | G6 ✅ | `relay` 渠道与设备配对（阶段 2，与 ao-desk 的中继一起做） | 见 ao-desk。实现：`src/kernel/relay/`（§9.1），`setup.devices.*` 四个方法与 `devices.pairing` 通知；测试 `tests/relay-pairing.test.ts` 用进程内假中继和模拟手机走完配对、白名单、审批等级、密封通知与 wake、吊销、重启恢复、重放拒绝 |
+| T1 ✅ | 设备角色（ao-desk topology.md §6）：owner / member、主设备经中继拿到完整方法与通知、`devices pair --owner` CLI | §9.4；测试 `tests/relay-owner.test.ts`（角色迁移、主设备完整方法与通知、普通设备白名单、只有本人级能发起主设备配对、重连与闲置清理订阅、约 2 MB 消息、CLI 配对流程）。二次验证暂缓 |
 
 | W2 ✅ | 工作区的引擎部分（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | 实现：`src/kernel/hub/grants.ts`、`conversation.ts`、`workspace.ts`，科研包与 docs 包的 `grantFor`/`describeEvent`/`watchItems`；测试 `tests/workspace.test.ts`，契约测试覆盖新方法与 `agent.message`，`tests/relay-pairing.test.ts` 覆盖手机端的授权权限 |
 

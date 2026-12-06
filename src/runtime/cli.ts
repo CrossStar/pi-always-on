@@ -152,6 +152,37 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(`url:  ${info.url} (api ${info.api}, pid ${info.pid})\ndemo: ${http}/demo${flags['token'] === 'true' ? `#token=${info.token}` : '  (add --token to include the token in the link)'}\n`);
       return 0;
     }
+    case 'devices': {
+      // 设备配对（T1）：经本机 hub socket，pi 级调用方
+      const { devicesCommand } = await import('./devices-cli.ts');
+      const sub = positional[1];
+      if (sub !== 'pair' && sub !== 'list' && sub !== 'revoke' && sub !== 'role') {
+        return devicesCommand(sub, [], flags, { call: () => Promise.reject(new Error('no hub')), out: (line) => process.stdout.write(`${line}\n`), ask: async () => undefined });
+      }
+      const peer = await tryConnect(home, 'hub');
+      if (peer === undefined) {
+        process.stdout.write('hub not running; run `pi-always-on start` first\n');
+        return 1;
+      }
+      const { createInterface } = await import('node:readline/promises');
+      try {
+        return await devicesCommand(sub, positional.slice(2), flags, {
+          call: (method, params, timeoutMs) => peer.call(method, params, timeoutMs === undefined ? {} : { timeoutMs }),
+          out: (line) => process.stdout.write(`${line}\n`),
+          ask: async (question) => {
+            if (!process.stdin.isTTY) return undefined;
+            const rl = createInterface({ input: process.stdin, output: process.stdout });
+            try {
+              return await rl.question(question);
+            } finally {
+              rl.close();
+            }
+          },
+        });
+      } finally {
+        peer.close();
+      }
+    }
     case 'agent': {
       const { agentCommand } = await import('./agent-cli.ts');
       return agentCommand(positional[1], flags, home);
@@ -203,6 +234,7 @@ async function main(argv: string[]): Promise<number> {
           '  notify-test [TEXT] [--topic]  send a test message to every channel; --topic sends two into one task topic',
           '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
           '  gateway [--token]  show the local gateway address and the /demo page link',
+          '  devices pair [--owner] [--yes-code CODE] | list | revoke <id> | role <id> owner|member   paired devices (relay)',
           '  agent doctor [--probe]          check this machine can host the background agent',
           '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',
           '',

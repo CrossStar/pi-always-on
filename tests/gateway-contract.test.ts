@@ -505,13 +505,18 @@ test('devices (relay channel): pair, devices.pairing, confirm, list, revoke', as
   while (daemon.relay?.connected !== true && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await ui.call('setup.devices.list');
   const p = await ui.call<{ uri: string; slot: string }>('setup.devices.pair');
+  const none = await ui.call<{ pending: unknown }>('setup.devices.wait', { slot: p.slot, timeoutMs: 0 });
+  assert.equal(none.pending, null);
   const invite = parseInvite(p.uri);
   const phone = (await createIdentity()).identity;
   const conn = RelayConnection.connect(invite.relay, 'device', phone);
   await conn.ready;
   conn.send({ t: 'pair.join', slot: invite.slot, body: await sealJoin(invite.secret, invite.slot, { deviceId: phone.id, signPub: phone.signPub, dhPub: phone.dhPub, name: '契约手机', platform: 'ios' }) });
   await ui.waitNote((n) => n.method === 'devices.pairing' && n.params['slot'] === p.slot);
+  await ui.call('setup.devices.wait', { slot: p.slot, timeoutMs: 1_000 });
   await ui.call('setup.devices.confirm', { slot: p.slot, accept: true });
+  await ui.call('setup.devices.update', { id: phone.id, role: 'owner' });
+  await ui.callError('setup.devices.update', { id: 'missing', role: 'member' }, /unknown device/);
   await ui.call('setup.devices.list');
   await ui.call('setup.devices.revoke', { id: phone.id });
   await ui.callError('setup.devices.revoke', { id: 'missing' }, /unknown device/);

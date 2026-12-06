@@ -207,8 +207,17 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 手机 App（ao-desk）经一台公共或自建的中继连回 hub：hub 在 NAT 后面也可以，中继只转发密文（ao-desk `design/relay.md`，本仓库 `design/gateway.md` §9）。
 
 - **开启**：`config.json` 写 `"relay": { "url": "wss://<中继>/v1" }`。hub 启动后保持一条到中继的出站连接（断线指数退避重连，日志 `[relay] …`）。首次使用时生成 hub 身份 `<home>/relay/identity.json`（P-256 签名与协商密钥，权限 600）。
-- **配对**（只能在本机：pi 或桌面客户端，手机不能调用 `setup.*`）：`setup.devices.pair` 返回二维码内容 `aodesk://pair?…`（含一次性密钥，10 分钟有效）。手机扫码后桌面收到 `devices.pairing { slot, name, platform, code }`，与手机上显示的 6 位确认码核对一致后调用 `setup.devices.confirm { slot, accept: true }`。`setup.devices.list` 列设备（不含密钥），`setup.devices.revoke { id }` 吊销（清空会话密钥，中继删除路由和离线信箱）。
-- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`，以及工作区的 `tasks.watch`、`tasks.away`、`agent.history`、`agent.post`、`grants.actions/list/revoke`、`grants.update`（只能收紧：减次数、提前到期），产出的 `artifacts.list/get`（只读）。其余方法（包括 `grants.create`）一律返回 -32003 “not allowed from a phone”。
+- **配对**（只限本人级调用方：pi、桌面客户端或主设备；普通设备不能调用 `setup.*`）：`setup.devices.pair { role? }` 返回二维码内容 `aodesk://pair?…`（含一次性密钥，10 分钟有效），`role` 为 `owner`（主设备）或 `member`（普通设备，默认）。设备扫码后桌面和在线的主设备收到 `devices.pairing { slot, device, name, platform, code, role }`，与手机上显示的 6 位确认码核对一致后调用 `setup.devices.confirm { slot, accept: true }`。`setup.devices.list` 列设备（不含密钥），`setup.devices.revoke { id }` 吊销（清空会话密钥，中继删除路由和离线信箱）。
+- **设备角色**（T1，`design/gateway.md` §9.4）：主设备（`remote-owner`）经中继拿到与本机桌面客户端相同的方法和通知（订阅、日志跟随、放宽授权、研究类审批、`setup.*`、`extensions.set` …），只有 `daemon.shutdown` 与 agent 宿主协议留在值守机器上；`setup.devices.update { id, role }` 改角色，T1 之前配对的设备都是普通设备。无界面的服务器上配对第一台主设备：
+
+  ```bash
+  pi-always-on devices pair --owner          # 打印 aodesk://pair?… 链接，等设备扫码，显示确认码，终端里 y/N
+  pi-always-on devices pair --owner --yes-code 123456   # 无终端时：确认码一致才接受
+  pi-always-on devices list                  # 角色、在线时间；devices revoke <id>、devices role <id> owner|member
+  ```
+
+  电脑客户端经中继可以照常发 `auth.hello`（令牌忽略；表示新连接，hub 关掉旧会话的订阅），然后自己发 `session.hello` / `session.presence`；主设备 10 分钟没发任何消息时 hub 关掉它的会话，客户端打开期间应定期发请求保活。二次验证暂缓（TODO）。
+- **普通设备（手机）能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`，以及工作区的 `tasks.watch`、`tasks.away`、`agent.history`、`agent.post`、`grants.actions/list/revoke`、`grants.update`（只能收紧：减次数、提前到期），产出的 `artifacts.list/get`（只读）。其余方法（包括 `grants.create`）一律返回 -32003 “not allowed from a phone”。
 - **任务对话**：任务对话的新消息（`agent.message`）也以密封通知推给每台设备（不发 wake）。
 - **通知**：`relay` 渠道和飞书、桌面渠道平级（安静时段、在场判断、合并规则相同）：每台设备收到一条密封的 `notification`，推送（APNs/FCM）里只有角标（待处理审批数）和用设备密钥密封的短标题。
 - **存储**：设备登记在 `hub.db` 的 `relay_devices` 表，包括会话密钥原文（hub 重启后手机不用重新配对）和收发序号（拒绝重放）。`hub.db` 和身份文件都在权限 700 的 `<home>` 下，备份或拷贝 `<home>` 时请当作密钥对待。
@@ -462,6 +471,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
 | 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
 | 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
+| 设备角色 T1（design/gateway.md §9.4）：owner / member、主设备经中继的完整方法与通知、重连与闲置清理、`devices pair --owner` CLI、约 2 MB 消息 | ✅ 进程内假中继测试；二次验证暂缓 |
 | 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |

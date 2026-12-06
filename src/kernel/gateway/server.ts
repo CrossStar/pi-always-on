@@ -19,7 +19,8 @@ export const GATEWAY_FILE = 'gateway.json';
 /** Tauri 2 的 WebView 来源：macOS/Linux 为 tauri://localhost，Windows 为 http(s)://tauri.localhost。 */
 export const DEFAULT_ALLOWED_ORIGINS: readonly string[] = ['tauri://localhost', 'http://tauri.localhost', 'https://tauri.localhost'];
 
-export type ClientClass = 'local-ui' | 'remote-device';
+import type { ClientClass } from '../common/caller.ts';
+export type { ClientClass } from '../common/caller.ts';
 
 export interface GatewayInfoFile {
   url: string;

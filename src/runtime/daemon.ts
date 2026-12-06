@@ -225,7 +225,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       hub = new HubService(hubConfig);
       hubRef = hub;
       const hubForPeers = hub;
-      // 设备配对与手机 RPC（remote-device）：setup.devices.* 并入 handler 表（pi 与 local-ui 可用）
+      // 设备配对与设备 RPC（主设备 remote-owner、普通设备 remote-device）：setup.devices.* 并入 handler 表（本人级调用方可用）
       let hubHandlersRef: ReadonlyMap<string, Handler> = new Map();
       relay = new RelayHub({
         home,
@@ -239,8 +239,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
             const a = hubForPeers.store.approval(resolved);
             return a === undefined ? undefined : { id: a.id, kind: a.kind };
           },
-          answer: (id, decision, via) => hubForPeers.answerApproval(id, decision, via),
+          answer: (id, decision, via, owner) => hubForPeers.answerApproval(id, decision, via, { owner }),
         },
+        hubInfo: () => ({ version: VERSION, host: hostname(), origin: config.origin, pid: process.pid }),
         notifyLocal: (method, params) => {
           for (const p of gatewayRef?.peers ?? []) if (p.state.get('clientClass') === 'local-ui' && !p.isClosed) p.notify(method, params);
         },
@@ -249,7 +250,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         log,
       });
       relayRef = relay;
-      // 任务对话的新消息（W2）也推给手机（密封通知，不发 wake）
+      // 任务对话的新消息（W2）也推给手机（密封通知，不发 wake）；已订阅事件的设备会话（主设备）从订阅收到
       const relayForMessages = relay;
       hub.signals.on('agent.message', (m: unknown) => relayForMessages.broadcast('agent.message', m));
       // /ao peers add：运行时加入远端 exec，先部署并连通，成功后才写进 config.json

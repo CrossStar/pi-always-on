@@ -6,6 +6,7 @@ import { hostname } from 'node:os';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
+import { callerLabel, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
@@ -983,10 +984,11 @@ export class HubService implements WorkspaceHub {
   }
 
   /** decision 为 `approved:<choice>` 时，choice 必须是动作声明的选项之一，并以 action.choice 传给执行。 */
-  async answerApproval(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string): Promise<Approval> {
+  /** owner：调用方是本人级（主设备，T1）——研究类决定除 pi 外也接受它。 */
+  async answerApproval(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string, options: { owner?: boolean } = {}): Promise<Approval> {
     const a = this.store.approval(id);
     if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown approval ${id}`);
-    if (a.kind === 'research' && via !== 'pi') throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi');
+    if (a.kind === 'research' && via !== 'pi' && options.owner !== true) throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi');
     const choice = decisionIn.startsWith('approved:') ? decisionIn.slice('approved:'.length) : undefined;
     const decision: 'approved' | 'denied' = decisionIn === 'denied' ? 'denied' : 'approved';
     if (decisionIn !== 'approved' && decisionIn !== 'denied' && choice === undefined) throw new RpcError(RpcErrorCode.invalidParams, `invalid decision ${decisionIn}`);
@@ -1892,8 +1894,7 @@ export class HubService implements WorkspaceHub {
       const task = this.#taskParam(q.task, peer);
       if (typeof q.text !== 'string' || q.text.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
       const text = q.text.trim().slice(0, 8_000);
-      const cls = peer.state.get('clientClass');
-      const via = cls === 'remote-device' ? 'phone' : cls === 'local-ui' ? 'desk' : 'pi';
+      const via = viaOf(peer);
       const message = this.say(task, 'user', text);
       const agent = this.agent;
       if (agent !== undefined && agent.workspace === true) {
@@ -1931,12 +1932,8 @@ export class HubService implements WorkspaceHub {
       return this.away(this.#taskParam(q.task, peer), q.since as number | undefined);
     });
 
-    // 常设授权（W2）：放宽（新建、加次数、延期）只限本人（pi 与本机图形客户端）；任何设备都能收紧与撤销
-    const callerOf = (peer: RpcPeer): { device: boolean; by: string } => {
-      const cls = peer.state.get('clientClass');
-      if (cls === 'remote-device') return { device: true, by: String(peer.state.get('deviceId') ?? 'device') };
-      return { device: false, by: cls === 'local-ui' ? 'local-ui' : 'pi' };
-    };
+    // 常设授权（W2、T1）：放宽（新建、加次数、延期）只限本人级调用方（pi、本机图形客户端、主设备）；任何设备都能收紧与撤销
+    const callerOf = (peer: RpcPeer): { device: boolean; by: string; phone: boolean } => ({ device: !isOwnerLevel(peer), by: callerLabel(peer), phone: viaOf(peer) === 'phone' });
     const grantId = (raw: unknown): string => {
       if (typeof raw !== 'string' || raw.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
       const id = resolveId(raw, this.grants.list().map((g) => g.id)) ?? raw;
@@ -1951,7 +1948,7 @@ export class HubService implements WorkspaceHub {
     });
     h.set('grants.create', (p, { peer }) => {
       const who = callerOf(peer);
-      if (who.device) throw new RpcError(RpcErrorCode.denied, 'creating a grant loosens permissions and is owner-only (pi or the desktop client); a phone can only tighten or revoke');
+      if (who.device) throw new RpcError(RpcErrorCode.denied, 'creating a grant loosens permissions and is owner-only (pi, the desktop client or an owner device); a phone can only tighten or revoke');
       const q = (p ?? {}) as { task?: unknown; action?: unknown; scope?: unknown; condition?: unknown; maxUses?: unknown; expiresAt?: unknown; expiresIn?: unknown; note?: unknown };
       let owner: string;
       if (q.task !== undefined) owner = this.#taskParam(q.task, peer);
@@ -2024,7 +2021,7 @@ export class HubService implements WorkspaceHub {
       this.feed.changed('grant', id);
       if (before.revokedAt === undefined && isTaskId(g.owner)) {
         const who = callerOf(peer);
-        this.say(g.owner, 'system', `授权 ${g.id}（${this.#grantLabel(g.action)}）已撤销${who.device ? '（手机）' : ''}`, { type: 'grant-revoked', grant: g.id });
+        this.say(g.owner, 'system', `授权 ${g.id}（${this.#grantLabel(g.action)}）已撤销${who.phone ? '（手机）' : ''}`, { type: 'grant-revoked', grant: g.id });
       }
       return this.grantView(g);
     });

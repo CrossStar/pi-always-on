@@ -551,11 +551,15 @@ export interface MethodSchema {
   description?: string;
 }
 
-/** 已配对的手机（中继渠道，gateway.md §9）；不含任何密钥。 */
+/** 设备角色（T1）：owner 主设备（与本机图形客户端同等），member 普通设备（白名单）。 */
+export const DeviceRole = Lits(['owner', 'member'] as const);
+
+/** 已配对的设备（中继渠道，gateway.md §9）；不含任何密钥。 */
 export const Device = Type.Object({
   id: Str,
   name: Str,
   platform: Str,
+  role: DeviceRole,
   pairedAt: Ms,
   lastSeenAt: Nullable(Ms),
   revokedAt: Nullable(Ms),
@@ -568,8 +572,8 @@ export const METHODS = {
   // 协议与鉴权（网关自身）
   'auth.hello': m(
     Type.Object({ token: Opt(Str), client: Opt(Str), name: Opt(Str) }),
-    Type.Object({ api: Int, client: Lits(['local-ui', 'remote-device'] as const), hub: Type.Object({ version: Opt(Str), host: Opt(Str), origin: Opt(Str), pid: Opt(Int) }) }),
-    '首条消息；未在 Authorization 头里带令牌时必须带 token',
+    Type.Object({ api: Int, client: Lits(['local-ui', 'remote-owner', 'remote-device'] as const), hub: Type.Object({ version: Opt(Str), host: Opt(Str), origin: Opt(Str), pid: Opt(Int) }) }),
+    '首条消息；本机网关上未在 Authorization 头里带令牌时必须带 token。经中继的设备也可以发（令牌忽略，链路已用设备密钥认证），表示客户端新开了一次连接：hub 关掉这台设备的旧会话（订阅、日志跟随、在场状态）',
   ),
   'api.describe': m(Empty, Type.Object({ api: Int, methods: StrList, schemaHash: Str })),
 
@@ -881,11 +885,21 @@ export const METHODS = {
     Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
   ),
 
-  // 设备配对（中继渠道，gateway.md §9）：只对 pi 与 local-ui 开放，手机（remote-device）不能调用
+  // 设备配对（中继渠道，gateway.md §9）：只对本人级调用方开放（pi、local-ui、主设备 remote-owner），普通设备（remote-device）不能调用
   'setup.devices.pair': m(
-    Empty,
-    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str }),
-    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret',
+    Type.Object({ role: Opt(DeviceRole) }),
+    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str, role: DeviceRole }),
+    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret; role (default member) is the role the paired device gets',
+  ),
+  'setup.devices.wait': m(
+    Type.Object({ slot: Str, timeoutMs: Opt(Int) }),
+    Type.Object({ pending: Nullable(Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole })), expired: Bool }),
+    'long-poll for the pairing request on a slot (for the CLI; UIs get devices.pairing); timeoutMs default 30 000, at most 120 000',
+  ),
+  'setup.devices.update': m(
+    Type.Object({ id: Str, role: DeviceRole }),
+    Type.Object({ ok: Bool, device: Device }),
+    "change a device's role; its current session is rebuilt with the new permissions",
   ),
   'setup.devices.confirm': m(
     Type.Object({ slot: Str, accept: Bool }),
@@ -944,8 +958,8 @@ export const NOTIFICATIONS = {
   'agent.available': Empty,
   'agent.approvalAnswered': Type.Object({ id: Str, status: ApprovalStatus, result: Opt(Type.Unknown()) }),
   'agent.revoked': Type.Object({ token: Int, host: Str }),
-  /** 手机扫码后请求配对（只发给 local-ui）：桌面显示确认码，用户核对后调用 setup.devices.confirm。 */
-  'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str }),
+  /** 设备扫码后请求配对（发给 local-ui 与主设备）：显示确认码，用户核对后调用 setup.devices.confirm。 */
+  'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole }),
   /** 任务对话的新消息（W2）：发给订阅了全部或该任务事件的连接，也经中继发给手机。 */
   'agent.message': Type.Object({ task: Str, message: AgentMessage }),
 } satisfies Record<string, TSchema>;
