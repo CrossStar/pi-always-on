@@ -1,4 +1,4 @@
-// 工作区 agent 的 web_search / web_fetch（hub 侧，走出站代理设置；design.md §12.10、D45）。
+// 工作区 agent 的 web_search / web_fetch（hub 侧，走出站代理设置；design.md §12.11、D46）。
 // 搜索：duckduckgo（默认，HTML 端点，无需 key）、tavily、brave、exa、searxng。
 // 抓取：只允许 http(s)；大小与时间有上限；HTML 转成可读文字（去掉 script/style/nav 等，保留标题、列表、表格、链接）。
 // SSRF 防护：每一跳（含重定向）先解析域名，指向本机 / 内网 / 链路本地 / 云元数据地址的一律拒绝（hub.agent.web.allowPrivate 可放开）。

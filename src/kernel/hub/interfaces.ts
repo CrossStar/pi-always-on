@@ -2,6 +2,7 @@
 // 内核只依赖这些接口，不依赖任何具体的包。
 
 import type { AoEvent, Severity } from '../domain/event.ts';
+import type { CellSource } from './artifacts.ts';
 import type { Approval, Duty, HubStore, OnTimeout, Outgoing, Risk } from './store.ts';
 import type { Grant, GrantActionDef, GrantQuery } from './grants.ts';
 
@@ -167,6 +168,8 @@ export interface ResultTable {
   rows: Record<string, string | number | null>[];
   /** 版本说明，例如“3/3 份成功”。 */
   note?: string;
+  /** 与 rows 平行的单元格来源（同产出的 TableData.sources，D45）。 */
+  sources?: (Record<string, CellSource> | null)[];
 }
 
 /** 包给 agent 的结束通知：ref 为 agent 发起的对象 ID（例如批次），text 为系统消息（中文，以“[系统]”开头）。 */

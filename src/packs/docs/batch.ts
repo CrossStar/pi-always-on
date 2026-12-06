@@ -5,9 +5,12 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, isAbsolute, join } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
-import { extractText, truncate, UnsupportedFormatError } from './extract.ts';
-import { chatJson, describeKind, LlmError, parseJsonObject, type ChatMessage, type ErrorKind, type Usage } from './llm.ts';
+import { truncate, UnsupportedFormatError } from './extract.ts';
+import { chatJson, describeKind, isModelApi, LlmError, parseJsonObject, type ChatMessage, type ContentPart, type ErrorKind, type ModelApi, type Usage } from './llm.ts';
+import { PluginToolError } from './pytool.ts';
+import { imageData, readDocument, type DocContent } from './reader.ts';
 import { checkSchema, validate, type JsonSchema } from './schema.ts';
+import { sourcedFields, sourcedSchema, sourcePrompt, splitSourced, type SourceRef } from './sources.ts';
 
 export interface BatchModel {
   provider: string;
@@ -15,6 +18,12 @@ export interface BatchModel {
   baseUrl: string;
   /** key 所在的环境变量名；key 本身从不写进运行目录。 */
   keyEnv: string;
+  /** 接口格式（厂商决定，D45），默认 chat-completions。 */
+  api?: ModelApi;
+  /** 模型能否看图；扫描页 / 图片资料只交给能看图的模型。 */
+  vision?: boolean;
+  /** 用户自定义厂商的额外请求头。 */
+  headers?: Record<string, string>;
 }
 
 export interface BatchFile {
@@ -43,6 +52,10 @@ export interface ItemResult {
   label: string;
   ok: boolean;
   output?: Record<string, unknown>;
+  /** x-source 字段的来源（D45）：{ 字段: { file, path, page, quote, verified } }。 */
+  sources?: Record<string, SourceRef>;
+  /** 交给模型的页面图片数。 */
+  images?: number;
   error?: string;
   errorKind?: ErrorKind;
   chars: number;
@@ -77,6 +90,7 @@ export function manifestErrors(m: unknown): string[] {
     if (typeof md.model !== 'string' || md.model.length === 0) errors.push('model.model is required');
     if (typeof md.baseUrl !== 'string' || !/^https?:\/\//.test(md.baseUrl)) errors.push('model.baseUrl must be an http(s) URL');
     if (typeof md.keyEnv !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(md.keyEnv)) errors.push('model.keyEnv must be an environment variable name');
+    if (md.api !== undefined && !isModelApi(md.api)) errors.push('model.api must be chat-completions, responses or anthropic-messages');
   }
   if (!Number.isInteger(x.concurrency) || (x.concurrency ?? 0) < 1 || (x.concurrency ?? 0) > MAX_CONCURRENCY) errors.push(`concurrency must be an integer in [1, ${MAX_CONCURRENCY}]`);
   if (!Number.isInteger(x.maxInputChars) || (x.maxInputChars ?? 0) < 100) errors.push('maxInputChars must be an integer >= 100');
@@ -131,11 +145,56 @@ export function resetFailed(dir: string): number[] {
 }
 
 export function systemPrompt(m: Pick<BatchManifest, 'instruction' | 'schema'>): string {
-  return `${m.instruction.trim()}\n\n请只输出一个 JSON 对象（output a single JSON object），符合下面的 JSON Schema，不要输出其他文字：\n${JSON.stringify(m.schema)}`;
+  const fields = sourcedFields(m.schema);
+  return `${m.instruction.trim()}\n\n请只输出一个 JSON 对象（output a single JSON object），符合下面的 JSON Schema，不要输出其他文字：\n${JSON.stringify(sourcedSchema(m.schema))}${sourcePrompt(fields)}`;
 }
 
 export function userPrompt(label: string, text: string, truncated: boolean): string {
   return `文件：${label}\n\n${text}${truncated ? '\n\n（内容过长，已截断）' : ''}`;
+}
+
+/** 一次调用最多带的页面图片数（超过的页不交给模型，按截断处理）。 */
+export const MAX_IMAGES_PER_ITEM = 30;
+export const VISION_REQUIRED = '这份资料是扫描件/图片，需要能看图的模型（在 设置 › 模型 里选择支持图片的模型）';
+
+/** 分页内容 → 用户消息：有页码的每页前加“[第 N 页]”，扫描页给出图片。总文字按 maxChars 截断。 */
+export function userContent(label: string, doc: DocContent, maxChars: number): { content: string | ContentPart[]; chars: number; truncated: boolean; images: number } {
+  const paged = doc.pages.some((p) => p.page !== null);
+  const parts: ContentPart[] = [];
+  let text = `文件：${label}\n\n`;
+  let used = 0;
+  let chars = 0;
+  let truncated = doc.truncated;
+  let images = 0;
+  const flush = (): void => {
+    if (text.length > 0) parts.push({ type: 'text', text });
+    text = '';
+  };
+  for (const p of doc.pages) {
+    chars += p.text.length;
+    const head = paged ? (p.label !== undefined ? `[工作表 ${p.label}]\n` : `[第 ${p.page} 页]\n`) : '';
+    if (used >= maxChars) {
+      truncated = true;
+      continue;
+    }
+    const cut = truncate(p.text, maxChars - used);
+    if (cut.truncated) truncated = true;
+    used += cut.text.length;
+    text += `${head}${cut.text}${cut.text.length > 0 ? '\n\n' : ''}`;
+    const img = p.image === undefined ? undefined : images < MAX_IMAGES_PER_ITEM ? imageData(p) : undefined;
+    if (p.image !== undefined && img === undefined) truncated = true;
+    if (img !== undefined) {
+      text += `（第 ${p.page ?? 1} 页是图片，见下图）\n`;
+      flush();
+      parts.push({ type: 'image', ...img });
+      images += 1;
+      text = '\n';
+    }
+  }
+  if (truncated) text += '\n（内容过长，已截断）';
+  flush();
+  const content = images === 0 ? parts.map((x) => (x.type === 'text' ? x.text : '')).join('').trimEnd() : parts;
+  return { content, chars, truncated, images };
 }
 
 // ---------------------------------------------------------------------------
@@ -143,6 +202,10 @@ export function userPrompt(label: string, text: string, truncated: boolean): str
 
 export interface RunHooks {
   env: NodeJS.ProcessEnv;
+  /** 插件根目录（core-docs 读 PDF / 图片 / Excel / PPT 用）。 */
+  pluginsDir?: string;
+  /** daemon 的 home（uv 缓存 <home>/cache/uv）。 */
+  aoHome?: string;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   /** 人读的日志行（阶段, 内容）。 */
@@ -165,27 +228,35 @@ export interface RunOutcome {
 }
 
 /** 处理一个条目：提取 → 调模型 → 校验（不符合时带上错误重试一次）。auth 错误向上抛（整批停止）。 */
-export async function processItem(m: BatchManifest, index: number, apiKey: string, hooks: Pick<RunHooks, 'fetchImpl' | 'sleep'>): Promise<ItemResult> {
+export async function processItem(m: BatchManifest, index: number, apiKey: string, hooks: Pick<RunHooks, 'fetchImpl' | 'sleep' | 'pluginsDir' | 'aoHome'> & { env?: NodeJS.ProcessEnv }): Promise<ItemResult> {
   const f = m.files[index]!;
   const label = labelOf(f);
   const t0 = Date.now();
   const base: ItemResult = { index, path: f.path, label, ok: false, chars: 0, truncated: false, ms: 0 };
   const fail = (kind: ErrorKind, error: string): ItemResult => ({ ...base, ok: false, error, errorKind: kind, ms: Date.now() - t0 });
-  let text: string;
+  let doc: DocContent;
   try {
-    text = extractText(f.path).text;
+    doc = await readDocument(f.path, { maxChars: m.maxInputChars + 10_000, ...(hooks.pluginsDir === undefined ? {} : { pluginsDir: hooks.pluginsDir }), ...(hooks.aoHome === undefined ? {} : { aoHome: hooks.aoHome }), ...(hooks.env === undefined ? {} : { env: hooks.env }) });
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail('missing', `file not found: ${f.path}`);
+    if (error instanceof PluginToolError && /does not exist/.test(msg)) return fail('missing', `file not found: ${f.path}`);
     return fail('unsupported', error instanceof UnsupportedFormatError ? msg : `cannot read: ${msg}`);
   }
-  base.chars = text.length;
-  if (text.trim().length === 0) return fail('unsupported', 'no text could be extracted');
-  const cut = truncate(text, m.maxInputChars);
-  base.truncated = cut.truncated;
+  const hasImages = doc.pages.some((p) => p.image !== undefined);
+  const textChars = doc.pages.reduce((n, p) => n + p.text.trim().length, 0);
+  if (textChars === 0 && !hasImages) return fail('unsupported', 'no text could be extracted');
+  // 扫描页 / 图片：模型看不了图就不发（只发文字会让模型凭空编造）
+  if (hasImages && m.model.vision !== true) return { ...fail('vision', VISION_REQUIRED), chars: textChars };
+  const u = userContent(label, doc, m.maxInputChars);
+  base.chars = u.chars;
+  base.truncated = u.truncated;
+  if (u.images > 0) base.images = u.images;
+  const fields = sourcedFields(m.schema);
+  const schema = sourcedSchema(m.schema);
   const messages: ChatMessage[] = [
     { role: 'system', content: systemPrompt(m) },
-    { role: 'user', content: userPrompt(label, cut.text, cut.truncated) },
+    { role: 'user', content: u.content },
   ];
   const usage: Usage = {};
   const addUsage = (u: Usage | undefined): void => {
@@ -196,7 +267,9 @@ export async function processItem(m: BatchManifest, index: number, apiKey: strin
   for (let round = 0; round < 2; round += 1) {
     let content: string;
     try {
-      const req: Parameters<typeof chatJson>[0] = { baseUrl: m.model.baseUrl, model: m.model.model, apiKey, messages, retryBaseMs: m.retryBaseMs ?? 1_000 };
+      const req: Parameters<typeof chatJson>[0] = { baseUrl: m.model.baseUrl, model: m.model.model, apiKey, messages, retryBaseMs: m.retryBaseMs ?? 1_000, jsonSchema: schema };
+      if (m.model.api !== undefined) req.api = m.model.api;
+      if (m.model.headers !== undefined) req.headers = m.model.headers;
       if (hooks.fetchImpl !== undefined) req.fetchImpl = hooks.fetchImpl;
       if (hooks.sleep !== undefined) req.sleep = hooks.sleep;
       const r = await chatJson(req);
@@ -210,9 +283,11 @@ export async function processItem(m: BatchManifest, index: number, apiKey: strin
       return fail('network', error instanceof Error ? error.message : String(error));
     }
     const parsed = parseJsonObject(content);
-    lastErrors = parsed.value === undefined ? [parsed.error ?? 'invalid output'] : validate(m.schema, parsed.value);
+    lastErrors = parsed.value === undefined ? [parsed.error ?? 'invalid output'] : validate(schema, parsed.value);
     if (lastErrors.length === 0 && parsed.value !== undefined) {
-      const out: ItemResult = { ...base, ok: true, output: parsed.value, ms: Date.now() - t0 };
+      const split = fields.length === 0 ? { output: parsed.value, sources: {} } : splitSourced(parsed.value, fields, doc.pages, basename(f.path), f.path);
+      const out: ItemResult = { ...base, ok: true, output: split.output, ms: Date.now() - t0 };
+      if (Object.keys(split.sources).length > 0) out.sources = split.sources;
       if (Object.keys(usage).length > 0) out.usage = usage;
       return out;
     }

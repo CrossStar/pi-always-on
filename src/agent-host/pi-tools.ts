@@ -1,4 +1,4 @@
-// 工作区 agent 的 pi 工具集（D45）：read / edit / write 用 pi-durable 自带的实现（跑在 WsExecEnv 上），
+// 工作区 agent 的 pi 工具集（D46）：read / edit / write 用 pi-durable 自带的实现（跑在 WsExecEnv 上），
 // bash / grep / find / ls / web_search / web_fetch 在这里定义，都经 hub 转到工作区所在的机器（web 在 hub 上执行）。
 // 风险判定与路径范围全在 hub；用户不在时有风险的命令会变成审批，bash 工具挂起等答复（与 ao_request 相同的信号）。
 

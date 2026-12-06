@@ -110,7 +110,7 @@ export function agentOps(hub: HubService): AgentOps {
     wsBatch: async ({ task, batch, maxChars }) => hub.workspace.batch(task, batch, maxChars),
     wsArtifacts: async ({ task, id, version }) => hub.workspace.artifacts(task, id, version),
     wsSkill: async ({ task, plugin, file }) => hub.workspace.skill(task, plugin, file),
-    // pi 工具集（D45）：策略在 hub.tools
+    // pi 工具集（D46）：策略在 hub.tools
     wsFs: async ({ task, ...req }) => hub.tools.fs(task, req),
     wsShell: async ({ task, ...req }) => hub.tools.shell(task, req as Record<string, unknown>),
     wsWeb: async ({ task, ...req }) => hub.tools.web(task, req as Record<string, unknown>),

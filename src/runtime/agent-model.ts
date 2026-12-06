@@ -1,26 +1,36 @@
-// 工作区 agent 的模型（D45）：hub.agent.model { provider, model, baseUrl?, thinking }，省略 provider 时沿用 docs 模型。
-// provider 可以是 docs 的厂商（deepseek、qwen、kimi、zhipu、custom：注册成 OpenAI 兼容的 ao-agent provider，key 用
-// AO_LLM_API_KEY_<厂商>）、hub.agent.providers 里的 id，或 pi-ai 内置的 provider（anthropic、openai、google…，key 用它们的环境变量）。
+// 工作区 agent 的模型（D46）：hub.agent.model { provider, model, baseUrl?, thinking }，省略 provider 时沿用 docs 模型。
+// provider 可以是 hub.agent.providers 里的 id、docs 的厂商（预设 deepseek、qwen、doubao、kimi、zhipu、openai、anthropic 与用户自定义的；
+// 注册成 ao-agent，接口格式与 key AO_LLM_API_KEY_<厂商> 同 docs），或 pi-ai 内置的其他 provider（google、openrouter…，key 用它们的环境变量）。
 // thinking 省略时由宿主决定：推理模型 medium，其余 off。网关 agent.model.get / set（本人级）读写这里。
 
 import type { AoConfig } from '../kernel/common/config.ts';
 import { isReasoningModelId, THINKING_LEVELS, thinkingFormatFor, type ThinkingLevel } from '../kernel/common/models.ts';
 import { RpcError, RpcErrorCode } from '../kernel/rpc/peer.ts';
-import { keyEnvFor, PROVIDERS } from '../packs/docs/llm.ts';
+import { guessVision, keyEnvFor, PROVIDERS } from '../packs/docs/llm.ts';
 
 type AgentCfg = AoConfig['hub']['agent'];
 type ProviderEntry = NonNullable<NonNullable<AgentCfg>['providers']>[number];
 
 /** 没有单独配置 agent 模型时，借用 docs.models.set 设的模型（W3）。 */
 export const DOCS_MODEL_PROVIDER = 'ao-docs';
-/** 单独为 agent 选的 OpenAI 兼容厂商（D45）。 */
+/** 单独为 agent 选的 OpenAI 兼容厂商（D46）。 */
 export const AGENT_MODEL_PROVIDER = 'ao-agent';
 
 export interface DocsModel {
   provider: string;
   model: string;
   baseUrl: string;
+  /** 接口格式（docs 的厂商决定，D45）。 */
+  api?: 'chat-completions' | 'responses' | 'anthropic-messages';
+  vision?: boolean;
+  headers?: Record<string, string>;
 }
+
+/**
+ * docs 的厂商（内置预设与用户自定义的）→ 完整的模型选择；厂商 docs 不认识时返回 undefined。
+ * daemon 传 DocsHubPack.resolveModel；省略时只认内置预设。
+ */
+export type DocsChoice = (provider: string, model: string | undefined, baseUrl: string | undefined) => DocsModel | undefined;
 
 export interface ResolvedAgentModel {
   /** 用户看到的厂商与模型。 */
@@ -28,7 +38,7 @@ export interface ResolvedAgentModel {
   model: string;
   /** 宿主里的 "provider/model"。 */
   spec: string;
-  /** 需要注册的 OpenAI 兼容 provider。 */
+  /** 需要注册的 provider（OpenAI 兼容 / responses / anthropic-messages）。 */
   entry?: ProviderEntry;
   thinking?: ThinkingLevel;
   reasoning: boolean;
@@ -39,30 +49,41 @@ function bad(message: string): RpcError {
   return new RpcError(RpcErrorCode.invalidParams, message);
 }
 
-function compatEntry(id: string, label: string, provider: string, model: string, baseUrl: string): ProviderEntry {
-  const fmt = thinkingFormatFor(provider);
-  return { id, name: label, baseUrl, keyEnv: keyEnvFor(provider), models: [{ id: model, reasoning: isReasoningModelId(model), ...(fmt === undefined ? {} : { thinkingFormat: fmt }) }] };
+function entryFor(id: string, label: string, d: DocsModel): ProviderEntry {
+  const api = d.api ?? 'chat-completions';
+  const fmt = api === 'chat-completions' ? thinkingFormatFor(d.provider) : undefined;
+  return {
+    id,
+    name: label,
+    baseUrl: d.baseUrl,
+    keyEnv: keyEnvFor(d.provider),
+    api,
+    vision: d.vision === true,
+    ...(d.headers === undefined ? {} : { headers: d.headers }),
+    models: [{ id: d.model, reasoning: isReasoningModelId(d.model), ...(fmt === undefined ? {} : { thinkingFormat: fmt }) }],
+  };
 }
 
+/** 只认内置预设的 DocsChoice（测试与没有 docs 包时）。 */
+export const presetChoice: DocsChoice = (provider, model) => {
+  const preset = PROVIDERS.find((x) => x.id === provider);
+  if (preset === undefined) return undefined;
+  const m = model ?? preset.model;
+  if (m === '') throw bad(`provider ${provider} needs a model name`);
+  return { provider, model: m, baseUrl: preset.baseUrl, api: preset.api, vision: m === preset.model ? preset.vision : guessVision(provider, m) };
+};
+
 /** 解析出宿主用的模型；配置不完整时抛参数错误。没有任何模型时返回 undefined。 */
-export function resolveAgentModel(agent: AgentCfg, docs: DocsModel | undefined): ResolvedAgentModel | undefined {
+export function resolveAgentModel(agent: AgentCfg, docs: DocsModel | undefined, docsChoice: DocsChoice = presetChoice): ResolvedAgentModel | undefined {
   const m = agent?.model;
   const thinking = m?.thinking !== undefined && (THINKING_LEVELS as readonly string[]).includes(m.thinking) ? m.thinking : undefined;
   const withThinking = (r: Omit<ResolvedAgentModel, 'thinking'>): ResolvedAgentModel => (thinking === undefined ? r : { ...r, thinking });
   const provider = m?.provider;
   if (provider === undefined || provider === '') {
     if (docs === undefined) return undefined;
-    return withThinking({ provider: docs.provider, model: docs.model, spec: `${DOCS_MODEL_PROVIDER}/${docs.model}`, entry: compatEntry(DOCS_MODEL_PROVIDER, `docs 模型（${docs.provider}）`, docs.provider, docs.model, docs.baseUrl), reasoning: isReasoningModelId(docs.model), inherited: true });
+    return withThinking({ provider: docs.provider, model: docs.model, spec: `${DOCS_MODEL_PROVIDER}/${docs.model}`, entry: entryFor(DOCS_MODEL_PROVIDER, `docs 模型（${docs.provider}）`, docs), reasoning: isReasoningModelId(docs.model), inherited: true });
   }
-  const preset = PROVIDERS.find((x) => x.id === provider);
-  if (preset !== undefined || provider === 'custom') {
-    const sameAsDocs = docs?.provider === provider ? docs : undefined;
-    const model = m?.model ?? sameAsDocs?.model ?? (preset?.model || undefined);
-    const baseUrl = m?.baseUrl ?? sameAsDocs?.baseUrl ?? (preset?.baseUrl || undefined);
-    if (model === undefined || model === '') throw bad(`provider ${provider} needs a model name`);
-    if (baseUrl === undefined || !/^https?:\/\//.test(baseUrl)) throw bad(`provider ${provider} needs an http(s) baseUrl (set hub.agent.model.baseUrl, or choose the same provider with docs.models.set)`);
-    return withThinking({ provider, model, spec: `${AGENT_MODEL_PROVIDER}/${model}`, entry: compatEntry(AGENT_MODEL_PROVIDER, `agent 模型（${preset?.name ?? provider}）`, provider, model, baseUrl), reasoning: isReasoningModelId(model), inherited: false });
-  }
+  // hub.agent.providers 里自己登记的
   const own = (agent?.providers ?? []).find((p) => p.id === provider);
   if (own !== undefined) {
     const first = own.models[0];
@@ -71,7 +92,12 @@ export function resolveAgentModel(agent: AgentCfg, docs: DocsModel | undefined):
     const declared = own.models.map((x) => (typeof x === 'string' ? { id: x } : x)).find((x) => x.id === model);
     return withThinking({ provider, model, spec: `${provider}/${model}`, reasoning: declared?.reasoning ?? isReasoningModelId(model), inherited: false });
   }
-  // pi-ai 内置的 provider：模型目录在宿主上，宿主会核对
+  // docs 的厂商（预设与用户自定义的）：注册成 ao-agent，接口格式、能否看图、key 都跟 docs 一致
+  const d = docsChoice(provider, m?.model, m?.baseUrl);
+  if (d !== undefined) {
+    return withThinking({ provider, model: d.model, spec: `${AGENT_MODEL_PROVIDER}/${d.model}`, entry: entryFor(AGENT_MODEL_PROVIDER, `agent 模型（${provider}）`, d), reasoning: isReasoningModelId(d.model), inherited: false });
+  }
+  // pi-ai 内置的 provider（google、openrouter…）：模型目录在宿主上，宿主会核对
   if (m?.model === undefined || m.model === '') throw bad(`provider ${provider} needs a model name`);
   return withThinking({ provider, model: m.model, spec: `${provider}/${m.model}`, reasoning: isReasoningModelId(m.model), inherited: false });
 }
@@ -80,7 +106,7 @@ export function resolveAgentModel(agent: AgentCfg, docs: DocsModel | undefined):
  * hub 配置中的宿主配置（接任时下发给宿主）。hub.agent.models（按角色的完整配置）优先；其次 hub.agent.model；
  * 再其次 docs 包设好的模型（key 在宿主环境变量 AO_LLM_API_KEY_<厂商> 里，不下发）。
  */
-export function hubAgentHostConfig(agent: AgentCfg, docsModel?: DocsModel): Record<string, unknown> | undefined {
+export function hubAgentHostConfig(agent: AgentCfg, docsModel?: DocsModel, docsChoice?: DocsChoice): Record<string, unknown> | undefined {
   let out: Record<string, unknown>;
   if (agent?.models !== undefined) {
     out = { models: agent.models };
@@ -88,7 +114,7 @@ export function hubAgentHostConfig(agent: AgentCfg, docsModel?: DocsModel): Reco
   } else {
     let r: ResolvedAgentModel | undefined;
     try {
-      r = resolveAgentModel(agent, docsModel);
+      r = resolveAgentModel(agent, docsModel, docsChoice);
     } catch {
       // hub.agent.model 不完整：退回 docs 模型
       r = resolveAgentModel(agent === undefined ? undefined : { ...agent, model: { ...(agent.model?.thinking === undefined ? {} : { thinking: agent.model.thinking }) } }, docsModel);
@@ -106,11 +132,11 @@ export function hubAgentHostConfig(agent: AgentCfg, docsModel?: DocsModel): Reco
 }
 
 /** agent.model.get 的结果。 */
-export function agentModelView(agent: AgentCfg, docs: DocsModel | undefined): Record<string, unknown> {
+export function agentModelView(agent: AgentCfg, docs: DocsModel | undefined, docsChoice?: DocsChoice): Record<string, unknown> {
   let r: ResolvedAgentModel | undefined;
   let error: string | undefined;
   try {
-    r = resolveAgentModel(agent, docs);
+    r = resolveAgentModel(agent, docs, docsChoice);
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }
@@ -138,7 +164,7 @@ export function nextAgentModel(cur: NonNullable<AgentCfg>['model'], p: { provide
     delete next.model;
     delete next.baseUrl;
   } else if (p.provider !== undefined) {
-    if (typeof p.provider !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(p.provider)) throw bad('provider must be a short name (deepseek, qwen, kimi, zhipu, custom, a hub.agent.providers id, or a pi-ai provider such as anthropic / openai), or null to use the docs model');
+    if (typeof p.provider !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/i.test(p.provider)) throw bad('provider must be a short name (a docs provider such as deepseek / qwen / openai / anthropic or one you defined, a hub.agent.providers id, or another pi-ai provider such as google), or null to use the docs model');
     if (p.provider !== next.provider) {
       delete next.model;
       delete next.baseUrl;

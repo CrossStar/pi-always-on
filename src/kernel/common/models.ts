@@ -1,4 +1,4 @@
-// 模型名的推理能力判断（D45）：自定义 OpenAI 兼容服务里的模型没有目录信息，按名字认出常见的推理模型，
+// 模型名的推理能力判断（D46）：自定义 OpenAI 兼容服务里的模型没有目录信息，按名字认出常见的推理模型，
 // 以便默认打开 thinking（medium）。pi-ai 内置目录里的模型以目录的 reasoning 字段为准。
 
 const REASONING: readonly RegExp[] = [

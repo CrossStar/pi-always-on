@@ -67,7 +67,7 @@ export interface AgentHubApi {
   wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }>;
   /** 读本工作区启用的插件里的技能文档（D44）。 */
   wsSkill(params: { task: string; plugin: string; file: string }): Promise<{ plugin: string; file: string; title: string; text: string; truncated: boolean }>;
-  // pi 工具集（D45）：文件、命令与 web 都经 hub（策略在 kernel/hub/agent-tools.ts），在工作区所在的机器上执行
+  // pi 工具集（D46）：文件、命令与 web 都经 hub（策略在 kernel/hub/agent-tools.ts），在工作区所在的机器上执行
   /** 文件：op = stat | read | write | mkdir | list | find | grep；预期内的失败返回 { ok: false, code, message }。 */
   wsFs(params: WsFsParams): Promise<Record<string, unknown>>;
   /** 命令：op = start（可能返回 approval）| poll | kill。 */
@@ -118,10 +118,16 @@ export interface DutyHubApi extends AgentHubApi {
 export interface CustomProviderConfig {
   id: string;
   name?: string;
-  /** OpenAI 兼容的 baseUrl（一般以 /v1 结尾）。 */
+  /** baseUrl（一般以 /v1 结尾；anthropic-messages 也写 …/v1）。 */
   baseUrl: string;
   keyEnv: string;
-  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; thinkingFormat?: string })[];
+  /** 接口格式（D45），默认 chat-completions。 */
+  api?: 'chat-completions' | 'responses' | 'anthropic-messages';
+  /** 模型能否看图（默认 false；单个模型可覆盖）。 */
+  vision?: boolean;
+  /** 额外请求头。 */
+  headers?: Record<string, string>;
+  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; vision?: boolean; thinkingFormat?: string })[];
 }
 
 /** 按角色配置的模型（D30）。 */
@@ -148,7 +154,7 @@ export interface AgentHostConfig {
   maxWakesPerTaskPerDay?: number;
   /** 单轮运行时长上限（毫秒）。 */
   runTimeoutMs?: number;
-  /** 工作区 agent 的工具集（D45）：'pi'（默认）或 'classic'。 */
+  /** 工作区 agent 的工具集（D46）：'pi'（默认）或 'classic'。 */
   tools?: 'pi' | 'classic';
 }
 

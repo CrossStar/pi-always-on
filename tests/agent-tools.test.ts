@@ -1,4 +1,4 @@
-// D45：工作区 agent 的 pi 工具集。
+// D46：工作区 agent 的 pi 工具集。
 // 单元：bash 分级器、glob / .gitignore、exec 侧原语（越界与符号链接、原子写、find / grep、命令的超时与结束进程树）、
 // web（DuckDuckGo 结果页解析、HTML 转文字、SSRF 拒绝、本地 HTTP 服务抓取）、agent.model 配置的解析。
 // 端到端（faux 模型 + 真实 hub + 本机 exec）：read / edit / write / bash 在工作区文件夹里做事并记卡片；越界路径被拒；
@@ -340,15 +340,21 @@ test('agent model config: inherit the docs model, choose a preset provider, thin
   assert.equal(r.entry?.baseUrl, 'https://api.deepseek.com/v1');
   assert.equal(r.entry?.keyEnv, 'AO_LLM_API_KEY_DEEPSEEK');
   assert.deepEqual(r.entry?.models, [{ id: 'deepseek-reasoner', reasoning: true, thinkingFormat: 'deepseek' }]);
+  assert.equal(r.entry?.api, 'chat-completions');
   const view = agentModelView({ model: m! }, docs);
   assert.deepEqual([view['inherited'], view['thinking'], view['reasoning']], [false, 'medium', true]);
   const cfg = hubAgentHostConfig({ model: { ...m!, thinking: 'high' }, tools: 'classic' }, docs)!;
   assert.deepEqual(cfg['models'], { default: { model: 'ao-agent/deepseek-reasoner', thinking: 'high' } });
   assert.equal(cfg['tools'], 'classic');
-  const builtin = resolveAgentModel({ model: { provider: 'anthropic', model: 'claude-sonnet-4-5' } }, docs)!;
-  assert.equal(builtin.spec, 'anthropic/claude-sonnet-4-5');
+  // docs 的厂商预设（含接口格式）：anthropic 走 anthropic-messages，key 同 docs
+  const claude = resolveAgentModel({ model: { provider: 'anthropic' } }, docs)!;
+  assert.equal(claude.spec, 'ao-agent/claude-sonnet-4-5');
+  assert.deepEqual([claude.entry?.api, claude.entry?.vision, claude.entry?.keyEnv, claude.reasoning], ['anthropic-messages', true, 'AO_LLM_API_KEY_ANTHROPIC', true]);
+  // docs 不认识的：pi-ai 内置 provider
+  const builtin = resolveAgentModel({ model: { provider: 'google', model: 'gemini-2.5-pro' } }, docs)!;
+  assert.equal(builtin.spec, 'google/gemini-2.5-pro');
   assert.equal(builtin.entry, undefined);
-  assert.throws(() => resolveAgentModel({ model: { provider: 'anthropic' } }, docs), /needs a model name/);
+  assert.throws(() => resolveAgentModel({ model: { provider: 'google' } }, docs), /needs a model name/);
   assert.throws(() => nextAgentModel(undefined, { model: 'x' }), /choose a provider/);
   assert.throws(() => nextAgentModel(undefined, { thinking: 'extreme' }), /thinking must be one of/);
   assert.equal(nextAgentModel({ provider: 'qwen', model: 'qwen3-max' }, { provider: null }), undefined, 'null provider = back to the docs model');

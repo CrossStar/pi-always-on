@@ -85,6 +85,23 @@ export interface ChartSpec {
 export interface TableData {
   columns: { key: string; label: string; kind?: 'number' | 'text' }[];
   rows: Record<string, string | number | null>[];
+  /**
+   * 单元格来源（D45，可选）：与 rows 平行（等长），第 i 项是第 i 行各列的来源 { 列 key: CellSource }，没有来源的行为 null。
+   * 单元格值的类型不变，旧客户端忽略这个字段即可。
+   */
+  sources?: (Record<string, CellSource> | null)[];
+}
+
+/**
+ * 一个单元格的来源：file 文件名，path 执行端上的绝对路径（打开文件用），page 页码（Word / 文本没有页码为 null；Excel 为工作表序号），
+ * quote 原文摘录；verified：true 摘录在该页文字层里找到，false 没找到（值可能不可靠），null 摘录来自页面图片（扫描件），无法机器核对（客户端显示“来自图片”）。
+ */
+export interface CellSource {
+  file: string;
+  path?: string;
+  page?: number | null;
+  quote?: string;
+  verified?: boolean | null;
 }
 
 export interface ArtifactVersion {
@@ -256,7 +273,29 @@ export function validateTable(raw: unknown): TableData {
     }
     return row;
   });
-  return { columns, rows };
+  const out: TableData = { columns, rows };
+  const srcIn = raw['sources'];
+  if (srcIn !== undefined && srcIn !== null) {
+    if (!Array.isArray(srcIn) || srcIn.length !== rows.length) fail('table.sources must be an array parallel to rows (one entry per row: { <key>: { file, page?, quote?, verified? } } or null)');
+    out.sources = srcIn.map((s: unknown, i) => {
+      if (s === null) return null;
+      if (!isObj(s)) fail(`table.sources[${i}] must be an object keyed by column key, or null`);
+      const cells: Record<string, CellSource> = {};
+      for (const [k, v] of Object.entries(s)) {
+        if (!seen.has(k)) continue;
+        if (!isObj(v) || typeof v['file'] !== 'string' || v['file'].length === 0) fail(`table.sources[${i}].${k} must be { file, page?, quote?, verified? }`);
+        const c: CellSource = { file: v['file'].slice(0, 500) };
+        if (typeof v['path'] === 'string') c.path = v['path'].slice(0, 2_000);
+        if (v['page'] === null || (typeof v['page'] === 'number' && Number.isInteger(v['page']))) c.page = v['page'];
+        if (typeof v['quote'] === 'string') c.quote = v['quote'].slice(0, 1_000);
+        if (v['verified'] === null || typeof v['verified'] === 'boolean') c.verified = v['verified'];
+        cells[k] = c;
+      }
+      return Object.keys(cells).length > 0 ? cells : null;
+    });
+    if (out.sources.every((x) => x === null)) delete out.sources;
+  }
+  return out;
 }
 
 /** 按类型取出并核对内容；update 时没给内容的类型沿用 prev。 */

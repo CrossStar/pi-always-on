@@ -175,7 +175,7 @@ export class AgentWake {
         const id = event.subject.approval;
         const a = id === undefined ? undefined : this.#hub.store.approval(id);
         if (a === undefined || a.requestedBy !== 'agent' || a.action['ws'] !== task) return undefined;
-        // 命令审批（D45）：agent 的 bash 工具正挂起等这个答复，不另发通知
+        // 命令审批（D46）：agent 的 bash 工具正挂起等这个答复，不另发通知
         if (a.action['type'] === 'shell.allow') return undefined;
         const status = String(p['status'] ?? a.status);
         const result = p['result'] as { error?: unknown } | undefined;

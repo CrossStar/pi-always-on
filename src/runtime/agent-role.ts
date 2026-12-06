@@ -20,7 +20,7 @@ export interface AgentRoleHandle {
   close(): Promise<void>;
 }
 
-// 宿主配置（模型、工具集）的组装在 agent-model.ts（D45）
+// 宿主配置（模型、工具集）的组装在 agent-model.ts（D46）
 export { DOCS_MODEL_PROVIDER, hubAgentHostConfig } from './agent-model.ts';
 
 /** 同进程宿主：daemon 同时担任 hub 与 agent。与异机宿主走同一套值班令牌。 */

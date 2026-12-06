@@ -284,7 +284,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
       log('[agent] move rolled back; resumed duty');
     }).then(() => ({ ok: host !== undefined })),
   );
-  // 配置变了（agent.model.set 等，D45）：用新配置重启宿主；对话与挂起的调用在 pi-durable 里，重启后继续
+  // 配置变了（agent.model.set 等，D46）：用新配置重启宿主；对话与挂起的调用在 pi-durable 里，重启后继续
   api.serve('host.reconfigure', (p) =>
     serial(async () => {
       const cfg = (p as { config?: Record<string, unknown> } | undefined)?.config;

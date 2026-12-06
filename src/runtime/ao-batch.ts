@@ -6,8 +6,9 @@
 
 import { fetchVia } from '../kernel/net/proxy.ts';
 import { appendFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fmtMs, readManifest, runBatch } from '../packs/docs/batch.ts';
+import { runtimePaths } from './paths.ts';
 
 const hhmmss = (d = new Date()): string => d.toTimeString().slice(0, 8);
 const say = (stage: string, msg: string): void => {
@@ -53,7 +54,7 @@ async function main(): Promise<number> {
   }
   emit('phase.start', 'info', undefined, { name: 'batch' });
   // 代理：daemon 把设置放在 AO_PROXY（未设置时看 HTTPS_PROXY / ALL_PROXY）
-  const out = await runBatch(dir, { env: process.env, say, emit, fetchImpl: fetchVia(() => process.env['AO_PROXY']) });
+  const out = await runBatch(dir, { env: process.env, say, emit, fetchImpl: fetchVia(() => process.env['AO_PROXY']), pluginsDir: process.env['AO_PLUGINS_DIR'] ?? runtimePaths().pluginsDir, aoHome: dirname(dirname(dir)) });
   if (out.fatal !== undefined) say('batch', `FATAL ${out.fatal}`);
   say('batch', `ran=${out.ran} skipped=${out.skipped} ok=${out.ok} failed=${out.failed} pending=${out.pending}`);
   process.stdout.write(`=== ao-batch ${out.exitCode === 0 ? 'SUCCEEDED' : 'FAILED'} | ${name}: ${out.summary} | total ${fmtMs(Date.now() - t0)} ===\n`);

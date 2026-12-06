@@ -182,7 +182,7 @@ export class AgentDuty {
     return this.row();
   }
 
-  /** 宿主配置变了（例如 agent.model.set，D45）：把新配置交给在线的宿主，宿主用它重启。 */
+  /** 宿主配置变了（例如 agent.model.set，D46）：把新配置交给在线的宿主，宿主用它重启。 */
   async reconfigure(): Promise<{ applied: boolean; error?: string }> {
     const conn = this.#attachedLive();
     const cfg = this.#o.hostConfig?.();

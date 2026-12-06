@@ -43,6 +43,11 @@ export interface PluginStoreConfig {
   home: string;
   /** 内置插件所在的目录（每个子目录是一个插件）。 */
   builtinDirs?: readonly string[];
+  /**
+   * 每个工作区默认启用的插件 ID（D45，例如基础能力 core-docs）：工作区第一次用到插件时自动启用一次（记在 plugin_defaults），
+   * 之后用户停用就保持停用。
+   */
+  defaultEnabled?: readonly string[];
   db: DatabaseSync;
   callExec: <T = unknown>(exec: string, method: string, params: unknown, timeoutMs?: number) => Promise<T>;
   log?: (line: string) => void;
@@ -112,6 +117,17 @@ export class PluginStore {
     this.#cfg = cfg;
     cfg.db.exec(`CREATE TABLE IF NOT EXISTS plugin_tasks(task TEXT NOT NULL, plugin TEXT NOT NULL, settings TEXT NOT NULL DEFAULT '{}',
       at INTEGER NOT NULL, PRIMARY KEY(task, plugin))`);
+    cfg.db.exec('CREATE TABLE IF NOT EXISTS plugin_defaults(task TEXT NOT NULL, plugin TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(task, plugin))');
+  }
+
+  /** 默认启用（D45）：这个工作区还没自动启用过的默认插件，启用一次；之后的停用不会被覆盖。 */
+  ensureDefaults(task: string): void {
+    for (const id of this.#cfg.defaultEnabled ?? []) {
+      if (!this.has(id)) continue;
+      const now = Date.now();
+      const r = this.#cfg.db.prepare('INSERT OR IGNORE INTO plugin_defaults(task, plugin, at) VALUES(?, ?, ?)').run(task, id, now);
+      if (Number(r.changes) > 0) this.#cfg.db.prepare("INSERT OR IGNORE INTO plugin_tasks(task, plugin, settings, at) VALUES(?, ?, '{}', ?)").run(task, id, now);
+    }
   }
 
   get installRoot(): string {
@@ -390,6 +406,7 @@ export class PluginStore {
 
   /** 工作区里可用的某个插件工具；没启用或不存在时抛错（给 agent 看的说明）。 */
   enabledTool(task: string, plugin: string, tool: string): { manifest: PluginManifest; tool: PluginTool } {
+    this.ensureDefaults(task);
     const l = this.#all().get(plugin);
     if (l === undefined || this.#settingsRow(task, plugin) === undefined) {
       throw bad(`插件 ${plugin} 没有在这个工作区启用（已启用：${this.enabledFor(task).map((p) => p.id).join('、') || '无'}）`);
@@ -403,6 +420,7 @@ export class PluginStore {
   // 给工作区 agent
 
   agentView(task: string): { plugins: AgentPluginView[]; prompt?: string } {
+    this.ensureDefaults(task);
     const plugins: AgentPluginView[] = [];
     const always: { plugin: Loaded; file: string; title: string }[] = [];
     const onDemand: string[] = [];

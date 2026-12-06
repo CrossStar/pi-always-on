@@ -1,4 +1,4 @@
-// 工作区 agent 的执行环境（D45）：pi-durable 的 ExecutionEnv，文件与命令都经 hub（agent.wsFs / agent.wsShell）
+// 工作区 agent 的执行环境（D46）：pi-durable 的 ExecutionEnv，文件与命令都经 hub（agent.wsFs / agent.wsShell）
 // 转到工作区所在的机器（本机 exec、ssh bridge 或经中继拨出的电脑）。pi-durable 自带的 read / edit / write 工具
 // 就在这个环境上运行；路径与命令的策略在 hub（kernel/hub/agent-tools.ts）判定，这里只做翻译。
 // 不支持的能力（watch、rename、remove、临时文件）返回 not_supported；pi 的工具用不到它们。

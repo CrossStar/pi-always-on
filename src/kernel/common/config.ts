@@ -55,8 +55,17 @@ export interface AoConfig {
       host?: string;
       storageDir?: string;
       models?: { default: { model: string; thinking?: string }; roles?: Record<string, { model: string; thinking?: string }>; fallback?: string[] };
-      /** 自定义 OpenAI 兼容模型服务（W3）：模型写成 "<id>/<model>"，key 在宿主的环境变量 keyEnv 里。 */
-      providers?: { id: string; name?: string; baseUrl: string; keyEnv: string; models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[] }[];
+      /** 自定义模型服务（W3，D45）：模型写成 "<id>/<model>"，key 在宿主的环境变量 keyEnv 里；api 为接口格式（默认 chat-completions），vision 能否看图。 */
+      providers?: {
+        id: string;
+        name?: string;
+        baseUrl: string;
+        keyEnv: string;
+        api?: 'chat-completions' | 'responses' | 'anthropic-messages';
+        vision?: boolean;
+        headers?: Record<string, string>;
+        models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; vision?: boolean })[];
+      }[];
       /** 工作区 agent 的 cite 窗口（分钟，默认 30，W3）。 */
       requestWindowMinutes?: number;
       /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */
@@ -66,15 +75,15 @@ export interface AoConfig {
       runTimeoutMinutes?: number;
       /** 宿主离线多久后提醒并改走摘要（分钟，默认 15，§16.4）。 */
       offlineReminderMinutes?: number;
-      /** 工作区 agent 的工具集（D45）：'pi'（默认）为 read / bash / edit / write / grep / find / ls / web_search / web_fetch 加领域工具；'classic' 为原来的 ws_files / ws_write。 */
+      /** 工作区 agent 的工具集（D46）：'pi'（默认）为 read / bash / edit / write / grep / find / ls / web_search / web_fetch 加领域工具；'classic' 为原来的 ws_files / ws_write。 */
       tools?: 'pi' | 'classic';
-      /** 工作区 agent 单独的模型（D45）：provider 为 docs 的厂商（deepseek、qwen、kimi、zhipu、custom）、hub.agent.providers 里的 id 或 pi-ai 内置 provider；省略时沿用 docs 模型。 */
+      /** 工作区 agent 单独的模型（D46）：provider 为 docs 的厂商（deepseek、qwen、kimi、zhipu、custom）、hub.agent.providers 里的 id 或 pi-ai 内置 provider；省略时沿用 docs 模型。 */
       model?: { provider?: string; model?: string; baseUrl?: string; thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' };
-      /** bash 策略、超时、只读（D45）。 */
+      /** bash 策略、超时、只读（D46）。 */
       toolPolicy?: { bashPresent?: 'allow' | 'ask-risky' | 'ask-all' | 'deny'; bashAway?: 'allow' | 'ask-risky' | 'ask-all' | 'deny'; timeoutSec?: number; maxTimeoutSec?: number; writes?: 'allow' | 'deny' };
       /** 工作区文件夹之外也允许 agent 访问的目录（绝对路径）。 */
       extraRoots?: string[];
-      /** web_search / web_fetch（D45）。 */
+      /** web_search / web_fetch（D46）。 */
       web?: { provider?: 'duckduckgo' | 'tavily' | 'brave' | 'exa' | 'searxng'; keyEnv?: string; baseUrl?: string; allowPrivate?: boolean };
     };
     reports?: { daily?: string | null; weekly?: string | null };

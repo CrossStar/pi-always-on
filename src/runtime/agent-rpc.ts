@@ -91,7 +91,7 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   guarded('agent.wsArtifacts', (p) =>
     ops.wsArtifacts({ task: String(p['task']), ...(typeof p['id'] === 'string' ? { id: p['id'] } : {}), ...(typeof p['version'] === 'number' ? { version: p['version'] } : {}) }),
   );
-  // pi 工具集（D45）
+  // pi 工具集（D46）
   const strip = (p: P): Record<string, unknown> => {
     const { token: _t, task: _k, ...rest } = p;
     return rest;

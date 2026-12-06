@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 打包运行时：dist/runtime/{cli,ao-exec,ao-batch}.mjs，导出网关协议 schema 到 dist/protocol/，并复制日志库到 dist/lib/。
+// 打包运行时：dist/runtime/{cli,ao-exec,ao-batch}.mjs，导出网关协议 schema 到 dist/protocol/，并复制日志库到 dist/lib/、内置插件到 dist/plugins/。
 // 用法：node scripts/build.mjs [--quiet]
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, renameSync, existsSync } from 'node:fs';

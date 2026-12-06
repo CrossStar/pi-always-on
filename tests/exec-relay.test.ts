@@ -252,7 +252,7 @@ test('file artifacts over the relay: a 5 MB file on the computer (chunked frames
   assert.ok(!relay.frames.some((f) => f.includes('电脑上的报告')), 'the relay only sees ciphertext');
 });
 
-test('pi workspace tools over the relay (D45): read / write / edit / grep / find and bash run on the computer; a 6 MB file is read in chunks; path escapes refused', async () => {
+test('pi workspace tools over the relay (D46): read / write / edit / grep / find and bash run on the computer; a 6 MB file is read in chunks; path escapes refused', async () => {
   const h = hub.hub!;
   const api = { wsFs: (p: Rec) => h.tools.fs(String(p['task']), p), wsShell: (p: Rec) => h.tools.shell(String(p['task']), p) } as unknown as AgentHubApi;
   const env = new WsExecEnv({ hub: api, task, folder: pcDir, exec: 'pc' });

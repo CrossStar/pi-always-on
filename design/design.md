@@ -887,9 +887,18 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 - **权限**：`plugins.list / get` 在 remote-device 白名单里；`install / remove / enable / disable` 在 hub 的 handler 里要求本人级调用方（`isOwnerLevel`，手机 -32003）。电脑离线时插件工具与其他查询一样返回 -32005（不排队：工具调用是同步的）。
 - **限制**：不自动下载 uv；执行节点上旧哈希目录不清理；`gates` / `triggers` 没有行为；插件工具不进离线队列；内置插件的文件哈希每个进程算一次（升级 bundle 后重启 daemon 生效）。
 
-### 12.10 pi 工具集（D45）
+### 12.10 读资料、带来源的抽取与模板填写（D45；ao-desk design/plugins.md §3 C3、C4）
 
-动机：工作区 agent 原来只有约 8 个窄工具（`ws_files` 读 ≤ 32k 字符、`ws_write` 只能新建、命令只能当作业提交、没有 edit / grep / find / web），一轮最多 24 个回合，模型借用不带 thinking 的 docs 批处理模型，明显不如终端里的 pi。D45 给它 pi 的完整工具集，并保留常驻的安全模型。
+- **内置插件 `plugins/core-docs/`**：`doc_read`、`doc_inventory`、`xlsx_fill`、`docx_fill`、`xlsx_read`（Python，uv 按清单装固定版本的 PyMuPDF / openpyxl / python-docx / python-pptx / docxtpl）。公共部分 `tools/aocommon.py`：stdin JSON → stdout JSON（失败为 `{"error"}` + 退出码 1），日志只写 stderr；路径按真实路径限制在 `AO_WORKSPACE` 内，填写结果只写 `输出/` 或 `outputs/`、不覆盖。PluginStore 的 `defaultEnabled`（daemon 传 `['core-docs']`）让每个工作区第一次用到插件时自动启用一次（`plugin_defaults` 表记下，停用后不再自动启用）。
+- **不做本地 OCR**：扫描页 / 图片渲染成 PNG 或 JPEG（约 150 dpi，长边 ≤ 1600 px，≤ 约 1.5 MB）缓存在工作区 `.ao/pages/`；靠多模态模型读。工作区 agent 调 `core_docs__doc_read` 时，`WorkspaceActions` 对插件输出里 `pages[].image.path` 的图片经 `exec.fileReadBase64` 读出字节附上（≤ 8 张、8 MB），宿主在当前模型 `input` 含 `image` 时把它们作为图片内容交给模型（`docReadOutput`）。
+- **批量处理的读取**（`src/packs/docs/reader.ts`、`pytool.ts`）：txt / md / docx 仍用引擎自带的提取；pdf / 图片 / xlsx / pptx 由 ao-batch 在执行节点上直接运行 bundle 里的 `plugins/core-docs/tools/doc_read.py`（以文件所在目录为工作区；uv 先找 `AO_UV`、PATH、`<home>/bin`、`~/.local/bin`，缓存 `<home>/cache/uv`，与 `exec.tool.run` 共用）。ao-batch 是独立进程、不经 hub，所以不走 P1 的哈希同步。用户消息按页分段（`[第 N 页]` / `[工作表 X]`），扫描页插入图片部分（每份 ≤ 30 张）；模型 `vision` 不为 true 时这份直接失败（`errorKind: 'vision'`）。
+- **来源**（`src/packs/docs/sources.ts`）：`x-source` 字段在发给模型与校验时换成 `{ value, source: { page, quote } | null }`；通过后拆回值，来源存 `ItemResult.sources`。核对：NFKC + 去空白后在所引页的文字里找，找不到再找其他文字页（改正页码），都没有时若相关页是图片页为 `null`，否则 `false`。`docs.batch.get` 的条目带 `sources`（审阅改过的字段除外），`ws_batch get` 带摘要，结果表（`ResultTable.sources` → `TableData.sources`）带平行的单元格来源。
+- **模型接口格式**（`src/packs/docs/llm.ts`、`models.ts`）：`chatJson` 按 `api` 构造请求与解析回复（chat-completions / responses / anthropic-messages），图片为统一的 `ContentPart`；JSON 提取容忍代码块与前后说明文字（取第一个能解析的配平对象）。厂商决定 `api` 与 `vision`：内置预设固定，用户自定义厂商在 `docs.customProviders`（`docs.models.providers.save / remove`），选中的模型 `docs.model` 只记 `{ provider, model }`（另存解析结果便于人读），读取时以厂商为准；旧版 `custom` + baseUrl 读取时迁成 id 为 `custom` 的自定义厂商。agent 宿主（`agent-host/providers.ts`）把 `api` 映射到 pi-ai 的 `openai-completions` / `openai-responses` / `anthropic-messages`（Anthropic 的 baseUrl 去掉末尾 `/v1`，pi-ai 自己加），`vision` 时 `input: ['text', 'image']`。
+- **还没做**：续跑沿用批次创建时的模型（换了能看图的模型后要新建批次才生效）；LibreOffice 重算的路径在本机没有 LibreOffice，未实测；单位统一换算留给领域插件。
+
+### 12.11 pi 工具集（D46）
+
+动机：工作区 agent 原来只有约 8 个窄工具（`ws_files` 读 ≤ 32k 字符、`ws_write` 只能新建、命令只能当作业提交、没有 edit / grep / find / web），一轮最多 24 个回合，模型借用不带 thinking 的 docs 批处理模型，明显不如终端里的 pi。D46 给它 pi 的完整工具集，并保留常驻的安全模型。
 
 **位置**。agent 宿主在 hub 上（常是服务器），文件在工作区所在的 exec 上（`workspaceExec(task)`）。所以工具不碰宿主的文件系统：
 - exec 侧原语（`src/kernel/exec/agent-tools.ts`，并入 exec 的方法表，与科研包、docs 包、插件运行时同一张表）：`exec.agent.fs.stat / read（offset、length ≤ 4 MB，base64）/ write（原子、mkdir -p、可追加，≤ 16 MB）/ mkdir / list / find / grep`，`exec.agent.shell.start / poll / kill`。每个调用都带 hub 给的 `roots`，exec 按真实路径（符号链接、`..`）再核对一次；预期内的失败返回 `{ ok: false, code, message }`。命令用 bash（Windows 上 Git Bash，没有时 cmd.exe），POSIX 上独立进程组，超时或 kill 时结束整个进程树；输出在 exec 上最多积压 1 MB，由 poll（长轮询 ≤ 20 秒）分块取走，因此本机、ssh bridge 与中继链路（分段帧）都一样工作。
@@ -900,7 +909,7 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 
 **web**。在 hub 上执行（`src/kernel/net/web.ts`），`fetchVia` 走出站代理。抓取：http(s)、≤ 5 MB、20 秒、手动跟随 ≤ 5 次重定向，每一跳先解析域名，拒绝回环、私网（含 100.64/10、198.18/15）、链路本地（含 169.254.169.254）、组播、IPv6 ULA / 链路本地、映射的 IPv4 与 `localhost` / `*.local` / `*.internal`；经代理且本机解析不了时放行给代理解析。已知局限：检查与连接之间的 DNS rebinding。HTML 转文字优先 `<main>` / `<article>`，保留标题（`#`）、列表、表格（`| a | b |`）、链接（`[文字](绝对地址)`）。DuckDuckGo 解析 `html.duckduckgo.com` 的 `.result__a`（`uddg` 跳转参数解码）与 `.result__snippet`，跳过广告；202 / 验证页给出明确错误。
 
-**模型与 thinking**。`hub.agent.model { provider, model, baseUrl?, thinking }`（`src/runtime/agent-model.ts`）：没有 provider 时沿用 docs 模型（`ao-docs`）；docs 的厂商注册成 `ao-agent`（OpenAI 兼容，key 同 docs，按厂商设 `thinkingFormat`：deepseek、qwen、zai）；`hub.agent.providers` 的 id 与 pi-ai 内置 provider 直接用。`hub.agent.models`（按角色的完整配置）仍然优先。thinking 不写时宿主按模型目录的 `reasoning`（自己登记的模型按名字认出常见推理模型，或写 `reasoning: true`）默认 medium，否则 off；工作区对话每次唤醒时核对工具集、模型与 thinking，变了就 `configure`。网关 `agent.model.get {}` → `{ provider, model, thinking, thinkingAuto, reasoning, inherited, tools, legacy?, error? }`，`agent.model.set { provider?, model?, baseUrl?, thinking? }`（null 清除）写 config.json，并经 `host.reconfigure` 让在线的宿主用新配置重启（返回 `applied`）；两者是本人级（主设备可以，手机不行）。pi 模式一轮最多 80 个回合；自己登记的模型默认 128k / 16k。
+**模型与 thinking**。`hub.agent.model { provider, model, baseUrl?, thinking }`（`src/runtime/agent-model.ts`）：没有 provider 时沿用 docs 模型（`ao-docs`）；`hub.agent.providers` 的 id 直接用；docs 的厂商（预设与用户自定义的，经 `DocsHubPack.resolveModel`）注册成 `ao-agent`（接口格式、vision、请求头与 key 同 docs；chat-completions 按厂商设 `thinkingFormat`：deepseek、qwen、zai）；docs 不认识的当作 pi-ai 内置 provider。`hub.agent.models`（按角色的完整配置）仍然优先。thinking 不写时宿主按模型目录的 `reasoning`（自己登记的模型按名字认出常见推理模型，或写 `reasoning: true`）默认 medium，否则 off；工作区对话每次唤醒时核对工具集、模型与 thinking，变了就 `configure`。网关 `agent.model.get {}` → `{ provider, model, thinking, thinkingAuto, reasoning, inherited, tools, legacy?, error? }`，`agent.model.set { provider?, model?, baseUrl?, thinking? }`（null 清除）写 config.json，并经 `host.reconfigure` 让在线的宿主用新配置重启（返回 `applied`）；两者是本人级（主设备可以，手机不行）。pi 模式一轮最多 80 个回合；自己登记的模型默认 128k / 16k。
 
 ### 12.7 LLM 参与点与模型可替换（D30）
 

@@ -1,5 +1,5 @@
 // 工作区 agent 的 pi 工具集（read / write / edit / bash / grep / find / ls / web_search / web_fetch）在 hub 侧的入口
-// （design.md §12.10、D45）。agent 宿主经 agent.wsFs / agent.wsShell / agent.wsWeb 调用；策略都在这里判定，宿主绕不过去：
+// （design.md §12.11、D46）。agent 宿主经 agent.wsFs / agent.wsShell / agent.wsWeb 调用；策略都在这里判定，宿主绕不过去：
 //   路径：只能是工作区文件夹与 hub.agent.extraRoots（本人配置）里的路径；相对路径按工作区文件夹解析；exec 再按真实路径
 //         （符号链接、..）核对一次。toolPolicy.writes = 'deny' 时只读。
 //   bash：cwd 为工作区文件夹。用户在场 → 按 toolPolicy.bashPresent（默认直接运行）；不在 → 按 toolPolicy.bashAway

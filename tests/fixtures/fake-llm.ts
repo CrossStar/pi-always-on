@@ -9,7 +9,10 @@ export interface FakeRequest {
   label: string | undefined;
   auth: string | undefined;
   model: string;
+  /** 文字内容（图文混排的消息只取文字部分）。 */
   messages: { role: string; content: string }[];
+  /** 原始请求体（断言图片部分等）。 */
+  body: Record<string, unknown>;
 }
 
 export class FakeLlm {
@@ -19,6 +22,8 @@ export class FakeLlm {
   readonly rateOnce = new Set<string>();
   authFail = false;
   delayMs = 0;
+  /** 自定义回复（返回 undefined 时走默认的作文打分）。 */
+  responder: ((req: FakeRequest, user: string) => string | undefined) | undefined;
   /** 闸门：设置后，第 holdAfter 个之后到达的请求挂起，直到 release()（测试据此在确定的位置停掉作业）。 */
   holdAfter: number | undefined;
   #held: (() => void)[] = [];
@@ -66,15 +71,20 @@ export class FakeLlm {
 
   async #handle(url: string, auth: string | string[] | undefined, raw: string): Promise<{ status: number; json: unknown }> {
     if (!url.endsWith('/chat/completions')) return { status: 404, json: { error: 'not found' } };
-    const body = JSON.parse(raw) as { model: string; messages: { role: string; content: string }[] };
-    const user = body.messages.find((m) => m.role === 'user')?.content ?? '';
+    const body = JSON.parse(raw) as { model: string; messages: { role: string; content: string | { type: string; text?: string }[] }[] };
+    const flat = (c: string | { type: string; text?: string }[]): string => (typeof c === 'string' ? c : c.map((p) => (p.type === 'text' ? (p.text ?? '') : '')).join(''));
+    const messages = body.messages.map((m) => ({ role: m.role, content: flat(m.content) }));
+    const user = messages.find((m) => m.role === 'user')?.content ?? '';
     const label = /^文件：(.*)$/m.exec(user)?.[1];
     const authStr = Array.isArray(auth) ? auth[0] : auth;
-    this.requests.push({ label, auth: authStr, model: body.model, messages: body.messages });
+    const fr: FakeRequest = { label, auth: authStr, model: body.model, messages, body: body as unknown as Record<string, unknown> };
+    this.requests.push(fr);
     if (this.holdAfter !== undefined && this.requests.length > this.holdAfter) await new Promise<void>((r) => this.#held.push(r));
     if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
     if (this.authFail) return { status: 401, json: { error: { message: 'Authentication Fails, your api key is invalid' } } };
     if (label === undefined) return reply('{"ok": true}');
+    const custom = this.responder?.(fr, user);
+    if (custom !== undefined) return reply(custom);
     const n = (this.#seen.get(label) ?? 0) + 1;
     this.#seen.set(label, n);
     if (this.rateOnce.has(label) && n === 1) return { status: 429, json: { error: { message: 'Rate limit reached, slow down' } } };

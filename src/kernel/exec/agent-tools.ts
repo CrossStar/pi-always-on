@@ -1,4 +1,4 @@
-// 工作区 agent 的文件与命令原语（exec 侧；design.md §12.10、D45）：stat / 读 / 写 / 列目录 / find / grep / shell。
+// 工作区 agent 的文件与命令原语（exec 侧；design.md §12.11、D46）：stat / 读 / 写 / 列目录 / find / grep / shell。
 // hub 先按策略核对（路径限工作区文件夹与 extraRoots、命令分级与审批），再经现有的 exec RPC（本机、ssh bridge、
 // 中继拨出的电脑，大结果由链路分段）转到这里；这里按 roots 再核对一次真实路径（符号链接、..），是第二道防线。
 // 预期内的失败（不存在、越界、是目录…）以 { ok: false, code, message } 返回，便于 agent 宿主映射成 FileError。
