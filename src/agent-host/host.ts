@@ -38,9 +38,11 @@ import { arr, int, obj, oneOf, opt, str, unknown } from '@earendil-works/pi-sche
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_SYSTEM_PROMPT } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
 import { registerCustomProviders } from './providers.ts';
+import { withFetch } from './net.ts';
+import { fetchVia, type ProxySetting } from '../kernel/net/proxy.ts';
 
 // ---------------------------------------------------------------------------------------------
 // 默认值（design.md §12.5）
@@ -205,6 +207,13 @@ export interface AgentHostDeps {
   fsType?: FsTypeProbe;
   /** 生成重试策略（默认最多重试 2 次）；测试用 0 让模型错误立即触发回退。 */
   retry?: { maxRetries: number; baseDelayMs?: number };
+  /**
+   * 出站代理设置（V2）：undefined = 看环境变量 HTTPS_PROXY / ALL_PROXY；'direct' = 直连；其余为代理地址。
+   * 默认读 process.env.AO_PROXY（daemon 把 config.proxy / setup.proxy.set 的设置放在那里，运行中修改立即生效）。
+   */
+  proxy?: ProxySetting;
+  /** 模型请求用的 fetch（覆盖代理设置；测试用）。 */
+  fetch?: typeof fetch;
 }
 
 /** 宿主实现额外提供的调试能力（不在 BackgroundAgent 契约内）。 */
@@ -512,20 +521,28 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     enum: opt(arr(str({ maxLength: 60 }), { maxItems: 30 })),
   });
   const BatchParams = obj({
-    op: oneOf(['start', 'resume', 'redo'], { description: 'start：对一批文件开始处理；resume：续跑未完成的；redo：只重做失败的' }),
+    op: oneOf(['start', 'resume', 'redo', 'get'], { description: 'start：对一批文件开始处理；resume：续跑未完成的；redo：只重做失败的；get：读批次的结果（只读）' }),
     name: opt(str({ maxLength: 80, description: 'start：批次名，例如“三班期中作文”' })),
     instruction: opt(str({ maxLength: 8000, description: 'start：对每份文件要做什么' })),
     fields: opt(arr(FieldParam, { minItems: 1, maxItems: 30, description: 'start：每份文件要输出的字段' })),
     dir: opt(str({ description: 'start：文件夹（相对工作区或用户给过的绝对路径）；省略为工作区文件夹' })),
     files: opt(arr(str(), { maxItems: 2000, description: 'start：只处理这些文件' })),
-    batch: opt(str({ description: 'resume / redo：批次 ID' })),
+    batch: opt(str({ description: 'resume / redo / get：批次 ID' })),
+    maxChars: opt(int({ minimum: 2000, maximum: 60000, description: 'get：结果的总长度上限（默认 24000）' })),
     cite: CiteParam,
   });
   const wsBatch = defineTool({
     name: 'ws_batch',
-    description: '批量处理（spend）：用模型逐份处理文件夹里的文件并输出结构化结果；或续跑、重做失败项。用户不在且没有授权时会变成审批。',
+    description: '批量处理（spend）：用模型逐份处理文件夹里的文件并输出结构化结果；或续跑、重做失败项。用户不在且没有授权时会变成审批。op=get 只读：读本工作区某个批次的计数与每份的输出（整理成绩表等用）。',
     parameters: BatchParams,
     async execute(args, api) {
+      if (args.op === 'get') {
+        const task = wsTaskOf(api);
+        if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+        if (args.batch === undefined) return text('get 需要 batch。', true);
+        const r = await hub.wsBatch({ task, batch: args.batch, ...(args.maxChars === undefined ? {} : { maxChars: args.maxChars }) });
+        return text(renderBatchResult(r));
+      }
       if (args.op === 'start') {
         if (args.name === undefined || args.instruction === undefined || args.fields === undefined) return text('start 需要 name、instruction 与 fields。', true);
         const properties: Record<string, unknown> = {};
@@ -1058,6 +1075,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   async function handleWorkspace(task: string, events: AoEvent[]): Promise<void> {
     const ids = events.map((e) => e.id);
     await refreshDaily();
+    // 只有后台结果通知（V2）时，说明文字里不说“这条消息”
+    const what = events.every((e) => typeof e.payload['notice'] === 'string') ? '后台工作的结果通知' : '这条消息';
     const refuse = async (key: string, why: string): Promise<void> => {
       // 不调用模型时也要给用户一个说法（每天每个工作区每种原因一次）
       if (await onceToday(key)) await hub.wsSay({ task, role: 'system', text: why });
@@ -1065,15 +1084,15 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     };
     if (paused !== undefined) {
       counters.skippedPaused += events.length;
-      return refuse(`ws-paused:${task}`, `后台 agent 已暂停（${paused}），这条消息没有交给模型；重启宿主后恢复。`);
+      return refuse(`ws-paused:${task}`, `后台 agent 已暂停（${paused}），${what}没有交给模型；重启宿主后恢复。`);
     }
     if (budgetExhausted()) {
       counters.skippedBudget += events.length;
-      return refuse(`ws-budget:${task}`, `后台 agent 今日预算已用完（$${todayCost.toFixed(2)}），这条消息没有交给模型。`);
+      return refuse(`ws-budget:${task}`, `后台 agent 今日预算已用完（$${todayCost.toFixed(2)}），${what}没有交给模型。`);
     }
     if ((daily.wakes[task] ?? 0) >= maxWakes) {
       counters.skippedWakes += events.length;
-      return refuse(`ws-wakes:${task}`, `这个工作区今天已唤醒后台 agent ${daily.wakes[task] ?? 0} 次（上限 ${maxWakes}），这条消息没有交给模型。`);
+      return refuse(`ws-wakes:${task}`, `这个工作区今天已唤醒后台 agent ${daily.wakes[task] ?? 0} 次（上限 ${maxWakes}），${what}没有交给模型。`);
     }
     let view: Awaited<ReturnType<AgentHubApi['wsInfo']>>;
     try {
@@ -1089,9 +1108,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     const conv = await ensureWsConversation(task, view.title);
     const rec = wsRecs.get(task)!;
     const lines = await hub.wsMessages({ task, after: rec.lastMessage, limit: WS_CONTEXT_MESSAGES });
-    const posts = events.map((e) => {
+    const posts: WorkspacePost[] = events.map((e) => {
       const p = e.payload;
-      return typeof p['timer'] === 'string' ? { timer: p['timer'], text: String(p['text'] ?? '') } : { message: Number(p['message']), text: String(p['text'] ?? '') };
+      if (typeof p['timer'] === 'string') return { timer: p['timer'], text: String(p['text'] ?? '') };
+      // 后台工作的结果（批次、作业、审批答复、授权结束，V2）
+      if (typeof p['notice'] === 'string') return { notice: String(p['kind'] ?? 'notice'), text: p['notice'] };
+      return { message: Number(p['message']), text: String(p['text'] ?? '') };
     });
     // 新消息本身单独给出，不在对话记录里重复
     const fresh = new Set(posts.map((p) => p.message).filter((m): m is number => m !== undefined));
@@ -1188,7 +1210,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         if (!('setProvider' in m)) throw new Error('agent-host: custom providers need a mutable model catalog');
         registerCustomProviders(m as MutableModels, config.providers);
       }
-      models = m;
+      models = withFetch(m, deps.fetch ?? fetchVia(deps.proxy ?? (() => process.env['AO_PROXY'])));
       for (const spec of [config.models.default.model, ...Object.values(config.models.roles ?? {}).map((c) => c.model)]) {
         const ref = parseModel(spec); // 配置错误尽早暴露
         if (models.getModel(ref.provider, ref.modelId) === undefined) noteError(`model ${spec} is not in the pi-ai catalog`);

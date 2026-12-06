@@ -5,6 +5,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { request as httpRequest, type IncomingMessage } from 'node:http';
 import { isIP, connect as netConnect, type Socket } from 'node:net';
+import { Readable } from 'node:stream';
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { encodeClientFrame } from '../gateway/websocket.ts';
 
@@ -264,18 +266,30 @@ export function proxyFetch(proxy: ProxyConfig): typeof fetch {
       if (signal?.aborted === true) return onAbort();
       signal?.addEventListener('abort', onAbort, { once: true });
       req.on('response', (res: IncomingMessage) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
+        // 响应体按流交出（模型的 SSE 流式输出要边到边读）；结束或出错时关掉隧道
+        const done = (): void => {
           signal?.removeEventListener('abort', onAbort);
-          const h = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) h.set(k, Array.isArray(v) ? v.join(', ') : v);
-          const status = res.statusCode ?? 0;
-          const empty = status === 204 || status === 304;
-          resolve(new Response(empty ? null : Buffer.concat(chunks), { status, statusText: res.statusMessage ?? '', headers: h }));
           socket.destroy();
-        });
-        res.on('error', reject);
+        };
+        res.on('end', done);
+        res.on('close', done);
+        const h = new Headers();
+        for (const [k, v] of Object.entries(res.headers)) if (v !== undefined) h.set(k, Array.isArray(v) ? v.join(', ') : v);
+        const status = res.statusCode ?? 0;
+        const empty = status === 204 || status === 304 || (init.method ?? 'GET').toUpperCase() === 'HEAD';
+        // 与内置 fetch 一致：解开 gzip / deflate / br
+        const enc = (res.headers['content-encoding'] ?? '').toLowerCase().trim();
+        const decoder = enc === 'gzip' || enc === 'x-gzip' ? createGunzip() : enc === 'deflate' ? createInflate() : enc === 'br' ? createBrotliDecompress() : undefined;
+        let stream: Readable = res;
+        if (decoder !== undefined && !empty) {
+          h.delete('content-encoding');
+          h.delete('content-length');
+          res.on('error', (e) => decoder.destroy(e));
+          stream = res.pipe(decoder);
+        }
+        if (empty) res.resume();
+        const body = empty ? null : (Readable.toWeb(stream) as unknown as ReadableStream<Uint8Array>);
+        resolve(new Response(body, { status, statusText: res.statusMessage ?? '', headers: h }));
       });
       req.on('error', (e) => {
         signal?.removeEventListener('abort', onAbort);

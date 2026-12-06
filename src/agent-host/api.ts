@@ -59,6 +59,8 @@ export interface AgentHubApi {
   wsFiles(params: { task: string; op: 'list' | 'read'; path?: string; maxChars?: number }): Promise<Record<string, unknown>>;
   /** 有副作用的工作区动作：hub 按风险等级判定（直接做 / 依据授权 / 发审批卡）。 */
   wsAct(params: { task: string; action: WsAction; cite?: WsCite }): Promise<WsActResult>;
+  /** 读本工作区的批次结果（V2）：计数与每份的输出（截断）；只能读属于本任务的批次。 */
+  wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>>;
 }
 
 /** hub → 宿主请求的处理函数。 */

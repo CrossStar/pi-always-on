@@ -849,6 +849,11 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 
   **cite**：agent 引用一条用户消息（ID + 原话片段）。hub 核对：属于本任务、role 为 user、在窗口内（默认 30 分钟，`hub.agent.requestWindowMinutes`）、片段确实在原文里、这条消息还没被用来做过同一类动作。“是否正好是这件事”由模型判断（系统提示要求用户没有明确要求时不要 cite），hub 只核对能核对的部分，依据记为 `via = request:<消息 ID>`。
   提交作业即使在场或 cite 有效也照样过包的准入（无人值守的正式作业仍要审批）。所有执行都走 `hub.executeAction`——与审批通过、授权自动批准同一条路径——执行后在对话里记卡片：`job`、`timer`、`file`、`batch`（续跑；开始批次的卡片来自 `docs.batch.started` 事件），审批卡来自 `kernel.approval.request` 事件。
+- **完成事件叫醒 agent（V2，D38）**（`src/kernel/hub/agent-wake.ts`）：hub 在路由事件时把与 agent 有关的结束事件变成一条 `kernel.agent.post`（`payload.notice` 为给 agent 的中文系统消息、`kind` 为 batch / job / approval / grant），与用户消息、提醒到点同一条路，宿主把它渲染成 `<ao-system-notice>` 放进工作区对话，并让它对照用户原来的要求接着做。
+  - 归属：`hub.executeAction` 执行工作区动作（直接做、审批通过、依据授权）后登记返回的批次 / 作业 ID → 任务（`agent-work`），批次背后的作业记为“由批次代表”（`agent-cover`）。包经 `HubPack.agentNotice(event)` 认领自己的结束事件并给出 `{ ref, text }`，hub 只在 ref 是 agent 发起的对象时叫醒；docs 包在依据授权自动重做失败项时返回 null（等重做结束）。内核自己处理 `research.job.terminal`（ws_run 提交的作业）、agent 发起的工作区审批的答复（`action.ws` 为本任务；批准时附执行结果）、授权结束（只限用过工作区 agent 的任务）。
+  - 防重复与防空转：通知的 dedupeKey 为 `agent-post:<源事件 ID>`；已经交给工作区 agent 的源事件（agent 的作业、批次作业的结束，agent 自己的审批请求与答复）在 `agent.claim` 时直接确认，值班对话不另跑一轮。没有用户新消息时连续自动叫醒最多 `hub.agent.maxAutoWakes` 次（默认 5，`agent-auto` 计数，`agent.post` 清零），到上限时在对话里记一行 `agent-paused` 卡片并通知一次。提醒到点不计入。宿主侧每日唤醒上限、预算、暂停照常生效（拒绝时说明“后台工作的结果通知没有交给模型”）。
+  - 读结果：`ws_batch get`（`agent.wsBatch` → `HubPack.workspaceRead(task, 'batch', id)`）返回计数、字段和每份的状态与生效输出（含审阅修改；长字段截断，总长度默认 24000 字符，超出的计入 omitted），只能读本任务的批次。
+- **代理（V2）**：pi-ai 的每个请求接受 `options.fetch`；pi-durable 的 stream 设置会进检查点、不能放函数，所以宿主把 `Models` 包一层（`src/agent-host/net.ts`），只给 agent 的模型请求注入 `fetchVia(() => process.env.AO_PROXY)`，不改全局 fetch。daemon 把 `config.proxy` / `setup.proxy.set` 的设置放在 `AO_PROXY`（独立 agent 角色同样按本机 `config.proxy` 设置）。`proxyFetch` 的响应体改为流式交出（SSE 边到边读），并解开 gzip / deflate / br。
 - **模型**：pi-ai 内置 deepseek、moonshotai(-cn)（Kimi）、qwen-token-plan(-cn)、zai / zai-coding-cn（智谱）、minimax-cn 等 provider，key 取各自的环境变量；内置目录里没有的 OpenAI 兼容服务用 `hub.agent.providers`（`createProvider` + `openai-completions`）注册。没有配置 `hub.agent.models` 时，hub 下发的宿主配置借用 `docs.models.set` 设的模型（provider 名 `ao-docs`，key 仍在宿主环境变量 `AO_LLM_API_KEY_<厂商>` 里，不随配置下发）。
 
 ### 12.7 LLM 参与点与模型可替换（D30）

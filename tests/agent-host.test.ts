@@ -103,6 +103,9 @@ class FakeAgentHubApi implements AgentHubApi {
   async wsAct(): Promise<WsActResult> {
     return { status: 'denied', text: 'not in this test' };
   }
+  async wsBatch(): Promise<Record<string, unknown>> {
+    return {};
+  }
 }
 
 let seq = 0;

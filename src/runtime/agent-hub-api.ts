@@ -7,6 +7,7 @@ import type { HubService } from '../kernel/hub/service.ts';
 import type { AgentConn } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode } from '../kernel/rpc/peer.ts';
 import { resolveId } from '../kernel/common/ids.ts';
+import { EventTypes } from '../kernel/domain/event.ts';
 
 const AGENT = 'agent';
 
@@ -29,7 +30,15 @@ export function agentOps(hub: HubService): AgentOps {
     throw new Error(`unknown job ${jobId}`);
   };
   return {
-    claim: async (limit) => hub.store.claim(AGENT, limit, 600_000),
+    claim: async (limit) => {
+      const c = hub.store.claim(AGENT, limit, 600_000);
+      // 已经作为结果通知交给工作区 agent 的事件（V2）：值班对话不再处理，直接确认
+      const covered = c.events.filter((e) => e.type !== EventTypes.agentPost && hub.agentWake.covered(e));
+      if (covered.length === 0) return c;
+      hub.store.ack(AGENT, covered.map((e) => e.id));
+      const skip = new Set(covered.map((e) => e.id));
+      return { ...c, events: c.events.filter((e) => !skip.has(e.id)) };
+    },
     ack: async (ids) => {
       hub.store.ack(AGENT, ids);
     },
@@ -98,6 +107,7 @@ export function agentOps(hub: HubService): AgentOps {
     },
     wsFiles: async ({ task, op, path, maxChars }) => hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars),
     wsAct: async ({ task, action, cite }) => hub.workspace.act(task, action, cite),
+    wsBatch: async ({ task, batch, maxChars }) => hub.workspace.batch(task, batch, maxChars),
   };
 }
 
@@ -181,6 +191,7 @@ export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = 
     wsSay: g(ops.wsSay),
     wsFiles: g(ops.wsFiles),
     wsAct: g(ops.wsAct),
+    wsBatch: g(ops.wsBatch),
     onAvailable: (cb) => on('agent.available', () => cb()),
     onApprovalAnswered: (cb) => on('agent.approvalAnswered', (a) => cb(a as ApprovalAnswer)),
     onRevoked: (cb) => on('agent.revoked', (p) => cb(p as { token: number; host: string })),

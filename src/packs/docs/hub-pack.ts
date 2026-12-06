@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { newId } from '../../kernel/common/ids.ts';
-import type { CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { AgentNotice, CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
 import { chatJson, describeKind, keyEnvFor, LlmError, PROVIDERS, type ErrorKind } from './llm.ts';
@@ -111,6 +111,13 @@ function toBatch(r: Row): DocsBatch {
 
 function bad(message: string): RpcError {
   return new RpcError(RpcErrorCode.invalidParams, message);
+}
+
+/** 给 agent 看的输出：长文字字段截断。 */
+function clipValues(o: Record<string, unknown>, max: number): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(o)) out[k] = typeof v === 'string' && v.length > max ? `${v.slice(0, max)}…（共 ${v.length} 字）` : v;
+  return out;
 }
 
 export class DocsHubPack implements HubPack {
@@ -411,17 +418,10 @@ export class DocsHubPack implements HubPack {
     const items = data?.items ?? [];
     const failed = items.filter((i) => i.status === 'failed');
     const ok = items.filter((i) => i.status === 'ok').length;
-    ctx.emit({
-      type: DocsEvents.batchFinished,
-      severity: 'info',
-      dedupeKey: `docs:batch:${event.subject.job}:finished`,
-      subject: { job: event.subject.job },
-      payload: { batch: b.id, name: b.name, state, title: m.title, ok, failed: failed.length, total: data?.total ?? b.total },
-      owner: b.owner,
-      user: b.user,
-    });
     // 常设授权（W2）：批次正常结束但有失败项时，依据 retry.format（全部是格式错误）或 docs.redo 授权自动只重做失败项
+    // （先决定重做再发结束事件：已经自动重做时，这次结束不叫醒工作区 agent，等重做结束再叫醒，V2）
     let redo: string | undefined;
+    let redoJob: string | undefined;
     if (state === 'completed' && failed.length > 0 && b.jobIds.length < MAX_AUTO_JOBS && ctx.useGrant !== undefined) {
       const kinds = new Set(failed.map((i) => i.result?.errorKind ?? 'model'));
       const allFormat = kinds.size === 1 && kinds.has('format');
@@ -432,13 +432,97 @@ export class DocsHubPack implements HubPack {
       if (g !== undefined) {
         try {
           const r = await this.resumeBatch(b.id, true, ctx);
-          redo = `已依据授权 ${g.id} 自动重做失败的 ${failed.length} 份（作业 ${String(r['jobId'])}）。`;
+          redoJob = String(r['jobId']);
+          redo = `已依据授权 ${g.id} 自动重做失败的 ${failed.length} 份（作业 ${redoJob}）。`;
         } catch (error) {
           redo = `依据授权 ${g.id} 自动重做失败：${error instanceof Error ? error.message : String(error)}`;
         }
       }
     }
+    const kinds: Record<string, number> = {};
+    for (const i of failed) {
+      const k = i.result?.errorKind ?? 'model';
+      kinds[k] = (kinds[k] ?? 0) + 1;
+    }
+    const payload: Record<string, unknown> = { batch: b.id, name: b.name, state, title: m.title, ok, failed: failed.length, total: data?.total ?? b.total, kinds };
+    if (redoJob !== undefined) payload['redoJob'] = redoJob;
+    if (data === undefined) payload['unread'] = true;
+    ctx.emit({
+      type: DocsEvents.batchFinished,
+      severity: 'info',
+      dedupeKey: `docs:batch:${event.subject.job}:finished`,
+      subject: { job: event.subject.job },
+      payload,
+      owner: b.owner,
+      user: b.user,
+    });
     ctx.notify({ ...m, body: redo === undefined ? m.body : `${redo}\n${m.body}`, dedupeKey: `docs:batch:${event.subject.job}`, owner: b.owner });
+  }
+
+  /**
+   * 批次结束给工作区 agent 的系统消息（V2）；只有 agent 自己发起的批次才叫醒（由 hub 核对 ref）。
+   * 已依据授权自动重做失败项时这次不叫醒（null），等重做结束。
+   */
+  agentNotice(event: AoEvent): AgentNotice | null | undefined {
+    if (event.type !== DocsEvents.batchFinished) return undefined;
+    const p = event.payload;
+    if (typeof p['redoJob'] === 'string') return null;
+    const batch = String(p['batch']);
+    const name = String(p['name'] ?? batch);
+    const state = String(p['state'] ?? '');
+    const ok = Number(p['ok'] ?? 0);
+    const failed = Number(p['failed'] ?? 0);
+    const total = Number(p['total'] ?? 0);
+    const kinds = (p['kinds'] ?? {}) as Record<string, number>;
+    const why = Object.entries(kinds)
+      .map(([k, n]) => `${describeKind(k as ErrorKind)} ${n} 份`)
+      .join('，');
+    const pending = total - ok - failed;
+    let head: string;
+    if (state === 'killed') head = `批量处理「${name}」已停止：${ok}/${total} 份完成`;
+    else if (pending > 0) head = `批量处理「${name}」中止：${ok}/${total} 份完成（${String(p['title'] ?? state)}）`;
+    else head = `批量处理「${name}」完成：${ok}/${total} 份成功`;
+    if (failed > 0) head += `，${failed} 份失败（${why}）`;
+    const next =
+      p['unread'] === true
+        ? '结果暂时读不到，稍后用 ws_batch get 再试。'
+        : `用 ws_batch（op=get，batch=${batch}）读每份的结果，再按用户原来的要求继续（例如用 ws_write 写成绩表）。${failed > 0 ? '失败的可以告诉用户，或在用户要求 / 有授权时用 ws_batch redo 重做。' : ''}`;
+    return { ref: batch, kind: 'batch', text: `[系统] ${head}；批次 ${batch}。${next}` };
+  }
+
+  /** 工作区 agent 读批次结果（V2）：只限本任务的批次；每份给出状态、生效的输出（含审阅修改）或错误，总长度有上限。 */
+  workspaceRead(task: string, kind: string, id: string, opts: { maxChars?: number }, ctx: PackContext): Promise<Record<string, unknown>> | undefined {
+    if (kind !== 'batch') return undefined;
+    return (async () => {
+      const b = this.batch(id);
+      if (b.owner !== task) throw bad(`batch ${id} does not belong to this workspace`);
+      const d = await this.getBatch(b.id, ctx);
+      const max = opts.maxChars ?? 24_000;
+      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown>; review?: ReviewState })[];
+      const out: Record<string, unknown>[] = [];
+      let used = 0;
+      let omitted = 0;
+      for (const it of items) {
+        const row: Record<string, unknown> = { index: it.index, file: it.label, path: it.path, status: it.status };
+        if (it.effective !== undefined) row['output'] = clipValues(it.effective, 1_500);
+        if (it.status === 'failed') {
+          row['error'] = String(it.result?.error ?? '').slice(0, 300);
+          row['errorKind'] = it.result?.errorKind ?? 'model';
+        }
+        if (it.review !== undefined) row['review'] = it.review.status;
+        const size = JSON.stringify(row).length;
+        if (used + size > max) {
+          omitted++;
+          continue;
+        }
+        used += size;
+        out.push(row);
+      }
+      const fields = Object.keys(((d['schema'] ?? {}) as { properties?: Record<string, unknown> }).properties ?? {});
+      const r: Record<string, unknown> = { id: b.id, name: b.name, dir: b.dir, counts: d['counts'], job: d['job'], fields, items: out };
+      if (omitted > 0) r['omitted'] = omitted;
+      return r;
+    })();
   }
 
   /** 批次事件的中文描述；批次作业自己的结束事件不再单列（由 docs.batch.finished 代表）。 */

@@ -59,6 +59,8 @@ export interface AoConfig {
       providers?: { id: string; name?: string; baseUrl: string; keyEnv: string; models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[] }[];
       /** 工作区 agent 的 cite 窗口（分钟，默认 30，W3）。 */
       requestWindowMinutes?: number;
+      /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */
+      maxAutoWakes?: number;
       dailyBudgetUsd?: number;
       maxWakesPerTaskPerDay?: number;
       runTimeoutMinutes?: number;

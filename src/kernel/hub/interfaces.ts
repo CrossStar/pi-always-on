@@ -113,6 +113,8 @@ export interface HubPack {
   readonly grantActions?: readonly GrantActionDef[];
   /** 审批动作 → 授权类别（hub 发起审批前据此找授权）；不认识的动作返回 undefined。 */
   grantFor?(action: Record<string, unknown>, ctx: PackContext): GrantMapping | undefined;
+  /** 读本包管理的、属于某个任务的对象给工作区 agent（V2；例如 kind = 'batch' 的批次结果）；不认识返回 undefined。 */
+  workspaceRead?(task: string, kind: string, id: string, opts: { maxChars?: number }, ctx: PackContext): Promise<Record<string, unknown>> | undefined;
   /** 事件的中文描述；undefined 表示不认识（交给内核），null 表示不进摘要。 */
   describeEvent?(event: AoEvent, ctx: PackContext): EventLine | null | undefined;
   /** 任务名下还在进行的事（批次、矩阵）；jobs 为这些项已涵盖的作业 ID（内核不再单列）。 */
@@ -121,6 +123,19 @@ export interface HubPack {
   onApprovalTimeout?(approval: Approval, ctx: PackContext): string[] | undefined;
   /** 审批被回答之后（例如恢复因它超时而暂停的矩阵）。 */
   onApprovalAnswered?(approval: Approval, ctx: PackContext): void;
+  /**
+   * 自己的“后台工作结束”事件给工作区 agent 的通知（V2）：ref 为 agent 发起的对象（例如批次 ID），
+   * 只有这个对象是 agent 用工作区工具发起的，hub 才叫醒 agent。undefined：不认识；null：认识但这次不叫醒。
+   */
+  agentNotice?(event: AoEvent, ctx: PackContext): AgentNotice | null | undefined;
+}
+
+/** 包给 agent 的结束通知：ref 为 agent 发起的对象 ID（例如批次），text 为系统消息（中文，以“[系统]”开头）。 */
+export interface AgentNotice {
+  ref: string;
+  text: string;
+  /** 通知类别（batch / job…），进 kernel.agent.post 的 payload.kind。 */
+  kind: string;
 }
 
 export interface CallerInfo {

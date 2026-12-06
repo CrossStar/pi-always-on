@@ -205,6 +205,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         return hubAgentHostConfig(config.hub.agent, docsModel);
       };
       if (config.hub.agent?.requestWindowMinutes !== undefined) hubConfig.agentRequestWindowMs = config.hub.agent.requestWindowMinutes * 60_000;
+      if (config.hub.agent?.maxAutoWakes !== undefined) hubConfig.agentAutoWakeCap = config.hub.agent.maxAutoWakes;
       if (config.hub.agent?.offlineReminderMinutes !== undefined) hubConfig.agentOfflineReminderMs = config.hub.agent.offlineReminderMinutes * 60_000;
       hub = new HubService(hubConfig);
       hubRef = hub;
@@ -363,6 +364,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
     // agent 角色（本机没有 hub：模式 B 拨号到 client.hub，模式 A 等 hub 连进来）
     if (config.roles.includes('agent') && !config.roles.includes('hub')) {
       locks.push(InstanceLock.acquire(join(home, 'agent.lock')));
+      // agent 的模型调用从 AO_PROXY 读代理设置（V2）：独立 agent 角色也按本机 config.proxy 设置
+      if (config.proxy !== undefined) process.env['AO_PROXY'] = config.proxy;
       const role = await startAgentRole({ home, config, version: VERSION, log, common: common('agent') });
       servers.push(role.server);
       agent = role;

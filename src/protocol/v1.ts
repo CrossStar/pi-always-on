@@ -729,6 +729,11 @@ export const METHODS = {
     WsActResult,
     'spend：在场或 cite 有效→直接做，否则先找授权再发审批；redo：cite 或授权；stop：只看授权；写文件只到 输出/ outputs/；提议授权总是审批',
   ),
+  'agent.wsBatch': m(
+    Type.Object({ token: Opt(Int), task: Str, batch: Str, maxChars: Opt(Int) }),
+    OpenObject,
+    '读本工作区的批次结果（V2）：{ id, name, dir, counts, job, fields, items: [{ index, file, path, status, output?, error?, errorKind?, review? }], omitted? }；只能读属于本任务的批次，总长度有上限',
+  ),
 
   // 科研包（research.*）：只对已 session.hello 的连接开放
   'research.autonomy.draft': m(Type.Object({ profile: AutonomyProfile }), Type.Object({ hash: Str, errors: StrList, summary: Str })),

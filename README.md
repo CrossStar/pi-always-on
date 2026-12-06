@@ -250,7 +250,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 
 | 工具 | 风险 | 什么时候直接做 |
 |---|---|---|
-| `ws_files` 列目录 / 读文件，`ws_brief read`，`ao_inspect` | read | 直接做；路径限工作区文件夹，或你在对话里给过的绝对路径 |
+| `ws_files` 列目录 / 读文件，`ws_batch get` 读批次结果，`ws_brief read`，`ao_inspect` | read | 直接做；路径限工作区文件夹，或你在对话里给过的绝对路径 |
 | `ws_batch start/resume`、`ws_run submit`（要给类别）、`ws_timer create/cancel` | spend | 你在场时；你不在时，有匹配授权（`docs.batch`、`submit.<类别>`、`timer.create`）就做并记一次使用；或者你**本人**在这段对话里 30 分钟内明确要求了正是这件事（agent 引用你的那条消息和原话，hub 核对；每条消息每类动作只算一次）；否则发审批卡 |
 | `ws_batch redo`（只重做失败项） | reversible | 有授权 `docs.redo`，或你刚明确要求；否则审批 |
 | `ws_run stop` | irreversible | 只看授权 `stop`，否则审批 |
@@ -258,6 +258,19 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
 
 提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
+
+**做完接着做**（V2）。“把作文批改一下，做成成绩表”：agent 开始批量处理后结束这一轮；批次结束时 hub 把结果作为一条系统通知交给它（“[系统] 批量处理「作文批改」完成：3/3 份成功；批次 b_…；用 ws_batch get 读结果…”），它读结果、用 `ws_write` 写 `输出/成绩表.csv`，再告诉你。会叫醒它的只有它自己的事：
+
+| 事件 | 条件 |
+|---|---|
+| 批量处理结束（`docs.batch.finished`，带成功 / 失败数与失败原因） | 批次是 agent 用工具开始或续跑的（直接做、你批准后、依据授权都算）；依据授权自动重做失败项时，等重做结束才叫醒 |
+| 作业结束（`research.job.terminal`） | 作业是 agent 用 `ws_run` 提交的 |
+| 审批被回答（批准 / 拒绝 / 过期） | 审批是 agent 在工作区里发起的；拒绝时它会说明接下来怎么办，不会再申请同一件事 |
+| 授权用完或到期 | 这个工作区用过 agent（你给它发过消息） |
+
+你自己在桌面或 pi 里开始的批次与作业不会叫醒它；这些事件也不再让值班对话另跑一轮。防空转：没有你的新消息时，最多连续自动叫醒 5 次（`hub.agent.maxAutoWakes`），之后在对话里说一句、通知你一次，不再叫醒，你回任意一条消息就恢复；每天的唤醒上限与预算照常计算。
+
+agent 的模型调用同样走出站代理（`config.proxy` / `setup.proxy.set`，没设时看 `HTTPS_PROXY` / `ALL_PROXY`），运行中改设置立即生效；宿主在别的机器上时用那台机器的 `config.proxy`。
 
 ## 5. 速查
 
@@ -341,7 +354,7 @@ ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gat
     "agent": { "enabled": false }
   },
   "gateway": { "enabled": false },
-  "proxy": "socks5h://127.0.0.1:7890",  // 出站代理：hub 连中继、调用模型接口、批量处理都经它；http:// 或 socks5(h)://，可带 user:pass@；
+  "proxy": "socks5h://127.0.0.1:7890",  // 出站代理：hub 连中继、调用模型接口（含后台 agent）、批量处理都经它；http:// 或 socks5(h)://，可带 user:pass@；
                                         // "direct" 表示不用代理；不写时看 HTTPS_PROXY / ALL_PROXY，NO_PROXY 照常生效，本机地址始终直连  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
   "relay": { "url": "wss://relay.example.com/v1" },  // 可选：手机中继（§4.9）；不写则不连中继
   "client": { "hub": { "ssh": "lab-desktop" } }   // 只在“本机不跑 hub、连别处的 hub”时写
@@ -420,6 +433,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
 | 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
+| V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

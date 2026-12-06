@@ -113,6 +113,8 @@ export interface WorkspaceHub {
   callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
   locateJob(raw: string): Promise<{ exec: string; id: string }>;
   requestWindowMs(): number;
+  /** 读包管理的、属于任务的对象（例如批次结果，V2）。 */
+  workspaceRead(task: string, kind: string, id: string, opts: { maxChars?: number }): Promise<Record<string, unknown>>;
 }
 
 function bad(message: string): RpcError {
@@ -253,6 +255,14 @@ export class WorkspaceActions {
     const root = t.project !== undefined && inside(path, resolve(t.project)) ? resolve(t.project) : resolve(path, '..');
     const r = await this.#hub.callExec<{ text: string; size: number; truncated: boolean }>(exec, 'exec.fileRead', { project: root, path: relative(root, path).split(sep).join('/'), maxBytes: limit });
     return { path, text: r.text, size: r.size, truncated: r.truncated };
+  }
+
+  /** 读本工作区的批次结果（read 级，直接做；V2）：计数与每份的输出（截断）。只能读属于本任务的批次。 */
+  async batch(taskId: string, batch: string, maxChars: number | undefined): Promise<Record<string, unknown>> {
+    const t = this.#task(taskId);
+    const id = str(batch, 'batch', 120);
+    const limit = Math.max(2_000, Math.min(maxChars ?? 24_000, 60_000));
+    return this.#hub.workspaceRead(t.id, 'batch', id, { maxChars: limit });
   }
 
   // -------------------------------------------------------------------------------------------

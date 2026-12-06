@@ -95,6 +95,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     wsSay: (p) => api.wsSay(p),
     wsFiles: (p) => api.wsFiles(p),
     wsAct: (p) => api.wsAct(p),
+    wsBatch: (p) => api.wsBatch(p),
   };
 
   function serial(fn: () => Promise<void>): Promise<void> {

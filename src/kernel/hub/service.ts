@@ -15,6 +15,7 @@ import { Conversation, type AgentMessage, type MessageRole } from './conversatio
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
 import { DEFAULT_REQUEST_WINDOW_MS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
+import { AgentWake } from './agent-wake.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 
 export interface HubConfig {
@@ -38,6 +39,8 @@ export interface HubConfig {
   agentHostConfigFn?: () => Record<string, unknown> | undefined;
   /** 工作区 agent 的 cite 窗口：用户的消息在这么久之内才算“刚要求过”（毫秒，默认 30 分钟，W3）。 */
   agentRequestWindowMs?: number;
+  /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */
+  agentAutoWakeCap?: number;
   /** 会话离线多久后，它负责的事件转给 agent（毫秒）。 */
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
@@ -96,6 +99,8 @@ export class HubService implements WorkspaceHub {
   readonly agentDuty: AgentDuty;
   /** 后台 agent 的工作区动作（W3）。 */
   readonly workspace: WorkspaceActions;
+  /** 后台工作结束时叫醒工作区 agent（V2）。 */
+  readonly agentWake: AgentWake;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -121,6 +126,27 @@ export class HubService implements WorkspaceHub {
       log: (line) => this.#log(line),
     });
     this.workspace = new WorkspaceActions(this);
+    this.agentWake = new AgentWake(
+      {
+        store: this.store,
+        emit: (e) => this.emit(e),
+        say: (task, role, text, card) => this.say(task, role, text, card),
+        notify: (m) => this.notify(m),
+        packNotice: (event) => {
+          for (const pack of this.#packs) {
+            try {
+              const n = pack.agentNotice?.(event, this.#ctx());
+              if (n !== undefined) return n;
+            } catch (error) {
+              this.#log(`[pack] ${pack.name} agentNotice failed: ${error instanceof Error ? error.message : String(error)}`);
+            }
+          }
+          return undefined;
+        },
+        workspaceEnabled: () => this.agent?.workspace === true,
+      },
+      config.agentAutoWakeCap === undefined ? {} : { cap: config.agentAutoWakeCap },
+    );
     for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open);
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
@@ -305,12 +331,11 @@ export class HubService implements WorkspaceHub {
         this.#log(`[pack] ${pack.name} onEvent failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    // agent 在工作区里设的提醒到点：叫醒这个工作区的 agent（W3；命令定时器只跑命令）
-    if (event.type === EventTypes.timerDue && event.subject.timer !== undefined && event.payload['error'] === undefined && this.agent?.workspace === true) {
-      const task = this.store.kvGet('agent-timer', event.subject.timer);
-      if (task !== undefined && task === event.owner && event.payload['kind'] !== 'command') {
-        this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:${event.id}`, subject: { timer: event.subject.timer }, payload: { timer: event.subject.timer, text: event.payload['text'] }, owner: task, user: event.user });
-      }
+    // 与工作区 agent 有关的结束事件（批次、作业、审批答复、授权结束）与它设的提醒到点：叫醒这个工作区的 agent（W3、V2）
+    try {
+      this.agentWake.onEvent(event);
+    } catch (error) {
+      this.#log(`[agent-wake] ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
@@ -928,7 +953,8 @@ export class HubService implements WorkspaceHub {
     if (typeof ws === 'string' && isTaskId(ws)) {
       const r = result as { id?: unknown } | undefined;
       if (action['type'] === 'submit' && typeof r?.id === 'string') this.store.indexJob(r.id, this.resolveExec(String(action['exec'])));
-      if (action['type'] === 'timer.create' && typeof r?.id === 'string') this.store.kvSet('agent-timer', r.id, ws);
+      // 登记 agent 发起的批次 / 作业 / 定时器：结束或到点时叫醒它（V2）
+      this.agentWake.recordWork(ws, action, result);
       try {
         const c = resultCard(action, result);
         if (c !== undefined) this.say(ws, 'agent', c.text, c.card);
@@ -1025,6 +1051,15 @@ export class HubService implements WorkspaceHub {
 
   requestWindowMs(): number {
     return this.config.agentRequestWindowMs ?? DEFAULT_REQUEST_WINDOW_MS;
+  }
+
+  /** 工作区 agent 读包管理的对象（例如批次结果，V2）；没有包认识时报错。 */
+  async workspaceRead(task: string, kind: string, id: string, opts: { maxChars?: number }): Promise<Record<string, unknown>> {
+    for (const pack of this.#packs) {
+      const r = pack.workspaceRead?.(task, kind, id, opts, this.#ctx());
+      if (r !== undefined) return r;
+    }
+    throw new RpcError(RpcErrorCode.invalidParams, `nothing on this hub can read ${kind} ${id}`);
   }
 
   /** 作业 ID（可以是短 ID）所在的 exec。 */
@@ -1661,6 +1696,7 @@ export class HubService implements WorkspaceHub {
         // 工作区 agent（W3）：消息作为事件交给 agent 队列，宿主认领后在这个工作区的对话里处理；
         // 回答与卡片经 agent.message 推送。用户可以发完就走，宿主暂时离线时上线后再处理。
         const t = this.store.task(task)!;
+        this.agentWake.userSpoke(task);
         this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:msg:${message.id}`, subject: {}, payload: { message: message.id, text, via }, owner: task, user: t.user });
         if (!this.agentDuty.online) {
           const note = this.say(task, 'system', '后台 agent 暂时不在线：消息已保存，它上线后会接着处理。');

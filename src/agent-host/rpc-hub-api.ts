@@ -226,6 +226,9 @@ export class RpcHubApi implements DutyHubApi {
     // 批次准备、提交作业可能要一会儿
     return this.#guarded('agent.wsAct', params as unknown as Record<string, unknown>, 300_000);
   }
+  wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>> {
+    return this.#guarded('agent.wsBatch', params);
+  }
 
   close(): void {
     this.#closed = true;

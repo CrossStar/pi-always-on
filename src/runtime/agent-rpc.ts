@@ -87,6 +87,7 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   });
   guarded('agent.wsFiles', (p) => ops.wsFiles(p as unknown as Parameters<AgentOps['wsFiles']>[0]));
   guarded('agent.wsAct', (p) => ops.wsAct(p as unknown as Parameters<AgentOps['wsAct']>[0]));
+  guarded('agent.wsBatch', (p) => ops.wsBatch({ task: String(p['task']), batch: String(p['batch'] ?? ''), ...(typeof p['maxChars'] === 'number' ? { maxChars: p['maxChars'] } : {}) }));
 
   // 会话侧：迁移宿主（/ao agent move）。宿主连接不能调用。
   h.set('agent.move', async (params, ctx) => {

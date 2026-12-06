@@ -451,6 +451,8 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   await host.call('agent.wsFiles', { token, task: taskId, op: 'list' });
   await host.call('agent.wsFiles', { token, task: taskId, op: 'read', path: 'notes.txt' });
   await host.callError('agent.wsFiles', { token, task: taskId, op: 'read', path: '/etc/passwd' }, /outside the workspace folder/);
+  // 批次结果（V2）：只能读本工作区的批次
+  await host.callError('agent.wsBatch', { token, task: taskId, batch: 'b_missing' }, /unknown batch/);
   const wrote = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: '输出/契约.md', content: '# 契约\n' } });
   assert.equal(wrote.status, 'done');
   await host.callError('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: 'notes.txt', content: 'x' } }, /only allowed under/);

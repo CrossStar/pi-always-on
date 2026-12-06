@@ -130,6 +130,17 @@ function history(task: string): { id: number; role: string; text: string; card?:
   return hub.conversation.history(task, undefined, 200).messages;
 }
 
+/** 等 agent 队列清空、所有运行结束（批次结束会叫醒 agent，V2）。 */
+async function settle(): Promise<void> {
+  await until(() => hub.store.pendingCount('agent') === 0, 'agent queue drained');
+  await host.whenSettled();
+}
+
+/** 被后台结果叫醒时的回答：按输入里的通知内容回答（几条通知可能合在一次输入里）。 */
+function onNotice(reply: (input: string) => string): (context: unknown) => ReturnType<typeof fauxAssistantMessage> {
+  return (context) => fauxAssistantMessage(reply(JSON.stringify(context)));
+}
+
 function lastUserId(task: string): number {
   return history(task).filter((m) => m.role === 'user').at(-1)!.id;
 }
@@ -154,6 +165,8 @@ test('“批改这个文件夹” → ws_batch citing the user → batch card, j
       );
     },
     fauxAssistantMessage('已开始批改「三班作文」，共 3 份；完成后结果会出现在这里。'),
+    // 批次结束后被叫醒（V2）
+    onNotice((ctx) => (/ao-system-notice[^]*三班作文[^]*3\/3/.test(ctx) ? '「三班作文」批改完成：3/3 份。' : `unexpected: ${ctx.slice(-200)}`)),
   ]);
   const posted = await call<{ agent: boolean; note?: unknown }>(ui, 'agent.post', { task, text: '按我的标准批改这个文件夹里的作文（作文/ 下面）' });
   assert.equal(posted.agent, true);
@@ -183,6 +196,9 @@ test('“批改这个文件夹” → ws_batch citing the user → batch card, j
   await until(() => history(task).some((m) => m.card?.['type'] === 'batch' && m.card['state'] === 'completed'), 'batch finished card');
   const done = history(task).find((m) => m.card?.['state'] === 'completed')!;
   assert.equal(done.card!['ok'], 3);
+  // 批次是 agent 发起的：结束时叫醒它，它接着回答（V2）
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text === '「三班作文」批改完成：3/3 份。'), 'agent woken by the finished batch');
+  await settle();
 });
 
 test('away without a grant and without a request: the spend tool raises an approval card instead of acting; approving runs it', async () => {
@@ -190,6 +206,9 @@ test('away without a grant and without a request: the spend tool raises an appro
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall('ws_batch', { op: 'start', name: '四班作文', instruction: '打分', fields: ESSAY_FIELDS, dir: '作文' }), toolUse),
     fauxAssistantMessage('要开始批量处理需要你点一下批准。'),
+    // 审批通过、批次结束都会叫醒 agent（V2；两条通知可能合在一次输入里）
+    onNotice((ctx) => (ctx.includes('完成：3/3') ? '四班批改完成。' : ctx.includes('用户批准了') ? '已按你的批准开始。' : 'unexpected')),
+    onNotice((ctx) => (ctx.includes('完成：3/3') ? '四班批改完成。' : 'unexpected')),
   ]);
   await call(fakePeer({ clientClass: 'local-ui' }), 'agent.post', { task, text: '这些作文大概要多久能改完？' });
   await until(() => history(task).some((m) => m.role === 'agent' && m.text.includes('批准')), 'agent reply');
@@ -203,6 +222,8 @@ test('away without a grant and without a request: the spend tool raises an appro
   await call(pi, 'approvals.answer', { id: pending[0]!.id, decision: 'approved' });
   await until(() => docs.batches().some((b) => b.owner === task), 'batch started after approval');
   await until(() => history(task).some((m) => m.card?.['type'] === 'batch' && m.card['state'] === 'started'), 'batch card after approval');
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text === '四班批改完成。'), 'agent woken by the finished batch');
+  await settle();
 });
 
 test('with a matching grant the agent acts while the user is away, and the grant use is recorded', async () => {
@@ -211,6 +232,7 @@ test('with a matching grant the agent acts while the user is away, and the grant
   faux.setResponses([
     fauxAssistantMessage(fauxToolCall('ws_batch', { op: 'start', name: '五班作文', instruction: '打分', fields: ESSAY_FIELDS, dir: '作文' }), toolUse),
     fauxAssistantMessage('已依据授权开始处理。'),
+    onNotice((ctx) => (ctx.includes('完成：3/3') ? '五班批改完成。' : 'unexpected')),
   ]);
   await call(fakePeer({ clientClass: 'local-ui' }), 'agent.post', { task, text: '作文都交齐了' });
   await until(() => history(task).some((m) => m.role === 'agent' && m.text === '已依据授权开始处理。'), 'agent reply');
@@ -223,6 +245,8 @@ test('with a matching grant the agent acts while the user is away, and the grant
   const a = hub.store.approvals().filter((x) => x.owner === task);
   assert.equal(a.length, 1);
   assert.equal(a[0]!.answerVia, `grant:${g.id}`);
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text === '五班批改完成。'), 'agent woken by the finished batch');
+  await settle();
 });
 
 test('ws_write refuses paths outside 输出/ or outputs/ and writes a new file inside', async () => {
