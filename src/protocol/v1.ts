@@ -398,6 +398,16 @@ export interface MethodSchema {
   description?: string;
 }
 
+/** 已配对的手机（中继渠道，gateway.md §9）；不含任何密钥。 */
+export const Device = Type.Object({
+  id: Str,
+  name: Str,
+  platform: Str,
+  pairedAt: Ms,
+  lastSeenAt: Nullable(Ms),
+  revokedAt: Nullable(Ms),
+});
+
 const m = (params: TSchema, result: TSchema, description?: string): MethodSchema => (description === undefined ? { params, result } : { params, result, description });
 
 /** 方法名 → { params, result }。params 全部字段可选时，客户端也可以不传 params。 */
@@ -644,6 +654,27 @@ export const METHODS = {
     Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
     Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
   ),
+
+  // 设备配对（中继渠道，gateway.md §9）：只对 pi 与 local-ui 开放，手机（remote-device）不能调用
+  'setup.devices.pair': m(
+    Empty,
+    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str }),
+    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret',
+  ),
+  'setup.devices.confirm': m(
+    Type.Object({ slot: Str, accept: Bool }),
+    Type.Object({ ok: Bool, accepted: Bool, device: Opt(Device) }),
+    'answer a devices.pairing request after the user compared the confirmation codes',
+  ),
+  'setup.devices.list': m(
+    Empty,
+    Type.Object({ relay: Type.Object({ url: Nullable(Str), connected: Bool, hub: Nullable(Str) }), devices: Type.Array(Device) }),
+  ),
+  'setup.devices.revoke': m(
+    Type.Object({ id: Str }),
+    Type.Object({ ok: Bool, device: Device }),
+    'wipe the session key, close the device session and ask the relay to drop the route and mailbox',
+  ),
 } satisfies Record<string, MethodSchema>;
 
 export type MethodName = keyof typeof METHODS;
@@ -687,6 +718,8 @@ export const NOTIFICATIONS = {
   'agent.available': Empty,
   'agent.approvalAnswered': Type.Object({ id: Str, status: ApprovalStatus, result: Opt(Type.Unknown()) }),
   'agent.revoked': Type.Object({ token: Int, host: Str }),
+  /** 手机扫码后请求配对（只发给 local-ui）：桌面显示确认码，用户核对后调用 setup.devices.confirm。 */
+  'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str }),
 } satisfies Record<string, TSchema>;
 
 export type NotificationName = keyof typeof NOTIFICATIONS;
@@ -710,7 +743,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   Severity, Presence, Scope, Risk, ApprovalStatus, ApprovalKind, JobState, JobCategory, Verdict, FailureClass, ChangedKind,
   EventSubject, AoEvent, JobSpec, Job, JobListItem, JobDetail, LogRead, Approval, Duty, Timer, Digest, TaskView, TaskBinding,
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
-  RunSpecParams, MatrixSpecParams, DesktopNotification,
+  RunSpecParams, MatrixSpecParams, DesktopNotification, Device,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
 };
 

@@ -24,12 +24,17 @@ import { LogFollower } from '../src/kernel/hub/client-feed.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 import { METHODS, NOTIFICATIONS, protocolDocument } from '../src/protocol/v1.ts';
 import { docx, ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
+import { FakeRelay } from './fixtures/fake-relay.ts';
+import { createIdentity } from '../src/kernel/relay/protocol/crypto.ts';
+import { parseInvite, sealJoin } from '../src/kernel/relay/protocol/messages.ts';
+import { RelayConnection } from '../src/kernel/relay/protocol/connection.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
 let home: string;
 let info: GatewayInfoFile;
 let cwd: string;
+let relay: FakeRelay;
 
 type Note = { method: string; params: unknown };
 const methodSchemas = METHODS as Record<string, { params: TSchema; result: TSchema }>;
@@ -147,6 +152,7 @@ const isEvent = (n: Note, type: string, job?: string): boolean => {
 
 before(async () => {
   execFileSync(process.execPath, [join(root, 'scripts/build.mjs'), '--quiet'], { stdio: 'inherit' });
+  relay = await new FakeRelay().start();
   home = mkdtempSync(join(tmpdir(), 'ao-gw-contract-'));
   cwd = mkdtempSync(join(tmpdir(), 'ao-gw-contract-cwd-'));
   writeFileSync(join(cwd, 'notes.txt'), 'hello contract\n');
@@ -159,6 +165,7 @@ before(async () => {
       // 闲置 3 秒即视为离开：用来触发 session.presence 通知
       hub: { channels: { console: false }, idleAwayMinutes: 0.05 },
       gateway: { enabled: true },
+      relay: { url: relay.url },
     }),
   );
   daemon = await startDaemon(home, () => {});
@@ -168,6 +175,7 @@ before(async () => {
 after(async () => {
   for (const c of clients) c.close();
   await daemon.shutdown('test');
+  await relay.close();
   const total = Object.keys(METHODS).length;
   const ok = [...covered.values()].filter((v) => v === 'ok').length;
   const errOnly = [...covered].filter(([, v]) => v === 'error').map(([k]) => k);
@@ -435,6 +443,25 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   await host.callError('agent.snapshotRead', { id: 'snap_missing' }, /./);
   await main.call('agent.status');
   host.close();
+});
+
+test('devices (relay channel): pair, devices.pairing, confirm, list, revoke', async () => {
+  const ui = await uiClient('contract-devices');
+  const deadline = Date.now() + 10_000;
+  while (daemon.relay?.connected !== true && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  await ui.call('setup.devices.list');
+  const p = await ui.call<{ uri: string; slot: string }>('setup.devices.pair');
+  const invite = parseInvite(p.uri);
+  const phone = (await createIdentity()).identity;
+  const conn = RelayConnection.connect(invite.relay, 'device', phone);
+  await conn.ready;
+  conn.send({ t: 'pair.join', slot: invite.slot, body: await sealJoin(invite.secret, invite.slot, { deviceId: phone.id, signPub: phone.signPub, dhPub: phone.dhPub, name: '契约手机', platform: 'ios' }) });
+  await ui.waitNote((n) => n.method === 'devices.pairing' && n.params['slot'] === p.slot);
+  await ui.call('setup.devices.confirm', { slot: p.slot, accept: true });
+  await ui.call('setup.devices.list');
+  await ui.call('setup.devices.revoke', { id: phone.id });
+  await ui.callError('setup.devices.revoke', { id: 'missing' }, /unknown device/);
+  conn.close();
 });
 
 test('logs.error: a follower whose reads start failing reports logs.error (LogFollower with an injected reader)', async () => {

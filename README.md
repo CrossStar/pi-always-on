@@ -200,6 +200,16 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 - **审阅**：`docs.review.set { batch, item, status, edits? }`（pending / accepted / edited / rejected）存在 hub；`docs.batch.get` 返回条目、审阅状态和合并修改后的值（`effective`），原值保留。
 - 远端 exec 上跑批次时，key 要在那台机器的 `secrets.env` 里（不随作业传输）。
 
+### 4.9 手机（中继渠道 relay）
+
+手机 App（ao-desk）经一台公共或自建的中继连回 hub：hub 在 NAT 后面也可以，中继只转发密文（ao-desk `design/relay.md`，本仓库 `design/gateway.md` §9）。
+
+- **开启**：`config.json` 写 `"relay": { "url": "wss://<中继>/v1" }`。hub 启动后保持一条到中继的出站连接（断线指数退避重连，日志 `[relay] …`）。首次使用时生成 hub 身份 `<home>/relay/identity.json`（P-256 签名与协商密钥，权限 600）。
+- **配对**（只能在本机：pi 或桌面客户端，手机不能调用 `setup.*`）：`setup.devices.pair` 返回二维码内容 `aodesk://pair?…`（含一次性密钥，10 分钟有效）。手机扫码后桌面收到 `devices.pairing { slot, name, platform, code }`，与手机上显示的 6 位确认码核对一致后调用 `setup.devices.confirm { slot, accept: true }`。`setup.devices.list` 列设备（不含密钥），`setup.devices.revoke { id }` 吊销（清空会话密钥，中继删除路由和离线信箱）。
+- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`。其余方法一律返回 -32003 “not allowed from a phone”。
+- **通知**：`relay` 渠道和飞书、桌面渠道平级（安静时段、在场判断、合并规则相同）：每台设备收到一条密封的 `notification`，推送（APNs/FCM）里只有角标（待处理审批数）和用设备密钥密封的短标题。
+- **存储**：设备登记在 `hub.db` 的 `relay_devices` 表，包括会话密钥原文（hub 重启后手机不用重新配对）和收发序号（拒绝重放）。`hub.db` 和身份文件都在权限 700 的 `<home>` 下，备份或拷贝 `<home>` 时请当作密钥对待。
+
 ## 5. 速查
 
 ### pi 命令
@@ -282,6 +292,7 @@ ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gat
     "agent": { "enabled": false }
   },
   "gateway": { "enabled": false },  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
+  "relay": { "url": "wss://relay.example.com/v1" },  // 可选：手机中继（§4.9）；不写则不连中继
   "client": { "hub": { "ssh": "lab-desktop" } }   // 只在“本机不跑 hub、连别处的 hub”时写
 }
 ```
@@ -355,6 +366,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
 | 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
+| 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

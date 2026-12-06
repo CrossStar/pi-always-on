@@ -12,6 +12,9 @@ import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcSe
 import { HubService } from '../kernel/hub/service.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
+import { RelayHub } from '../kernel/relay/hub-relay.ts';
+import { RelayChannel } from '../kernel/relay/channel.ts';
+import { resolveId } from '../kernel/common/ids.ts';
 import { PROTOCOL_V1 } from '../protocol/v1.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
@@ -65,6 +68,8 @@ export interface Daemon {
   config: AoConfig;
   hub?: HubService;
   exec?: ExecService;
+  /** 手机中继（config.relay；未配置时仍存在，只能列出与吊销设备）。 */
+  relay?: RelayHub;
   servers: RpcServer[];
   shutdown(reason: string): Promise<void>;
 }
@@ -83,6 +88,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   let exec: ExecService | undefined;
   let execHandlers: Map<string, Handler> | undefined;
   let hub: HubService | undefined;
+  let relay: RelayHub | undefined;
   let agent: { close(): Promise<void> } | undefined;
   const agentLinks: { close(): void }[] = [];
   const common = (role: string): Map<string, Handler> =>
@@ -137,8 +143,15 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       let gatewayRef: Gateway | undefined;
       const desktop = config.gateway.enabled ? new DesktopChannel(() => [...(gatewayRef?.peers ?? [])].filter((p) => p.state.get('clientClass') === 'local-ui')) : undefined;
       if (desktop !== undefined) channels.push(desktop);
-      // 飞书（D18、D33）：状态持久化在 hub 数据库，daemon 重启后旧卡片的按钮仍可用
+      // 手机（中继，gateway.md §9）：密封通知 + 只带密封摘要的 wake；角标为待处理审批数
+      let relayRef: RelayHub | undefined;
       let hubRef: HubService | undefined;
+      if (config.relay !== undefined) {
+        channels.push(
+          new RelayChannel({ notifyDevices: (n, o) => relayRef?.notifyDevices(n, o) ?? 0 }, () => hubRef?.store.approvals('pending').length ?? 0),
+        );
+      }
+      // 飞书（D18、D33）：状态持久化在 hub 数据库，daemon 重启后旧卡片的按钮仍可用
       if (config.hub.channels.feishu !== undefined) {
         try {
           channels.push(
@@ -176,6 +189,29 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       hub = new HubService(hubConfig);
       hubRef = hub;
       const hubForPeers = hub;
+      // 设备配对与手机 RPC（remote-device）：setup.devices.* 并入 handler 表（pi 与 local-ui 可用）
+      let hubHandlersRef: ReadonlyMap<string, Handler> = new Map();
+      relay = new RelayHub({
+        home,
+        db: hub.store.db,
+        ...(config.relay === undefined ? {} : { url: config.relay.url }),
+        hubName: hostname(),
+        handlers: () => hubHandlersRef,
+        approvals: {
+          lookup: (id) => {
+            const resolved = resolveId(id, hubForPeers.store.approvals().map((a) => a.id)) ?? id;
+            const a = hubForPeers.store.approval(resolved);
+            return a === undefined ? undefined : { id: a.id, kind: a.kind };
+          },
+          answer: (id, decision, via) => hubForPeers.answerApproval(id, decision, via),
+        },
+        notifyLocal: (method, params) => {
+          for (const p of gatewayRef?.peers ?? []) if (p.state.get('clientClass') === 'local-ui' && !p.isClosed) p.notify(method, params);
+        },
+        protocol: PROTOCOL_V1,
+        log,
+      });
+      relayRef = relay;
       // /ao peers add：运行时加入远端 exec，先部署并连通，成功后才写进 config.json
       const peersAdd: Handler = async (p) => {
         const q = (p ?? {}) as { name?: unknown; ssh?: unknown; home?: unknown; node?: unknown; makeDefault?: unknown };
@@ -200,7 +236,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         log(`[peer] ${name} added (ssh ${ssh})${q.makeDefault === true ? ' as default exec' : ''}`);
         return { ok: true, saved: true, default: q.makeDefault === true };
       };
-      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ['peers.add', peersAdd] as const]);
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const]);
+      hubHandlersRef = hubHandlers;
       servers.push(await listen(socketAddress(home, 'hub'), hubHandlers));
       await hub.start();
       // 本机网关（gateway.md）：图形客户端与 pi 终端共用同一套 handler
@@ -243,6 +280,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           }
         }
       }
+      // 中继连接在 handler 表与网关就绪之后启动：恢复的设备会话要用到它们
+      await relay.start();
       log(`[hub] ready execs=${Object.keys(execs).join(',') || '(none)'} default=${config.hub.defaultExec}`);
     }
     // agent 角色（本机没有 hub：模式 B 拨号到 client.hub，模式 A 等 hub 连进来）
@@ -266,6 +305,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       stopping = true;
       log(`[daemon] shutting down (${reason})`);
       for (const s of servers) await s.close();
+      await relay?.close();
       for (const l of agentLinks) l.close();
       await agent?.close();
       await hub?.close();
@@ -275,6 +315,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
     },
   };
   if (hub !== undefined) daemon.hub = hub;
+  if (relay !== undefined) daemon.relay = relay;
   if (exec !== undefined) daemon.exec = exec;
   return daemon;
 }

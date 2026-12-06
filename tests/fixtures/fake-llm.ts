@@ -19,6 +19,9 @@ export class FakeLlm {
   readonly rateOnce = new Set<string>();
   authFail = false;
   delayMs = 0;
+  /** 闸门：设置后，第 holdAfter 个之后到达的请求挂起，直到 release()（测试据此在确定的位置停掉作业）。 */
+  holdAfter: number | undefined;
+  #held: (() => void)[] = [];
   #server: Server | undefined;
   #seen = new Map<string, number>();
   url = '';
@@ -40,8 +43,20 @@ export class FakeLlm {
   }
 
   async close(): Promise<void> {
+    this.release();
     this.#server?.closeAllConnections();
     await new Promise<void>((r) => this.#server?.close(() => r()) ?? r());
+  }
+
+  /** 正挂在闸门上的请求数。 */
+  get blocked(): number {
+    return this.#held.length;
+  }
+
+  /** 打开闸门：放行挂起的请求，之后的请求不再挂起。 */
+  release(): void {
+    this.holdAfter = undefined;
+    for (const go of this.#held.splice(0)) go();
   }
 
   /** 某个标签收到的请求数。 */
@@ -56,6 +71,7 @@ export class FakeLlm {
     const label = /^文件：(.*)$/m.exec(user)?.[1];
     const authStr = Array.isArray(auth) ? auth[0] : auth;
     this.requests.push({ label, auth: authStr, model: body.model, messages: body.messages });
+    if (this.holdAfter !== undefined && this.requests.length > this.holdAfter) await new Promise<void>((r) => this.#held.push(r));
     if (this.delayMs > 0) await new Promise((r) => setTimeout(r, this.delayMs));
     if (this.authFail) return { status: 401, json: { error: { message: 'Authentication Fails, your api key is invalid' } } };
     if (label === undefined) return reply('{"ok": true}');

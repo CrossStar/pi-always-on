@@ -31,6 +31,73 @@ const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
 log(`=== build start | pi-always-on ${pkg.version} | node ${process.version} ===`);
 // 先输出到临时目录，再逐个文件原子 rename 到位：正在运行的 daemon / ao-exec 不会读到缺失或半写的文件
 const dist = join(root, 'dist');
+
+// 并发构建互斥（node --test 并行跑多个测试文件，它们各自调用本脚本）：dist/.build-lock 目录即锁（mkdir 原子）。
+// 持有者进程已不存在或锁超过 LOCK_STALE_MS 视为残留，清掉重试；等待超过 LOCK_WAIT_MS 报错退出。
+// 等到锁时若别的进程在本次开始之后已完成构建，直接复用其结果。
+const LOCK_WAIT_MS = 180_000;
+const LOCK_STALE_MS = 10 * 60_000;
+const lockDir = join(dist, '.build-lock');
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === 'EPERM';
+  }
+};
+let lockHeld = false;
+process.on('exit', () => {
+  if (lockHeld) rmSync(lockDir, { recursive: true, force: true });
+});
+let waited = false;
+mkdirSync(dist, { recursive: true });
+for (const waitStart = Date.now(); ; ) {
+  try {
+    mkdirSync(lockDir);
+    writeFileSync(join(lockDir, 'owner'), `${process.pid}\n`);
+    lockHeld = true;
+    break;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+  let owner = NaN;
+  let age = 0;
+  try {
+    age = Date.now() - statSync(lockDir).mtimeMs;
+    owner = Number.parseInt(readFileSync(join(lockDir, 'owner'), 'utf8'), 10);
+  } catch {
+    // 锁刚被释放，或持有者还没写 owner
+  }
+  const ownerGone = Number.isInteger(owner) && !alive(owner);
+  if (ownerGone || age > LOCK_STALE_MS) {
+    log(`removing stale build lock (owner ${Number.isInteger(owner) ? owner : '?'}${ownerGone ? ' exited' : `, ${Math.round(age / 1000)}s old`})`);
+    rmSync(lockDir, { recursive: true, force: true });
+    continue;
+  }
+  if (!waited) log(`waiting for a concurrent build (pid ${Number.isInteger(owner) ? owner : '?'})`);
+  waited = true;
+  if (Date.now() - waitStart > LOCK_WAIT_MS) {
+    console.error(`${new Date().toTimeString().slice(0, 8)} [build] FAILED: build lock ${lockDir} still held after ${LOCK_WAIT_MS / 1000}s`);
+    console.log('=== build FAILED ===');
+    process.exit(1);
+  }
+  sleepSync(100);
+}
+if (waited) {
+  let builtAt = 0;
+  try {
+    builtAt = statSync(join(dist, 'BUNDLE_SHA256')).mtimeMs;
+  } catch {
+    // 没有完成的构建
+  }
+  if (builtAt >= t0) {
+    log(`a concurrent build finished while waiting; reusing it (bundle sha256 ${readFileSync(join(dist, 'BUNDLE_SHA256'), 'utf8').trim().slice(0, 16)}…)`);
+    log(`=== build SUCCEEDED | total ${((Date.now() - t0) / 1000).toFixed(1)}s ===`);
+    process.exit(0);
+  }
+}
 const staging = join(dist, `.staging-${process.pid}`);
 rmSync(staging, { recursive: true, force: true });
 mkdirSync(join(staging, 'runtime'), { recursive: true });
@@ -108,7 +175,7 @@ try {
 const hash = createHash('sha256');
 const walk = (dir) => {
   for (const name of readdirSync(dir).sort()) {
-    if (name.startsWith('.staging-')) continue;
+    if (name.startsWith('.staging-') || name === '.build-lock') continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) walk(p);
     else if (!name.startsWith('BUNDLE_SHA256')) {

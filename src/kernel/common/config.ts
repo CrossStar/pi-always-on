@@ -65,6 +65,8 @@ export interface AoConfig {
   };
   /** 本机网关（gateway.md）：给图形客户端用的 WebSocket 入口，默认关闭。 */
   gateway: { enabled: boolean; port?: number; allowedOrigins?: string[] };
+  /** 手机中继（gateway.md §9）：设置后 hub 保持一条到中继的出站连接，可以配对手机。url 形如 wss://relay.example.com/v1。 */
+  relay?: { url: string };
   /** 作为客户端时连接的 hub：本机或 ssh。 */
   client: { hub?: { ssh: string; node?: string; home?: string } };
   /** 本机担任 agent 角色时的设置（§16.4）：宿主名、存储目录；模型等配置由 hub 在接任时下发。 */
@@ -113,6 +115,11 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   };
   if (raw.gateway?.port !== undefined) cfg.gateway.port = raw.gateway.port;
   if (raw.gateway?.allowedOrigins !== undefined) cfg.gateway.allowedOrigins = raw.gateway.allowedOrigins;
+  const relayRaw = (raw as { relay?: { url?: unknown } }).relay;
+  if (relayRaw?.url !== undefined) {
+    if (typeof relayRaw.url !== 'string' || !/^wss?:\/\/\S+$/.test(relayRaw.url)) throw new Error(`config.json: relay.url must be a ws:// or wss:// URL (got ${JSON.stringify(relayRaw.url)})`);
+    cfg.relay = { url: relayRaw.url };
+  }
   if (execRaw.maxActiveSchedulerJobs !== undefined) cfg.exec.maxActiveSchedulerJobs = execRaw.maxActiveSchedulerJobs;
   if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;
   if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;

@@ -108,16 +108,18 @@ test('20 files: kill mid-way, resume runs only the remaining items; onlyFailed r
     }
     files.push({ path });
   }
-  llm.delayMs = 120;
+  // 闸门：前 8 个请求正常回答，之后的挂起；在挂起时停掉作业，不依赖运行器快慢
+  llm.holdAfter = 8;
   llm.invalidOnce.add('学生02');
   const created = (await client.call('docs.batch.create', { name: '三班作文', files, instruction: '按评分标准打分，满分 40。', schema: ESSAY_SCHEMA, concurrency: 2 })) as { id: string; jobId: string; total: number; dir: string };
   batchId = created.id;
   assert.equal(created.total, 20);
   assert.ok(!readFileSync(join(created.dir, 'batch.json'), 'utf8').includes(KEY), 'the key is not written into the batch directory');
-  // 跑了几份之后停掉作业
-  await waitFor(async () => ((await getBatch(batchId)).counts.ok >= 5 ? true : undefined));
+  // 跑了几份、其余请求挂在闸门上时停掉作业；停稳之后再放行（挂起的回答发往已退出的进程）
+  await waitFor(async () => ((await getBatch(batchId)).counts.ok >= 5 && llm.blocked >= 1 ? true : undefined));
   await client.call('job.stop', { id: created.jobId });
   const stopped = await waitTerminal(batchId, created.jobId);
+  llm.release();
   assert.equal(stopped.job?.state, 'killed');
   const doneBefore = new Set(stopped.items.filter((i) => i.status !== 'pending').map((i) => i.label));
   assert.ok(doneBefore.size >= 5 && doneBefore.size < 20, `done before resume: ${doneBefore.size}`);
