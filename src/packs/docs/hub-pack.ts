@@ -22,6 +22,8 @@ export interface DocsHubConfig {
   /** 写一条凭据到 secrets.env（原子、600）。 */
   saveSecret(key: string, value: string): void;
   fetchImpl?: typeof fetch;
+  /** 工作区 agent 单独选的厂商与模型（批量处理跟随 agent 时用）。 */
+  agentModel?: () => { provider?: string | undefined; model?: string | undefined } | undefined;
 }
 
 export type ReviewStatus = 'pending' | 'accepted' | 'edited' | 'rejected';
@@ -122,7 +124,13 @@ export class DocsHubPack implements HubPack {
   readonly #models: ModelSettings;
 
   constructor(cfg: DocsHubConfig) {
-    this.#models = new ModelSettings({ home: cfg.home, env: cfg.env, saveSecret: (k, v) => cfg.saveSecret(k, v), ...(cfg.fetchImpl === undefined ? {} : { fetchImpl: cfg.fetchImpl }) });
+    this.#models = new ModelSettings({
+      home: cfg.home,
+      env: cfg.env,
+      saveSecret: (k, v) => cfg.saveSecret(k, v),
+      ...(cfg.fetchImpl === undefined ? {} : { fetchImpl: cfg.fetchImpl }),
+      ...(cfg.agentModel === undefined ? {} : { agentModel: cfg.agentModel }),
+    });
   }
 
   init(ctx: PackContext): void {
@@ -190,7 +198,7 @@ export class DocsHubPack implements HubPack {
     return this.#models.info();
   }
 
-  setModel(p: { provider?: unknown; model?: unknown; baseUrl?: unknown; apiKey?: unknown }): Record<string, unknown> {
+  setModel(p: { provider?: unknown; model?: unknown; baseUrl?: unknown; apiKey?: unknown; inherit?: unknown }): Record<string, unknown> {
     return this.#models.set(p);
   }
 
@@ -613,6 +621,7 @@ export class DocsHubPack implements HubPack {
     h.set('docs.review.set', (p) => this.setReview((p ?? {}) as Record<string, unknown>));
     h.set('docs.models.providers', () => this.#models.providers());
     h.set('docs.models.providers.save', (p) => this.#models.saveProvider((p ?? {}) as Record<string, unknown>));
+    h.set('docs.models.providers.key', (p) => this.#models.setKey((p ?? {}) as { id?: unknown; apiKey?: unknown }));
     h.set('docs.models.providers.remove', (p) => this.#models.removeProvider((p ?? {}) as { id?: unknown }));
     h.set('docs.models.get', () => this.modelInfo());
     h.set('docs.models.set', (p) => this.setModel((p ?? {}) as Record<string, unknown>));

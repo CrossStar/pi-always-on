@@ -413,7 +413,12 @@ export const DocsModelInfo = Type.Object({
   keyPresent: Bool,
   /** key 的末 4 位（例如 …abcd）；完整 key 从不返回。 */
   keyHint: Opt(Str),
+  /** 'agent'：批量处理跟随工作区 agent 的模型（上面的字段是解析结果）。 */
+  inherit: Opt(Type.Literal('agent')),
 });
+
+/** 厂商最近一次测试的结果（只在 key 没换过时返回）。 */
+export const DocsProviderTest = Type.Object({ ok: Bool, at: Ms, model: Str, latencyMs: Int, errorKind: Opt(DocsErrorKind) });
 
 /** 模型厂商（D45）：内置预设（custom false，api 固定）或用户自定义（custom true）。 */
 export const DocsProvider = Type.Object({
@@ -429,6 +434,9 @@ export const DocsProvider = Type.Object({
   custom: Bool,
   keyEnv: Str,
   keyPresent: Bool,
+  /** key 的末 4 位（…abcd）。 */
+  keyHint: Opt(Str),
+  lastTest: Opt(DocsProviderTest),
 });
 
 // 工作区（W2）：常设授权、值守项、离开摘要、任务对话
@@ -1248,16 +1256,22 @@ export const METHODS = {
     DocsProvider,
     'create or update a user-defined provider (id from the name when absent; built-in ids refused); the key goes into secrets.env as AO_LLM_API_KEY_<ID>',
   ),
-  'docs.models.providers.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Type.Literal(true), id: Str }), 'remove a user-defined provider; refused (-32009 conflict) while it is the selected provider'),
+  'docs.models.providers.key': m(
+    Type.Object({ id: Str, apiKey: Type.Union([Str, Type.Null()]) }),
+    DocsProvider,
+    "set (string) or clear (null / '') a provider's key in secrets.env without changing the selected models",
+  ),
+  'docs.models.providers.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Type.Literal(true), id: Str }), "remove a user-defined provider and its key; refused (-32009 conflict) while it is the batch or agent model's provider"),
   'docs.models.get': m(Empty, DocsModelInfo),
   'docs.models.set': m(
-    Type.Object({ provider: Str, model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
+    Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str), inherit: Opt(Type.Literal('agent')) }),
     DocsModelInfo,
-    'api / vision come from the provider; baseUrl only for the legacy provider "custom" (kept as a user-defined provider). the key goes into <home>/secrets.env (mode 600) and the daemon environment; it is never returned',
+    'inherit agent (alone): batch processing follows the workspace agent model (refused, -32009, while the agent follows the batch model). otherwise provider is required; api / vision come from the provider; baseUrl only for the legacy provider "custom" (kept as a user-defined provider). the key goes into <home>/secrets.env (mode 600) and the daemon environment; it is never returned',
   ),
   'docs.models.test': m(
     Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
     Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, api: ModelApi, vision: Bool, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
+    'apiKey defaults to the stored key; the result is remembered per provider (docs.models.providers lastTest) while that key stays',
   ),
 
   // 设备配对（中继渠道，gateway.md §9）：只对本人级调用方开放（pi、local-ui、主设备 remote-owner），普通设备（remote-device）不能调用

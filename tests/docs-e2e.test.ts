@@ -74,7 +74,7 @@ test('models: providers, set (key into secrets.env, 600, other lines kept, never
   assert.deepEqual(set, { configured: true, provider: 'custom', model: 'fake-model', baseUrl: llm.url, api: 'chat-completions', vision: false, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true, keyHint: '…9876' });
   // 旧版的 custom + baseUrl 变成一个用户自定义厂商（D45）
   const after = (await client.call('docs.models.providers')) as { id: string; custom: boolean; api: string; models?: string[] }[];
-  assert.deepEqual(after.at(-1), { id: 'custom', name: '自定义', api: 'chat-completions', baseUrl: llm.url, model: 'fake-model', models: ['fake-model'], vision: false, custom: true, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true });
+  assert.deepEqual(after.at(-1), { id: 'custom', name: '自定义', api: 'chat-completions', baseUrl: llm.url, model: 'fake-model', models: ['fake-model'], vision: false, custom: true, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true, keyHint: '…9876' });
   const secrets = readFileSync(join(home, 'secrets.env'), 'utf8');
   assert.equal(secrets, `# 其他凭据\nFEISHU_APP_ID=cli_keep\nAO_LLM_API_KEY_CUSTOM=${KEY}\n`);
   if (process.platform !== 'win32') assert.equal(statSync(join(home, 'secrets.env')).mode & 0o777, 0o600);

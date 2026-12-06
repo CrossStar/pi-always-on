@@ -419,6 +419,23 @@ test('docs pack: model setup, files, batch create/get/list/resume, review (fake 
     await assert.rejects(main.call('docs.models.providers.remove', { id: 'my-gateway' }), /selected model's provider/);
     await main.call('docs.models.set', { provider: 'custom', model: 'fake-model' });
     await main.call('docs.models.providers.remove', { id: 'my-gateway' });
+    // 只设 / 清 key（不动选中的模型）；按厂商测试的结果记在厂商上
+    const k = await main.call<{ keyPresent: boolean; keyHint?: string }>('docs.models.providers.key', { id: 'deepseek', apiKey: 'sk-deepseek-1234' });
+    assert.deepEqual([k.keyPresent, k.keyHint], [true, '…1234']);
+    assert.equal((await main.call<{ provider: string }>('docs.models.get')).provider, 'custom');
+    await main.call('docs.models.test', { provider: 'custom' });
+    const listed = await main.call<{ id: string; lastTest?: { ok: boolean } }[]>('docs.models.providers');
+    assert.equal(listed.find((x) => x.id === 'custom')?.lastTest?.ok, true);
+    const cleared = await main.call<{ keyPresent: boolean }>('docs.models.providers.key', { id: 'deepseek', apiKey: null });
+    assert.equal(cleared.keyPresent, false);
+    // 批量处理跟随 agent：agent 还沿用批量处理的模型时拒绝；agent 单独选好后可以跟随，跟随时 agent 不能改回沿用
+    await main.callError('docs.models.set', { inherit: 'agent' }, /choose the agent model first/);
+    await main.call('agent.model.set', { provider: 'custom', model: 'fake-model' });
+    const inh = await main.call<{ inherit?: string; provider?: string; configured: boolean }>('docs.models.set', { inherit: 'agent' });
+    assert.deepEqual([inh.inherit, inh.provider, inh.configured], ['agent', 'custom', true]);
+    await main.callError('agent.model.set', { provider: null }, /follows the agent model/);
+    await main.call('docs.models.set', { provider: 'custom', model: 'fake-model' });
+    await main.call('agent.model.set', { provider: null });
     const dir = mkdtempSync(join(tmpdir(), 'ao-gw-contract-docs-'));
     writeFileSync(join(dir, '甲.txt'), '甲的作文');
     writeFileSync(join(dir, '乙.docx'), docx(['乙的作文']));

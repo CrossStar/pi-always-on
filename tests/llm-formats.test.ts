@@ -195,7 +195,7 @@ test('model settings: presets fixed, user-defined providers (slug id, headers, k
   assert.throws(() => ms.set({ provider: 'qwen', model: 'qwen-plus', baseUrl: 'http://x' }), /belongs to the provider/);
   // 自定义厂商：名字是中文时 id 为 provider，带头，key 进 secrets
   const saved = ms.saveProvider({ name: '院内网关', api: 'anthropic-messages', baseUrl: 'https://gw.example/v1/', vision: true, models: ['claude-a', 'claude-b'], headers: { 'X-Org': 'econ' }, apiKey: 'sk-inst-12345678' });
-  assert.deepEqual(saved, { id: 'provider', name: '院内网关', api: 'anthropic-messages', baseUrl: 'https://gw.example/v1', model: 'claude-a', models: ['claude-a', 'claude-b'], vision: true, custom: true, keyEnv: 'AO_LLM_API_KEY_PROVIDER', keyPresent: true });
+  assert.deepEqual(saved, { id: 'provider', name: '院内网关', api: 'anthropic-messages', baseUrl: 'https://gw.example/v1', model: 'claude-a', models: ['claude-a', 'claude-b'], vision: true, custom: true, keyEnv: 'AO_LLM_API_KEY_PROVIDER', keyPresent: true, keyHint: '…5678' });
   assert.equal(secrets['AO_LLM_API_KEY_PROVIDER'], 'sk-inst-12345678');
   assert.ok(!readFileSync(join(home, 'config.json'), 'utf8').includes('sk-inst'), 'no key in config.json');
   assert.equal(ms.saveProvider({ name: 'My GW', api: 'responses', baseUrl: 'https://x/v1', models: ['m'] }).id, 'my-gw');

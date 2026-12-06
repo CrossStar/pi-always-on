@@ -2,7 +2,10 @@
 // 内置厂商预设的 api 固定；用户可以自定义厂商（config.json 的 docs.customProviders），key 只在 secrets.env（AO_LLM_API_KEY_<ID>）。
 // 选中的模型存 config.json 的 docs.model { provider, model }（另存一份解析结果 baseUrl/api/vision 便于人读，读取时以厂商为准）。
 // 旧版的 provider 'custom'（自带 baseUrl）在读取时迁成一个 id 为 custom 的自定义厂商。
+// 批量处理可以跟随工作区 agent 的模型：docs.model 存 { inherit: 'agent' }，读取时按 hub.agent.model 的厂商与模型解析。
+// 每个厂商最近一次测试的结果存 config.json 的 docs.providerTests（连同所测 key 的短指纹，换了 key 就不再显示）。
 
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
@@ -14,6 +17,17 @@ export interface ModelSettingsConfig {
   env: NodeJS.ProcessEnv;
   saveSecret(key: string, value: string): void;
   fetchImpl?: typeof fetch;
+  /** 工作区 agent 当前单独选的厂商与模型（hub.agent.model）；批量处理跟随 agent 时用。 */
+  agentModel?: () => { provider?: string | undefined; model?: string | undefined } | undefined;
+}
+
+/** 厂商最近一次测试的结果。 */
+export interface ProviderTest {
+  ok: boolean;
+  at: number;
+  model: string;
+  latencyMs: number;
+  errorKind?: ErrorKind;
 }
 
 /** 用户自定义的厂商。 */
@@ -50,11 +64,20 @@ export interface ProviderEntry {
   custom: boolean;
   keyEnv: string;
   keyPresent: boolean;
+  /** key 的末 4 位（…abcd）。 */
+  keyHint?: string;
+  /** 用当前 key 最近一次测试的结果。 */
+  lastTest?: ProviderTest;
 }
 
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const HEADER_NAME = /^[A-Za-z0-9-]{1,64}$/;
 const RESERVED_HEADERS = new Set(['authorization', 'x-api-key', 'content-type', 'content-length', 'host', 'anthropic-version']);
+
+/** key 的短指纹：只用来判断测试结果是不是当前这把 key 的。 */
+function keyPrint(key: string): string {
+  return createHash('sha256').update(key).digest('hex').slice(0, 12);
+}
 
 function bad(message: string): RpcError {
   return new RpcError(RpcErrorCode.invalidParams, message);
@@ -98,6 +121,33 @@ export class ModelSettings {
     return k !== undefined && k.length > 0;
   }
 
+  /** 厂商的 key 状态与当前 key 的最近测试结果。 */
+  #keyView(id: string): { keyPresent: boolean; keyHint?: string; lastTest?: ProviderTest } {
+    const key = this.#cfg.env[keyEnvFor(id)];
+    if (key === undefined || key.length === 0) return { keyPresent: false };
+    const tests = ((this.#readConfig()['docs'] ?? {}) as { providerTests?: Record<string, (ProviderTest & { key?: string }) | undefined> }).providerTests;
+    const t = tests?.[id];
+    const out: { keyPresent: boolean; keyHint?: string; lastTest?: ProviderTest } = { keyPresent: true, keyHint: `…${key.slice(-4)}` };
+    if (t !== undefined && t.key === keyPrint(key)) {
+      const { key: _k, ...shown } = t;
+      out.lastTest = shown;
+    }
+    return out;
+  }
+
+  #recordTest(id: string, key: string, t: ProviderTest): void {
+    this.#writeDocs((d) => {
+      const prev = (typeof d['providerTests'] === 'object' && d['providerTests'] !== null ? d['providerTests'] : {}) as Record<string, unknown>;
+      d['providerTests'] = { ...prev, [id]: { ...t, key: keyPrint(key) } };
+    });
+  }
+
+  /** 批量处理是否跟随工作区 agent 的模型。 */
+  followsAgent(): boolean {
+    const m = ((this.#readConfig()['docs'] ?? {}) as { model?: { inherit?: unknown } }).model;
+    return m?.inherit === 'agent';
+  }
+
   /** 自定义厂商；顺带把旧版的 custom 选择迁成自定义厂商（写回 config.json）。 */
   customProviders(): CustomProvider[] {
     const raw = this.#readConfig();
@@ -115,7 +165,7 @@ export class ModelSettings {
   }
 
   providers(): ProviderEntry[] {
-    const presets: ProviderEntry[] = PROVIDERS.map((p) => ({ id: p.id, name: p.name, api: p.api, baseUrl: p.baseUrl, model: p.model, vision: p.vision, custom: false, keyEnv: keyEnvFor(p.id), keyPresent: this.#keyPresent(p.id) }));
+    const presets: ProviderEntry[] = PROVIDERS.map((p) => ({ id: p.id, name: p.name, api: p.api, baseUrl: p.baseUrl, model: p.model, vision: p.vision, custom: false, keyEnv: keyEnvFor(p.id), ...this.#keyView(p.id) }));
     const custom: ProviderEntry[] = this.customProviders().map((p) => ({
       id: p.id,
       name: p.name,
@@ -126,7 +176,7 @@ export class ModelSettings {
       vision: p.vision,
       custom: true,
       keyEnv: keyEnvFor(p.id),
-      keyPresent: this.#keyPresent(p.id),
+      ...this.#keyView(p.id),
     }));
     return [...presets, ...custom];
   }
@@ -152,7 +202,16 @@ export class ModelSettings {
 
   configured(): ModelChoice | undefined {
     const custom = this.customProviders(); // 先迁移
-    const m = ((this.#readConfig()['docs'] ?? {}) as { model?: { provider?: unknown; model?: unknown } }).model;
+    const m = ((this.#readConfig()['docs'] ?? {}) as { model?: { provider?: unknown; model?: unknown; inherit?: unknown } }).model;
+    if (m?.inherit === 'agent') {
+      const a = this.#cfg.agentModel?.();
+      if (a?.provider === undefined || a.provider === '') return undefined;
+      try {
+        return this.choice(a.provider, a.model === '' ? undefined : a.model);
+      } catch {
+        return undefined;
+      }
+    }
     if (m === undefined || typeof m.provider !== 'string' || typeof m.model !== 'string') return undefined;
     if (PROVIDERS.every((p) => p.id !== m.provider) && custom.every((p) => p.id !== m.provider)) return undefined;
     try {
@@ -173,12 +232,13 @@ export class ModelSettings {
 
   info(): Record<string, unknown> {
     const m = this.configured();
-    if (m === undefined) return { configured: false, keyPresent: false };
+    const inherit = this.followsAgent() ? { inherit: 'agent' } : {};
+    if (m === undefined) return { configured: false, keyPresent: false, ...inherit };
     const keyEnv = keyEnvFor(m.provider);
     const key = this.#cfg.env[keyEnv];
     const present = key !== undefined && key.length > 0;
     const { headers: _h, ...shown } = m;
-    return { configured: true, ...shown, keyEnv, keyPresent: present, ...(present ? { keyHint: `…${key.slice(-4)}` } : {}) };
+    return { configured: true, ...shown, keyEnv, keyPresent: present, ...(present ? { keyHint: `…${key.slice(-4)}` } : {}), ...inherit };
   }
 
   #saveKey(id: string, apiKey: unknown): void {
@@ -189,7 +249,37 @@ export class ModelSettings {
     this.#cfg.env[keyEnv] = apiKey.trim();
   }
 
-  set(p: { provider?: unknown; model?: unknown; baseUrl?: unknown; apiKey?: unknown }): Record<string, unknown> {
+  /** 设置或清除一个厂商的 key（不改选中的模型）。apiKey 为 null 或空串时清除。 */
+  setKey(p: { id?: unknown; apiKey?: unknown }): ProviderEntry {
+    const id = p.id;
+    if (typeof id !== 'string') throw bad('id is required');
+    const entry = this.providers().find((x) => x.id === id);
+    if (entry === undefined) throw bad(`unknown provider ${id}`);
+    if (p.apiKey === null || p.apiKey === '') this.#clearKey(id);
+    else this.#saveKey(id, p.apiKey);
+    return this.providers().find((x) => x.id === id)!;
+  }
+
+  #clearKey(id: string): void {
+    const keyEnv = keyEnvFor(id);
+    if (!this.#keyPresent(id)) return;
+    this.#cfg.saveSecret(keyEnv, '');
+    delete this.#cfg.env[keyEnv];
+  }
+
+  set(p: { provider?: unknown; model?: unknown; baseUrl?: unknown; apiKey?: unknown; inherit?: unknown }): Record<string, unknown> {
+    // 批量处理跟随工作区 agent：agent 得先单独选好模型（否则两边互相跟随）
+    if (p.inherit !== undefined) {
+      if (p.inherit !== 'agent') throw bad("inherit must be 'agent'");
+      if (p.provider !== undefined || p.model !== undefined || p.apiKey !== undefined) throw bad('inherit cannot be combined with provider, model or apiKey');
+      const a = this.#cfg.agentModel?.();
+      if (a?.provider === undefined || a.provider === '') throw new RpcError(RpcErrorCode.conflict, 'the agent model follows the batch model; choose the agent model first (agent.model.set)');
+      this.choice(a.provider, a.model === '' ? undefined : a.model); // agent 用的不是 docs 认识的厂商时报错
+      this.#writeDocs((d) => {
+        d['model'] = { inherit: 'agent' };
+      });
+      return this.info();
+    }
     if (typeof p.provider !== 'string' || !PROVIDER_ID.test(p.provider)) throw bad(`provider must be one of ${this.providers().map((x) => x.id).join(', ')}`);
     const model = typeof p.model === 'string' && p.model.length > 0 ? p.model : undefined;
     // 兼容旧版：provider 'custom' + baseUrl 建立（或更新）id 为 custom 的自定义厂商
@@ -266,18 +356,24 @@ export class ModelSettings {
     const list = this.customProviders();
     if (!list.some((c) => c.id === id)) throw bad(`unknown provider ${id}`);
     if (this.configured()?.provider === id) throw new RpcError(RpcErrorCode.conflict, `provider ${id} is the selected model's provider; choose another model first (docs.models.set)`);
+    if (this.#cfg.agentModel?.()?.provider === id) throw new RpcError(RpcErrorCode.conflict, `provider ${id} is the agent model's provider; choose another agent model first (agent.model.set)`);
+    this.#clearKey(id);
     this.#writeDocs((d) => {
       d['customProviders'] = list.filter((c) => c.id !== id);
+      const tests = d['providerTests'];
+      if (typeof tests === 'object' && tests !== null) delete (tests as Record<string, unknown>)[id];
     });
     return { ok: true, id };
   }
 
-  /** 用选中的接口格式发一次最小请求。 */
+  /** 用选中的接口格式发一次最小请求；结果按厂商记下（连同所测 key 的指纹）。 */
   async test(p: { provider?: string; model?: string; baseUrl?: string; apiKey?: string }): Promise<Record<string, unknown>> {
     const choice = this.resolve(p);
     const { headers, ...shown } = choice;
     const apiKey = p.apiKey ?? this.#cfg.env[keyEnvFor(choice.provider)];
     if (apiKey === undefined || apiKey.length === 0) return { ok: false, ...shown, latencyMs: 0, errorKind: 'auth', error: `no API key for ${choice.provider}` };
+    // 旧版 custom 临时换地址测试时不记
+    const record = p.baseUrl === undefined || p.baseUrl === '';
     const t0 = Date.now();
     try {
       const req: Parameters<typeof chatJson>[0] = {
@@ -293,11 +389,15 @@ export class ModelSettings {
       if (headers !== undefined) req.headers = headers;
       if (this.#cfg.fetchImpl !== undefined) req.fetchImpl = this.#cfg.fetchImpl;
       await chatJson(req);
-      return { ok: true, ...shown, latencyMs: Date.now() - t0 };
+      const latencyMs = Date.now() - t0;
+      if (record) this.#recordTest(choice.provider, apiKey, { ok: true, at: Date.now(), model: choice.model, latencyMs });
+      return { ok: true, ...shown, latencyMs };
     } catch (error) {
       const kind: ErrorKind = error instanceof LlmError ? error.kind : 'network';
       const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, ...shown, latencyMs: Date.now() - t0, errorKind: kind, error: `${describeKind(kind)}: ${msg.split(apiKey).join('***')}` };
+      const latencyMs = Date.now() - t0;
+      if (record) this.#recordTest(choice.provider, apiKey, { ok: false, at: Date.now(), model: choice.model, latencyMs, errorKind: kind });
+      return { ok: false, ...shown, latencyMs, errorKind: kind, error: `${describeKind(kind)}: ${msg.split(apiKey).join('***')}` };
     }
   }
 }

@@ -220,7 +220,14 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         if (raw['extensions'] === undefined && hubRef !== undefined) raw['extensions'] = hubRef.extensions.snapshot();
         writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
       };
-      const docsPack = new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting) });
+      const docsPack = new DocsHubPack({
+        home,
+        env: process.env,
+        saveSecret: (key, value) => saveSecret(home, key, value),
+        fetchImpl: fetchVia(() => proxySetting),
+        // 批量处理跟随 agent 时读 hub.agent.model（运行中 agent.model.set 改的是 config.hub.agent）
+        agentModel: () => (config.hub.agent?.models === undefined ? config.hub.agent?.model : undefined),
+      });
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
         execs,
@@ -404,6 +411,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         if (config.hub.agent?.models !== undefined) throw new RpcError(RpcErrorCode.conflict, 'hub.agent.models is set in config.json and takes precedence; remove it to choose the agent model here');
         const q = (p ?? {}) as Record<string, unknown>;
         const next = nextAgentModel(config.hub.agent?.model, q);
+        // 批量处理跟随 agent 时，agent 不能再沿用批量处理的模型（互相跟随）
+        if ((next?.provider === undefined || next.provider === '') && docsPack.models.followsAgent()) {
+          throw new RpcError(RpcErrorCode.conflict, 'batch processing follows the agent model; give batch processing its own model (docs.models.set) before letting the agent follow it');
+        }
         const trial = { ...(config.hub.agent ?? {}), ...(next === undefined ? {} : { model: next }) };
         if (next === undefined) delete trial.model;
         resolveAgentModel(trial, docsModelNow(), docsChoice); // 不完整时报错，不写配置
