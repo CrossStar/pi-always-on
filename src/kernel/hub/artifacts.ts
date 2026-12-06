@@ -238,7 +238,7 @@ export function validateTable(raw: unknown): TableData {
   });
   const rowsIn = raw['rows'];
   if (!Array.isArray(rowsIn)) fail('table.rows must be an array of objects keyed by column key');
-  if (rowsIn.length > MAX_TABLE_ROWS) fail(`table has ${rowsIn.length} rows; at most ${MAX_TABLE_ROWS} (write the full data with ws_write as CSV and put a summary here)`);
+  if (rowsIn.length > MAX_TABLE_ROWS) fail(`table has ${rowsIn.length} rows; at most ${MAX_TABLE_ROWS} (write the full data as a CSV file with write / ws_write and put a summary here)`);
   const rows = rowsIn.map((r: unknown, i) => {
     if (!isObj(r)) fail(`table.rows[${i}] must be an object keyed by column key`);
     const keys = Object.keys(r);
@@ -286,7 +286,7 @@ export function artifactPayload(type: ArtifactType, input: { content?: unknown; 
     out.table = prev.table;
   } else out.table = validateTable(input.table);
   const bytes = Buffer.byteLength(JSON.stringify(out), 'utf8');
-  if (bytes > MAX_ARTIFACT_BYTES) fail(`this version is ${(bytes / 1024 / 1024).toFixed(1)} MB; an artifact version is limited to 1 MB (summarise, or write the full data with ws_write)`);
+  if (bytes > MAX_ARTIFACT_BYTES) fail(`this version is ${(bytes / 1024 / 1024).toFixed(1)} MB; an artifact version is limited to 1 MB (summarise, or write the full data to a file with write / ws_write)`);
   return out;
 }
 

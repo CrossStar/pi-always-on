@@ -887,6 +887,21 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 - **权限**：`plugins.list / get` 在 remote-device 白名单里；`install / remove / enable / disable` 在 hub 的 handler 里要求本人级调用方（`isOwnerLevel`，手机 -32003）。电脑离线时插件工具与其他查询一样返回 -32005（不排队：工具调用是同步的）。
 - **限制**：不自动下载 uv；执行节点上旧哈希目录不清理；`gates` / `triggers` 没有行为；插件工具不进离线队列；内置插件的文件哈希每个进程算一次（升级 bundle 后重启 daemon 生效）。
 
+### 12.10 pi 工具集（D45）
+
+动机：工作区 agent 原来只有约 8 个窄工具（`ws_files` 读 ≤ 32k 字符、`ws_write` 只能新建、命令只能当作业提交、没有 edit / grep / find / web），一轮最多 24 个回合，模型借用不带 thinking 的 docs 批处理模型，明显不如终端里的 pi。D45 给它 pi 的完整工具集，并保留常驻的安全模型。
+
+**位置**。agent 宿主在 hub 上（常是服务器），文件在工作区所在的 exec 上（`workspaceExec(task)`）。所以工具不碰宿主的文件系统：
+- exec 侧原语（`src/kernel/exec/agent-tools.ts`，并入 exec 的方法表，与科研包、docs 包、插件运行时同一张表）：`exec.agent.fs.stat / read（offset、length ≤ 4 MB，base64）/ write（原子、mkdir -p、可追加，≤ 16 MB）/ mkdir / list / find / grep`，`exec.agent.shell.start / poll / kill`。每个调用都带 hub 给的 `roots`，exec 按真实路径（符号链接、`..`）再核对一次；预期内的失败返回 `{ ok: false, code, message }`。命令用 bash（Windows 上 Git Bash，没有时 cmd.exe），POSIX 上独立进程组，超时或 kill 时结束整个进程树；输出在 exec 上最多积压 1 MB，由 poll（长轮询 ≤ 20 秒）分块取走，因此本机、ssh bridge 与中继链路（分段帧）都一样工作。
+- hub 侧（`src/kernel/hub/agent-tools.ts` 的 `WorkspaceTools`，经 `agent.wsFs / wsShell / wsWeb`）：解析路径（相对路径按工作区文件夹；只允许文件夹与 `hub.agent.extraRoots`；按文件夹写法区分 posix / win32）、bash 策略与审批、web；写、改、命令与 web 在对话里记 `{ type: 'tool', tool, … }` 卡片。
+- 宿主侧：`WsExecEnv`（`src/agent-host/exec-env.ts`）实现 pi-durable 的 `ExecutionEnv`，由 `HarnessOptions.env` 按对话构造（只有 pi 模式的工作区对话有）；pi-durable 自带的 `read` / `edit` / `write` 直接跑在它上面（read 的分段与按行扫描：≤ 8 MB 的文件一次取回缓存，更大的按 4 MB 一段读，≤ 128 MB 可按行扫描）。`bash`、`grep`、`find`、`ls`、`web_search`、`web_fetch` 在 `src/agent-host/pi-tools.ts`。没有用 pi-coding-agent 的工具工厂：宿主跑在 pi-durable 上（工具是 pi-durable 的 `ToolRegistration`，可挂起、可持久），而 pi-coding-agent 不在 agent 宿主的依赖里（`AGENT_PACKAGES`）。
+
+**bash 的审批**。`agent.wsShell start` 时 hub 分级（`shell-policy.ts`，词法拆分 `; && || | &`、展开 `bash -c` 与 `$( )`、跳过 `env` / `nohup` / `timeout` 等前缀）：在场按 `toolPolicy.bashPresent`（默认 allow），不在按 `bashAway`（默认 ask-risky；还有 ask-all、allow、deny）。需要审批时发运维审批（动作 `shell.allow { ws, command, cwd, reasons }`，风险 irreversible，超时按交代单或默认拒绝）：有授权 `shell.risky` 时当场批准；否则返回 `{ status: 'approval' }`，bash 工具像 `ao_request` 一样挂起在审批信号上（最长 24 小时）。批准后工具带着审批 ID 再调 start，hub 核对审批属于本工作区、命令逐字相同、已批准、没用过（每个审批只运行一次）；拒绝或过期时工具返回错误，提示不要换写法绕过。这类审批不再作为结果通知叫醒 agent（它正挂起等这个答复），也不让值班对话另跑一轮。
+
+**web**。在 hub 上执行（`src/kernel/net/web.ts`），`fetchVia` 走出站代理。抓取：http(s)、≤ 5 MB、20 秒、手动跟随 ≤ 5 次重定向，每一跳先解析域名，拒绝回环、私网（含 100.64/10、198.18/15）、链路本地（含 169.254.169.254）、组播、IPv6 ULA / 链路本地、映射的 IPv4 与 `localhost` / `*.local` / `*.internal`；经代理且本机解析不了时放行给代理解析。已知局限：检查与连接之间的 DNS rebinding。HTML 转文字优先 `<main>` / `<article>`，保留标题（`#`）、列表、表格（`| a | b |`）、链接（`[文字](绝对地址)`）。DuckDuckGo 解析 `html.duckduckgo.com` 的 `.result__a`（`uddg` 跳转参数解码）与 `.result__snippet`，跳过广告；202 / 验证页给出明确错误。
+
+**模型与 thinking**。`hub.agent.model { provider, model, baseUrl?, thinking }`（`src/runtime/agent-model.ts`）：没有 provider 时沿用 docs 模型（`ao-docs`）；docs 的厂商注册成 `ao-agent`（OpenAI 兼容，key 同 docs，按厂商设 `thinkingFormat`：deepseek、qwen、zai）；`hub.agent.providers` 的 id 与 pi-ai 内置 provider 直接用。`hub.agent.models`（按角色的完整配置）仍然优先。thinking 不写时宿主按模型目录的 `reasoning`（自己登记的模型按名字认出常见推理模型，或写 `reasoning: true`）默认 medium，否则 off；工作区对话每次唤醒时核对工具集、模型与 thinking，变了就 `configure`。网关 `agent.model.get {}` → `{ provider, model, thinking, thinkingAuto, reasoning, inherited, tools, legacy?, error? }`，`agent.model.set { provider?, model?, baseUrl?, thinking? }`（null 清除）写 config.json，并经 `host.reconfigure` 让在线的宿主用新配置重启（返回 `applied`）；两者是本人级（主设备可以，手机不行）。pi 模式一轮最多 80 个回合；自己登记的模型默认 128k / 16k。
+
 ### 12.7 LLM 参与点与模型可替换（D30）
 
 **系统中只有以下几处调用 LLM，其余全部是确定性代码：**

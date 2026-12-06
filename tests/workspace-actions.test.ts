@@ -318,7 +318,8 @@ test('models: a custom OpenAI-compatible provider; without hub.agent.models the 
   assert.equal(hubAgentHostConfig(undefined), undefined);
   const fromDocs = hubAgentHostConfig({ enabled: true, dailyBudgetUsd: 2 }, { provider: 'deepseek', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' })!;
   assert.deepEqual(fromDocs['models'], { default: { model: `${DOCS_MODEL_PROVIDER}/deepseek-chat` } });
-  assert.deepEqual(fromDocs['providers'], [{ id: DOCS_MODEL_PROVIDER, name: 'docs 模型（deepseek）', baseUrl: 'https://api.deepseek.com/v1', keyEnv: 'AO_LLM_API_KEY_DEEPSEEK', models: ['deepseek-chat'] }]);
+  assert.deepEqual(fromDocs['providers'], [{ id: DOCS_MODEL_PROVIDER, name: 'docs 模型（deepseek）', baseUrl: 'https://api.deepseek.com/v1', keyEnv: 'AO_LLM_API_KEY_DEEPSEEK', models: [{ id: 'deepseek-chat', reasoning: false, thinkingFormat: 'deepseek' }] }]);
+  assert.equal(fromDocs['tools'], 'pi', 'the pi tool set is the default');
   assert.equal(fromDocs['dailyBudgetUsd'], 2);
   assert.ok(!JSON.stringify(fromDocs).includes('sk-'), 'no key in the host config');
   const explicit = hubAgentHostConfig({ models: { default: { model: 'deepseek/deepseek-v4-pro' } } }, { provider: 'kimi', model: 'k', baseUrl: 'https://k' })!;

@@ -112,6 +112,15 @@ class FakeAgentHubApi implements AgentHubApi {
   async wsSkill(): Promise<never> {
     throw new Error('not used');
   }
+  async wsFs(): Promise<never> {
+    throw new Error('not used');
+  }
+  async wsShell(): Promise<never> {
+    throw new Error('not used');
+  }
+  async wsWeb(): Promise<never> {
+    throw new Error('not used');
+  }
 }
 
 let seq = 0;

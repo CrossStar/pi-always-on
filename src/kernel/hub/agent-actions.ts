@@ -426,7 +426,7 @@ export class WorkspaceActions {
       for (const p of ps) if (!have.has(p)) missing.push(p);
     }
     if (missing.length > 0) {
-      throw bad(`这些文件不存在：${missing.slice(0, 10).join('、')}${missing.length > 10 ? ` 等 ${missing.length} 个` : ''}。请先用 ws_files 列目录确认路径（相对路径从工作区根目录算起）。${await this.#inventory(exec, project)}`);
+      throw bad(`这些文件不存在：${missing.slice(0, 10).join('、')}${missing.length > 10 ? ` 等 ${missing.length} 个` : ''}。请先列目录（ls 或 ws_files）确认路径（相对路径从工作区根目录算起）。${await this.#inventory(exec, project)}`);
     }
   }
 

@@ -24,6 +24,7 @@ import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts
 import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.ts';
 import { PluginStore } from '../plugins/store.ts';
 import { PluginError } from '../plugins/manifest.ts';
+import { SHELL_ACTION, WorkspaceTools, type AgentToolsConfig } from './agent-tools.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -59,6 +60,11 @@ export interface HubConfig {
   agentRequestWindowMs?: number;
   /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */
   agentAutoWakeCap?: number;
+  /** 工作区 agent 的 pi 工具集（D45）：路径范围、bash 策略、web 搜索与抓取；每次调用时读取（运行中改了也生效）。 */
+  agentTools?: () => AgentToolsConfig | undefined;
+  /** web_search / web_fetch 用的 fetch（走出站代理）与是否经代理；省略时直连。 */
+  webFetch?: typeof fetch;
+  webProxied?: (url: string) => boolean;
   /** 会话离线多久后，它负责的事件转给 agent（毫秒）。 */
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
@@ -124,6 +130,8 @@ export class HubService implements WorkspaceHub {
   readonly agentDuty: AgentDuty;
   /** 后台 agent 的工作区动作（W3）。 */
   readonly workspace: WorkspaceActions;
+  /** 工作区 agent 的文件、命令与 web 工具（D45）。 */
+  readonly tools: WorkspaceTools;
   /** 后台工作结束时叫醒工作区 agent（V2）。 */
   readonly agentWake: AgentWake;
   /** 扩展开关（V4）。 */
@@ -165,6 +173,10 @@ export class HubService implements WorkspaceHub {
       log: (line) => this.#log(line),
     });
     this.workspace = new WorkspaceActions(this);
+    this.tools = new WorkspaceTools(this, {
+      config: () => this.config.agentTools?.(),
+      web: { fetch: this.config.webFetch ?? fetch, ...(this.config.webProxied === undefined ? {} : { proxied: this.config.webProxied }) },
+    });
     this.agentWake = new AgentWake(
       {
         store: this.store,
@@ -930,6 +942,7 @@ export class HubService implements WorkspaceHub {
     if (action['type'] === 'timer.create') return { action: 'timer.create' };
     if (action['type'] === 'plugin.tool') return { action: 'plugin.write', facts: { plugin: action['plugin'], tool: action['tool'] } };
     if (action['type'] === 'grant.create' || action['type'] === 'timer.cancel') return undefined;
+    if (action['type'] === SHELL_ACTION) return { action: 'shell.risky' };
     for (const pack of this.#packs) {
       try {
         const m = pack.grantFor?.(action, this.#ctx());

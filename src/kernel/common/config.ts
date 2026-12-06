@@ -66,6 +66,16 @@ export interface AoConfig {
       runTimeoutMinutes?: number;
       /** 宿主离线多久后提醒并改走摘要（分钟，默认 15，§16.4）。 */
       offlineReminderMinutes?: number;
+      /** 工作区 agent 的工具集（D45）：'pi'（默认）为 read / bash / edit / write / grep / find / ls / web_search / web_fetch 加领域工具；'classic' 为原来的 ws_files / ws_write。 */
+      tools?: 'pi' | 'classic';
+      /** 工作区 agent 单独的模型（D45）：provider 为 docs 的厂商（deepseek、qwen、kimi、zhipu、custom）、hub.agent.providers 里的 id 或 pi-ai 内置 provider；省略时沿用 docs 模型。 */
+      model?: { provider?: string; model?: string; baseUrl?: string; thinking?: 'off' | 'minimal' | 'low' | 'medium' | 'high' };
+      /** bash 策略、超时、只读（D45）。 */
+      toolPolicy?: { bashPresent?: 'allow' | 'ask-risky' | 'ask-all' | 'deny'; bashAway?: 'allow' | 'ask-risky' | 'ask-all' | 'deny'; timeoutSec?: number; maxTimeoutSec?: number; writes?: 'allow' | 'deny' };
+      /** 工作区文件夹之外也允许 agent 访问的目录（绝对路径）。 */
+      extraRoots?: string[];
+      /** web_search / web_fetch（D45）。 */
+      web?: { provider?: 'duckduckgo' | 'tavily' | 'brave' | 'exa' | 'searxng'; keyEnv?: string; baseUrl?: string; allowPrivate?: boolean };
     };
     reports?: { daily?: string | null; weekly?: string | null };
   };

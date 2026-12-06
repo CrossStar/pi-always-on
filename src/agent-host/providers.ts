@@ -8,6 +8,7 @@ import { envApiKeyAuth } from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { createProvider } from '@earendil-works/pi-ai/models';
 import type { CustomProviderConfig } from './api.ts';
+import { isReasoningModelId } from '../kernel/common/models.ts';
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 
@@ -27,13 +28,15 @@ export function customProvider(spec: CustomProviderConfig): Provider {
       api: 'openai-completions',
       provider: spec.id,
       baseUrl,
-      reasoning: o.reasoning ?? false,
+      // 推理模型（D45）：配置里没写时按模型名认出常见的推理模型，默认打开 thinking
+      reasoning: o.reasoning ?? isReasoningModelId(o.id),
       input: ['text'],
       // 单价未知：花费按 0 记（每日预算只对报告了花费的 provider 生效，见 README）
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: o.contextWindow ?? 64_000,
-      maxTokens: o.maxTokens ?? 8_192,
-    };
+      contextWindow: o.contextWindow ?? 128_000,
+      maxTokens: o.maxTokens ?? 16_384,
+      ...(o.thinkingFormat === undefined ? {} : { compat: { thinkingFormat: o.thinkingFormat } }),
+    } as Model<'openai-completions'>;
   });
   return createProvider({
     id: spec.id,

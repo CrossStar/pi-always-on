@@ -98,6 +98,9 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     wsBatch: (p) => api.wsBatch(p),
     wsArtifacts: (p) => api.wsArtifacts(p),
     wsSkill: (p) => api.wsSkill(p),
+    wsFs: (p) => api.wsFs(p),
+    wsShell: (p) => api.wsShell(p),
+    wsWeb: (p) => api.wsWeb(p),
   };
 
   function serial(fn: () => Promise<void>): Promise<void> {
@@ -280,6 +283,19 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
       if (host === undefined && token !== undefined) await startHost(lastConfig);
       log('[agent] move rolled back; resumed duty');
     }).then(() => ({ ok: host !== undefined })),
+  );
+  // 配置变了（agent.model.set 等，D45）：用新配置重启宿主；对话与挂起的调用在 pi-durable 里，重启后继续
+  api.serve('host.reconfigure', (p) =>
+    serial(async () => {
+      const cfg = (p as { config?: Record<string, unknown> } | undefined)?.config;
+      if (host === undefined || cfg === undefined) {
+        if (cfg !== undefined) lastConfig = cfg;
+        return;
+      }
+      await stopHost();
+      await startHost(cfg);
+      log('[agent] host restarted with the new configuration');
+    }).then(() => ({ ok: true, running: host !== undefined })),
   );
   api.serve('host.takeover', async () => {
     try {

@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import type { Severity } from '../kernel/domain/event.ts';
 import { AGENT_PROTOCOL, type AttachResult } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../kernel/rpc/peer.ts';
-import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from './api.ts';
+import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite, WsFsParams, WsShellParams, WsWebParams } from './api.ts';
 
 export interface RpcHubApiOptions {
   /** 本宿主在系统中的名字。 */
@@ -235,6 +235,15 @@ export class RpcHubApi implements DutyHubApi {
   }
   wsSkill(params: { task: string; plugin: string; file: string }): Promise<{ plugin: string; file: string; title: string; text: string; truncated: boolean }> {
     return this.#guarded('agent.wsSkill', params);
+  }
+  wsFs(params: WsFsParams): Promise<Record<string, unknown>> {
+    return this.#guarded('agent.wsFs', params, 180_000);
+  }
+  wsShell(params: WsShellParams): Promise<Record<string, unknown>> {
+    return this.#guarded('agent.wsShell', params as unknown as Record<string, unknown>, 120_000);
+  }
+  wsWeb(params: WsWebParams): Promise<Record<string, unknown>> {
+    return this.#guarded('agent.wsWeb', params as unknown as Record<string, unknown>, 90_000);
   }
 
   close(): void {

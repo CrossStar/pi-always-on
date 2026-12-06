@@ -562,6 +562,20 @@ const WsAction = Type.Union([
   Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
   Type.Object({ kind: Type.Literal('plugin.tool'), plugin: Str, tool: Str, input: OpenObject }),
 ]);
+/** 工作区 agent 的模型（D45）。 */
+export const ThinkingLevel = Lits(['off', 'minimal', 'low', 'medium', 'high'] as const);
+const AgentModelInfo = Type.Object({
+  provider: Nullable(Str),
+  model: Nullable(Str),
+  thinking: ThinkingLevel,
+  thinkingAuto: Bool,
+  reasoning: Bool,
+  inherited: Bool,
+  tools: Lits(['pi', 'classic'] as const),
+  legacy: Opt(Bool),
+  error: Opt(Str),
+});
+
 const WsActResult = Type.Object({
   status: Lits(['done', 'approval', 'denied', 'failed'] as const),
   text: Str,
@@ -828,6 +842,13 @@ export const METHODS = {
   ),
   'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本。file 类带 file.data（文件字节的 base64，每版不超过 8 MB）'),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
+  // 工作区 agent 的模型（D45，本人级：手机不能调用）
+  'agent.model.get': m(Empty, AgentModelInfo, '工作区 agent 用的模型：inherited 为 true 时沿用 docs 模型；thinkingAuto 为 true 时 thinking 是默认值（推理模型 medium，其余 off）；legacy 表示 config.json 里有 hub.agent.models，这里改不了'),
+  'agent.model.set': m(
+    Type.Object({ provider: Opt(Nullable(Str)), model: Opt(Nullable(Str)), baseUrl: Opt(Nullable(Str)), thinking: Opt(Nullable(ThinkingLevel)) }),
+    Type.Intersect([AgentModelInfo, Type.Object({ applied: Bool })]),
+    'provider：deepseek / qwen / kimi / zhipu / custom（OpenAI 兼容，key 同 docs.models）、hub.agent.providers 里的 id，或 pi-ai 内置 provider（anthropic、openai…）；null = 沿用 docs 模型。thinking null = 默认。在线的宿主用新配置重启（applied）',
+  ),
 
   // 后台 agent：宿主侧（§12.4，异机宿主经同一个 hub 端口调用；需要先 agent.hello，其余带值班令牌）
   'agent.hello': m(Type.Object({ host: Str, protocol: Int, version: Opt(Str) }), Type.Object({ protocol: Int, time: Ms, duty: AgentDutyInfo })),
@@ -879,6 +900,41 @@ export const METHODS = {
     Type.Object({ token: Opt(Int), task: Str, batch: Str, maxChars: Opt(Int) }),
     OpenObject,
     '读本工作区的批次结果（V2）：{ id, name, dir, counts, job, fields, items: [{ index, file, path, status, output?, error?, errorKind?, review? }], omitted? }；只能读属于本任务的批次，总长度有上限',
+  ),
+  // pi 工具集（D45）：文件、命令与 web；策略在 hub（路径限工作区文件夹与 extraRoots；用户不在时有风险的命令先审批）
+  'agent.wsFs': m(
+    Type.Object(
+      {
+        token: Opt(Int),
+        task: Str,
+        op: Lits(['stat', 'read', 'write', 'mkdir', 'list', 'find', 'grep'] as const),
+        path: Opt(Str),
+        tool: Opt(Lits(['write', 'edit'] as const)),
+        offset: Opt(Int),
+        length: Opt(Int),
+        data: Opt(Str),
+        encoding: Opt(Lits(['utf8', 'base64'] as const)),
+        append: Opt(Bool),
+        limit: Opt(Int),
+        pattern: Opt(Str),
+        glob: Opt(Str),
+        ignoreCase: Opt(Bool),
+        literal: Opt(Bool),
+        context: Opt(Int),
+      },
+    ),
+    OpenObject,
+    '{ ok: true, … }（read：data base64、size、mtimeMs、eof；list：entries；find：paths；grep：text、matches）或 { ok: false, code: not_found | permission_denied | is_directory | not_directory | invalid | too_large | unknown, message }',
+  ),
+  'agent.wsShell': m(
+    Type.Object({ token: Opt(Int), task: Str, op: Lits(['start', 'poll', 'kill'] as const), command: Opt(Str), timeout: Opt(Type.Number()), approval: Opt(Str), id: Opt(Str), waitMs: Opt(Int) }),
+    OpenObject,
+    'start：{ status: started, id, via, risky, reasons } | { status: approval, approval, reasons } | { status: denied | failed, text }；poll：{ text, done, exitCode?, error?, skipped? }；kill：{ ok }',
+  ),
+  'agent.wsWeb': m(
+    Type.Object({ token: Opt(Int), task: Str, op: Lits(['search', 'fetch'] as const), query: Opt(Str), count: Opt(Int), url: Opt(Str), maxChars: Opt(Int) }),
+    OpenObject,
+    'search：{ ok, provider, results: [{ title, url, snippet }] }；fetch：{ ok, url, status, contentType, title, text, truncated }；失败 { ok: false, message }（含 SSRF 拒绝）',
   ),
   'agent.wsSkill': m(
     Type.Object({ token: Opt(Int), task: Str, plugin: Str, file: Str }),

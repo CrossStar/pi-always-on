@@ -509,7 +509,7 @@ export class DocsHubPack implements HubPack {
     const next =
       p['unread'] === true
         ? '结果暂时读不到，稍后用 ws_batch get 再试。'
-        : `用 ws_batch（op=get，batch=${batch}）读每份的结果，再按用户原来的要求继续（例如用 ws_write 写成绩表）。${failed > 0 ? '失败的可以告诉用户，或在用户要求 / 有授权时用 ws_batch redo 重做。' : ''}`;
+        : `用 ws_batch（op=get，batch=${batch}）读每份的结果，再按用户原来的要求继续（例如用 write / ws_write 写成绩表）。${failed > 0 ? '失败的可以告诉用户，或在用户要求 / 有授权时用 ws_batch redo 重做。' : ''}`;
     return { ref: batch, kind: 'batch', text: `[系统] ${head}；批次 ${batch}。${next}` };
   }
 

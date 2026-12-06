@@ -5,6 +5,7 @@ import type { HubService } from '../kernel/hub/service.ts';
 import { AGENT_PROTOCOL, rpcAgentConn, type AgentConn } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode, type CallContext, type Handler } from '../kernel/rpc/peer.ts';
 import { agentOps, type AgentOps } from './agent-hub-api.ts';
+import type { WsFsParams, WsShellParams, WsWebParams } from '../agent-host/api.ts';
 
 const CONN = 'agentConn';
 
@@ -90,6 +91,14 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   guarded('agent.wsArtifacts', (p) =>
     ops.wsArtifacts({ task: String(p['task']), ...(typeof p['id'] === 'string' ? { id: p['id'] } : {}), ...(typeof p['version'] === 'number' ? { version: p['version'] } : {}) }),
   );
+  // pi 工具集（D45）
+  const strip = (p: P): Record<string, unknown> => {
+    const { token: _t, task: _k, ...rest } = p;
+    return rest;
+  };
+  guarded('agent.wsFs', (p) => ops.wsFs({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsFsParams['op'] }));
+  guarded('agent.wsShell', (p) => ops.wsShell({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsShellParams['op'] }));
+  guarded('agent.wsWeb', (p) => ops.wsWeb({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsWebParams['op'] }));
   guarded('agent.wsSkill', (p) => ops.wsSkill({ task: String(p['task']), plugin: String(p['plugin'] ?? ''), file: String(p['file'] ?? '') }));
   guarded('agent.wsBatch', (p) => ops.wsBatch({ task: String(p['task']), batch: String(p['batch'] ?? ''), ...(typeof p['maxChars'] === 'number' ? { maxChars: p['maxChars'] } : {}) }));
 

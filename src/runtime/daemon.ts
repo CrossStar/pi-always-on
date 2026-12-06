@@ -32,6 +32,8 @@ import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { currentBundleSha, runtimePaths } from './paths.ts';
 import { loadSecrets, saveSecret } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
+import { agentModelView, nextAgentModel, resolveAgentModel } from './agent-model.ts';
+import { AgentShells, agentToolHandlers } from '../kernel/exec/agent-tools.ts';
 import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
 
 export const VERSION = process.env['PI_AO_VERSION'] ?? '0.1.0-dev';
@@ -94,6 +96,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
 
   let exec: ExecService | undefined;
   let execHandlers: Map<string, Handler> | undefined;
+  let agentShells: AgentShells | undefined;
   let hub: HubService | undefined;
   let relay: RelayHub | undefined;
   let execNode: ExecNode | undefined;
@@ -128,7 +131,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env });
       // 插件工具运行时（D44）：插件文件按哈希同步到 <home>/plugins/<id>/<hash>/，Python 工具用 uv、Node 工具用 execNode
       const pluginRuntime = new PluginRuntime({ home, node: config.exec.execNode, log });
-      execHandlers = new Map([...exec.handlers(), ...docs.handlers(), ...pluginRuntime.handlers()]);
+      // 工作区 agent 的文件与命令原语（D45）也在这张表里：hub 核对策略后经同一条 exec RPC 调用
+      agentShells = new AgentShells();
+      execHandlers = new Map([...exec.handlers(), ...docs.handlers(), ...pluginRuntime.handlers(), ...agentToolHandlers(agentShells)]);
       const handlers = new Map([...common('exec'), ...execHandlers]);
       servers.push(await listen(socketAddress(home, 'exec'), handlers));
       exec.start();
@@ -241,6 +246,13 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (config.hub.quietHours !== undefined) hubConfig.quietHours = config.hub.quietHours;
       if (config.hub.reports !== undefined) hubConfig.reports = config.hub.reports;
       hubConfig.agentSnapshotDir = join(home, 'agent-snapshots');
+      // 工作区 agent 的 pi 工具集（D45）：路径范围、bash 策略与 web 每次调用时读（agent.model.set 等改了 config.hub.agent 也生效）
+      hubConfig.agentTools = () => {
+        const a = config.hub.agent;
+        return a === undefined ? undefined : { ...(a.toolPolicy === undefined ? {} : { toolPolicy: a.toolPolicy }), ...(a.extraRoots === undefined ? {} : { extraRoots: a.extraRoots }), ...(a.web === undefined ? {} : { web: a.web }) };
+      };
+      hubConfig.webFetch = fetchVia(() => proxySetting);
+      hubConfig.webProxied = (url) => resolveProxy(url, proxySetting) !== undefined;
       // 每次接任时重算：没有 hub.agent.models 时用 docs.models.set 设的模型（运行中改了也生效）
       hubConfig.agentHostConfigFn = () => {
         let docsModel: ReturnType<DocsHubPack['configuredModel']>;
@@ -355,6 +367,38 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         return { ok: true, saved: true, default: q.makeDefault === true };
       };
       // 网络代理设置（local-ui / pi；手机不可用）：读取、保存（写 config.json 并立即生效）、测试
+      // 工作区 agent 的模型（D45，本人级；手机不能调用）：hub.agent.model 写进 config.json，在线的宿主用新配置重启
+      const docsModelNow = (): ReturnType<DocsHubPack['configuredModel']> => {
+        try {
+          return docsPack.configuredModel();
+        } catch {
+          return undefined;
+        }
+      };
+      const agentModelGet: Handler = (_p, ctx) => {
+        if (ctx.peer.state.has('agentConn')) throw new RpcError(RpcErrorCode.denied, 'agent hosts cannot read the agent model settings');
+        return agentModelView(config.hub.agent, docsModelNow());
+      };
+      const agentModelSet: Handler = async (p, ctx) => {
+        if (ctx.peer.state.has('agentConn')) throw new RpcError(RpcErrorCode.denied, 'agent hosts cannot change the agent model');
+        if (config.hub.agent?.models !== undefined) throw new RpcError(RpcErrorCode.conflict, 'hub.agent.models is set in config.json and takes precedence; remove it to choose the agent model here');
+        const q = (p ?? {}) as Record<string, unknown>;
+        const next = nextAgentModel(config.hub.agent?.model, q);
+        const trial = { ...(config.hub.agent ?? {}), ...(next === undefined ? {} : { model: next }) };
+        if (next === undefined) delete trial.model;
+        resolveAgentModel(trial, docsModelNow()); // 不完整时报错，不写配置
+        writeConfig((rawCfg) => {
+          const raw = rawCfg as { hub?: { agent?: Record<string, unknown> } };
+          raw.hub ??= {};
+          raw.hub.agent ??= {};
+          if (next === undefined) delete raw.hub.agent['model'];
+          else raw.hub.agent['model'] = next;
+        });
+        config.hub.agent = trial;
+        const applied = await hubForPeers.agentDuty.reconfigure();
+        log(`[agent] model set to ${JSON.stringify(next ?? 'docs model')} (${applied.applied ? 'host restarted' : applied.error ?? 'host not running; applies at the next start'})`);
+        return { ...agentModelView(config.hub.agent, docsModelNow()), applied: applied.applied };
+      };
       const proxyGet: Handler = () => {
         const envProxy = process.env['HTTPS_PROXY'] ?? process.env['https_proxy'] ?? process.env['ALL_PROXY'] ?? process.env['all_proxy'];
         return {
@@ -405,7 +449,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         }
         return { ...(await testProxy(proxy, target)), direct: false, target, proxy: proxy.display };
       };
-      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['setup.proxy.get', proxyGet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['setup.proxy.get', proxyGet] as const, ['agent.model.get', agentModelGet] as const, ['agent.model.set', agentModelSet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
       hubHandlersRef = hubHandlers;
       const hubServer = await listen(socketAddress(home, 'hub'), hubHandlers);
       hubServerRef = hubServer;
@@ -485,6 +529,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       await agent?.close();
       await hub?.close();
       exec?.close();
+      agentShells?.close();
       for (const l of locks) l.release();
       log(`=== pi-always-on daemon stopped | ${reason} ===`);
     },

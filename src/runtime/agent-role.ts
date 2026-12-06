@@ -13,7 +13,6 @@ import type { HubService } from '../kernel/hub/service.ts';
 import { connectLocal, listen, socketAddress, type Handler, type RpcPeer, type RpcServer } from '../kernel/rpc/peer.ts';
 import { packageRoot, runtimePaths } from './paths.ts';
 import { inProcessAgentHubApi } from './agent-hub-api.ts';
-import { keyEnvFor } from '../packs/docs/llm.ts';
 
 export interface AgentRoleHandle {
   /** 宿主状态（runner）。 */
@@ -21,29 +20,8 @@ export interface AgentRoleHandle {
   close(): Promise<void>;
 }
 
-/** 没有单独配置 agent 模型时，借用 docs.models.set 设的模型（W3）：注册成这个名字的 OpenAI 兼容 provider。 */
-export const DOCS_MODEL_PROVIDER = 'ao-docs';
-
-/**
- * hub 配置中的宿主配置（接任时下发给宿主）。hub.agent.models 优先；没有时用 docs 包设好的模型
- * （provider/model/baseUrl 来自 config.json 的 docs.model，key 在宿主环境变量 AO_LLM_API_KEY_<厂商> 里，不下发）。
- */
-export function hubAgentHostConfig(agent: AoConfig['hub']['agent'], docsModel?: { provider: string; model: string; baseUrl: string }): Record<string, unknown> | undefined {
-  let out: Record<string, unknown>;
-  if (agent?.models !== undefined) {
-    out = { models: agent.models };
-    if (agent.providers !== undefined) out['providers'] = agent.providers;
-  } else if (docsModel !== undefined) {
-    out = {
-      models: { default: { model: `${DOCS_MODEL_PROVIDER}/${docsModel.model}` } },
-      providers: [...(agent?.providers ?? []), { id: DOCS_MODEL_PROVIDER, name: `docs 模型（${docsModel.provider}）`, baseUrl: docsModel.baseUrl, keyEnv: keyEnvFor(docsModel.provider), models: [docsModel.model] }],
-    };
-  } else return undefined;
-  if (agent?.dailyBudgetUsd !== undefined) out['dailyBudgetUsd'] = agent.dailyBudgetUsd;
-  if (agent?.maxWakesPerTaskPerDay !== undefined) out['maxWakesPerTaskPerDay'] = agent.maxWakesPerTaskPerDay;
-  if (agent?.runTimeoutMinutes !== undefined) out['runTimeoutMs'] = agent.runTimeoutMinutes * 60_000;
-  return out;
-}
+// 宿主配置（模型、工具集）的组装在 agent-model.ts（D45）
+export { DOCS_MODEL_PROVIDER, hubAgentHostConfig } from './agent-model.ts';
 
 /** 同进程宿主：daemon 同时担任 hub 与 agent。与异机宿主走同一套值班令牌。 */
 export async function startInProcessAgent(hub: HubService, opts: { config: AoConfig; version: string; log: (line: string) => void }): Promise<AgentRoleHandle> {

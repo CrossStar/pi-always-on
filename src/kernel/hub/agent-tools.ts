@@ -1,0 +1,278 @@
+// 工作区 agent 的 pi 工具集（read / write / edit / bash / grep / find / ls / web_search / web_fetch）在 hub 侧的入口
+// （design.md §12.10、D45）。agent 宿主经 agent.wsFs / agent.wsShell / agent.wsWeb 调用；策略都在这里判定，宿主绕不过去：
+//   路径：只能是工作区文件夹与 hub.agent.extraRoots（本人配置）里的路径；相对路径按工作区文件夹解析；exec 再按真实路径
+//         （符号链接、..）核对一次。toolPolicy.writes = 'deny' 时只读。
+//   bash：cwd 为工作区文件夹。用户在场 → 按 toolPolicy.bashPresent（默认直接运行）；不在 → 按 toolPolicy.bashAway
+//         （默认 ask-risky：分级器判为有风险的命令走运维审批，超时按拒绝；有效授权 shell.risky 时直接运行）。
+//         审批通过后宿主带着审批 ID 再来，hub 核对审批属于本工作区、命令逐字相同、只用一次。
+//   web：在 hub 上执行，走出站代理；抓取有 SSRF 防护（kernel/net/web.ts）。
+// 有副作用的调用（写文件、改文件、运行命令）与对外访问在对话里记一张紧凑的卡片；读、列目录、搜索文件不记。
+
+import { posix, win32 } from 'node:path';
+import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
+import { classifyCommand } from './shell-policy.ts';
+import { checkTarget, webFetch, webSearch, WebError, type WebConfig, type WebDeps } from '../net/web.ts';
+import type { ApprovalRequest } from './interfaces.ts';
+import type { Grant } from './grants.ts';
+import type { Approval, HubStore } from './store.ts';
+import type { MessageRole } from './conversation.ts';
+
+export type BashMode = 'allow' | 'ask-risky' | 'ask-all' | 'deny';
+export const BASH_MODES: readonly BashMode[] = ['allow', 'ask-risky', 'ask-all', 'deny'];
+
+export interface AgentToolPolicy {
+  /** 用户在场时的 bash（默认 allow）。 */
+  bashPresent?: BashMode;
+  /** 用户不在时的 bash（默认 ask-risky）。 */
+  bashAway?: BashMode;
+  /** 命令默认超时（秒，默认 120）与上限（默认 3600）。 */
+  timeoutSec?: number;
+  maxTimeoutSec?: number;
+  /** 'deny'：write / edit 不可用（只读）。 */
+  writes?: 'allow' | 'deny';
+}
+
+export interface AgentToolsConfig {
+  toolPolicy?: AgentToolPolicy;
+  /** 工作区文件夹之外也允许访问的目录（绝对路径，本人在 config.json 里配置）。 */
+  extraRoots?: string[];
+  web?: WebConfig;
+}
+
+export interface ToolsHub {
+  readonly store: HubStore;
+  workspaceExec(task: string): string;
+  callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
+  userPresent(task: string): boolean;
+  requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> };
+  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>): unknown;
+}
+
+export type FsOp = 'stat' | 'read' | 'write' | 'mkdir' | 'list' | 'find' | 'grep';
+export const FS_OPS: readonly FsOp[] = ['stat', 'read', 'write', 'mkdir', 'list', 'find', 'grep'];
+
+const DEFAULT_TIMEOUT_SEC = 120;
+const DEFAULT_MAX_TIMEOUT_SEC = 3_600;
+const SHELL_APPROVAL_KV = 'agent-shell-approval';
+/** shell.allow 审批：动作类型（授权 shell.risky 覆盖它）。 */
+export const SHELL_ACTION = 'shell.allow';
+
+function bad(message: string): RpcError {
+  return new RpcError(RpcErrorCode.invalidParams, message);
+}
+
+function clip(s: string, max: number): string {
+  return s.length <= max ? s : `${s.slice(0, max)}…`;
+}
+
+/** 工作区文件夹的写法决定路径规则（Windows 电脑上的工作区用 win32）。 */
+function pathMod(folder: string): typeof posix {
+  return /^[A-Za-z]:[\\/]/.test(folder) || folder.startsWith('\\\\') ? (win32 as unknown as typeof posix) : posix;
+}
+
+function inside(p: typeof posix, path: string, root: string): boolean {
+  if (path === root) return true;
+  const rel = p.relative(root, path);
+  return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
+}
+
+interface ShellSession {
+  task: string;
+  exec: string;
+  command: string;
+  via: string;
+  risky: boolean;
+  startedAt: number;
+}
+
+export class WorkspaceTools {
+  readonly #hub: ToolsHub;
+  readonly #config: () => AgentToolsConfig | undefined;
+  readonly #web: WebDeps;
+  readonly #sessions = new Map<string, ShellSession>();
+
+  constructor(hub: ToolsHub, opts: { config: () => AgentToolsConfig | undefined; web: WebDeps }) {
+    this.#hub = hub;
+    this.#config = opts.config;
+    this.#web = opts.web;
+  }
+
+  #cfg(): AgentToolsConfig {
+    return this.#config() ?? {};
+  }
+
+  policy(): Required<AgentToolPolicy> {
+    const p = this.#cfg().toolPolicy ?? {};
+    const mode = (v: unknown, d: BashMode): BashMode => (BASH_MODES.includes(v as BashMode) ? (v as BashMode) : d);
+    const maxT = typeof p.maxTimeoutSec === 'number' && p.maxTimeoutSec > 0 ? p.maxTimeoutSec : DEFAULT_MAX_TIMEOUT_SEC;
+    return {
+      bashPresent: mode(p.bashPresent, 'allow'),
+      bashAway: mode(p.bashAway, 'ask-risky'),
+      timeoutSec: Math.min(maxT, typeof p.timeoutSec === 'number' && p.timeoutSec > 0 ? p.timeoutSec : DEFAULT_TIMEOUT_SEC),
+      maxTimeoutSec: maxT,
+      writes: p.writes === 'deny' ? 'deny' : 'allow',
+    };
+  }
+
+  /** 工作区文件夹与额外目录。 */
+  roots(task: string): { folder: string; roots: string[]; p: typeof posix } {
+    const t = this.#hub.store.task(task);
+    if (t === undefined) throw bad(`unknown task ${task}`);
+    if (t.project === undefined) throw bad('this workspace has no folder; set one (tasks.create { project }) so the agent can work with files and commands');
+    const p = pathMod(t.project);
+    const folder = p.resolve(t.project);
+    const extra = (this.#cfg().extraRoots ?? []).filter((r) => typeof r === 'string' && p.isAbsolute(r)).map((r) => p.resolve(r));
+    return { folder, roots: [folder, ...extra.filter((r) => r !== folder)], p };
+  }
+
+  /** 解析并核对路径；越界时返回 permission_denied（宿主据此报给模型）。 */
+  resolve(task: string, raw: string | undefined): { ok: true; path: string; roots: string[]; folder: string } | { ok: false; code: 'permission_denied' | 'invalid'; message: string } {
+    const { folder, roots, p } = this.roots(task);
+    if (raw === undefined || raw.trim() === '') return { ok: true, path: folder, roots, folder };
+    const s = raw.trim();
+    if (s.includes('\0')) return { ok: false, code: 'invalid', message: 'invalid path' };
+    if (s.startsWith('~')) return { ok: false, code: 'permission_denied', message: `${s}: use a path inside the workspace folder ${folder} (home-relative paths are not allowed)` };
+    const abs = p.isAbsolute(s) ? p.resolve(s) : p.resolve(folder, s);
+    if (!roots.some((r) => inside(p, abs, r))) {
+      const extra = roots.length > 1 ? ` or the extra folders ${roots.slice(1).join(', ')}` : '';
+      return { ok: false, code: 'permission_denied', message: `${s} is outside the workspace folder ${folder}${extra}; the agent can only touch files there` };
+    }
+    return { ok: true, path: abs, roots, folder };
+  }
+
+  async #exec<T>(task: string, method: string, params: Record<string, unknown>): Promise<T> {
+    const exec = this.#hub.workspaceExec(task);
+    try {
+      return await this.#hub.callExec<T>(exec, method, params);
+    } catch (e) {
+      if (e instanceof RpcError && e.code === RpcErrorCode.methodNotFound) throw bad(`the machine ${exec} runs an older pi-always-on without ${method}; update it (the workspace tools need it)`);
+      throw e;
+    }
+  }
+
+  /** 文件操作。写类操作在对话里记卡片（tool = 'write' | 'edit'）。 */
+  async fs(task: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const op = req['op'] as FsOp;
+    if (!FS_OPS.includes(op)) throw bad(`op must be one of ${FS_OPS.join(', ')}`);
+    const r = this.resolve(task, typeof req['path'] === 'string' ? req['path'] : undefined);
+    if (!r.ok) return r;
+    const pol = this.policy();
+    if ((op === 'write' || op === 'mkdir') && pol.writes === 'deny') return { ok: false, code: 'permission_denied', message: 'writing files is turned off for the workspace agent (hub.agent.toolPolicy.writes = deny)' };
+    const params: Record<string, unknown> = { path: r.path, roots: r.roots };
+    for (const k of ['offset', 'length', 'data', 'encoding', 'append', 'limit', 'pattern', 'glob', 'ignoreCase', 'literal', 'context'] as const) if (req[k] !== undefined) params[k] = req[k];
+    const out = await this.#exec<Record<string, unknown>>(task, `exec.agent.fs.${op}`, params);
+    if (op === 'write' && out['ok'] === true) {
+      const tool = req['tool'] === 'edit' ? 'edit' : 'write';
+      const rel = r.path === r.folder ? '.' : inside(pathMod(r.folder), r.path, r.folder) ? pathMod(r.folder).relative(r.folder, r.path) : r.path;
+      this.#hub.say(task, 'agent', `${tool === 'edit' ? '修改了' : '写入了'} ${rel}`, { type: 'tool', tool, path: rel, size: out['size'] });
+    }
+    return out;
+  }
+
+  /** 命令：start / poll / kill。 */
+  async shell(task: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const op = req['op'];
+    if (op === 'poll' || op === 'kill') {
+      const id = String(req['id'] ?? '');
+      const s = this.#sessions.get(id);
+      if (s === undefined || s.task !== task) throw bad(`unknown command ${id} in this workspace`);
+      if (op === 'kill') return this.#hub.callExec(s.exec, 'exec.agent.shell.kill', { id });
+      const out = await this.#hub.callExec<Record<string, unknown>>(s.exec, 'exec.agent.shell.poll', { id, waitMs: typeof req['waitMs'] === 'number' ? req['waitMs'] : 1_000 });
+      if (out['done'] === true) {
+        this.#sessions.delete(id);
+        const err = out['error'] as { code?: string } | undefined;
+        const exitCode = typeof out['exitCode'] === 'number' ? out['exitCode'] : undefined;
+        const state = err?.code === 'timeout' ? '超时' : err?.code === 'aborted' ? '已中止' : err !== undefined ? '没能启动' : exitCode === 0 ? '完成' : `退出码 ${exitCode ?? '?'}`;
+        this.#hub.say(task, 'agent', `运行了命令（${state}）：${clip(s.command.split('\n')[0] ?? '', 120)}`, {
+          type: 'tool',
+          tool: 'bash',
+          command: clip(s.command, 2_000),
+          ...(exitCode === undefined ? {} : { exitCode }),
+          ...(err?.code === undefined ? {} : { error: err.code }),
+          durationMs: Date.now() - s.startedAt,
+          via: s.via,
+        });
+      }
+      return out;
+    }
+    if (op !== 'start') throw bad('op must be start, poll or kill');
+    const command = typeof req['command'] === 'string' ? req['command'] : '';
+    if (command.trim() === '') throw bad('command is required');
+    if (command.length > 20_000) throw bad('command is longer than 20000 characters; put it in a script file and run that');
+    const { folder, roots } = this.roots(task);
+    const pol = this.policy();
+    const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
+    const present = this.#hub.userPresent(task);
+    const mode = present ? pol.bashPresent : pol.bashAway;
+    const verdict = classifyCommand(command, { roots });
+    if (mode === 'deny') return { status: 'denied', risky: verdict.risky, reasons: verdict.reasons, text: `运行命令已关闭（hub.agent.toolPolicy.${present ? 'bashPresent' : 'bashAway'} = deny）` };
+    const needs = mode === 'ask-all' || (mode === 'ask-risky' && verdict.risky);
+    let via = present ? 'present' : verdict.risky ? 'direct' : 'low-risk';
+    if (mode === 'allow') via = present ? 'present' : 'policy';
+    if (needs) {
+      const approval = typeof req['approval'] === 'string' ? req['approval'] : undefined;
+      if (approval !== undefined) {
+        const a = this.#hub.store.approval(approval);
+        if (a === undefined || a.owner !== task || a.action['type'] !== SHELL_ACTION || a.action['command'] !== command) throw bad(`approval ${approval} does not cover this exact command in this workspace`);
+        if (a.status !== 'approved') return { status: 'denied', approval, risky: true, reasons: verdict.reasons, text: `审批 ${approval} 的结果是 ${a.status}，命令没有运行` };
+        if (this.#hub.store.kvGet(SHELL_APPROVAL_KV, approval) !== undefined) throw bad(`approval ${approval} was already used; each approval runs the command once`);
+        this.#hub.store.kvSet(SHELL_APPROVAL_KV, approval, String(Date.now()));
+        via = a.answerVia?.startsWith('grant:') === true ? a.answerVia : `approval:${approval}`;
+      } else {
+        const t = this.#hub.store.task(task)!;
+        const reasons = verdict.reasons.length > 0 ? verdict.reasons : ['用户不在时每条命令都要确认（toolPolicy.bashAway = ask-all）'];
+        const r = this.#hub.requestOps({
+          kind: 'ops',
+          risk: 'irreversible',
+          title: `运行命令：${clip(command.replace(/\s+/g, ' ').trim(), 100)}`,
+          action: { type: SHELL_ACTION, ws: task, command, cwd: folder, reasons },
+          evidence: [clip(command, 1_500), ...reasons.map((x) => `风险：${x}`), `目录 ${folder}`],
+          requestedBy: 'agent',
+          owner: task,
+          user: t.user,
+        });
+        if (r.grant === undefined) {
+          return { status: 'approval', approval: r.approval.id, risky: verdict.risky, reasons, text: `命令需要用户确认（审批 ${r.approval.id}）：${reasons.join('；')}` };
+        }
+        await r.done;
+        this.#hub.store.kvSet(SHELL_APPROVAL_KV, r.approval.id, String(Date.now()));
+        via = `grant:${r.grant.id}`;
+      }
+    }
+    const exec = this.#hub.workspaceExec(task);
+    const out = await this.#exec<Record<string, unknown>>(task, 'exec.agent.shell.start', { cwd: folder, roots, command, timeoutMs: Math.round(timeoutSec * 1000) });
+    if (out['ok'] !== true) return { status: 'failed', text: String(out['message'] ?? 'command could not start'), code: out['code'] };
+    const id = String(out['id']);
+    this.#sessions.set(id, { task, exec, command, via, risky: verdict.risky, startedAt: Date.now() });
+    return { status: 'started', id, via, risky: verdict.risky, reasons: verdict.reasons, cwd: folder, timeoutSec };
+  }
+
+  /** web_search / web_fetch（在 hub 上执行）。 */
+  async web(task: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.#hub.store.task(task) === undefined) throw bad(`unknown task ${task}`);
+    const cfg = this.#cfg().web ?? {};
+    try {
+      if (req['op'] === 'search') {
+        const query = String(req['query'] ?? '');
+        const r = await webSearch(query, typeof req['count'] === 'number' ? { count: req['count'] } : {}, cfg, this.#web);
+        this.#hub.say(task, 'agent', `搜索了网页：${clip(query, 120)}`, { type: 'tool', tool: 'web_search', query: clip(query, 300), results: r.results.length, provider: r.provider });
+        return { ok: true, ...r };
+      }
+      if (req['op'] === 'fetch') {
+        const url = String(req['url'] ?? '');
+        const r = await webFetch(url, typeof req['maxChars'] === 'number' ? { maxChars: req['maxChars'] } : {}, cfg, this.#web);
+        this.#hub.say(task, 'agent', `读取了网页：${clip(r.title || r.url, 120)}`, { type: 'tool', tool: 'web_fetch', url: clip(r.url, 500), status: r.status, ...(r.title === '' ? {} : { title: clip(r.title, 200) }) });
+        return { ok: true, ...r };
+      }
+    } catch (e) {
+      if (e instanceof WebError) return { ok: false, message: e.message };
+      throw e;
+    }
+    throw bad('op must be search or fetch');
+  }
+
+  /** 测试与诊断：这个 URL 会不会被 SSRF 规则拒绝。 */
+  async checkUrl(url: string): Promise<void> {
+    await checkTarget(url, this.#cfg().web ?? {}, this.#web);
+  }
+}

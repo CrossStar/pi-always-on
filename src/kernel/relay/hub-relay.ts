@@ -71,7 +71,7 @@ export const PHONE_VIA = 'phone';
 export const OWNER_DENIED = 'only available on the hub machine (pi or the local desktop client)';
 
 /** 后台 agent 宿主协议里给图形客户端用的方法；其余 agent.* 只给 agent 宿主（值班令牌）用。 */
-const UI_AGENT_METHODS = new Set(['agent.status', 'agent.ask', 'agent.history', 'agent.post', 'agent.move']);
+const UI_AGENT_METHODS = new Set(['agent.status', 'agent.ask', 'agent.history', 'agent.post', 'agent.move', 'agent.model.get', 'agent.model.set']);
 
 /**
  * 主设备（remote-owner）不能调用的方法（T1）：

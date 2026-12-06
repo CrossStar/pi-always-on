@@ -32,13 +32,16 @@ import {
   section,
   type TaskId,
   type ToolExecutionApi,
+  type ToolPark,
   type ToolRegistration,
 } from '@earendil-works/pi-durable';
 import { arr, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { WsExecEnv } from './exec-env.ts';
+import { createPiTools } from './pi-tools.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
 import { registerCustomProviders } from './providers.ts';
 import { withFetch } from './net.ts';
@@ -55,6 +58,8 @@ const CLAIM_LIMIT = 20;
 const DUTY_MAX_TURNS = 40;
 const CHAT_MAX_TURNS = 12;
 const WS_MAX_TURNS = 24;
+/** pi 工具集（D45）下工作区对话一轮最多的工具回合。 */
+const WS_PI_MAX_TURNS = 80;
 /** 每次唤醒给工作区对话看的最近消息条数。 */
 const WS_CONTEXT_MESSAGES = 30;
 const SEEN_KEEP = 2000;
@@ -257,6 +262,24 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   const reports: { at: number; kind: string; message: string }[] = [];
 
   const roleChoice = (role: 'triage' | 'chat'): ModelChoice => config.models.roles?.[role] ?? config.models.default;
+  /** 工作区 agent 的工具集（D45）：默认 pi。 */
+  const piMode = (config.tools ?? 'pi') === 'pi';
+  const wsMaxTurns = piMode ? WS_PI_MAX_TURNS : WS_MAX_TURNS;
+  /** thinking：配置写了就用；没写时推理模型默认 medium，其余 off（D45）。 */
+  function thinkingOf(choice: ModelChoice): ModelThinkingLevel | undefined {
+    if (choice.thinking !== undefined) return choice.thinking as ModelThinkingLevel;
+    let ref: ModelRef;
+    try {
+      ref = parseModel(choice.model);
+    } catch {
+      return undefined;
+    }
+    const m = models?.getModel(ref.provider, ref.modelId);
+    if (m === undefined) return undefined;
+    return (m.reasoning ? 'medium' : 'off') as ModelThinkingLevel;
+  }
+  /** 工作区的文件夹与机器（每次唤醒时由 wsInfo 刷新；执行环境用它）。 */
+  const wsPlaces = new Map<string, { project?: string; exec: string }>();
 
   function noteError(e: unknown): void {
     lastError = { at: now(), message: errText(e) };
@@ -398,6 +421,21 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  /** 登记一个审批并挂起当前工具调用，等审批结果信号（ao_request 与 bash，D45）。 */
+  async function parkForApproval(api: ToolExecutionApi, owner: string, title: string, id: string, context: Context): Promise<ToolPark<{ approvalId: string }>> {
+    const rec: ApprovalRec = { taskId: Number(api.taskId), owner, title, at: now() };
+    approvals.set(id, rec);
+    await api.commit(async (tx) => {
+      (await tx.doc(ApprovalsDoc)).approvals[id] = rec;
+    }, context);
+    const early = earlyAnswers.get(id);
+    if (early !== undefined) {
+      earlyAnswers.delete(id);
+      armTimer(0, () => void deliverApproval(early.answer));
+    }
+    return { kind: 'sleep', signals: [ApprovalSignal.key(id)], until: api.now() + APPROVAL_WAIT_MS, checkpoint: { approvalId: id } };
+  }
+
   const RequestParams = obj({
     title: str({ minLength: 1, maxLength: 160, description: '给用户看的一句话' }),
     action: obj(
@@ -442,18 +480,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         });
         approvalId = await api.memo('ao.approvalId', id, context);
       }
-      const rec: ApprovalRec = { taskId: Number(api.taskId), owner, title: args.title, at: now() };
-      approvals.set(approvalId, rec);
-      const id = approvalId;
-      await api.commit(async (tx) => {
-        (await tx.doc(ApprovalsDoc)).approvals[id] = rec;
-      }, context);
-      const early = earlyAnswers.get(id);
-      if (early !== undefined) {
-        earlyAnswers.delete(id);
-        armTimer(0, () => void deliverApproval(early.answer));
-      }
-      return { kind: 'sleep', signals: [ApprovalSignal.key(id)], until: api.now() + APPROVAL_WAIT_MS, checkpoint: { approvalId: id } };
+      return parkForApproval(api as unknown as ToolExecutionApi, owner, args.title, approvalId, context);
     },
     async cancel(_args, api, context) {
       const id = api.checkpoint?.approvalId;
@@ -770,13 +797,32 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
-  const wsOwnTools: ToolRegistration[] = [wsFiles, wsBatch, wsRun, wsTimer, wsWrite, wsArtifact, wsBrief, wsSkill] as unknown as ToolRegistration[];
-  const wsTools: ToolRegistration[] = [aoInspect as unknown as ToolRegistration, ...wsOwnTools];
+  // pi 工具集（D45）：read / bash / edit / write / grep / find / ls / web_search / web_fetch，经 hub 在工作区所在的机器上执行
+  const piTools = createPiTools({
+    hub,
+    taskOf: wsTaskOf,
+    park: (api, owner, title, approvalId, context) => parkForApproval(api, owner, title, approvalId, context),
+    readApproval: async (api, id, context) => {
+      const state = await api.readSignal(ApprovalSignal, id, context);
+      return state?.kind === 'value' ? { status: state.value.status } : undefined;
+    },
+    forgetApproval: async (api, id, context) => {
+      approvals.delete(id);
+      await api.commit(async (tx) => {
+        delete (await tx.doc(ApprovalsDoc)).approvals[id];
+      }, context);
+    },
+  });
+  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill] as unknown as ToolRegistration[];
+  const wsClassicTools: ToolRegistration[] = [wsFiles as unknown as ToolRegistration, ...wsDomainTools.slice(0, 3), wsWrite as unknown as ToolRegistration, ...wsDomainTools.slice(3)];
+  /** 扩展里登记两种模式的全部工具；每个对话用 tools 过滤出本模式的（classic 去掉 pi 工具，pi 去掉 ws_files / ws_write）。 */
+  const wsOwnTools: ToolRegistration[] = [...wsClassicTools, ...piTools];
+  const wsTools: ToolRegistration[] = piMode ? [aoInspect as unknown as ToolRegistration, ...piTools, ...wsDomainTools] : [aoInspect as unknown as ToolRegistration, ...wsClassicTools];
 
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
   const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
   const ChatExt = defineExtension({ name: 'ao-chat', sections: [section('ao-chat', () => CHAT_SYSTEM_PROMPT)] });
-  const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => WORKSPACE_SYSTEM_PROMPT)] });
+  const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => (piMode ? WORKSPACE_PI_SYSTEM_PROMPT : WORKSPACE_SYSTEM_PROMPT))] });
 
   // -------------------------------------------------------------------------------------------
   // 插件工具（D44）：所有工作区见过的插件工具都登记在同一个扩展 ao-plugins 里（名字全局唯一：<插件>__<工具>），
@@ -856,9 +902,21 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       registryRef?.install(pluginsExt);
     }
     const names = (view.plugins ?? []).flatMap((p) => p.tools.map((t) => t.name));
-    const sig = JSON.stringify(names.map((n) => [n, pluginSigs.get(n)]));
+    // 工具集、模型与 thinking 也一起核对（换了模式或 agent.model.set 换了模型后，已有对话跟着改，D45）
+    const choice = roleChoice('chat');
+    const thinking = thinkingOf(choice);
+    const sig = JSON.stringify([piMode, choice.model, thinking ?? null, names.map((n) => [n, pluginSigs.get(n)])]);
     if (wsConfigured.get(task) === sig) return;
-    await conv.configure({ extensions: [ToolsExt, WsExt, pluginsExt], tools: [...wsTools, ...names.map((n) => pluginRegs.get(n)!)] }, ctx);
+    await conv.configure(
+      {
+        extensions: [ToolsExt, WsExt, pluginsExt],
+        tools: [...wsTools, ...names.map((n) => pluginRegs.get(n)!)],
+        model: parseModel(choice.model),
+        thinkingLevel: thinking ?? null,
+        maxTurns: wsMaxTurns,
+      },
+      ctx,
+    );
     wsConfigured.set(task, sig);
   }
 
@@ -957,7 +1015,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         ownership: { kind: 'ownerless' },
         agent: {
           model: parseModel(choice.model),
-          ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
+          ...(thinkingOf(choice) === undefined ? {} : { thinkingLevel: thinkingOf(choice)! }),
           extensions: [ToolsExt, DutyExt],
           tools: dutyTools,
           instructions: `本对话值守的${isTaskOwner(owner) ? '任务' : '会话'}：${title}（${owner}）。`,
@@ -990,11 +1048,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         ownership: { kind: 'ownerless' },
         agent: {
           model: parseModel(choice.model),
-          ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
+          ...(thinkingOf(choice) === undefined ? {} : { thinkingLevel: thinkingOf(choice)! }),
           extensions: [ToolsExt, WsExt, pluginsExt],
           tools: wsTools,
           instructions: `本对话属于工作区：${title}（${task}）。`,
-          maxTurns: WS_MAX_TURNS,
+          maxTurns: wsMaxTurns,
         },
         init: async (tx, id) => {
           rec.conversationId = Number(id);
@@ -1022,7 +1080,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         ownership: { kind: 'ownerless' },
         agent: {
           model: parseModel(choice.model),
-          ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
+          ...(thinkingOf(choice) === undefined ? {} : { thinkingLevel: thinkingOf(choice)! }),
           extensions: [ToolsExt, ChatExt],
           tools: chatTools,
           maxTurns: CHAT_MAX_TURNS,
@@ -1299,6 +1357,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       }
       throw e;
     }
+    wsPlaces.set(task, { exec: view.exec, ...(view.project === undefined ? {} : { project: view.project }) });
     const conv = await ensureWsConversation(task, view.title);
     try {
       await syncPlugins(task, conv, view);
@@ -1437,6 +1496,19 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
           models,
           registry,
           settings,
+          // 工作区对话的执行环境（D45）：文件与命令经 hub 到工作区所在的机器；值班与问答对话没有
+          env: async (target) => {
+            const task = wsConv.get(Number(target.conversationId));
+            if (!piMode || task === undefined) return undefined;
+            let place = wsPlaces.get(task);
+            if (place === undefined) {
+              const v = await hub.wsInfo(task);
+              place = { exec: v.exec, ...(v.project === undefined ? {} : { project: v.project }) };
+              wsPlaces.set(task, place);
+            }
+            if (place.project === undefined) return undefined;
+            return new WsExecEnv({ hub, task, folder: place.project, exec: place.exec });
+          },
           ...(deps.now === undefined ? {} : { now: deps.now }),
           onReport: (r: Report) => {
             reports.push({ at: now(), kind: r.kind, message: errText(r.error) });

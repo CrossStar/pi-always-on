@@ -270,6 +270,20 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
 | 插件工具 `<插件>__<工具>`（D44，见 4.14）；`ws_skill read/list` 读插件技能文档 | 按清单的 risk | `read` / `compute` 直接做；`write` 同 spend（授权 `plugin.write`）；`ws_skill` 为 read |
 
+**pi 工具集**（D45，默认）。工作区 agent 的能力与终端里的 pi 编码助手相同：`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`、`web_search`、`web_fetch`，再加上面表格里的领域工具（`ws_batch`、`ws_run`、`ws_timer`、`ws_artifact`、`ws_brief`、`ws_skill`、插件工具、`ao_inspect`）；`ws_files` / `ws_write` 由 read / write 取代。文件和命令都在**工作区所在的机器**上（`workspaceExec`：本机 exec、ssh 机器，或经中继连出的电脑），hub 核对策略后经现有的 exec RPC 转过去（`exec.agent.fs.*` / `exec.agent.shell.*`，大结果在中继上自动分段）；web 在 hub 上执行，走出站代理。`"tools": "classic"` 退回原来的工具集。
+
+| 工具 | 规则 |
+|---|---|
+| `read` / `ls` / `find` / `grep` | 路径限工作区文件夹与 `extraRoots`（hub 按写法核对，exec 再按真实路径核对符号链接与 `..`）；read 支持 offset / limit 与图片，find / grep 遵守 `.gitignore`、跳过 `.git` 与 `node_modules` |
+| `write` / `edit` | 同上范围；原子写（临时文件 + rename，自动建目录）；`toolPolicy.writes: "deny"` 时只读；对话里记一张紧凑的卡片（“修改了 notes.md”） |
+| `bash` | cwd 为工作区文件夹，默认超时 120 秒（`timeoutSec`，上限 `maxTimeoutSec`），输出保留最后 2000 行 / 50 KB，超时或中止时结束整个进程树。你在场时直接运行（`bashPresent`，默认 `allow`）；你不在时（`bashAway`，默认 `ask-risky`）低风险命令直接运行，**有风险的命令**发运维审批卡（超时按拒绝），agent 的这次调用挂起等你回答：批准后运行、拒绝后是工具错误；有授权 `shell.risky` 时直接运行。每条运行过的命令在对话里记一张卡片（命令、退出码、用时、依据） |
+| `web_search` | `hub.agent.web.provider`：`duckduckgo`（默认，HTML 端点，无需 key；被限流时给出明确错误）、`tavily` / `brave` / `exa`（key 在 hub 的环境变量，默认 `TAVILY_API_KEY` / `BRAVE_API_KEY` / `EXA_API_KEY`，可用 `keyEnv` 改）、`searxng`（`baseUrl`） |
+| `web_fetch` | 只允许 http(s)，≤ 5 MB、20 秒；HTML 转成可读文字（标题、列表、表格、链接，去掉脚本、样式、导航）；**SSRF 防护**：每一跳（含重定向）解析域名后拒绝本机、内网、链路本地、云元数据地址（`web.allowPrivate: true` 放开） |
+
+“有风险”的清单（分级器，`src/kernel/hub/shell-policy.ts`）：递归删除或删除工作区外的文件、`git push` / `reset --hard` / `clean -f` / `checkout --`、`sudo` / `su`、`chmod` / `chown -R`、`dd`、`mkfs`、关机重启、`kill` / `pkill` / `scancel`、`curl … | sh`、curl / wget 上传或 POST、安装软件包（pip、npm、uv、apt、brew、conda…）、`ssh` / `scp` / `rsync` 到别的机器、重定向或复制到工作区之外的绝对路径、`crontab`、`eval` 等；`bash -c "…"`、`$( … )`、反引号里的命令一并检查。**它是分级器，不是沙箱**：解释器里的代码（`python -c`）、变量拼出的命令、脚本文件的内容它看不到；命令以 daemon 用户的权限在那台机器上运行。需要更强的隔离时把 `bashAway` 设为 `ask-all`（不在时每条命令都问）或 `deny`，或用 `writes: "deny"`。
+
+**模型与 thinking**（D45）。agent 默认沿用 docs 模型，可以单独选：`hub.agent.model { provider, model?, baseUrl?, thinking? }`，或在客户端设置里用 `agent.model.set`（本人级，手机不能改；在线的宿主用新配置重启）。`provider` 可以是 docs 的厂商（`deepseek`、`qwen`、`kimi`、`zhipu`、`custom`；key 同 docs，`AO_LLM_API_KEY_<厂商>`）、`hub.agent.providers` 里的 id，或 pi-ai 内置的 provider（`anthropic`、`openai`… 用它们自己的环境变量）；`provider: null` 回到 docs 模型。`thinking` 为 `off` / `minimal` / `low` / `medium` / `high`，不写时推理模型（deepseek-reasoner、o 系列与 gpt-5、Claude 4.x、qwen3 / qwq、glm-4.5+、kimi-k2-thinking 等；自己登记的模型可以写 `reasoning: true`）默认 `medium`，其余 `off`。pi 工具集下一轮最多 80 个工具回合；自己登记的模型默认上下文 128k、输出 16k。
+
 提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
 
 **做完接着做**（V2）。“把作文批改一下，做成成绩表”：agent 开始批量处理后结束这一轮；批次结束时 hub 把结果作为一条系统通知交给它（“[系统] 批量处理「作文批改」完成：3/3 份成功；批次 b_…；用 ws_batch get 读结果…”），它读结果、用 `ws_write` 写 `输出/成绩表.csv`，再告诉你。会叫醒它的只有它自己的事：
@@ -459,7 +473,14 @@ ao exec status
     "reports": { "daily": "30 8 * * *", "weekly": "0 17 * * 5" }, // 早报、周报（cron），null 关闭
     "idleAwayMinutes": 30,                                     // 多久没输入视为离开
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
-    "agent": { "enabled": false }
+    "agent": {
+      "enabled": false,
+      "tools": "pi",                                           // 工作区 agent 的工具集（§4.11，D45）："pi"（默认）或 "classic"
+      "model": { "provider": "deepseek", "model": "deepseek-reasoner", "thinking": "medium" },  // 不写：沿用 docs 模型
+      "toolPolicy": { "bashPresent": "allow", "bashAway": "ask-risky", "timeoutSec": 120, "maxTimeoutSec": 3600, "writes": "allow" },
+      "extraRoots": ["/data/shared"],                          // 工作区文件夹之外也允许 agent 访问的目录
+      "web": { "provider": "duckduckgo", "allowPrivate": false } // tavily / brave / exa 用 keyEnv，searxng 用 baseUrl
+    }
   },
   "gateway": { "enabled": false },
   "extensions": { "remote-compute": { "enabled": true } },  // 可选扩展（§4.12），默认关闭；不写时按老配置迁移规则推断
@@ -545,6 +566,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
 | 文件产出（D43）：`ws_artifact` 生成 docx / xlsx / pptx（自写 OOXML + ZIP）、展示文件夹里已有的文件（`exec.fileReadBase64`，≤ 8 MB） | ✅ 生成器结构与 XML 检查、CJK、数字、越界与上限、经中继读 5 MB 文件与写回 docx、契约；装有 LibreOffice 时转 PDF（否则跳过；开发时用 LibreOffice 7 转换并目检过三种样例） |
+| pi 工具集（D45）：工作区 agent 的 read / bash / edit / write / grep / find / ls / web_search / web_fetch（`exec.agent.*` 原语，本机 / ssh / 中继）、bash 分级与审批（授权 `shell.risky`）、SSRF 防护、`agent.model.get/set` 与默认 thinking | ✅ 分级器、原语、web（DuckDuckGo 样例页、本地 HTTP 服务、SSRF）单元测试；faux 模型端到端（读改写、命令、越界、审批批准 / 拒绝、授权、web_fetch、thinking=medium 到 pi-ai）；经中继的电脑上读写、大文件与命令；契约；**未连真实搜索服务与真实厂商的 thinking 参数** |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |

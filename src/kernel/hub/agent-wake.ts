@@ -168,13 +168,15 @@ export class AgentWake {
         const lines = [`[系统] ${parts.join('，')}；作业 ${job}。`];
         if (p['summary'] !== undefined) lines.push(`摘要：${compact(p['summary'], 400)}`);
         if (p['evidence'] !== undefined) lines.push(`证据：${compact(p['evidence'], 400)}`);
-        lines.push(`可用 ao_inspect（id=${job}，log=tail）看详情和日志，用 ws_files 看产生的文件。`);
+        lines.push(`可用 ao_inspect（id=${job}，log=tail）看详情和日志，用 ls / read（或 ws_files）看产生的文件。`);
         return { ref: job, kind: 'job', text: lines.join('\n') };
       }
       case EventTypes.approvalAnswer: {
         const id = event.subject.approval;
         const a = id === undefined ? undefined : this.#hub.store.approval(id);
         if (a === undefined || a.requestedBy !== 'agent' || a.action['ws'] !== task) return undefined;
+        // 命令审批（D45）：agent 的 bash 工具正挂起等这个答复，不另发通知
+        if (a.action['type'] === 'shell.allow') return undefined;
         const status = String(p['status'] ?? a.status);
         const result = p['result'] as { error?: unknown } | undefined;
         let text: string;

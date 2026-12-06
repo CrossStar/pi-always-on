@@ -67,7 +67,18 @@ export interface AgentHubApi {
   wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }>;
   /** 读本工作区启用的插件里的技能文档（D44）。 */
   wsSkill(params: { task: string; plugin: string; file: string }): Promise<{ plugin: string; file: string; title: string; text: string; truncated: boolean }>;
+  // pi 工具集（D45）：文件、命令与 web 都经 hub（策略在 kernel/hub/agent-tools.ts），在工作区所在的机器上执行
+  /** 文件：op = stat | read | write | mkdir | list | find | grep；预期内的失败返回 { ok: false, code, message }。 */
+  wsFs(params: WsFsParams): Promise<Record<string, unknown>>;
+  /** 命令：op = start（可能返回 approval）| poll | kill。 */
+  wsShell(params: WsShellParams): Promise<Record<string, unknown>>;
+  /** web：op = search | fetch（在 hub 上执行，走出站代理）。 */
+  wsWeb(params: WsWebParams): Promise<Record<string, unknown>>;
 }
+
+export type WsFsParams = { task: string; op: 'stat' | 'read' | 'write' | 'mkdir' | 'list' | 'find' | 'grep'; path?: string; tool?: 'write' | 'edit' } & Record<string, unknown>;
+export type WsShellParams = { task: string; op: 'start' | 'poll' | 'kill'; command?: string; timeout?: number; approval?: string; id?: string; waitMs?: number };
+export type WsWebParams = { task: string; op: 'search' | 'fetch'; query?: string; count?: number; url?: string; maxChars?: number };
 
 /** hub → 宿主请求的处理函数。 */
 export type HostHandler = (params: unknown) => unknown;
@@ -110,7 +121,7 @@ export interface CustomProviderConfig {
   /** OpenAI 兼容的 baseUrl（一般以 /v1 结尾）。 */
   baseUrl: string;
   keyEnv: string;
-  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[];
+  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; thinkingFormat?: string })[];
 }
 
 /** 按角色配置的模型（D30）。 */
@@ -137,6 +148,8 @@ export interface AgentHostConfig {
   maxWakesPerTaskPerDay?: number;
   /** 单轮运行时长上限（毫秒）。 */
   runTimeoutMs?: number;
+  /** 工作区 agent 的工具集（D45）：'pi'（默认）或 'classic'。 */
+  tools?: 'pi' | 'classic';
 }
 
 /** 系统其余部分看到的后台 agent（design.md §12.1）。 */

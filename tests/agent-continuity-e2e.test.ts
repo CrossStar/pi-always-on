@@ -110,7 +110,7 @@ before(async () => {
   faux = fauxProvider({ models: [{ id: 'chat-1' }] });
   const models = createModels();
   models.setProvider(faux.provider);
-  host = createAgentHost({ storageDir: join(home, 'agent'), models: { default: { model: 'faux/chat-1' } } }, inProcessAgentHubApi(hub), { models, storage: 'memory', retry: { maxRetries: 0 } });
+  host = createAgentHost({ storageDir: join(home, 'agent'), models: { default: { model: 'faux/chat-1' } }, tools: 'classic' }, inProcessAgentHubApi(hub), { models, storage: 'memory', retry: { maxRetries: 0 } });
   await host.start();
   cleanups.push(() => host.close());
   hub.agent = hub.agentDuty.port();

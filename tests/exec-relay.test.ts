@@ -29,6 +29,9 @@ import { MAX_FILE_BYTES } from '../src/kernel/hub/artifacts.ts';
 import { readProjectFileBase64 } from '../src/packs/research/exec/files.ts';
 import { ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
 import { findUv } from '../src/kernel/plugins/runtime.ts';
+import { WsExecEnv } from '../src/agent-host/exec-env.ts';
+import type { AgentHubApi } from '../src/agent-host/api.ts';
+import type { Context } from '@earendil-works/chord/context';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 type Rec = Record<string, unknown>;
@@ -247,6 +250,46 @@ test('file artifacts over the relay: a 5 MB file on the computer (chunked frames
   assert.equal((d.result as Rec)['path'], '输出/电脑上的报告.docx');
   assert.ok(unzip(readFileSync(join(pcDir, '输出', '电脑上的报告.docx'))).has('word/document.xml'));
   assert.ok(!relay.frames.some((f) => f.includes('电脑上的报告')), 'the relay only sees ciphertext');
+});
+
+test('pi workspace tools over the relay (D45): read / write / edit / grep / find and bash run on the computer; a 6 MB file is read in chunks; path escapes refused', async () => {
+  const h = hub.hub!;
+  const api = { wsFs: (p: Rec) => h.tools.fs(String(p['task']), p), wsShell: (p: Rec) => h.tools.shell(String(p['task']), p) } as unknown as AgentHubApi;
+  const env = new WsExecEnv({ hub: api, task, folder: pcDir, exec: 'pc' });
+  const ctx = { abortSignal: undefined } as unknown as Context;
+  // 写、读回、改（与 pi 的 edit 一样：整读整写）
+  assert.equal((await env.writeFile(join(pcDir, '代码', 'main.py'), 'print("hello")\n')).ok, true);
+  const text = await env.readTextFile(join(pcDir, '代码', 'main.py'), ctx);
+  assert.ok(text.ok && text.value === 'print("hello")\n');
+  assert.equal((await env.writeFile('代码/main.py', 'print("你好")\n')).ok, true, 'relative paths resolve in the workspace folder');
+  assert.equal(readFileSync(join(pcDir, '代码', 'main.py'), 'utf8'), 'print("你好")\n');
+  // 大文件：经多段帧，按块读，按行扫描
+  const big = `${'第一行\n'}${'x'.repeat(1023)}\n`.repeat(6 * 1024);
+  writeFileSync(join(pcDir, '大日志.txt'), big);
+  const reader = await env.openBinaryReader(join(pcDir, '大日志.txt'), undefined, ctx);
+  assert.ok(reader.ok);
+  const info = await reader.value.info(ctx);
+  assert.ok(info.ok && info.value.size === Buffer.byteLength(big));
+  const scan = await reader.value.scanLines({ startLine: 0, endLine: 2 }, ctx);
+  assert.ok(scan.ok && scan.value.newlines === 12 * 1024);
+  const tail = await reader.value.read(Buffer.byteLength(big) - 5, 5, ctx);
+  assert.ok(tail.ok && Buffer.from(tail.value).toString() === 'xxxx\n');
+  await reader.value.close(ctx);
+  // grep / find 在电脑上
+  const g = await h.tools.fs(task, { op: 'grep', pattern: '你好', glob: '*.py' });
+  assert.equal(g['text'], '代码/main.py:1: print("你好")');
+  const f = await h.tools.fs(task, { op: 'find', pattern: '*.py' });
+  assert.deepEqual(f['paths'], ['代码/main.py']);
+  // 越界：hub 拒绝，不经过电脑
+  const escaped = await env.readTextFile(join(dirname(pcDir), 'x.txt'), ctx);
+  assert.ok(!escaped.ok && escaped.error.code === 'permission_denied');
+  // bash：在电脑上的工作区文件夹里运行，输出经中继回来
+  let out = '';
+  const run = await env.exec('python3 --version >/dev/null 2>&1; pwd; ls 代码', { onOutput: (t) => (out += t) }, ctx);
+  assert.ok(run.ok && run.value.exitCode === 0, JSON.stringify(run));
+  assert.match(out, new RegExp(`${pcDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\n`));
+  assert.match(out, /main\.py/);
+  assert.ok(!relay.frames.some((f) => f.includes('print("你好")')), 'the relay only sees ciphertext');
 });
 
 test('plugins over the relay (D44): the hub syncs the plugin to the computer by hash (chunked frames) and its tools run there, in the workspace folder', async () => {

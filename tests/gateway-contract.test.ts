@@ -433,6 +433,14 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   await main.callError('agent.ask', { question: 'hi' }, /not enabled/);
   const mv = await main.call<{ ok: boolean }>('agent.move', { to: 'nowhere' });
   assert.equal(mv.ok, false);
+  // 工作区 agent 的模型（D45）：本人级；没有单独选时沿用 docs 模型
+  const am = await main.call<{ inherited: boolean; tools: string }>('agent.model.get');
+  assert.equal(am.tools, 'pi');
+  const set = await main.call<{ thinking: string; thinkingAuto: boolean; applied: boolean }>('agent.model.set', { thinking: 'high' });
+  assert.equal(set.thinking, 'high');
+  assert.equal(set.thinkingAuto, false);
+  await main.callError('agent.model.set', { provider: 'Bad Name!' }, /provider must be a short name/);
+  await main.call('agent.model.set', { thinking: null });
 
   const host = await uiClient('contract-agent-host');
   await host.call('agent.config');
@@ -460,6 +468,29 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   await host.call('agent.wsFiles', { token, task: taskId, op: 'list' });
   await host.call('agent.wsFiles', { token, task: taskId, op: 'read', path: 'notes.txt' });
   await host.callError('agent.wsFiles', { token, task: taskId, op: 'read', path: '/etc/passwd' }, /outside the workspace folder/);
+  // pi 工具集（D45）：文件、命令、web 都经 hub 的策略
+  const st = await host.call<{ ok: boolean; kind: string }>('agent.wsFs', { token, task: taskId, op: 'stat', path: 'notes.txt' });
+  assert.equal(st.kind, 'file');
+  const rd = await host.call<{ ok: boolean; data: string }>('agent.wsFs', { token, task: taskId, op: 'read', path: 'notes.txt' });
+  assert.ok(Buffer.from(rd.data, 'base64').length > 0);
+  const escaped = await host.call<{ ok: boolean; code: string }>('agent.wsFs', { token, task: taskId, op: 'read', path: '/etc/passwd' });
+  assert.equal(escaped.code, 'permission_denied');
+  await host.call('agent.wsFs', { token, task: taskId, op: 'grep', pattern: '文件', literal: true });
+  const started = await host.call<{ status: string; id: string }>('agent.wsShell', { token, task: taskId, op: 'start', command: 'echo contract' });
+  assert.equal(started.status, 'started');
+  let polled: { done: boolean; text: string; exitCode?: number } = { done: false, text: '' };
+  let out = '';
+  while (!polled.done) {
+    polled = await host.call('agent.wsShell', { token, task: taskId, op: 'poll', id: started.id, waitMs: 500 });
+    out += polled.text;
+  }
+  assert.equal(out.trim(), 'contract');
+  assert.equal(polled.exitCode, 0);
+  const sleeper = await host.call<{ status: string; id: string }>('agent.wsShell', { token, task: taskId, op: 'start', command: 'sleep 30' });
+  await host.call('agent.wsShell', { token, task: taskId, op: 'kill', id: sleeper.id });
+  const refused = await host.call<{ ok: boolean; message: string }>('agent.wsWeb', { token, task: taskId, op: 'fetch', url: 'http://127.0.0.1:9/' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /private|loopback/);
   // 批次结果（V2）：只能读本工作区的批次
   await host.callError('agent.wsBatch', { token, task: taskId, batch: 'b_missing' }, /unknown batch/);
   const wrote = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: '输出/契约.md', content: '# 契约\n' } });

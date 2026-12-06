@@ -182,6 +182,19 @@ export class AgentDuty {
     return this.row();
   }
 
+  /** 宿主配置变了（例如 agent.model.set，D45）：把新配置交给在线的宿主，宿主用它重启。 */
+  async reconfigure(): Promise<{ applied: boolean; error?: string }> {
+    const conn = this.#attachedLive();
+    const cfg = this.#o.hostConfig?.();
+    if (conn === undefined || cfg === undefined) return { applied: false };
+    try {
+      await conn.call('host.reconfigure', { config: cfg }, 120_000);
+      return { applied: true };
+    } catch (error) {
+      return { applied: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
   #attachedLive(): AgentConn | undefined {
     const c = this.#attached;
     return c !== undefined && !c.isClosed ? c : undefined;
