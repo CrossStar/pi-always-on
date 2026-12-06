@@ -79,6 +79,8 @@ export interface AoConfig {
   client: { hub?: { ssh: string; node?: string; home?: string } };
   /** 本机担任 agent 角色时的设置（§16.4）：宿主名、存储目录；模型等配置由 hub 在接任时下发。 */
   agent?: { name?: string; storageDir?: string };
+  /** 扩展开关（V4）：只含 config.json 里明确写了的扩展；没写的由 resolveExtensions 按迁移规则推断。 */
+  extensions: Record<string, { enabled: boolean }>;
 }
 
 type Partial2<T> = { [K in keyof T]?: T[K] extends object ? Partial<T[K]> : T[K] };
@@ -125,7 +127,17 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
     },
     client: raw.client ?? {},
     gateway: { enabled: raw.gateway?.enabled ?? false },
+    extensions: {},
   };
+  const extRaw = (raw as { extensions?: unknown }).extensions;
+  if (extRaw !== undefined && extRaw !== null) {
+    if (typeof extRaw !== 'object' || Array.isArray(extRaw)) throw new Error('config.json: extensions must be an object { "<id>": { "enabled": true|false } }');
+    for (const [id, v] of Object.entries(extRaw as Record<string, unknown>)) {
+      const enabled = (v as { enabled?: unknown } | null)?.enabled;
+      if (typeof enabled !== 'boolean') throw new Error(`config.json: extensions.${id}.enabled must be true or false`);
+      cfg.extensions[id] = { enabled };
+    }
+  }
   if (raw.gateway?.port !== undefined) cfg.gateway.port = raw.gateway.port;
   if (raw.gateway?.allowedOrigins !== undefined) cfg.gateway.allowedOrigins = raw.gateway.allowedOrigins;
   const proxyRaw = (raw as { proxy?: unknown }).proxy;
@@ -151,4 +163,29 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   const agentRaw = (raw as { agent?: AoConfig['agent'] }).agent;
   if (agentRaw !== undefined) cfg.agent = agentRaw;
   return cfg;
+}
+
+/**
+ * 配置是否明显在用远程计算（V4 迁移）：有 exec 角色的 peer（本机 hub 以外的执行端）、默认执行端不是本机、
+ * 或配置了命令模板 launcher / 调度器作业上限（Slurm）。agent 宿主 peer（roles 只有 agent）不算。
+ */
+export function configUsesRemoteCompute(cfg: AoConfig): boolean {
+  if (Object.values(cfg.hub.peers).some((p) => p.roles === undefined || p.roles.includes('exec'))) return true;
+  if (cfg.hub.defaultExec !== cfg.origin && cfg.hub.defaultExec !== 'local') return true;
+  return Object.keys(cfg.exec.launchers).length > 0 || cfg.exec.maxActiveSchedulerJobs !== undefined;
+}
+
+/**
+ * 扩展开关的初值（V4）：config.json 里写了的为准；remote-compute 没写时，配置明显在用远程计算就打开；
+ * 其余为 undefined，交给 hub 启动时按包的状态推断（例如已有矩阵、自主模式档案），推断不出则关闭（默认关闭）。
+ */
+export function resolveExtensions(cfg: AoConfig, known: readonly string[]): Record<string, boolean | undefined> {
+  const out: Record<string, boolean | undefined> = {};
+  for (const id of known) {
+    const explicit = cfg.extensions[id];
+    if (explicit !== undefined) out[id] = explicit.enabled;
+    else if (id === 'remote-compute' && configUsesRemoteCompute(cfg)) out[id] = true;
+    else out[id] = undefined;
+  }
+  return out;
 }

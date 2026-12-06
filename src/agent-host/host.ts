@@ -564,6 +564,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     category: opt(oneOf(['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'], { description: 'submit 必填' })),
     command: opt(str({ maxLength: 4000, description: 'submit：shell 命令' })),
     cwd: opt(str({ description: 'submit：工作目录；省略为工作区文件夹' })),
+    exec: opt(str({ maxLength: 60, description: 'submit：执行端；省略为本机，只能填工作区概况里 <machines> 列出的名字' })),
     job: opt(str({ description: 'stop：作业 ID' })),
     cite: CiteParam,
   });
@@ -577,7 +578,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         return act(api, { kind: 'job.stop', job: args.job }, undefined);
       }
       if (args.name === undefined || args.category === undefined || args.command === undefined) return text('submit 需要 name、category 与 command。', true);
-      return act(api, { kind: 'run.submit', name: args.name, category: args.category, command: args.command, ...(args.cwd === undefined ? {} : { cwd: args.cwd }) }, args.cite);
+      return act(api, { kind: 'run.submit', name: args.name, category: args.category, command: args.command, ...(args.cwd === undefined ? {} : { cwd: args.cwd }), ...(args.exec === undefined ? {} : { exec: args.exec }) }, args.cite);
     },
   });
 

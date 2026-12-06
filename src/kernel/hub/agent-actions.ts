@@ -24,6 +24,7 @@ import type { AdmissionDecision, ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore, Risk, Task } from './store.ts';
 import { ARTIFACT_TYPE_LABEL, ARTIFACT_TYPES, ArtifactError, artifactNote, artifactPayload, artifactTitle, codeFileName, type Artifact, type ArtifactStore, type ArtifactType } from './artifacts.ts';
+import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
 export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
@@ -50,6 +51,8 @@ export interface WorkspaceInfo {
   /** cite 窗口（分钟）。 */
   requestWindowMinutes: number;
   outputDirs: string[];
+  /** 可以用 ws_run exec 提交作业的远程机器（只在“远程计算”扩展启用且有远程执行端时给出，V4）。 */
+  machines?: string[];
 }
 
 export interface WorkspaceMessage {
@@ -63,7 +66,7 @@ export interface WorkspaceMessage {
 export type WsAction =
   | { kind: 'batch.create'; name: string; instruction: string; schema: Record<string, unknown>; dir?: string; files?: string[] }
   | { kind: 'batch.resume'; batch: string; onlyFailed?: boolean }
-  | { kind: 'run.submit'; name: string; category: string; command: string | string[]; cwd?: string; launcher?: string }
+  | { kind: 'run.submit'; name: string; category: string; command: string | string[]; cwd?: string; launcher?: string; exec?: string }
   | { kind: 'job.stop'; job: string }
   | { kind: 'timer.create'; text: string; in?: string; at?: number; cron?: string; tz?: string; command?: { command: string | string[]; cwd?: string; category?: string } }
   | { kind: 'timer.cancel'; timer: string }
@@ -109,6 +112,12 @@ export interface WorkspaceHub {
   /** 产出（V3）。 */
   readonly artifacts: ArtifactStore;
   workspaceExec(): string;
+  /** exec 名是否指本机（V4）。 */
+  isLocalExec(name: string): boolean;
+  /** 除本机外已配置的执行端。 */
+  remoteExecs(): string[];
+  /** 扩展是否启用（V4）。 */
+  extensionEnabled(id: string): boolean;
   userPresent(task: string): boolean;
   activeGrants(owner: string): Grant[];
   grantLabel(action: string): string;
@@ -248,6 +257,10 @@ export class WorkspaceActions {
       outputDirs: [...OUTPUT_DIRS],
     };
     if (t.project !== undefined) out.project = t.project;
+    if (this.#hub.extensionEnabled(REMOTE_COMPUTE)) {
+      const machines = this.#hub.remoteExecs();
+      if (machines.length > 0) out.machines = machines;
+    }
     return out;
   }
 
@@ -384,19 +397,26 @@ export class WorkspaceActions {
         const name = str(a.name, 'name', 80);
         if (!JOB_CATEGORIES.includes(a.category)) throw bad(`category must be one of ${JOB_CATEGORIES.join(', ')}`);
         if ((typeof a.command !== 'string' && !Array.isArray(a.command)) || a.command.length === 0) throw bad('command is required');
+        // 本机以外的执行端与调度器 launcher 属于“远程计算”扩展（V4）
+        const target = a.exec === undefined || a.exec === '' ? exec : a.exec;
+        const launcher = a.launcher ?? 'local';
+        if (!this.#hub.isLocalExec(target) || launcher !== 'local') {
+          if (!this.#hub.extensionEnabled(REMOTE_COMPUTE)) throw notEnabledError(REMOTE_COMPUTE);
+          if (!this.#hub.isLocalExec(target) && !this.#hub.remoteExecs().includes(target)) throw bad(`unknown machine ${target}; available: ${this.#hub.remoteExecs().join(', ') || '(none)'}`);
+        }
         const cwd = scopedPath(a.cwd, t.project, userTexts());
         const request: Record<string, unknown> = {
           name,
           category: a.category,
-          spec: { command: a.command, cwd, launcher: a.launcher ?? 'local' },
+          spec: { command: a.command, cwd, launcher },
           owner: t.id,
           user: t.user,
         };
         return {
           gate: 'spend',
           risk: 'spend',
-          action: { type: 'submit', ws, exec, request: this.#hub.prepareFor('run.submit', request) },
-          title: `提交作业「${name}」（${a.category}）`,
+          action: { type: 'submit', ws, exec: this.#hub.isLocalExec(target) ? exec : target, request: this.#hub.prepareFor('run.submit', request) },
+          title: `提交作业「${name}」（${a.category}${this.#hub.isLocalExec(target) ? '' : `，${target}`}）`,
           evidence: [commandText(a.command).slice(0, 600), `目录 ${cwd}`],
         };
       }

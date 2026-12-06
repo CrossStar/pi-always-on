@@ -122,6 +122,8 @@ export interface WorkspaceView {
   duties: { id: string; title: string; fields: Record<string, unknown> }[];
   requestWindowMinutes: number;
   outputDirs: string[];
+  /** 可以提交作业的远程机器（“远程计算”扩展启用时才有，V4）。 */
+  machines?: string[];
 }
 
 export interface WorkspaceLine {
@@ -157,6 +159,8 @@ export function renderWorkspaceInput(params: { view: WorkspaceView; lines: reado
   for (const g of v.grants.slice(0, 20)) {
     out.push(`  <grant id="${esc(g.id, 60)}" action="${esc(g.action, 60)}" label="${esc(g.label, 80)}"${g.remaining === undefined ? '' : ` remaining="${g.remaining}"`}${g.expiresAt === undefined ? '' : ` expires="${hm(g.expiresAt)}"`}/>`);
   }
+  // 远程机器只在“远程计算”扩展启用时出现（V4）；没有这一行时 ws_run 只能在本机运行
+  if (v.machines !== undefined && v.machines.length > 0) out.push(`  <machines hint="ws_run 的 exec 参数可选这些远程机器；省略为本机">${esc(v.machines.join(', '), 400)}</machines>`);
   for (const d of v.duties) out.push(`  <duty id="${esc(d.id, 60)}" title="${esc(d.title.replace(/"/g, "'"), 200)}">${fieldText(d.fields, 1200)}</duty>`);
   out.push('</ao-workspace>');
   if (params.lines.length > 0) {

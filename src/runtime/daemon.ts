@@ -6,10 +6,11 @@ import { writeFileAtomic } from '../kernel/common/atomic-file.ts';
 import { dirname, join } from 'node:path';
 import { hostname } from 'node:os';
 import { InstanceLock } from '../kernel/common/lock.ts';
-import { loadConfig, type AoConfig } from '../kernel/common/config.ts';
+import { loadConfig, resolveExtensions, type AoConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
 import { HubService } from '../kernel/hub/service.ts';
+import { KNOWN_EXTENSIONS, notEnabledError, REMOTE_COMPUTE } from '../kernel/hub/extensions.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
 import { RelayHub } from '../kernel/relay/hub-relay.ts';
@@ -177,6 +178,14 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           log(`[hub] feishu channel disabled: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
+      // 写 config.json（原子替换）：先按 mutate 改原始 JSON；配置里还没有 extensions 时一并写入当前开关（V4 迁移的结果在这时落盘）
+      const writeConfig = (mutate: (raw: Record<string, unknown>) => void): void => {
+        const file = join(home, 'config.json');
+        const raw = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as Record<string, unknown>;
+        mutate(raw);
+        if (raw['extensions'] === undefined && hubRef !== undefined) raw['extensions'] = hubRef.extensions.snapshot();
+        writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+      };
       const docsPack = new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting) });
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
@@ -184,6 +193,12 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack(), docsPack],
+        // 扩展开关（V4）：config.json 为准；没写时按迁移规则推断（配置里的远程执行端、launcher；hub 启动时再看包的状态）
+        extensions: resolveExtensions(config, KNOWN_EXTENSIONS.map((e) => e.id)),
+        persistExtensions: (snapshot) =>
+          writeConfig((raw) => {
+            raw['extensions'] = { ...((raw['extensions'] as Record<string, unknown> | undefined) ?? {}), ...snapshot };
+          }),
         channels,
         agentEnabled: config.hub.agentEnabled,
         idleAwayMs: config.hub.idleAwayMinutes * 60_000,
@@ -244,20 +259,22 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         const ssh = String(q.ssh ?? '');
         if (!/^[A-Za-z0-9_.-]{1,40}$/.test(name)) throw new RpcError(RpcErrorCode.invalidParams, 'peer name must be 1–40 letters, digits, . _ -');
         if (!/^[A-Za-z0-9_.@:-]+$/.test(ssh) || ssh.startsWith('-')) throw new RpcError(RpcErrorCode.invalidParams, 'ssh must be an ssh host alias or user@host');
+        // ssh 机器属于“远程计算”扩展（V4）
+        if (!hubForPeers.extensionEnabled(REMOTE_COMPUTE)) throw notEnabledError(REMOTE_COMPUTE);
         const spec: { ssh: string; home?: string; node?: string } = { ssh };
         if (typeof q.home === 'string') spec.home = q.home;
         if (typeof q.node === 'string') spec.node = q.node;
         const r = await hubForPeers.addExec(name, sshExecOpener(name, spec, log));
         if (!r.ok) return { ok: false, error: r.error, saved: false };
-        const file = join(home, 'config.json');
-        const raw = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as { hub?: { peers?: Record<string, unknown>; defaultExec?: string } };
-        raw.hub ??= {};
-        raw.hub.peers = { ...(raw.hub.peers ?? {}), [name]: spec };
-        if (q.makeDefault === true) {
-          raw.hub.defaultExec = name;
-          hubForPeers.config.defaultExec = name;
-        }
-        writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+        writeConfig((rawCfg) => {
+          const raw = rawCfg as { hub?: { peers?: Record<string, unknown>; defaultExec?: string } };
+          raw.hub ??= {};
+          raw.hub.peers = { ...(raw.hub.peers ?? {}), [name]: spec };
+          if (q.makeDefault === true) {
+            raw.hub.defaultExec = name;
+            hubForPeers.config.defaultExec = name;
+          }
+        });
         log(`[peer] ${name} added (ssh ${ssh})${q.makeDefault === true ? ' as default exec' : ''}`);
         return { ok: true, saved: true, default: q.makeDefault === true };
       };
@@ -285,11 +302,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           }
           next = raw;
         } else throw new RpcError(RpcErrorCode.invalidParams, 'proxy must be a URL, "direct" or null');
-        const file = join(home, 'config.json');
-        const rawCfg = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as Record<string, unknown>;
-        if (next === undefined) delete rawCfg['proxy'];
-        else rawCfg['proxy'] = next;
-        writeFileAtomic(file, `${JSON.stringify(rawCfg, null, 2)}\n`, { mode: 0o600 });
+        writeConfig((rawCfg) => {
+          if (next === undefined) delete rawCfg['proxy'];
+          else rawCfg['proxy'] = next;
+        });
         proxySetting = next;
         applyProxyEnv();
         relayRef?.reconnectNow();

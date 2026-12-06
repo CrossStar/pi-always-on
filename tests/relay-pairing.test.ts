@@ -227,12 +227,15 @@ test('phone RPC: allowlisted queries work, setup.* and other methods are denied 
     assert.ok(Array.isArray((await phone.call('approvals.list', { status: 'pending' })).result));
     assert.ok(Array.isArray((await phone.call('tasks.list', {})).result));
     assert.equal((await phone.call('digest.get', {})).error, undefined);
+    // 扩展（V4）：手机可以看开关，不能改（extensions.set 在下面的拒绝列表里）
+    const exts = (await phone.call('extensions.list', {})).result as { id: string; enabled: boolean }[];
+    assert.deepEqual(exts.map((e) => [e.id, e.enabled]), [['remote-compute', false]]);
     const described = (await phone.call('api.describe')).result as { methods: string[] };
     assert.ok(described.methods.includes('jobs.list'));
     assert.ok(!described.methods.some((m) => m.startsWith('setup.')));
     assert.ok(described.methods.every((m) => REMOTE_DEVICE_METHODS.includes(m)));
 
-    for (const method of ['setup.devices.pair', 'setup.devices.list', 'setup.devices.revoke', 'run.submit', 'research.autonomy.confirm', 'daemon.shutdown', 'no.such.method']) {
+    for (const method of ['setup.devices.pair', 'setup.devices.list', 'setup.devices.revoke', 'run.submit', 'research.autonomy.confirm', 'daemon.shutdown', 'no.such.method', 'extensions.set']) {
       const r = await phone.call(method, {});
       assert.equal(r.error?.code, -32003, `${method} must be denied`);
       assert.match(r.error?.message ?? '', /not allowed from a phone/);

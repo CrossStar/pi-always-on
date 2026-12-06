@@ -92,6 +92,8 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
 
 ### 4.1 在 moon 上跑作业
 
+> SSH 机器、Slurm / launcher、矩阵、流水线与夜间自主模式属于可选扩展“远程计算”（§4.12），默认关闭；已经登记了远程机器或 launcher 的老配置自动保持开启。
+
 在常开机器（跑 hub 的那台）的 `~/.pi/always-on/config.json` 里登记 moon：
 
 ```jsonc
@@ -287,6 +289,19 @@ agent 的模型调用同样走出站代理（`config.proxy` / `setup.proxy.set`�
 
 agent 发起的批量处理结束时，hub 在叫醒 agent **之前**把成功的条目做成一个表格产出（第一列为文件，其余列来自输出 schema：列名取 `x-column` 或 `title`，`number` / `integer` 为数字列），同一批次再结束（续跑、重做）时生成新版本；给 agent 的通知里带上产出 ID，它不会再做一份同样的表。客户端经 `artifacts.list { task }`（最新版本、不带内容、最近更新的在前）与 `artifacts.get { id, version? }` 读取；手机只读。
 
+### 4.12 扩展（V4）
+
+基础功能（工作区、后台 agent、批量处理、定时、审批与授权、手机）所有人都有；进阶能力做成扩展，默认关闭，在 ao-desk“设置 → 扩展”里打开（网关方法 `extensions.list` / `extensions.set`，或直接写 `config.json` 的 `extensions`）。目前只有一个：
+
+| ID | 名字 | 包含 |
+|---|---|---|
+| `remote-compute` | 远程计算 | SSH 机器（`peers.add`）、Slurm 与 launcher、矩阵、流水线、夜间自主模式（`research.*`）、工作区 agent 在远程机器上跑作业（`ws_run` 的 `exec`） |
+
+- **关闭时**：`research.*` 与 `peers.add` 返回错误 -32004 `扩展“远程计算”未启用`（`research.autonomy.off` 例外，随时可以解除自主模式）；工作区 agent 的 `ws_run` 只能在本机运行（指定别的机器或调度器 launcher 时同样报这个错），给它的工作区概况里也不列远程机器。已经在跑的作业、矩阵照常运行和监控，关闭不会停止任何东西；已登记的机器保持连接。
+- **打开时**：工作区概况多一行 `<machines>`，agent 可以用 `ws_run exec=<机器>` 把作业提交到那台机器（审批、授权、准入规则不变）。
+- 开关写进 `config.json` 并**立即生效**，不用重启（`restartRequired` 恒为 false）；改动推送 `changed`（kind = `extension`）。`extensions.set` 只限本机界面和 pi，手机只能看（`extensions.list`）。
+- **老配置迁移**：`config.json` 里没有 `extensions` 时，满足任一条件就视为已在用远程计算、保持开启：`hub.peers` 里有执行端（roles 省略或含 `exec`；只做 agent 宿主的不算）、`hub.defaultExec` 不是本机、配置了 `exec.launchers` 或 `exec.maxActiveSchedulerJobs`、hub 数据库里已有矩阵 / 流水线阶段 / 自主模式档案。否则关闭。推断结果在下一次 daemon 写配置时（`extensions.set`、`setup.proxy.set`、`peers.add`）写进文件。
+
 ## 5. 速查
 
 ### pi 命令
@@ -369,6 +384,7 @@ ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gat
     "agent": { "enabled": false }
   },
   "gateway": { "enabled": false },
+  "extensions": { "remote-compute": { "enabled": true } },  // 可选扩展（§4.12），默认关闭；不写时按老配置迁移规则推断
   "proxy": "socks5h://127.0.0.1:7890",  // 出站代理：hub 连中继、调用模型接口（含后台 agent）、批量处理都经它；http:// 或 socks5(h)://，可带 user:pass@；
                                         // "direct" 表示不用代理；不写时看 HTTPS_PROXY / ALL_PROXY，NO_PROXY 照常生效，本机地址始终直连  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
   "relay": { "url": "wss://relay.example.com/v1" },  // 可选：手机中继（§4.9）；不写则不连中继
@@ -450,6 +466,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
+| V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

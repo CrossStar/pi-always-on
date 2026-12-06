@@ -104,7 +104,7 @@ logs.unfollow { stream }
 | 审批 | `approvals.list` · `approvals.answer` | 信任等级在 `approvals.answer` 内检查 |
 | 交代单 | `duties.list/get/create/update` | 表单向导生成交代单 |
 | 定时器 | `timers.list/create/cancel` | |
-| 产出（V3） | `artifacts.list` · `artifacts.get`；通知 `changed { kind: 'artifact', id }` | 工作区 agent 交付的表格、文档、图表、网页、代码（design.md §12.8、D39）；list 每项为最新版本、不带内容；手机只读 |
+| 产出（V3） | `artifacts.list` · `artifacts.get`；通知 `changed { kind: 'artifact', id }` | 工作区 agent 交付的表格、文档、图表、网页、代码（design.md §12.8、D40）；list 每项为最新版本、不带内容；手机只读 |
 | agent | `agent.status` · `agent.ask` · `agent.history` · `agent.post` | 按任务的对话记录用于客户端的聊天界面（W2）。W3：启用后台 agent 时 `agent.post` 的消息交给该工作区的 agent，它用工作区工具做事，回复与卡片（`batch`、`job`、`timer`、`file`、`artifact`、`approval`、`grant`）经 `agent.message` 推送；宿主侧另有 `agent.wsInfo/wsMessages/wsSay/wsFiles/wsAct/wsBatch/wsArtifacts`（带值班令牌，风险判定在 hub，design.md §12.8） |
 | 自主 | `research.autonomy.status/draft/confirm/off` | `confirm` 只允许 `local-ui` |
 | 文档批处理 | `docs.files.list/read` · `docs.batch.create/list/get/resume` · `docs.review.set` · `docs.models.providers/get/set/test` | docs 包（framework.md F1）；包的方法名以包名为前缀；`docs.models.*` 是 docs 包自己的模型设置（国内 OpenAI 兼容厂商，key 写 `secrets.env`），与后台 agent 的 `setup.models.*` 分开；没有单独配置 agent 模型时，后台 agent 借用这里设的模型（W3） |
@@ -236,7 +236,7 @@ setup.status → {
 - `protocol/`：从 ao-desk `packages/relay-protocol` 原样复制的协议代码（WebCrypto；线上格式逐字节一致，改动先改 ao-desk）。
 - `identity.ts`：hub 身份 `<home>/relay/identity.json`（StoredIdentity，权限 600，首次使用时生成）。
 - `devices.ts`：`hub.db` 的 `relay_devices` 表（id、名称、平台、公钥、会话密钥原文、收发序号、配对/最近在线/吊销时间）。会话密钥要在重启后继续用，所以和身份文件一样只放在权限 700 的 `<home>` 下；吊销时清空。
-- `hub-relay.ts`（`RelayHub`）：出站连接与退避重连；配对（`setup.devices.pair/confirm/list/revoke`，只在 pi 与 local-ui 的 handler 表里）；每台设备一个 `RpcPeer`，底层流的每一行是一条密封信封：解开后是 JSON-RPC 请求，回复和通知密封后发回，于是所有现有 handler（会话、通知）不用改。每台设备在 hub 里有一个观察者会话 `device:<id>`（kind ui、离开，不会让 hub 以为用户在电脑前）。白名单 `REMOTE_DEVICE_METHODS`：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list/answer`、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`、`agent.ask`；其余 -32003。`approvals.answer` 只接受运维类，研究类拒绝，via 记为 `phone`。收发按设备串行，序号持久化，重放（seq ≤ 已收）被拒绝。
+- `hub-relay.ts`（`RelayHub`）：出站连接与退避重连；配对（`setup.devices.pair/confirm/list/revoke`，只在 pi 与 local-ui 的 handler 表里）；每台设备一个 `RpcPeer`，底层流的每一行是一条密封信封：解开后是 JSON-RPC 请求，回复和通知密封后发回，于是所有现有 handler（会话、通知）不用改。每台设备在 hub 里有一个观察者会话 `device:<id>`（kind ui、离开，不会让 hub 以为用户在电脑前）。白名单 `REMOTE_DEVICE_METHODS`：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list/answer`、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`、`agent.ask`、`extensions.list`（V4，只读；`extensions.set` 不在白名单）；其余 -32003。`approvals.answer` 只接受运维类，研究类拒绝，via 记为 `phone`。收发按设备串行，序号持久化，重放（seq ≤ 已收）被拒绝。
 - `channel.ts`（`RelayChannel`）：发件箱渠道 `relay`。每台设备一条密封的 JSON-RPC 通知 `notification`（与桌面渠道同一结构），再发 `wake { to, badge, preview }`；`preview` 是用设备会话密钥、附加数据 `aodesk-relay-v1|preview|<to>|<from>` 密封的 `{ title, severity }`，不占信封序号（以后并入 relay-protocol）。
 - 配对后的第一条密封消息是 `{ type: 'paired', hub: { id, name } }`（ao-desk 手机端据此完成配对）。
 - 测试：`tests/relay-pairing.test.ts`（进程内假中继 `tests/fixtures/fake-relay.ts`，与 ao-desk 的中继同一线上协议）。

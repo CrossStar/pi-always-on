@@ -214,6 +214,15 @@ test('hub, daemon, peers and channel info', async () => {
   assert.ok(ch.channels.includes('desktop'));
   // 渠道测试经发件箱 → 桌面通知
   await ui.waitNote((n) => n.method === 'notification' && String(n.params['title']).includes('contract channel test'));
+  // 扩展（V4）：默认关闭；关闭时 research.* 与 peers.add 返回“未启用”，打开后立即可用（后面的矩阵、自主模式测试依赖它）
+  const exts = await ui.call<{ id: string; enabled: boolean }[]>('extensions.list', {});
+  assert.deepEqual(exts.map((e) => [e.id, e.enabled]), [['remote-compute', false]]);
+  await ui.callError('research.matrix.list', {}, /扩展“远程计算”未启用/);
+  await ui.callError('peers.add', { name: 'gpu', ssh: 'gpu-box' }, /扩展“远程计算”未启用/);
+  await ui.callError('extensions.set', { id: 'nope', enabled: true }, /unknown extension/);
+  const on = await ui.call<{ enabled: boolean }>('extensions.set', { id: 'remote-compute', enabled: true });
+  assert.equal(on.enabled, true);
+  assert.deepEqual((JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')) as { extensions: unknown }).extensions, { 'remote-compute': { enabled: true } });
   // 成功路径需要 ssh 部署远端 exec
   await ui.callError('peers.add', { name: 'bad name!', ssh: 'x' }, /peer name/);
   // 网络代理：读取、设置为直连、测试（直连到本机）、清除

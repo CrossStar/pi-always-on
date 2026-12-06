@@ -29,6 +29,8 @@ export const RpcErrorCode = {
   closed: -32000,
   timeout: -32001,
   denied: -32003,
+  /** 功能所属的扩展未启用（V4）。 */
+  notEnabled: -32004,
   conflict: -32009,
 } as const;
 

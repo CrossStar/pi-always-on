@@ -131,12 +131,26 @@ type Risk = 'read' | 'notify' | 'reversible' | 'spend' | 'irreversible' | 'exter
 
 **约定**
 
+- **扩展开关（V4，D39）**：领域包可以声明所属的扩展（`HubPack.extension`），详见 §3.5。
 - **事件类型带包名前缀**：例如 `research.job.terminal`、`research.matrix.done`。内核只认识 `kernel.timer.due`、`kernel.approval.answer`、`kernel.user.message` 这类通用事件。
 - **内核按风险等级判定权限**（§13.0），领域包把自己的动作映射到风险等级上。领域专有的底线由包以硬约束的形式注册，例如科研包的作业数上限、不取消分配；内核保证硬约束不能被策略放宽。
 - **用户、在场与客户端**：在场状态挂在用户上，不挂在某个 pi 会话上。pi 扩展、飞书机器人都是客户端。不用 pi 的人可以只通过飞书完成全部交互：发一句话创建委托、点卡片按钮审批、收摘要。
 - **委托可以从任何客户端创建**：agent 根据你的一句话起草委托，在同一个客户端里给你看，你确认后才生效。研究类决定仍要求在 pi 中确认，这是科研包的规则，不是内核的规则。
 - **外部服务凭据**：内核只存凭据引用，实际密钥放在操作系统钥匙串里（macOS Keychain、Linux Secret Service、Windows Credential Manager），由需要它的领域包在运行时读取。科研包目前只用到 SSH，它仍由系统 ssh 管理（D13）。
 - **用户标识**：所有表都带 `user` 字段。当前只有一个用户，但字段先留出来，避免以后修改表结构。多用户本身不在当前范围内。
+
+### 3.5 扩展开关（V4，D39）
+
+ao-desk plan-v2 §1：基础功能人人都有，进阶能力是**可选扩展**，默认关闭。扩展 = 引擎包 + agent 工具 + 客户端面板，三部分一起开关。
+
+- **注册与状态**（`src/kernel/hub/extensions.ts`）：内核只有已知扩展的 ID、名字、说明（`KNOWN_EXTENSIONS`）和开关状态（`Extensions`），不依赖具体的包。目前只有 `remote-compute`（远程计算：SSH 机器、Slurm 集群、实验矩阵与作业监控）。
+- **配置**：`config.extensions = { "<id>": { "enabled": bool } }`。`resolveExtensions`（`src/kernel/common/config.ts`）给出初值：写了的为准；`remote-compute` 没写时，配置明显在用远程计算（有 roles 省略或含 exec 的 peer、`hub.defaultExec` 不是本机、有 `exec.launchers` 或 `exec.maxActiveSchedulerJobs`）就开启；其余待定，由 hub 启动时问属于这个扩展的包（`HubPack.inUse`：科研包看有没有矩阵、流水线阶段、自主模式档案），都没有则关闭。daemon 下一次写 `config.json`（`extensions.set`、`setup.proxy.set`、`peers.add`）时把当前开关一并写入。
+- **门控**（全部在 hub，宿主绕不过去）：
+  - 包的 RPC 方法：`HubPack.extension` 对应的扩展关闭时返回 -32004（`RpcErrorCode.notEnabled`）`扩展“<名字>”未启用`；`HubPack.ungatedMethods` 例外（科研包的 `research.autonomy.off`，解除自主模式始终可用）。包的 tick、onEvent、describeEvent 等钩子照常运行：已有的作业、矩阵、流水线继续推进与监控，关闭不停止任何东西。
+  - 工作区 agent：`run.submit` 的执行端不是本机（`localExec` 或别名 `local`；hub 没有本机 exec 时都不算本机）或 launcher 不是 `local` 时，扩展关闭就报同一个错；开启时执行端必须是已配置的远程机器。`WorkspaceInfo.machines` 只在开启时给出，宿主据此在 `<ao-workspace>` 里加 `<machines>` 一行；`ws_run` 的工具说明不提远程机器。
+  - `peers.add`（ssh 机器）：关闭时拒绝。已配置的 peer 照常连接（监控已有作业）。
+- **网关**：`extensions.list {}` → `{ id, name, description, enabled, restartRequired }[]`；`extensions.set { id, enabled }` → 更新后的那一项。set 先原子写 `config.json`（写失败则不改）再生效，推送 `changed`（kind = `extension`，id = 扩展 ID）。set 属主人级配置：local-ui 与 pi 可用，不在手机白名单 `REMOTE_DEVICE_METHODS`；list 手机可读。所有门控即时生效，`restartRequired` 目前恒为 false（包始终注册，只是按开关放行）。
+- 测试与内嵌使用时 `HubConfig.extensions` 省略表示不做门控；daemon 总是传入。
 
 ## 4. 领域模型（内核在 `src/kernel/domain/`，科研包在 `src/packs/research/domain/`；纯逻辑，不做 IO）
 
@@ -853,7 +867,7 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
   - 归属：`hub.executeAction` 执行工作区动作（直接做、审批通过、依据授权）后登记返回的批次 / 作业 ID → 任务（`agent-work`），批次背后的作业记为“由批次代表”（`agent-cover`）。包经 `HubPack.agentNotice(event)` 认领自己的结束事件并给出 `{ ref, text }`，hub 只在 ref 是 agent 发起的对象时叫醒；docs 包在依据授权自动重做失败项时返回 null（等重做结束）。内核自己处理 `research.job.terminal`（ws_run 提交的作业）、agent 发起的工作区审批的答复（`action.ws` 为本任务；批准时附执行结果）、授权结束（只限用过工作区 agent 的任务）。
   - 防重复与防空转：通知的 dedupeKey 为 `agent-post:<源事件 ID>`；已经交给工作区 agent 的源事件（agent 的作业、批次作业的结束，agent 自己的审批请求与答复）在 `agent.claim` 时直接确认，值班对话不另跑一轮。没有用户新消息时连续自动叫醒最多 `hub.agent.maxAutoWakes` 次（默认 5，`agent-auto` 计数，`agent.post` 清零），到上限时在对话里记一行 `agent-paused` 卡片并通知一次。提醒到点不计入。宿主侧每日唤醒上限、预算、暂停照常生效（拒绝时说明“后台工作的结果通知没有交给模型”）。
   - 读结果：`ws_batch get`（`agent.wsBatch` → `HubPack.workspaceRead(task, 'batch', id)`）返回计数、字段和每份的状态与生效输出（含审阅修改；长字段截断，总长度默认 24000 字符，超出的计入 omitted），只能读本任务的批次。
-- **产出（V3，D39）**（`src/kernel/hub/artifacts.ts`）：表 `artifacts(id, version, task, type, title, payload, note, at, path, batch)`，主键 `(id, version)`，payload 为 `{ content?, language?, chart?, table? }` 的 JSON；ID 为 `art_<ulid>`。对外形状与客户端共享包 `packages/artifacts/src/types.ts` 一致（`Artifact`、`ChartSpec`、`TableData`），`createdAt` 为第 1 版的时间，`versions` 为全部版本的 `{ version, at, note? }`。
+- **产出（V3，D40）**（`src/kernel/hub/artifacts.ts`）：表 `artifacts(id, version, task, type, title, payload, note, at, path, batch)`，主键 `(id, version)`，payload 为 `{ content?, language?, chart?, table? }` 的 JSON；ID 为 `art_<ulid>`。对外形状与客户端共享包 `packages/artifacts/src/types.ts` 一致（`Artifact`、`ChartSpec`、`TableData`），`createdAt` 为第 1 版的时间，`versions` 为全部版本的 `{ version, at, note? }`。
   - 方法：`artifacts.list { task }` 返回每个产出的最新版本（按最近更新倒序，不带 content / chart / table）；`artifacts.get { id, version? }` 返回完整内容。两者在 remote-device 白名单里（手机只读）。新建与更新都推 `changed { kind: 'artifact', id }`，对话里记卡片 `{ type: 'artifact', artifact, version, title, artifactType }`。
   - 工具：`ws_artifact`（`op = create | update | list | get`）。create / update 走 `agent.wsAct`（`artifact.create` / `artifact.update`，gate 为 direct、风险 reversible），在 hub 里先核对：图表的 kind、每个 series 与 x 等长且为有限数、scatter 的 x 为数字、y.min < y.max；表格的列 key 唯一、行以列 key 为键（值转成文字 / 数字 / null）、最多 5000 行 100 列；每版序列化后 ≤ 1 MB；同工作区同类型同名不能重复 create（提示用 update）。list / get 走只读的 `agent.wsArtifacts`。执行经 `hub.executeAction`：先存版本，再用 `docs.files.write` 动作写副本到 `<文件夹>/输出/`（doc → .md，html → .html，code → 按 language 或 filename，table → 带 BOM 的 .csv，chart → .chart.json；exec 侧扩展名白名单随之放宽到这些类型，ws_write 在 hub 侧仍只许 txt/md/csv/tsv/json）。新建按不覆盖规则（重名加序号）；更新以 `replace` 原子替换这个产出上一版记录的路径。副本写不成时产出保留，结果带 `fileError`。
   - 自动表格：`AgentWake` 在发出批次结束的通知之前调用 `hub.beforeNotice` → `HubPack.resultTable(task, kind, ref)`；docs 包用批次的输出 schema 生成列（第一列“文件”，`x-column` 或 `title` 作列名，number / integer 为数字列）、成功条目（含审阅修改）为行。同一批次已有产出时生成新版本（`byBatch`）。通知末尾附上产出 ID 与“不要再做一份同样的表格”；到连续叫醒上限不再叫醒时产出照样生成。用户自己开始的批次不生成。
