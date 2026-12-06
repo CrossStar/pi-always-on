@@ -44,6 +44,14 @@ export const EventTypes = {
   timerDue: 'kernel.timer.due',
   approvalRequest: 'kernel.approval.request',
   approvalAnswer: 'kernel.approval.answer',
+  /** 审批超时后按 remind 策略提醒并延长一次。 */
+  approvalReminded: 'kernel.approval.reminded',
+  /** 审批按 pause 策略超时：相关对象已暂停，审批保持等待。 */
+  approvalPaused: 'kernel.approval.paused',
+  /** 依据授权（或交代单、自主模式的隐含授权）自动处理了一件事。 */
+  grantUsed: 'kernel.grant.used',
+  /** 使用中的授权用完或到期。 */
+  grantEnded: 'kernel.grant.ended',
   userMessage: 'kernel.user.message',
   external: 'kernel.external',
 } as const;

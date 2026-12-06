@@ -752,6 +752,14 @@ A 出现后，再等一个落盘窗口（默认 10 秒）读完最终日志，�
 
 对外提供 `ao:v1` 通道：`capabilities | run | status | logs | stop | event.publish | timer.* | brief.* | forget`。`event.publish` 必须带 dedupeKey。
 
+### 11.6 工作区视图：值守、对话、离开摘要（D36）
+
+一个任务就是 ao-desk 的一个工作区：交代单 + 授权 + 还在进行的事 + agent 对话。hub 提供三个视图（gateway 方法，手机也可用）：
+
+- **值守** `tasks.watch { task }` → 值守项列表 `{ id, kind, title, state, next, onTrouble?, progress?, ref }`。`kind`：`waiting`（待审批，`state = needs-you`，`onTrouble` 为超时策略）、`batch`（docs 批次，条目计数）、`matrix`（科研矩阵，格子计数）、`job`（其余进行中的作业：有 ETA 时 `next` 写预计完成时间，否则进度或已运行时长）、`monitor`（attach 的监控）、`timer`（下次触发时间）。批次与矩阵由包经 `HubPack.watchItems` 给出，并声明涵盖的作业 ID，内核不再单列。`onTrouble` 来自适用的授权，否则来自交代单。`tasks.list` 的每个任务另有 `approvals`（待审批数）和 `activity`（`idle` / `running` / `needs-you`；只查 hub 的表，不问 exec）。
+- **对话** `agent_messages(task, role user|agent|system, text, card?, at)`：记录 `agent.ask` 与渠道话题里的问答、`agent.post` 的留言、系统行（主驾驶会话在场状态变化：“你离开了（闲置）”“你回来了”，以及授权新建、撤销），以及 agent 做了事的卡片——事件描述带 `card` 的都记（审批请求、依据授权的自动处理、授权用完、docs 批次开始与结束）。`agent.history { task, before?, limit? }` 分页读取；`agent.post { task, text }` 是用户发给任务 agent 的消息：后台 agent 启用时异步回答，否则留言进任务收件箱（`kernel.user.message`）并回一条系统说明。新消息以 `agent.message { task, message }` 推给订阅了全部或该任务事件的图形客户端，并经中继推给手机。
+- **离开摘要** `tasks.away { task, since? }` → `{ since, until, entries: [{ icon: done|redo|wait|timer|fail, text, ref?, at }] }`。`since` 默认为对话里最近一次“离开”；内容是这段时间任务名下事件的中文描述（包经 `HubPack.describeEvent` 描述自己的事件，返回 null 表示不列，例如批次作业自己的结束由批次结束代表），末尾列出仍在等待的审批。超过 60 条时完成类合并成一行计数。
+
 ## 12. 后台 agent（agent 角色，pi-durable）（D21）
 
 ### 12.1 边界
@@ -922,7 +930,8 @@ interface BackgroundAgent {
 3. 回答记录为 `approval.answer`：
    - 规则发起的动作，由 exec 执行；
    - agent 发起的动作，hub 把结果作为信号送回挂起的工具调用。
-4. 审批默认 24 小时过期，过期视为拒绝。
+4. 审批默认 24 小时过期。过期时按审批的**超时策略**（D36）处理：`deny` 视为拒绝（默认）；`pause` 暂停相关的对象（科研包：动作涉及的矩阵不再补位新格子），审批保持等待，回答后矩阵恢复；`remind` 到期再提醒一次并延长一次（时长同原超时），再到期按拒绝处理。策略取请求里给出的，其次是所属交代单或任务名下有效交代单的 `onTimeout`（及 `approvalTimeoutMs`），再其次 `deny`。审批对象带 `onTimeout`、`timeoutMs`、`reminded`、`timedOutAt`。
+5. **常设授权**（D36）：发起运维审批前（包括准入的无人值守提交、停止、重跑、续跑），hub 先请各包把动作映射成授权类别（`HubPack.grantFor`），再找适用的有效授权；找到就用掉一次，审批直接记为已批准（`answerVia = grant:<id>`）并执行，记一条 `kernel.grant.used`。研究类决策从不自动批准。详见 §13.4。
 
 ### 13.3 自主等级（D28、D29）
 
@@ -963,6 +972,16 @@ interface BackgroundAgent {
 - **自主改代码**（D29）：只由 away 状态的终端 pi（`/ao away --autonomy L3`）在独立的 git worktree 和分支 `agent/<日期>-<主题>` 上进行；基于该分支的运行一律是 `explore`。主分支、`question.md`、`core/` 的语义保持不变，合并由你审阅决定。后台 agent 仍然没有写代码的工具。
 - **决策日志**：窗口内每个自主决定都记录动作、证据、消耗的 GPU 小时与花费。早报附上这份日志，以及“值得采纳”的清单（例如某组超参数建议加入正式矩阵）。是否采纳是研究决定，由你做。
 - **不因等级放宽的底线**：作业数上限；不碰非 agent 创建的作业；不取消分配、不 shutdown；正式实验必须过 gate；`explore` 结果永不进入 `experiments/`；不删除任何结果。
+
+### 13.4 常设授权（D36）
+
+用户事先说“这类事以后不用问我”，带范围和限度。表 `grants`（hub 数据库）：`id`、`owner`（任务或会话）、`action`（类别）、`scope`（`{ task }` / `{ matrix }` / `{ project }`）、`condition`（可选，事实需相等，例如 `{ "failure": "infra" }`、`{ "errorKind": "format" }`）、`maxUses`、`used`、`expiresAt`、`createdBy`（`pi` / `local-ui` / 设备 ID）、`createdAt`、`revokedAt`、`note`。
+
+- **类别**：内核定义 `retry.infra`、`retry.format`、`resume.checkpoint`、`stop`、`submit.formal`、`docs.redo`、`external.send`（`src/kernel/hub/grants.ts` 的 `GRANT_ACTIONS`）；包经 `HubPack.grantActions` 增加（科研包：`submit.smoke`、`submit.explore`）。
+- **匹配**：类别按请求给出的顺序优先，其次范围越具体越优先（矩阵 > 任务 > 项目），再次先到期的优先。已撤销、已到期、已用完的不匹配。使用是原子的（`used < maxUses` 时才加一）。
+- **与已有策略的衔接**：科研包 infra 失败（D20）先按交代单与自主模式决定 auto / ask；要问时先找 `retry.infra` 授权（可续跑时先 `resume.checkpoint`，再 `retry.infra` 原样重跑），找到就改为自动。交代单 `retryInfra = auto`、`allowAutoResume` 与自主窗口（D28）视作隐含授权：行为不变，额外记一条 `kernel.grant.used`（`implicit: true`，`grant` 为 `brief:<id>` 或 `autonomy`）。没有交代单的作业原来只通知，现在有适用授权时也会自动处理。docs 包：批次正常结束但有失败条目时，失败全是格式错误则找 `retry.format`，否则 `docs.redo`，找到就只重做失败项（每批最多 3 个作业，防止循环）。
+- **记录与通知**：`kernel.grant.used { grant, action, label, text, used, remaining?, maxUses? }`，时间线据此写“依据授权 g_3 自动原样重跑「train」（剩 2 次）”。用完或使用中到期时发 `kernel.grant.ended` 并通知一次。
+- **权限**：`grants.create` 与放宽（加次数、延期）只限 pi 与 local-ui；remote-device（手机）只能 `grants.list`、收紧（`grants.update` 减次数、提前到期）与 `grants.revoke`。
 
 ## 14. Outbox 与飞书（D18、D33）
 

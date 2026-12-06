@@ -1,0 +1,59 @@
+// 任务的 agent 对话记录（W2；ao-desk design/workspace.md §5）：用户的提问与留言、agent 的回答、
+// agent 做了事的卡片（审批、依据授权的自动处理、批次开始与结束）和系统行（“你离开了”）。
+// 一个工作区（任务）一条对话；表在 hub 数据库中（迁移见 store.ts）。
+
+import type { DatabaseSync } from 'node:sqlite';
+
+export type MessageRole = 'user' | 'agent' | 'system';
+
+export interface AgentMessage {
+  id: number;
+  task: string;
+  role: MessageRole;
+  text: string;
+  /** 结构化卡片（type 字段区分：approval、grant、batch、presence 等）。 */
+  card?: Record<string, unknown>;
+  at: number;
+}
+
+type Row = Record<string, string | number | null>;
+
+function toMessage(r: Row): AgentMessage {
+  const m: AgentMessage = { id: Number(r['id']), task: String(r['task']), role: String(r['role']) as MessageRole, text: String(r['text']), at: Number(r['at']) };
+  if (typeof r['card'] === 'string') m.card = JSON.parse(r['card']) as Record<string, unknown>;
+  return m;
+}
+
+export class Conversation {
+  readonly #db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.#db = db;
+  }
+
+  append(m: { task: string; role: MessageRole; text: string; card?: Record<string, unknown> | undefined; at?: number }): AgentMessage {
+    const at = m.at ?? Date.now();
+    const r = this.#db.prepare('INSERT INTO agent_messages(task, role, text, card, at) VALUES(?,?,?,?,?)').run(m.task, m.role, m.text, m.card === undefined ? null : JSON.stringify(m.card), at);
+    return { id: Number(r.lastInsertRowid), task: m.task, role: m.role, text: m.text, ...(m.card === undefined ? {} : { card: m.card }), at };
+  }
+
+  /** 最近的 limit 条（before 为消息 ID 时取它之前的），按时间正序返回；more 表示更早还有。 */
+  history(task: string, before?: number, limit = 50): { messages: AgentMessage[]; more: boolean } {
+    const n = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = (
+      before === undefined
+        ? this.#db.prepare('SELECT * FROM agent_messages WHERE task = ? ORDER BY id DESC LIMIT ?').all(task, n + 1)
+        : this.#db.prepare('SELECT * FROM agent_messages WHERE task = ? AND id < ? ORDER BY id DESC LIMIT ?').all(task, before, n + 1)
+    ) as Row[];
+    const more = rows.length > n;
+    return { messages: rows.slice(0, n).map(toMessage).reverse(), more };
+  }
+
+  /** 最近一次在场状态变化（系统行的 card.type = presence）。 */
+  lastPresence(task: string, presence?: 'present' | 'away'): AgentMessage | undefined {
+    const rows = this.#db
+      .prepare("SELECT * FROM agent_messages WHERE task = ? AND role = 'system' AND json_extract(card, '$.type') = 'presence' ORDER BY id DESC LIMIT 50")
+      .all(task) as Row[];
+    return rows.map(toMessage).find((m) => presence === undefined || m.card?.['presence'] === presence);
+  }
+}

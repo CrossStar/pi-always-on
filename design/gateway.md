@@ -98,12 +98,13 @@ logs.unfollow { stream }
 |---|---|---|
 | 会话 | `auth.hello` **新** · `session.hello` · `session.presence` · `hub.info` | |
 | 任务 | `tasks.list` · `tasks.create` · `tasks.close` · `tasks.get` **新** | `tasks.get` 返回任务详情、作业、待审批、未读数 |
+| 工作区（W2） | `tasks.watch` · `tasks.away` · `grants.actions/list/create/update/revoke` · `agent.history` · `agent.post`；通知 `agent.message` | 值守项、离开摘要、常设授权、任务对话（design.md §11.6、§13.4）。`tasks.list` 每项带 `approvals` 与 `activity`。授权的新建与放宽只限 pi 与 `local-ui` |
 | 作业 | `jobs.list` · `jobs.get` · `run.submit` · `run.attach` · `job.stop` · `job.forget` · `logs.read` · `logs.follow` **新** | |
 | 矩阵 | `research.matrix.list/get/pause/resume` · `research.pipeline.status` | |
 | 审批 | `approvals.list` · `approvals.answer` | 信任等级在 `approvals.answer` 内检查 |
 | 交代单 | `duties.list/get/create/update` | 表单向导生成交代单 |
 | 定时器 | `timers.list/create/cancel` | |
-| agent | `agent.status` · `agent.ask` · `agent.conversations` **新** · `agent.history` **新** | 对话记录用于客户端的聊天界面 |
+| agent | `agent.status` · `agent.ask` · `agent.history` · `agent.post` | 按任务的对话记录用于客户端的聊天界面（W2） |
 | 自主 | `research.autonomy.status/draft/confirm/off` | `confirm` 只允许 `local-ui` |
 | 文档批处理 | `docs.files.list/read` · `docs.batch.create/list/get/resume` · `docs.review.set` · `docs.models.providers/get/set/test` | docs 包（framework.md F1）；包的方法名以包名为前缀；`docs.models.*` 是 docs 包自己的模型设置（国内 OpenAI 兼容厂商，key 写 `secrets.env`），与后台 agent 的 `setup.models.*` 分开 |
 | 早报 | `digest.get` · `reports.latest` **新** | |
@@ -262,6 +263,8 @@ hub 所在电脑睡眠时，手机连不上：
 | G4 | `setup.*`：模型、计算资源（含 askpass 装密钥）、探测、配置补丁 | 在一个只开了密码登录的测试 sshd（Docker）上，从零完成添加、探测、提交 |
 | G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |
 | G6 ✅ | `relay` 渠道与设备配对（阶段 2，与 ao-desk 的中继一起做） | 见 ao-desk。实现：`src/kernel/relay/`（§9.1），`setup.devices.*` 四个方法与 `devices.pairing` 通知；测试 `tests/relay-pairing.test.ts` 用进程内假中继和模拟手机走完配对、白名单、审批等级、密封通知与 wake、吊销、重启恢复、重放拒绝 |
+
+| W2 ✅ | 工作区的引擎部分（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | 实现：`src/kernel/hub/grants.ts`、`conversation.ts`、`workspace.ts`，科研包与 docs 包的 `grantFor`/`describeEvent`/`watchItems`；测试 `tests/workspace.test.ts`，契约测试覆盖新方法与 `agent.message`，`tests/relay-pairing.test.ts` 覆盖手机端的授权权限 |
 
 G1–G3 是客户端开工的前提；G4、G5 可以和客户端的界面开发并行。
 

@@ -7,9 +7,12 @@ import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/ev
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
-import { Timers, buildReport, type TimerCommand, type TimerRow } from './timers.ts';
-import { HubStore, isTaskId, type Approval, type Duty, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, HubPack, PackContext, Presence } from './interfaces.ts';
+import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
+import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
+import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, WatchItem } from './interfaces.ts';
+import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
+import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
+import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 
@@ -74,6 +77,12 @@ export class HubService {
   readonly #packs: HubPack[];
   readonly #channels: Channel[];
   readonly timers: Timers;
+  /** 常设授权（W2）。 */
+  readonly grants: Grants;
+  /** 任务的 agent 对话记录（W2）。 */
+  readonly conversation: Conversation;
+  /** 任务最近记下的在场状态（对话里的“你离开了 / 你回来了”去重）。 */
+  readonly #taskPresence = new Map<string, 'present' | 'away'>();
   /** 进程内信号：'agent.available'（有事件交给 agent）、'approval.answered'。 */
   readonly signals = new EventEmitter();
   /** 后台 agent（启用时由 daemon 注入）。 */
@@ -90,6 +99,8 @@ export class HubService {
     this.#packs = config.packs ?? [];
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
+    this.grants = new Grants(this.store.db);
+    this.conversation = new Conversation(this.store.db);
     this.agentDuty = new AgentDuty({
       db: this.store.db,
       signals: this.signals,
@@ -270,6 +281,15 @@ export class HubService {
     if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present' && !this.#uiPresent()) {
       this.#notifyChannels(event);
     }
+    // agent 做了事（审批、依据授权的自动处理、批次开始与结束）：作为卡片记进任务对话
+    if (isTaskId(event.owner)) {
+      try {
+        const line = this.describeEvent(event);
+        if (line?.card !== undefined) this.say(event.owner, 'agent', line.text, { ...line.card, event: event.id });
+      } catch (error) {
+        this.#log(`[conversation] ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
     for (const pack of this.#packs) {
       try {
         await pack.onEvent?.(event, this.#ctx());
@@ -363,13 +383,12 @@ export class HubService {
       if (!s.manualAway && s.presence === 'present' && this.config.idleAwayMs !== undefined && now - s.lastInputAt > this.config.idleAwayMs) {
         s.presence = 'away';
         s.peer.notify('session.presence', { presence: 'away', reason: 'idle' });
+        if (!s.observer) this.#notePresence(s.task, '闲置');
       }
     }
-    for (const a of this.store.expireApprovals(now)) {
-      this.signals.emit('approval.answered', { id: a.id, status: 'expired' });
-      this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:expired`, subject: { approval: a.id }, payload: { title: a.title, status: 'expired' }, owner: a.owner, user: a.user });
-      void this.#refreshApprovalCards(a.id);
-    }
+    for (const a of this.store.dueApprovals(now)) this.#approvalTimeout(a, now);
+    // 使用中的授权到期：通知一次
+    for (const g of this.grants.expiredInUse(now)) this.#grantEnded(g, 'expired');
     for (const t of this.timers.takeDue(now)) {
       if (t.kind === 'report') {
         const since = now - (t.text === 'weekly' ? 7 * 86_400_000 : 86_400_000);
@@ -482,6 +501,17 @@ export class HubService {
   // 审批
 
   requestApproval(req: ApprovalRequest): Approval {
+    return this.#request(req).approval;
+  }
+
+  /**
+   * 发起审批。运维类审批先找适用的有效授权：找到就用掉一次，审批记为已由授权批准（answerVia = grant:<id>），
+   * 直接执行动作；done 在执行结束后完成（结果或 { error }）。研究类决策从不自动批准。
+   */
+  #request(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> } {
+    const policy = this.#timeoutPolicy(req);
+    const mapping = req.kind === 'ops' ? this.#grantMapping(req.action) : undefined;
+    const candidate = mapping === undefined ? undefined : this.grants.match(this.#grantQuery(this.#mappingQuery(mapping, req.owner)));
     const approval = this.store.createApproval({
       kind: req.kind,
       risk: req.risk,
@@ -492,20 +522,346 @@ export class HubService {
       owner: req.owner,
       user: req.user,
       duty: req.duty,
-      expiresAt: Date.now() + (req.ttlMs ?? 24 * 3_600_000),
+      expiresAt: Date.now() + policy.timeoutMs,
+      onTimeout: policy.onTimeout,
+      timeoutMs: policy.timeoutMs,
     });
     const subject: AoEvent['subject'] = { approval: approval.id };
     if (req.duty !== undefined) subject.brief = req.duty;
+    const used = candidate === undefined ? undefined : this.grants.consume(candidate.id);
+    if (used !== undefined && mapping !== undefined) {
+      const id = approval.id;
+      this.store.answerApproval(id, 'approved', `grant:${used.id}`);
+      this.#recordGrantUse(used, req.owner, { text: req.title, subject });
+      const choice = mapping.choiceFor?.[used.action];
+      const action = choice === undefined ? req.action : { ...req.action, choice };
+      const done = this.executeAction(action).then(
+        (result) => {
+          this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
+          this.signals.emit('approval.answered', { id, status: 'approved', result });
+          return result;
+        },
+        (error: unknown) => {
+          const result = { error: error instanceof Error ? error.message : String(error) };
+          this.store.setApprovalResult(id, result);
+          this.signals.emit('approval.answered', { id, status: 'approved', result });
+          return result;
+        },
+      );
+      return { approval: this.store.approval(id)!, grant: used, done };
+    }
     this.emit({
       type: EventTypes.approvalRequest,
       severity: 'approval',
       dedupeKey: `approval:${approval.id}:request`,
       subject,
-      payload: { title: req.title, kind: req.kind, risk: req.risk, evidence: req.evidence, action: req.action },
+      payload: { title: req.title, kind: req.kind, risk: req.risk, evidence: req.evidence, action: req.action, onTimeout: policy.onTimeout, expiresAt: approval.expiresAt },
       owner: req.owner,
       user: req.user,
     });
-    return approval;
+    return { approval };
+  }
+
+  /** 超时策略：请求里给出的优先；其次交代单（请求所属的，或任务名下有效的）的 onTimeout / approvalTimeoutMs；默认 deny、24 小时。 */
+  #timeoutPolicy(req: ApprovalRequest): { onTimeout: OnTimeout; timeoutMs: number } {
+    const fromDuty = (d: Duty | undefined): boolean => d !== undefined && (d.fields['onTimeout'] !== undefined || d.fields['approvalTimeoutMs'] !== undefined);
+    let duty = req.duty === undefined ? undefined : this.store.duty(req.duty);
+    if (!fromDuty(duty) && isTaskId(req.owner)) duty = this.store.duties('active').find((d) => d.task === req.owner && fromDuty(d));
+    const dutyPolicy = duty?.fields['onTimeout'];
+    const dutyMs = duty?.fields['approvalTimeoutMs'];
+    const onTimeout = req.onTimeout ?? (ON_TIMEOUT.includes(dutyPolicy as OnTimeout) ? (dutyPolicy as OnTimeout) : 'deny');
+    const timeoutMs = req.ttlMs ?? req.timeoutMs ?? (typeof dutyMs === 'number' && dutyMs > 0 ? dutyMs : 24 * 3_600_000);
+    return { onTimeout, timeoutMs };
+  }
+
+  /** 审批到期：按它的超时策略处理。 */
+  #approvalTimeout(a: Approval, now: number): void {
+    const subject: AoEvent['subject'] = { approval: a.id };
+    if (a.duty !== undefined) subject.brief = a.duty;
+    if (a.onTimeout === 'remind' && !a.reminded) {
+      const extend = a.timeoutMs ?? Math.max(60_000, a.expiresAt - a.createdAt);
+      const until = now + extend;
+      this.store.remindApproval(a.id, until);
+      this.emit({ type: EventTypes.approvalReminded, severity: 'warn', dedupeKey: `approval:${a.id}:reminded`, subject, payload: { title: a.title, expiresAt: until }, owner: a.owner, user: a.user });
+      this.notify({ severity: 'approval', title: `仍在等你：${a.title}`, body: `已超时，延长到 ${fmtWhen(until, now)}；到时仍未回答则按拒绝处理。`, dedupeKey: `approval-remind:${a.id}`, owner: a.owner });
+      this.feed.changed('approval', a.id);
+      return;
+    }
+    if (a.onTimeout === 'pause') {
+      const paused: string[] = [];
+      for (const pack of this.#packs) {
+        try {
+          paused.push(...(pack.onApprovalTimeout?.(a, this.#ctx()) ?? []));
+        } catch (error) {
+          this.#log(`[pack] ${pack.name} onApprovalTimeout failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      this.store.markApprovalTimedOut(a.id, now);
+      this.emit({ type: EventTypes.approvalPaused, severity: 'warn', dedupeKey: `approval:${a.id}:paused`, subject, payload: { title: a.title, paused }, owner: a.owner, user: a.user });
+      this.notify({
+        severity: 'warn',
+        title: `审批超时，已暂停：${a.title}`,
+        body: `${paused.length > 0 ? paused.join('\n') : '没有可暂停的相关工作'}\n审批继续等你回答。`,
+        dedupeKey: `approval-paused:${a.id}`,
+        owner: a.owner,
+      });
+      this.feed.changed('approval', a.id);
+      return;
+    }
+    if (!this.store.answerApproval(a.id, 'expired', 'timeout')) return;
+    this.signals.emit('approval.answered', { id: a.id, status: 'expired' });
+    this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:expired`, subject, payload: { title: a.title, status: 'expired' }, owner: a.owner, user: a.user });
+    void this.#refreshApprovalCards(a.id);
+  }
+
+  // -------------------------------------------------------------------------
+  // 常设授权（W2）
+
+  /** 内核与各包的授权类别。 */
+  grantActions(): GrantActionDef[] {
+    const out = [...GRANT_ACTIONS];
+    for (const pack of this.#packs) for (const a of pack.grantActions ?? []) if (!out.some((x) => x.id === a.id)) out.push(a);
+    return out;
+  }
+
+  #grantLabel(action: string): string {
+    return this.grantActions().find((a) => a.id === action)?.label ?? action;
+  }
+
+  #grantMapping(action: Record<string, unknown>): GrantMapping | undefined {
+    for (const pack of this.#packs) {
+      try {
+        const m = pack.grantFor?.(action, this.#ctx());
+        if (m !== undefined) return m;
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} grantFor failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return undefined;
+  }
+
+  #mappingQuery(m: GrantMapping, owner: string): GrantQuery {
+    const q: GrantQuery = { action: m.action, owner };
+    if (m.matrix !== undefined) q.matrix = m.matrix;
+    if (m.facts !== undefined) q.facts = m.facts;
+    return q;
+  }
+
+  /** 补上任务与项目（由 owner 推出）。 */
+  #grantQuery(q: GrantQuery): GrantQuery {
+    const task = q.task ?? (isTaskId(q.owner) ? q.owner : undefined);
+    const project = q.project ?? (task === undefined ? undefined : this.store.task(task)?.project);
+    return { ...q, ...(task === undefined ? {} : { task }), ...(project === undefined ? {} : { project }) };
+  }
+
+  /** 找到适用的有效授权就用掉一次并记录；没有则 undefined。 */
+  useGrant(q: GrantQuery, what: GrantUse): Grant | undefined {
+    const g = this.grants.match(this.#grantQuery(q));
+    const used = g === undefined ? undefined : this.grants.consume(g.id);
+    if (used !== undefined) this.#recordGrantUse(used, q.owner, what);
+    return used;
+  }
+
+  #userOf(owner: string): string {
+    return (isTaskId(owner) ? this.store.task(owner)?.user : this.store.session(owner)?.user) ?? 'user';
+  }
+
+  #recordGrantUse(g: Grant, owner: string, what: GrantUse): void {
+    const remaining = grantRemaining(g);
+    const payload: Record<string, unknown> = { grant: g.id, action: g.action, label: this.#grantLabel(g.action), text: what.text, used: g.used };
+    if (remaining !== undefined) payload['remaining'] = remaining;
+    if (g.maxUses !== undefined) payload['maxUses'] = g.maxUses;
+    this.emit({ type: EventTypes.grantUsed, severity: 'info', dedupeKey: `grant:${g.id}:use:${g.used}`, subject: { ...(what.subject ?? {}) }, payload, owner, user: this.#userOf(owner) });
+    this.feed.changed('grant', g.id);
+    if (remaining === 0) this.#grantEnded(g, 'exhausted', owner);
+  }
+
+  /** 交代单或自主模式的自动处理（隐含授权）：同样记 kernel.grant.used，时间线能说明依据。 */
+  recordAuto(owner: string, via: { id: string; label: string }, action: string, what: GrantUse): void {
+    this.emit({
+      type: EventTypes.grantUsed,
+      severity: 'info',
+      dedupeKey: `auto:${via.id}:${what.subject?.job ?? what.subject?.approval ?? `${Date.now()}:${Math.random()}`}`,
+      subject: { ...(what.subject ?? {}) },
+      payload: { grant: via.id, action, label: via.label, text: what.text, implicit: true },
+      owner,
+      user: this.#userOf(owner),
+    });
+  }
+
+  /** 使用中的授权用完或到期：通知一次。 */
+  #grantEnded(g: Grant, reason: 'exhausted' | 'expired', owner = g.owner): void {
+    if (!this.grants.markEndedNotified(g.id)) return;
+    const label = this.#grantLabel(g.action);
+    this.emit({ type: EventTypes.grantEnded, severity: 'warn', dedupeKey: `grant:${g.id}:ended`, subject: {}, payload: { grant: g.id, action: g.action, label, reason, used: g.used }, owner, user: this.#userOf(owner) });
+    this.notify({
+      severity: 'warn',
+      title: `授权 ${g.id} ${reason === 'expired' ? '已到期' : '已用完'}`,
+      body: `${label}：已用 ${g.used}${g.maxUses === undefined ? '' : `/${g.maxUses}`} 次。之后同类事项会先问你；需要的话在工作区里续上。`,
+      dedupeKey: `grant:${g.id}:ended`,
+      owner,
+    });
+    this.feed.changed('grant', g.id);
+  }
+
+  grantView(g: Grant, now = Date.now()): Record<string, unknown> {
+    const remaining = grantRemaining(g);
+    const out: Record<string, unknown> = { ...g, actionLabel: this.#grantLabel(g.action), status: grantStatus(g, now) };
+    delete out['endedNotified'];
+    if (remaining !== undefined) out['remaining'] = remaining;
+    for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+    return out;
+  }
+
+  /** 任务当前有效的授权。 */
+  activeGrants(owner: string): Grant[] {
+    const task = isTaskId(owner) ? owner : undefined;
+    if (task === undefined) return this.grants.list().filter((g) => g.owner === owner && grantStatus(g) === 'active');
+    return this.grants.activeFor(task, this.store.task(task)?.project);
+  }
+
+  // -------------------------------------------------------------------------
+  // 对话、值守、离开摘要（W2）
+
+  /** 记一条对话消息并推给图形客户端（agent.message）与手机（signals → 中继）。 */
+  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>): AgentMessage {
+    const message = this.conversation.append({ task, role, text, card });
+    this.feed.message(task, message);
+    this.signals.emit('agent.message', { task, message });
+    return message;
+  }
+
+  /** 事件的中文描述：包优先（null 表示不进摘要），其次内核。 */
+  describeEvent(e: AoEvent): EventLine | undefined {
+    for (const pack of this.#packs) {
+      try {
+        const r = pack.describeEvent?.(e, this.#ctx());
+        if (r === null) return undefined;
+        if (r !== undefined) return r;
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} describeEvent failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return describeKernelEvent(e);
+  }
+
+  /** 任务主驾驶的在场状态变化：在对话里记一行系统消息（离开摘要以最近一次离开为起点）。 */
+  #notePresence(task: string | undefined, reason?: string): void {
+    if (task === undefined || !isTaskId(task) || this.store.task(task) === undefined) return;
+    const now: 'present' | 'away' = this.presenceOf(task) === 'present' ? 'present' : 'away';
+    let last = this.#taskPresence.get(task);
+    if (last === undefined) {
+      const p = this.conversation.lastPresence(task)?.card?.['presence'];
+      last = p === 'present' || p === 'away' ? p : undefined;
+    }
+    this.#taskPresence.set(task, now);
+    if (last === now || (last === undefined && now === 'present')) return;
+    const text = now === 'away' ? `你离开了${reason === undefined ? '' : `（${reason}）`}；这里的事会继续进行，回来时给你看摘要` : '你回来了';
+    this.say(task, 'system', text, { type: 'presence', presence: now, ...(reason === undefined ? {} : { reason }) });
+  }
+
+  /** 离开摘要：since 默认为最近一次离开（对话里的在场记录），没有记录时为 24 小时前。 */
+  away(task: string, since?: number, now = Date.now()): { task: string; since: number; until: number; entries: AwayEntry[] } {
+    const from = since ?? this.conversation.lastPresence(task, 'away')?.at ?? now - 86_400_000;
+    const events = this.store.eventsForOwnerSinceTime(task, from);
+    const entries = buildAway(events, (e) => this.describeEvent(e), this.store.pendingApprovalsFor(task), now);
+    return { task, since: from, until: now, entries };
+  }
+
+  /** 出问题时的处理（作业）：依据授权，否则按交代单，否则通知。 */
+  #troubleText(owner: string, brief: string | undefined): string | undefined {
+    const grants = this.activeGrants(owner).filter((g) => g.action === 'retry.infra' || g.action === 'resume.checkpoint');
+    if (grants.length > 0) return grants.map((g) => grantSummary(g, this.#grantLabel(g.action))).join('；');
+    const duty = brief === undefined ? undefined : this.store.duty(brief);
+    return duty === undefined ? '失败时通知你' : `出问题时按交代单「${duty.title}」处理`;
+  }
+
+  /** 值守页：仍在等你的审批、包的批次与矩阵、其余进行中的作业与监控、定时器。 */
+  async watch(owner: string, now = Date.now()): Promise<WatchItem[]> {
+    const items: WatchItem[] = [];
+    for (const a of this.store.pendingApprovalsFor(owner)) {
+      items.push({
+        id: a.id,
+        kind: 'waiting',
+        title: a.title,
+        state: 'needs-you',
+        next: a.timedOutAt !== undefined ? '已超时，相关工作已暂停，等你决定' : `等你决定（${fmtWhen(a.expiresAt, now)}到期）`,
+        onTrouble: ON_TIMEOUT_TEXT[a.onTimeout],
+        ref: { type: 'approval', id: a.id },
+      });
+    }
+    const covered = new Set<string>();
+    const ctx = this.#ctx();
+    for (const pack of this.#packs) {
+      try {
+        const r = await pack.watchItems?.(owner, ctx);
+        if (r === undefined) continue;
+        items.push(...r.items);
+        for (const j of r.jobs) covered.add(j);
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} watchItems failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    for (const exec of this.links.keys()) {
+      let jobs: WatchJob[];
+      try {
+        jobs = await this.callExec<WatchJob[]>(exec, 'exec.jobs', { active: true, limit: 1_000 });
+      } catch {
+        continue;
+      }
+      for (const j of jobs.filter((x) => x.owner === owner && !covered.has(x.id)).slice(0, 20)) {
+        let progress: { done?: number; total?: number; eta?: number } | undefined;
+        try {
+          progress = (await this.callExec<{ metrics?: { progress?: { done?: number; total?: number; eta?: number } } }>(exec, 'exec.job', { id: j.id })).metrics?.progress;
+        } catch {
+          progress = undefined;
+        }
+        const monitor = j.kind === 'watch';
+        const item: WatchItem = {
+          id: j.id,
+          kind: monitor ? 'monitor' : 'job',
+          title: j.name,
+          state: j.state === 'admitting' ? 'queued' : 'running',
+          next: monitor ? `监控中${(j.spec?.watch?.length ?? 0) > 0 ? `（${j.spec?.watch?.length} 条规则）` : ''}` : jobNext(j, progress, now),
+          ref: { type: 'job', id: j.id },
+        };
+        const trouble = monitor ? undefined : this.#troubleText(owner, j.brief);
+        if (trouble !== undefined) item.onTrouble = trouble;
+        if (typeof progress?.done === 'number' && typeof progress.total === 'number' && progress.total > 0) item.progress = { done: progress.done, total: progress.total };
+        items.push(item);
+      }
+    }
+    for (const t of this.timers.list(owner)) {
+      items.push({
+        id: t.id,
+        kind: 'timer',
+        title: t.text,
+        state: t.status === 'paused' ? 'paused' : 'scheduled',
+        next: t.status === 'paused' ? '已暂停' : `下次 ${fmtWhen(t.dueAt, now)}${t.cron === undefined ? '' : `（${t.cron}）`}`,
+        ref: { type: 'timer', id: t.id },
+      });
+    }
+    return items;
+  }
+
+  /** 任务的汇总状态（activity；status 字段已表示 active/closed）：有待审批为 needs-you，有进行中的作业为 running，否则 idle（只看 hub 的表，不问 exec）。 */
+  #taskStatus(id: string): { approvals: number; activity: 'idle' | 'running' | 'needs-you' } {
+    const approvals = this.store.pendingApprovalsFor(id).length;
+    return { approvals, activity: approvals > 0 ? 'needs-you' : this.store.runningJobCount(id) > 0 ? 'running' : 'idle' };
+  }
+
+  /** 参数里的任务（ID、前缀或标题）；省略时为调用方会话绑定的任务。 */
+  #taskParam(raw: unknown, peer: RpcPeer): string {
+    if (raw === undefined) {
+      const sid = peer.state.get('session') as string | undefined;
+      const t = sid === undefined ? undefined : this.#sessions.get(sid)?.task;
+      if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'task is required (this connection is not bound to a task)');
+      return t;
+    }
+    if (typeof raw !== 'string' || raw.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task must be a task id');
+    const id = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? this.store.tasks('active').find((t) => t.title === raw)?.id ?? raw;
+    if (this.store.task(id) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${raw}`);
+    return id;
   }
 
   /** decision 为 `approved:<choice>` 时，choice 必须是动作声明的选项之一，并以 action.choice 传给执行。 */
@@ -534,7 +890,15 @@ export class HubService {
     if (a.duty !== undefined) subject.brief = a.duty;
     this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${id}:answer`, subject, payload: { title: a.title, status: decision, via, result }, owner: a.owner, user: a.user });
     void this.#refreshApprovalCards(id);
-    return this.store.approval(id)!;
+    const answered = this.store.approval(id)!;
+    for (const pack of this.#packs) {
+      try {
+        pack.onApprovalAnswered?.(answered, this.#ctx());
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} onApprovalAnswered failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return answered;
   }
 
   async executeAction(action: Record<string, unknown>): Promise<unknown> {
@@ -592,9 +956,11 @@ export class HubService {
       return;
     }
     // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为留言进入收件箱或摘要
+    if (task !== undefined) this.say(task, 'user', t);
     if (this.agent !== undefined) {
       try {
         const answer = await this.agent.ask(task ?? `channel:${user}`, t);
+        if (task !== undefined) this.say(task, 'agent', answer);
         reply('info', '回答', answer.slice(0, 3_000), 'answer');
       } catch (error) {
         reply('warn', '后台 agent 无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
@@ -615,6 +981,9 @@ export class HubService {
       notify: (m) => this.notify(m),
       presenceOf: (owner) => this.presenceOf(owner),
       log: (m) => this.#log(m),
+      useGrant: (q, what) => this.useGrant(q, what),
+      recordAuto: (owner, via, action, what) => this.recordAuto(owner, via, action, what),
+      activeGrants: (owner) => this.activeGrants(owner),
     };
   }
 
@@ -689,6 +1058,7 @@ export class HubService {
       driverOnline: driverState !== undefined,
       driverLabel: t.driver === undefined ? undefined : this.label(t.driver),
       pending: this.store.pendingCount(`task:${t.id}`),
+      ...this.#taskStatus(t.id),
       createdAt: t.createdAt,
     };
   }
@@ -730,6 +1100,7 @@ export class HubService {
       }
     }
     const fresh = this.store.task(task.id)!;
+    this.#notePresence(task.id);
     const digest = this.digest(task.id, fresh.lastDigestSeq);
     this.store.setTaskDigestSeq(task.id, this.store.latestSeq());
     return { ...this.#taskView(fresh), observer: false, warnings, digest };
@@ -816,8 +1187,10 @@ export class HubService {
       peer.state.set('session', sessionId);
       peer.once('close', () => {
         if (this.#sessions.get(sessionId)?.peer === peer) {
+          const left = this.#sessions.get(sessionId);
           this.#sessions.delete(sessionId);
           this.#offlineSince.set(sessionId, Date.now());
+          if (left !== undefined && !left.observer) this.#notePresence(left.task, '会话断开');
         }
       });
       this.store.reassign(`digest:${sessionId}`, `session:${sessionId}`);
@@ -853,6 +1226,7 @@ export class HubService {
         state.presence = presence;
         state.manualAway = presence === 'away';
       }
+      if (!state.observer) this.#notePresence(state.task);
       return { presence: state.presence };
     });
     h.set('events.claim', (p, { peer }) => {
@@ -916,6 +1290,7 @@ export class HubService {
     h.set('tasks.leave', (p, { peer }) => {
       const { id, state } = this.#session(peer);
       void p;
+      const leaving = state.task;
       if (state.task !== undefined) {
         const t = this.store.task(state.task);
         if (t?.driver === id) this.store.setTaskDriver(t.id, undefined);
@@ -923,6 +1298,7 @@ export class HubService {
       state.task = undefined;
       state.observer = false;
       this.store.bindSession(id, undefined);
+      this.#notePresence(leaving, '离开任务');
       return { ok: true };
     });
     h.set('tasks.list', (p, { peer }) => {
@@ -970,8 +1346,15 @@ export class HubService {
       const decision = this.#admit('run.submit', { ...request, exec }, id);
       if (decision.decision === 'deny') throw new RpcError(RpcErrorCode.denied, decision.reason);
       if (decision.decision === 'ask') {
-        const a = this.requestApproval({ ...decision.approval, owner, user: state.user, requestedBy: `session:${id}`, action: { type: 'submit', exec, request } });
-        return { pendingApproval: a.id, hints };
+        const r = this.#request({ ...decision.approval, owner, user: state.user, requestedBy: `session:${id}`, action: { type: 'submit', exec, request } });
+        if (r.grant !== undefined && r.done !== undefined) {
+          // 依据常设授权自动批准：等提交完成，直接返回作业
+          const result = (await r.done) as { id?: string; error?: string };
+          if (typeof result?.id !== 'string') throw new RpcError(RpcErrorCode.internal, `submission approved by grant ${r.grant.id} failed: ${result?.error ?? 'unknown error'}`);
+          this.store.indexJob(result.id, exec);
+          return { job: result, exec, hints: [...hints, `approved by grant ${r.grant.id} (${r.approval.id})`] };
+        }
+        return { pendingApproval: r.approval.id, hints };
       }
       const job = await this.callExec<{ id: string }>(exec, 'exec.submit', request);
       this.store.indexJob(job.id, exec);
@@ -1097,7 +1480,7 @@ export class HubService {
       const { id, state } = this.#session(peer);
       const { pack, title, fields } = p as { pack?: string; title: string; fields?: Record<string, unknown> };
       const packName = pack ?? 'research';
-      const errors = this.#packs.find((x) => x.name === packName)?.validateDuty?.({ fields: fields ?? {} }) ?? [];
+      const errors = [...kernelDutyErrors(fields ?? {}), ...(this.#packs.find((x) => x.name === packName)?.validateDuty?.({ fields: fields ?? {} }) ?? [])];
       if (errors.length > 0) throw new RpcError(RpcErrorCode.invalidParams, errors.join('; '));
       const owner = this.ownerFor(id);
       return this.store.createDuty({ pack: packName, title, owner, user: state.user, fields: fields ?? {}, task: isTaskId(owner) ? owner : undefined });
@@ -1115,7 +1498,11 @@ export class HubService {
       const { id, title, fields, status, note } = p as { id: string; title?: string; fields?: Record<string, unknown>; status?: Duty['status']; note?: string };
       const patch: Parameters<HubStore['updateDuty']>[1] = {};
       if (title !== undefined) patch.title = title;
-      if (fields !== undefined) patch.fields = fields;
+      if (fields !== undefined) {
+        const errors = kernelDutyErrors(fields);
+        if (errors.length > 0) throw new RpcError(RpcErrorCode.invalidParams, errors.join('; '));
+        patch.fields = fields;
+      }
       if (status !== undefined) patch.status = status;
       if (note !== undefined) patch.note = { by: `session:${session}`, text: note };
       return this.store.updateDuty(id, patch);
@@ -1128,7 +1515,147 @@ export class HubService {
     h.set('agent.ask', async (p, { peer }) => {
       const { id } = this.#session(peer);
       if (this.agent === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'background agent is not enabled (hub.agent.enabled)');
-      return { answer: await this.agent.ask(this.ownerFor(id), String((p as { question: string }).question)) };
+      const owner = this.ownerFor(id);
+      const question = String((p as { question: string }).question);
+      if (isTaskId(owner)) this.say(owner, 'user', question);
+      const answer = await this.agent.ask(owner, question);
+      if (isTaskId(owner)) this.say(owner, 'agent', answer);
+      return { answer };
+    });
+    // 任务对话（W2）
+    h.set('agent.history', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown; before?: unknown; limit?: unknown };
+      const task = this.#taskParam(q.task, peer);
+      return this.conversation.history(task, typeof q.before === 'number' ? q.before : undefined, typeof q.limit === 'number' ? q.limit : 50);
+    });
+    h.set('agent.post', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown; text?: unknown };
+      const task = this.#taskParam(q.task, peer);
+      if (typeof q.text !== 'string' || q.text.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
+      const text = q.text.trim().slice(0, 8_000);
+      const cls = peer.state.get('clientClass');
+      const via = cls === 'remote-device' ? 'phone' : cls === 'local-ui' ? 'desk' : 'pi';
+      const message = this.say(task, 'user', text);
+      const agent = this.agent;
+      if (agent !== undefined) {
+        // 回答经 agent.message 推送；这里不等
+        void agent.ask(task, text).then(
+          (answer) => this.say(task, 'agent', answer),
+          (error: unknown) => this.say(task, 'system', `后台 agent 无法回答：${error instanceof Error ? error.message : String(error)}`),
+        );
+        return { message, agent: true };
+      }
+      // 没有后台 agent：留言进任务收件箱，在 pi 里打开任务时看到
+      const t = this.store.task(task)!;
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${message.id}`, subject: {}, payload: { text, via }, owner: task, user: t.user });
+      const note = this.say(task, 'system', '后台 agent 没有启用：留言已保存，在 pi 里打开这个任务时会看到。');
+      return { message, agent: false, note };
+    });
+
+    // 值守与离开摘要（W2）
+    h.set('tasks.watch', async (p, { peer }) => this.watch(this.#taskParam((p as { task?: unknown } | undefined)?.task, peer)));
+    h.set('tasks.away', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown; since?: unknown };
+      if (q.since !== undefined && (typeof q.since !== 'number' || !Number.isFinite(q.since))) throw new RpcError(RpcErrorCode.invalidParams, 'since must be epoch milliseconds');
+      return this.away(this.#taskParam(q.task, peer), q.since as number | undefined);
+    });
+
+    // 常设授权（W2）：放宽（新建、加次数、延期）只限本人（pi 与本机图形客户端）；任何设备都能收紧与撤销
+    const callerOf = (peer: RpcPeer): { device: boolean; by: string } => {
+      const cls = peer.state.get('clientClass');
+      if (cls === 'remote-device') return { device: true, by: String(peer.state.get('deviceId') ?? 'device') };
+      return { device: false, by: cls === 'local-ui' ? 'local-ui' : 'pi' };
+    };
+    const grantId = (raw: unknown): string => {
+      if (typeof raw !== 'string' || raw.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
+      const id = resolveId(raw, this.grants.list().map((g) => g.id)) ?? raw;
+      if (this.grants.get(id) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown grant ${raw}`);
+      return id;
+    };
+    h.set('grants.actions', () => this.grantActions());
+    h.set('grants.list', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown };
+      const now = Date.now();
+      return this.grants.list(q.task === undefined ? {} : { task: this.#taskParam(q.task, peer) }).map((g) => this.grantView(g, now));
+    });
+    h.set('grants.create', (p, { peer }) => {
+      const who = callerOf(peer);
+      if (who.device) throw new RpcError(RpcErrorCode.denied, 'creating a grant loosens permissions and is owner-only (pi or the desktop client); a phone can only tighten or revoke');
+      const q = (p ?? {}) as { task?: unknown; action?: unknown; scope?: unknown; condition?: unknown; maxUses?: unknown; expiresAt?: unknown; expiresIn?: unknown; note?: unknown };
+      let owner: string;
+      if (q.task !== undefined) owner = this.#taskParam(q.task, peer);
+      else {
+        const sid = peer.state.get('session') as string | undefined;
+        if (sid === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'task is required');
+        owner = this.ownerFor(sid);
+      }
+      if (typeof q.action !== 'string' || !this.grantActions().some((a) => a.id === q.action)) {
+        throw new RpcError(RpcErrorCode.invalidParams, `action must be one of ${this.grantActions().map((a) => a.id).join(', ')}`);
+      }
+      let scope;
+      try {
+        scope = q.scope === undefined ? (isTaskId(owner) ? { task: owner } : undefined) : parseGrantScope(q.scope);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
+      if (scope === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'scope is required when the grant does not belong to a task');
+      if (q.condition !== undefined && (typeof q.condition !== 'object' || q.condition === null || Array.isArray(q.condition))) throw new RpcError(RpcErrorCode.invalidParams, 'condition must be an object of fact → value');
+      if (q.maxUses !== undefined && (typeof q.maxUses !== 'number' || !Number.isInteger(q.maxUses) || q.maxUses < 1)) throw new RpcError(RpcErrorCode.invalidParams, 'maxUses must be a positive integer');
+      const now = Date.now();
+      let expiresAt: number | undefined;
+      if (q.expiresIn !== undefined) {
+        try {
+          expiresAt = now + parseDelay(String(q.expiresIn));
+        } catch (error) {
+          throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+        }
+      } else if (q.expiresAt !== undefined) {
+        if (typeof q.expiresAt !== 'number' || q.expiresAt <= now) throw new RpcError(RpcErrorCode.invalidParams, 'expiresAt must be a future epoch-milliseconds time');
+        expiresAt = q.expiresAt;
+      }
+      const g = this.grants.create({
+        owner,
+        action: q.action,
+        scope,
+        createdBy: who.by,
+        ...(q.condition === undefined ? {} : { condition: q.condition as Record<string, unknown> }),
+        ...(q.maxUses === undefined ? {} : { maxUses: q.maxUses as number }),
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+        ...(typeof q.note === 'string' && q.note.length > 0 ? { note: q.note.slice(0, 500) } : {}),
+      }, now);
+      this.feed.changed('grant', g.id);
+      if (isTaskId(owner)) this.say(owner, 'system', `新的授权 ${g.id}：${grantSummary(g, this.#grantLabel(g.action))}`, { type: 'grant-created', grant: g.id, action: g.action });
+      return this.grantView(g, now);
+    });
+    h.set('grants.update', (p, { peer }) => {
+      const who = callerOf(peer);
+      const q = (p ?? {}) as { id?: unknown; maxUses?: unknown; expiresAt?: unknown };
+      const id = grantId(q.id);
+      const g = this.grants.get(id)!;
+      if (g.revokedAt !== undefined) throw new RpcError(RpcErrorCode.conflict, `grant ${id} is revoked`);
+      if (q.maxUses !== undefined && (typeof q.maxUses !== 'number' || !Number.isInteger(q.maxUses) || q.maxUses < 0)) throw new RpcError(RpcErrorCode.invalidParams, 'maxUses must be a non-negative integer');
+      if (q.expiresAt !== undefined && (typeof q.expiresAt !== 'number' || !Number.isFinite(q.expiresAt))) throw new RpcError(RpcErrorCode.invalidParams, 'expiresAt must be epoch milliseconds');
+      const maxUses = q.maxUses as number | undefined;
+      const expiresAt = q.expiresAt as number | undefined;
+      const widens = (maxUses !== undefined && g.maxUses !== undefined && maxUses > g.maxUses) || (expiresAt !== undefined && (g.expiresAt === undefined || expiresAt > g.expiresAt));
+      if (widens && who.device) throw new RpcError(RpcErrorCode.denied, 'widening a grant (more uses, later expiry) is owner-only; a phone can only tighten or revoke');
+      const patch: { maxUses?: number; expiresAt?: number } = {};
+      if (maxUses !== undefined) patch.maxUses = maxUses;
+      if (expiresAt !== undefined) patch.expiresAt = expiresAt;
+      const updated = this.grants.update(id, patch);
+      this.feed.changed('grant', id);
+      return this.grantView(updated);
+    });
+    h.set('grants.revoke', (p, { peer }) => {
+      const id = grantId((p as { id?: unknown } | undefined)?.id);
+      const before = this.grants.get(id)!;
+      const g = this.grants.revoke(id);
+      this.feed.changed('grant', id);
+      if (before.revokedAt === undefined && isTaskId(g.owner)) {
+        const who = callerOf(peer);
+        this.say(g.owner, 'system', `授权 ${g.id}（${this.#grantLabel(g.action)}）已撤销${who.device ? '（手机）' : ''}`, { type: 'grant-revoked', grant: g.id });
+      }
+      return this.grantView(g);
     });
 
     // 定时器（§15）
@@ -1194,4 +1721,37 @@ const USER_INITIATED = ['channels.test:', 'status:', 'answer:', 'answer-err:', '
 
 function userInitiated(dedupeKey: string): boolean {
   return USER_INITIATED.some((p) => dedupeKey.startsWith(p));
+}
+
+/** 值守页用到的作业字段（exec.jobs 的行）。 */
+interface WatchJob {
+  id: string;
+  name: string;
+  kind: string;
+  state: string;
+  owner: string;
+  brief?: string;
+  startedAt?: number;
+  createdAt: number;
+  spec?: { watch?: unknown[] };
+}
+
+/** 作业的“下一步”：有 ETA 时说预计何时完成，否则说进度或已运行多久。 */
+function jobNext(j: WatchJob, progress: { done?: number; total?: number; eta?: number } | undefined, now: number): string {
+  if (j.state === 'admitting') return '排队中，等资源';
+  if (typeof progress?.eta === 'number' && Number.isFinite(progress.eta) && progress.eta >= 0) {
+    return `预计 ${fmtWhen(now + progress.eta * 1_000, now)} 完成（还要${fmtDuration(progress.eta * 1_000)}）`;
+  }
+  if (typeof progress?.done === 'number' && typeof progress.total === 'number' && progress.total > 0) return `进度 ${progress.done}/${progress.total}`;
+  return `运行中，已${fmtDuration(now - (j.startedAt ?? j.createdAt))}`;
+}
+
+/** 内核认识的交代单字段（审批超时策略，W2）。 */
+function kernelDutyErrors(fields: Record<string, unknown>): string[] {
+  const errors: string[] = [];
+  const ot = fields['onTimeout'];
+  if (ot !== undefined && !ON_TIMEOUT.includes(ot as OnTimeout)) errors.push('onTimeout must be deny, pause or remind');
+  const ms = fields['approvalTimeoutMs'];
+  if (ms !== undefined && (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 60_000)) errors.push('approvalTimeoutMs must be a number of milliseconds ≥ 60000');
+  return errors;
 }

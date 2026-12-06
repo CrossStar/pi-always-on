@@ -2,7 +2,8 @@
 // 内核只依赖这些接口，不依赖任何具体的包。
 
 import type { AoEvent, Severity } from '../domain/event.ts';
-import type { Approval, Duty, HubStore, Outgoing, Risk } from './store.ts';
+import type { Approval, Duty, HubStore, OnTimeout, Outgoing, Risk } from './store.ts';
+import type { Grant, GrantActionDef, GrantQuery } from './grants.ts';
 
 export type Presence = 'present' | 'away';
 
@@ -18,6 +19,48 @@ export interface ApprovalRequest {
   duty?: string;
   /** 过期时间（毫秒），默认 24 小时。 */
   ttlMs?: number;
+  /** 超时策略；省略时取交代单的 onTimeout，再省略为 deny。 */
+  onTimeout?: OnTimeout;
+  /** 同 ttlMs（优先）。 */
+  timeoutMs?: number;
+}
+
+/** 用掉一次授权时的说明：做了什么（中文短语，例如“原样重跑 train”）与涉及的对象。 */
+export interface GrantUse {
+  text: string;
+  subject?: AoEvent['subject'];
+}
+
+/** 审批动作对应的授权类别与事实（由包解释自己的动作）。 */
+export interface GrantMapping {
+  action: string | readonly string[];
+  matrix?: string;
+  facts?: Record<string, unknown>;
+  /** 带选项的动作：依据哪个类别的授权执行时用哪个选项（类别 → 选项）。 */
+  choiceFor?: Record<string, string>;
+}
+
+/** 事件的一行中文描述（离开摘要、对话卡片）。 */
+export interface EventLine {
+  icon: 'done' | 'redo' | 'wait' | 'timer' | 'fail';
+  text: string;
+  ref?: { type: string; id: string };
+  /** 给出时这条事件也作为 agent 的卡片记进任务对话。 */
+  card?: Record<string, unknown>;
+}
+
+/** 值守项（工作区“值守”页）。 */
+export interface WatchItem {
+  id: string;
+  kind: 'job' | 'batch' | 'matrix' | 'timer' | 'monitor' | 'waiting';
+  title: string;
+  state: 'running' | 'queued' | 'paused' | 'scheduled' | 'needs-you';
+  /** 下一步（中文）。 */
+  next: string;
+  /** 出问题时会怎么处理（来自授权或交代单）。 */
+  onTrouble?: string;
+  progress?: { done: number; total: number };
+  ref: { type: string; id: string };
 }
 
 export interface PackContext {
@@ -31,6 +74,12 @@ export interface PackContext {
   notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void;
   presenceOf(owner: string): Presence | 'offline';
   log(message: string): void;
+  /** 找到适用的有效授权就用掉一次、记 kernel.grant.used 并返回它；没有则 undefined（W2）。 */
+  useGrant?(q: GrantQuery, what: GrantUse): Grant | undefined;
+  /** 记一次按交代单或自主模式的自动处理（视作隐含授权；时间线同样显示）。 */
+  recordAuto?(owner: string, via: { id: string; label: string }, action: string, what: GrantUse): void;
+  /** 任务当前有效的授权（值守页的 onTrouble）。 */
+  activeGrants?(owner: string): Grant[];
 }
 
 export interface AdmissionRequest {
@@ -60,6 +109,18 @@ export interface HubPack {
   prepare?(method: string, params: Record<string, unknown>, ctx: PackContext): Record<string, unknown>;
   /** hub 周期任务中调用（例如矩阵补位、阶段推进）。 */
   tick?(ctx: PackContext, now: number): Promise<void>;
+  /** 包增加的授权类别。 */
+  readonly grantActions?: readonly GrantActionDef[];
+  /** 审批动作 → 授权类别（hub 发起审批前据此找授权）；不认识的动作返回 undefined。 */
+  grantFor?(action: Record<string, unknown>, ctx: PackContext): GrantMapping | undefined;
+  /** 事件的中文描述；undefined 表示不认识（交给内核），null 表示不进摘要。 */
+  describeEvent?(event: AoEvent, ctx: PackContext): EventLine | null | undefined;
+  /** 任务名下还在进行的事（批次、矩阵）；jobs 为这些项已涵盖的作业 ID（内核不再单列）。 */
+  watchItems?(owner: string, ctx: PackContext): Promise<{ items: WatchItem[]; jobs: string[] }>;
+  /** 审批按 pause 策略超时：暂停相关的对象，返回说明（例如“矩阵 sweep 已暂停”）；不相关返回 undefined。 */
+  onApprovalTimeout?(approval: Approval, ctx: PackContext): string[] | undefined;
+  /** 审批被回答之后（例如恢复因它超时而暂停的矩阵）。 */
+  onApprovalAnswered?(approval: Approval, ctx: PackContext): void;
 }
 
 export interface CallerInfo {

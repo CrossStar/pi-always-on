@@ -19,6 +19,7 @@ import { loadOrCreateHubIdentity } from './identity.ts';
 /**
  * remote-device（经中继接入的手机）可调用的方法（gateway.md §3.2）：查询、运维类审批、收紧权限、提问。
  * 其余一律 -32003。approvals.answer 另有检查：只接受运维类审批，研究类拒绝。setup.* 永远不在这里。
+ * 授权（W2）：手机只能看、撤销与收紧（grants.update 的放宽由 hub 的 handler 按连接类别拒绝）；grants.create 不在这里。
  */
 export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'hub.info',
@@ -37,6 +38,14 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'research.autonomy.status',
   'research.autonomy.off',
   'agent.ask',
+  'tasks.watch',
+  'tasks.away',
+  'agent.history',
+  'agent.post',
+  'grants.list',
+  'grants.actions',
+  'grants.revoke',
+  'grants.update',
 ];
 
 export const PHONE_DENIED = 'not allowed from a phone';
@@ -602,6 +611,17 @@ export class RelayHub {
           this.#send({ t: 'wake', to, ...(options.badge === undefined ? {} : { badge: options.badge }), preview });
         })
         .catch((error: unknown) => this.#log(`[relay] wake for ${to.slice(0, 8)} failed: ${error instanceof Error ? error.message : String(error)}`));
+      n += 1;
+    }
+    return n;
+  }
+
+  /** 给每台已配对设备发一条密封的 JSON-RPC 通知（例如 agent.message），不发 wake。返回设备数。 */
+  broadcast(method: string, params: unknown): number {
+    let n = 0;
+    for (const link of this.#links.values()) {
+      if (link.peer.isClosed) continue;
+      link.peer.notify(method, params);
       n += 1;
     }
     return n;

@@ -43,6 +43,18 @@ export const HUB_MIGRATIONS: readonly string[] = [
   // 渠道的持久状态（例如飞书话题根消息、按钮令牌）
   `CREATE TABLE channel_kv(channel TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at INTEGER NOT NULL,
      PRIMARY KEY(channel, key));`,
+  // W2：常设授权、审批超时策略、任务对话记录
+  `CREATE TABLE grants(id TEXT PRIMARY KEY, owner TEXT NOT NULL, action TEXT NOT NULL, scope TEXT NOT NULL, condition TEXT,
+     max_uses INTEGER, used INTEGER NOT NULL DEFAULT 0, expires_at INTEGER, created_by TEXT NOT NULL, created_at INTEGER NOT NULL,
+     revoked_at INTEGER, note TEXT, ended_notified INTEGER NOT NULL DEFAULT 0);
+   CREATE INDEX grants_owner ON grants(owner);
+   CREATE TABLE agent_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL,
+     card TEXT, at INTEGER NOT NULL);
+   CREATE INDEX agent_messages_task ON agent_messages(task, id);
+   ALTER TABLE approvals ADD COLUMN on_timeout TEXT NOT NULL DEFAULT 'deny';
+   ALTER TABLE approvals ADD COLUMN timeout_ms INTEGER;
+   ALTER TABLE approvals ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE approvals ADD COLUMN timed_out_at INTEGER;`,
 ];
 
 export interface Task {
@@ -75,6 +87,9 @@ export interface SessionInfo {
 }
 
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'expired';
+/** 审批超时策略：deny 按拒绝处理；pause 暂停相关的矩阵等并保持等待；remind 到期再提醒一次并延长一次。 */
+export type OnTimeout = 'deny' | 'pause' | 'remind';
+export const ON_TIMEOUT: readonly OnTimeout[] = ['deny', 'pause', 'remind'];
 export type Risk = 'read' | 'notify' | 'reversible' | 'spend' | 'irreversible' | 'external';
 
 export interface Approval {
@@ -94,6 +109,13 @@ export interface Approval {
   createdAt: number;
   expiresAt: number;
   answeredAt: number | undefined;
+  onTimeout: OnTimeout;
+  /** 超时时长（毫秒）；remind 延长时用它。 */
+  timeoutMs: number | undefined;
+  /** remind：已提醒并延长过一次。 */
+  reminded: boolean;
+  /** pause：超时的时间；之后保持 pending，等用户回来回答。 */
+  timedOutAt: number | undefined;
 }
 
 export interface Duty {
@@ -162,6 +184,10 @@ function rowToApproval(r: Row): Approval {
     createdAt: n(r['created_at']),
     expiresAt: n(r['expires_at']),
     answeredAt: o(r['answered_at'], Number),
+    onTimeout: (o(r['on_timeout'], String) ?? 'deny') as OnTimeout,
+    timeoutMs: o(r['timeout_ms'], Number),
+    reminded: n(r['reminded']) === 1,
+    timedOutAt: o(r['timed_out_at'], Number),
   };
 }
 
@@ -526,15 +552,55 @@ export class HubStore {
   }
 
   // approvals ---------------------------------------------------------------
-  createApproval(a: Omit<Approval, 'id' | 'status' | 'answerVia' | 'result' | 'createdAt' | 'answeredAt'>): Approval {
+  createApproval(
+    a: Omit<Approval, 'id' | 'status' | 'answerVia' | 'result' | 'createdAt' | 'answeredAt' | 'onTimeout' | 'timeoutMs' | 'reminded' | 'timedOutAt'> & { onTimeout?: OnTimeout; timeoutMs?: number },
+  ): Approval {
     const id = newId('a');
     this.#st
       .get(
-        `INSERT INTO approvals(id, kind, risk, title, action, evidence, requested_by, owner, user, duty, status, created_at, expires_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?)`,
+        `INSERT INTO approvals(id, kind, risk, title, action, evidence, requested_by, owner, user, duty, status, created_at, expires_at, on_timeout, timeout_ms)
+         VALUES(?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?)`,
       )
-      .run(id, a.kind, a.risk, a.title, JSON.stringify(a.action), JSON.stringify(a.evidence), a.requestedBy, a.owner, a.user, a.duty ?? null, Date.now(), a.expiresAt);
+      .run(id, a.kind, a.risk, a.title, JSON.stringify(a.action), JSON.stringify(a.evidence), a.requestedBy, a.owner, a.user, a.duty ?? null, Date.now(), a.expiresAt, a.onTimeout ?? 'deny', a.timeoutMs ?? null);
     return this.approval(id)!;
+  }
+
+  /** 到期但还没按策略处理过的待审批（pause 超时过的不再返回）。 */
+  dueApprovals(now: number): Approval[] {
+    return (this.db.prepare("SELECT * FROM approvals WHERE status = 'pending' AND expires_at <= ? AND timed_out_at IS NULL").all(now) as Row[]).map(rowToApproval);
+  }
+
+  /** remind：记下已提醒，并把到期时间延长到 expiresAt。 */
+  remindApproval(id: string, expiresAt: number): void {
+    this.#st.get("UPDATE approvals SET reminded = 1, expires_at = ? WHERE id = ? AND status = 'pending'").run(expiresAt, id);
+  }
+
+  /** pause：记下超时时间，审批保持 pending。 */
+  markApprovalTimedOut(id: string, at: number): void {
+    this.#st.get("UPDATE approvals SET timed_out_at = ? WHERE id = ? AND status = 'pending'").run(at, id);
+  }
+
+  /** 某个 owner 的待审批。 */
+  pendingApprovalsFor(owner: string): Approval[] {
+    return (this.db.prepare("SELECT * FROM approvals WHERE status = 'pending' AND owner = ? ORDER BY created_at").all(owner) as Row[]).map(rowToApproval);
+  }
+
+  /** owner 名下已开始、还没有结束事件的作业数（任务状态汇总用；只看 hub 的事件表，不问 exec）。 */
+  runningJobCount(owner: string): number {
+    return (
+      this.#st
+        .get(
+          `SELECT count(*) AS c FROM events s WHERE s.owner = ? AND s.type = 'research.job.started'
+             AND NOT EXISTS (SELECT 1 FROM events t WHERE t.owner = s.owner AND t.type = 'research.job.terminal'
+               AND json_extract(t.subject, '$.job') = json_extract(s.subject, '$.job'))`,
+        )
+        .get(owner) as { c: number }
+    ).c;
+  }
+
+  /** owner 名下 createdAt ≥ sinceMs 的事件（离开期间的摘要）。 */
+  eventsForOwnerSinceTime(owner: string, sinceMs: number, limit = 2_000): AoEvent[] {
+    return (this.#st.get('SELECT * FROM events WHERE owner = ? AND created_at >= ? ORDER BY seq LIMIT ?').all(owner, sinceMs, limit) as Row[]).map(rowToEvent);
   }
 
   approval(id: string): Approval | undefined {
@@ -558,11 +624,6 @@ export class HubStore {
     this.#st.get('UPDATE approvals SET result = ? WHERE id = ?').run(JSON.stringify(result ?? null), id);
   }
 
-  expireApprovals(now: number): Approval[] {
-    const due = (this.db.prepare("SELECT * FROM approvals WHERE status = 'pending' AND expires_at <= ?").all(now) as Row[]).map(rowToApproval);
-    for (const a of due) this.answerApproval(a.id, 'expired', 'timeout');
-    return due;
-  }
 
   // outbox ------------------------------------------------------------------
   enqueueOutgoing(m: Omit<Outgoing, 'id' | 'status' | 'ref' | 'createdAt'>, status: Outgoing['status'] = 'pending'): Outgoing | undefined {

@@ -212,6 +212,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         log,
       });
       relayRef = relay;
+      // 任务对话的新消息（W2）也推给手机（密封通知，不发 wake）
+      const relayForMessages = relay;
+      hub.signals.on('agent.message', (m: unknown) => relayForMessages.broadcast('agent.message', m));
       // /ao peers add：运行时加入远端 exec，先部署并连通，成功后才写进 config.json
       const peersAdd: Handler = async (p) => {
         const q = (p ?? {}) as { name?: unknown; ssh?: unknown; home?: unknown; node?: unknown; makeDefault?: unknown };

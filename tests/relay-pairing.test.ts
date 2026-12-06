@@ -253,6 +253,24 @@ test('phone RPC: allowlisted queries work, setup.* and other methods are denied 
 
     // 收紧权限可以
     assert.equal((await phone.call('research.autonomy.off', {})).error, undefined);
+
+    // 常设授权（W2）：手机不能新建、不能放宽，可以收紧与撤销；任务对话的新消息密封推到手机
+    const task = hub.store.createTask({ title: '手机任务', project: undefined, worktree: false, branch: undefined, user: 'user', driver: 's_x' });
+    assert.equal((await phone.call('grants.create', { task: task.id, action: 'retry.infra' })).error?.code, -32003);
+    const g = hub.grants.create({ owner: task.id, action: 'retry.infra', scope: { task: task.id }, maxUses: 3, createdBy: 'pi' });
+    const wider = await phone.call('grants.update', { id: g.id, maxUses: 5 });
+    assert.equal(wider.error?.code, -32003);
+    assert.match(wider.error?.message ?? '', /owner-only/);
+    assert.equal((await phone.call('grants.update', { id: g.id, maxUses: 1 })).error, undefined);
+    const revoked = await phone.call('grants.revoke', { id: g.id });
+    assert.equal((revoked.result as { status: string }).status, 'revoked');
+    assert.ok(Array.isArray((await phone.call('grants.list', { task: task.id })).result));
+    assert.ok(Array.isArray((await phone.call('tasks.watch', { task: task.id })).result));
+    const posted = await phone.call('agent.post', { task: task.id, text: '手机留言' });
+    assert.equal(posted.error, undefined, JSON.stringify(posted.error));
+    await until(() => phone.inbox.find((m) => (m as RpcReply).method === 'agent.message' && (m as RpcReply).params?.['task'] === task.id), 'agent.message on the phone');
+    assert.equal(((await phone.call('agent.history', { task: task.id })).result as { messages: unknown[] }).messages.length >= 2, true);
+    assert.equal((await phone.call('tasks.away', { task: task.id })).error, undefined);
     phone.close();
   } finally {
     await shutdown(env);

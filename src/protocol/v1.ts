@@ -51,7 +51,9 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant'] as const);
+/** 审批超时策略（W2）。 */
+export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
 export const EventSubject = Type.Object({
   job: Opt(Str),
@@ -166,6 +168,13 @@ export const Approval = Type.Object({
   createdAt: Ms,
   expiresAt: Ms,
   answeredAt: Opt(Ms),
+  /** 超时策略：deny 按拒绝处理；pause 暂停相关矩阵并保持等待；remind 再提醒一次并延长一次。 */
+  onTimeout: Opt(OnTimeout),
+  timeoutMs: Opt(Int),
+  /** remind：已提醒并延长过。 */
+  reminded: Opt(Bool),
+  /** pause：超时时间；之后保持 pending。 */
+  timedOutAt: Opt(Ms),
 });
 
 export const Duty = Type.Object({
@@ -217,6 +226,10 @@ const TaskViewProps = {
   driverLabel: Opt(Str),
   /** 任务队列里未读的事件数。 */
   pending: Int,
+  /** 待审批数（W2）。 */
+  approvals: Opt(Int),
+  /** 汇总状态（W2）：有待审批为 needs-you，有进行中的作业为 running，否则 idle。 */
+  activity: Opt(Lits(['idle', 'running', 'needs-you'] as const)),
   createdAt: Ms,
 };
 export const TaskView = Type.Object(TaskViewProps);
@@ -386,6 +399,53 @@ export const DocsModelInfo = Type.Object({
   keyHint: Opt(Str),
 });
 
+// 工作区（W2）：常设授权、值守项、离开摘要、任务对话
+
+export const GrantScope = Type.Union([Type.Object({ task: Str }), Type.Object({ matrix: Str }), Type.Object({ project: Str })]);
+export const GrantAction = Type.Object({ id: Str, label: Str });
+export const Grant = Type.Object({
+  id: Str,
+  owner: Str,
+  /** 类别：retry.infra、retry.format、resume.checkpoint、stop、submit.formal、docs.redo、external.send，及包增加的。 */
+  action: Str,
+  actionLabel: Str,
+  scope: GrantScope,
+  condition: Opt(OpenObject),
+  maxUses: Opt(Int),
+  used: Int,
+  remaining: Opt(Int),
+  expiresAt: Opt(Ms),
+  /** pi | local-ui | 设备 ID。 */
+  createdBy: Str,
+  createdAt: Ms,
+  revokedAt: Opt(Ms),
+  note: Opt(Str),
+  status: Lits(['active', 'exhausted', 'expired', 'revoked'] as const),
+});
+const Ref = Type.Object({ type: Str, id: Str });
+export const WatchItem = Type.Object({
+  id: Str,
+  kind: Lits(['job', 'batch', 'matrix', 'timer', 'monitor', 'waiting'] as const),
+  title: Str,
+  state: Lits(['running', 'queued', 'paused', 'scheduled', 'needs-you'] as const),
+  /** 下一步（中文）。 */
+  next: Str,
+  /** 出问题时会怎么处理（来自授权或交代单）。 */
+  onTrouble: Opt(Str),
+  progress: Opt(Type.Object({ done: Int, total: Int })),
+  ref: Ref,
+});
+export const AwayEntry = Type.Object({ icon: Lits(['done', 'redo', 'wait', 'timer', 'fail'] as const), text: Str, ref: Opt(Ref), at: Ms });
+export const AgentMessage = Type.Object({
+  id: Int,
+  task: Str,
+  role: Lits(['user', 'agent', 'system'] as const),
+  text: Str,
+  /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence 等。 */
+  card: Opt(OpenObject),
+  at: Ms,
+});
+
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
 const PendingApproval = Type.Object({ pendingApproval: Str });
 
@@ -483,6 +543,33 @@ export const METHODS = {
   'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),
   'tasks.current': m(Empty, Nullable(Type.Object({ ...TaskViewProps, observer: Bool }))),
   'tasks.close': m(Type.Object({ task: Opt(Str) }), Ok),
+  'tasks.watch': m(Type.Object({ task: Opt(Str) }), Type.Array(WatchItem), '值守项：等你的审批、批次、矩阵、其余进行中的作业与监控、定时器；task 省略时为本连接绑定的任务'),
+  'tasks.away': m(
+    Type.Object({ task: Opt(Str), since: Opt(Ms) }),
+    Type.Object({ task: Str, since: Ms, until: Ms, entries: Type.Array(AwayEntry) }),
+    '离开摘要；since 默认为任务最近一次离开（对话里的在场记录），没有记录时为 24 小时前',
+  ),
+
+  // 常设授权（W2）：创建与放宽只限 pi 与 local-ui；手机只能收紧与撤销
+  'grants.actions': m(Empty, Type.Array(GrantAction)),
+  'grants.list': m(Type.Object({ task: Opt(Str) }), Type.Array(Grant)),
+  'grants.create': m(
+    Type.Object({
+      task: Opt(Str),
+      action: Str,
+      scope: Opt(GrantScope),
+      condition: Opt(OpenObject),
+      maxUses: Opt(Int),
+      expiresAt: Opt(Ms),
+      /** 例如 8h、2d；优先于 expiresAt。 */
+      expiresIn: Opt(Str),
+      note: Opt(Str),
+    }),
+    Grant,
+    'scope 默认为 { task }；remote-device 调用一律拒绝',
+  ),
+  'grants.update': m(Type.Object({ id: Str, maxUses: Opt(Int), expiresAt: Opt(Ms) }), Grant, '加次数或延期是放宽（只限本人）；减次数、提前到期任何设备都可以'),
+  'grants.revoke': m(Type.Object({ id: Str }), Grant),
 
   // 作业
   'run.submit': m(
@@ -533,6 +620,12 @@ export const METHODS = {
   // 后台 agent：会话侧
   'agent.status': m(Empty, Type.Object({ enabled: Bool, duty: AgentDutyInfo }), 'enabled 时还带宿主上报的状态字段（开放）'),
   'agent.ask': m(Type.Object({ question: Str }), Type.Object({ answer: Str })),
+  'agent.history': m(Type.Object({ task: Opt(Str), before: Opt(Int), limit: Opt(Int) }), Type.Object({ messages: Type.Array(AgentMessage), more: Bool })),
+  'agent.post': m(
+    Type.Object({ task: Opt(Str), text: Str }),
+    Type.Object({ message: AgentMessage, agent: Bool, note: Opt(AgentMessage) }),
+    '用户发给任务 agent 的消息；回答经 agent.message 推送。后台 agent 未启用时留言进任务收件箱并返回一条系统说明',
+  ),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
 
   // 后台 agent：宿主侧（§12.4，异机宿主经同一个 hub 端口调用；需要先 agent.hello，其余带值班令牌）
@@ -720,6 +813,8 @@ export const NOTIFICATIONS = {
   'agent.revoked': Type.Object({ token: Int, host: Str }),
   /** 手机扫码后请求配对（只发给 local-ui）：桌面显示确认码，用户核对后调用 setup.devices.confirm。 */
   'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str }),
+  /** 任务对话的新消息（W2）：发给订阅了全部或该任务事件的连接，也经中继发给手机。 */
+  'agent.message': Type.Object({ task: Str, message: AgentMessage }),
 } satisfies Record<string, TSchema>;
 
 export type NotificationName = keyof typeof NOTIFICATIONS;
@@ -745,6 +840,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
+  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

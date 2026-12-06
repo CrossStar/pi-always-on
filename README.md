@@ -206,9 +206,20 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 - **开启**：`config.json` 写 `"relay": { "url": "wss://<中继>/v1" }`。hub 启动后保持一条到中继的出站连接（断线指数退避重连，日志 `[relay] …`）。首次使用时生成 hub 身份 `<home>/relay/identity.json`（P-256 签名与协商密钥，权限 600）。
 - **配对**（只能在本机：pi 或桌面客户端，手机不能调用 `setup.*`）：`setup.devices.pair` 返回二维码内容 `aodesk://pair?…`（含一次性密钥，10 分钟有效）。手机扫码后桌面收到 `devices.pairing { slot, name, platform, code }`，与手机上显示的 6 位确认码核对一致后调用 `setup.devices.confirm { slot, accept: true }`。`setup.devices.list` 列设备（不含密钥），`setup.devices.revoke { id }` 吊销（清空会话密钥，中继删除路由和离线信箱）。
-- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`。其余方法一律返回 -32003 “not allowed from a phone”。
+- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`，以及工作区的 `tasks.watch`、`tasks.away`、`agent.history`、`agent.post`、`grants.actions/list/revoke`、`grants.update`（只能收紧：减次数、提前到期）。其余方法（包括 `grants.create`）一律返回 -32003 “not allowed from a phone”。
+- **任务对话**：任务对话的新消息（`agent.message`）也以密封通知推给每台设备（不发 wake）。
 - **通知**：`relay` 渠道和飞书、桌面渠道平级（安静时段、在场判断、合并规则相同）：每台设备收到一条密封的 `notification`，推送（APNs/FCM）里只有角标（待处理审批数）和用设备密钥密封的短标题。
 - **存储**：设备登记在 `hub.db` 的 `relay_devices` 表，包括会话密钥原文（hub 重启后手机不用重新配对）和收发序号（拒绝重放）。`hub.db` 和身份文件都在权限 700 的 `<home>` 下，备份或拷贝 `<home>` 时请当作密钥对待。
+
+### 4.10 工作区：常设授权、值守、对话、离开摘要
+
+一个任务就是 ao-desk 里的一个工作区。人离开时事情照常进行，出问题按交代单和授权处理，回来时看到发生了什么（design.md §11.6、§13.4，决策 D36）。目前由图形客户端和手机经网关调用。
+
+- **常设授权**：`grants.create { task?, action, scope?, condition?, maxUses?, expiresAt? | expiresIn?, note? }`，例如“这个任务的 infra 失败最多自动重跑 3 次，今晚有效”：`{ action: 'retry.infra', maxUses: 3, expiresIn: '10h', condition: { failure: 'infra' } }`。类别见 `grants.actions`（`retry.infra`、`retry.format`、`resume.checkpoint`、`stop`、`submit.formal`、`docs.redo`、`external.send`，科研包另有 `submit.smoke`、`submit.explore`）；`scope` 默认 `{ task }`，也可以是 `{ matrix }` 或 `{ project }`。hub 发起运维审批或执行自动策略前先找适用的有效授权，找到就用掉一次、直接执行，并记一条 `kernel.grant.used`（时间线：“依据授权 g_3 自动原样重跑「train」（剩 2 次）”）；用完或到期时通知一次。交代单 `retryInfra: "auto"` 和自主模式照旧生效，并同样记录为隐含授权。新建和放宽只能在 pi 或桌面客户端；手机只能看、收紧（`grants.update` 减次数、提前到期）和撤销（`grants.revoke`）。
+- **审批超时**：审批带 `onTimeout`：`deny`（默认，按拒绝处理）、`pause`（暂停相关矩阵、审批继续等你）、`remind`（再提醒一次并延长一次）。在交代单里写 `"onTimeout": "pause"`（可加 `"approvalTimeoutMs"`）即对该任务之后的审批生效。
+- **值守**：`tasks.watch { task }` 列出等你的审批、批次、矩阵、进行中的作业与监控（有 ETA 时给出预计完成时间）、定时器，每项带“下一步”和“出问题时怎么办”。`tasks.list` 的每个任务带 `approvals`（待审批数）和 `activity`（`idle` / `running` / `needs-you`）。
+- **对话**：`agent.history { task }` 读任务对话（问答、系统行“你离开了 / 你回来了”、agent 做了事的卡片：审批、依据授权的自动处理、批次开始与结束）；`agent.post { task, text }` 给任务的 agent 发消息，回答经 `agent.message` 推送。没有启用后台 agent 时留言进任务收件箱，并回一条系统说明。
+- **离开摘要**：`tasks.away { task, since? }` 返回离开以来（默认从最近一次离开算起）的条目：完成、自动重做、等你、定时器、失败。
 
 ## 5. 速查
 
@@ -367,6 +378,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
 | 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
 | 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
+| 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

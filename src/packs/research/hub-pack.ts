@@ -1,7 +1,10 @@
 // 科研包在 hub 上的钩子（design.md §8.2、§13.1）：准入、infra 失败重跑策略、审批后动作。
 
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
-import type { AdmissionDecision, AdmissionRequest, CallerInfo, HubPack, PackContext, PackHandler } from '../../kernel/hub/interfaces.ts';
+import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { Approval } from '../../kernel/hub/store.ts';
+import type { GrantActionDef } from '../../kernel/hub/grants.ts';
+import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { MatrixScheduler, type CellDef, type StageDef } from './matrix.ts';
 import { Autonomy, type AutonomyProfile } from './autonomy.ts';
 import { expandWatch, type WatchRule } from './domain/watch.ts';
@@ -61,10 +64,29 @@ interface JobDetail {
   };
 }
 
-type RetryPlan = { mode: 'auto' | 'ask'; action: Record<string, unknown>; jobId: string; attempt: number; brief: string };
+/**
+ * 失败后的处理计划。mode：auto 直接执行（交代单 retryInfra = auto、自主模式、或依据授权）；ask 发起审批；
+ * grant 只在有适用授权时执行（没有交代单的作业：没有授权就只通知）。via 为隐含授权的来源（交代单、自主模式）。
+ */
+type RetryPlan = {
+  mode: 'auto' | 'ask' | 'grant';
+  action: Record<string, unknown>;
+  jobId: string;
+  attempt: number;
+  brief: string | undefined;
+  failure: string;
+  via?: { id: string; label: string };
+};
+
+/** 科研包增加的授权类别（retry.infra、resume.checkpoint、stop、submit.formal 由内核定义）。 */
+const RESEARCH_GRANT_ACTIONS: readonly GrantActionDef[] = [
+  { id: 'submit.smoke', label: '无人值守提交 smoke 作业' },
+  { id: 'submit.explore', label: '无人值守提交探索作业' },
+];
 
 export class ResearchHubPack implements HubPack {
   readonly name = 'research';
+  readonly grantActions = RESEARCH_GRANT_ACTIONS;
   readonly matrices = new MatrixScheduler();
   readonly autonomy = new Autonomy(this.matrices);
 
@@ -189,12 +211,41 @@ export class ResearchHubPack implements HubPack {
       return;
     }
     if (event.type !== EventTypes.jobTerminal || event.origin === 'hub') return;
-    const plan = await this.#refinePlan(this.#retryPlan(event, ctx), event, ctx);
+    let plan = await this.#refinePlan(this.#retryPlan(event, ctx), event, ctx);
+    const name = String(event.payload['name'] ?? plan?.jobId ?? '');
+    // 常设授权（W2）：要问或只凭授权的计划，先找适用的有效授权；找到就用掉一次并改为自动
+    if (plan !== undefined && plan.mode !== 'auto' && ctx.useGrant !== undefined) {
+      const m = this.grantFor(plan.action);
+      const subject: AoEvent['subject'] = { job: plan.jobId };
+      if (plan.brief !== undefined) subject.brief = plan.brief;
+      if (m?.matrix !== undefined) subject.matrix = m.matrix;
+      // 带选项的动作（续跑 / 重跑）：按类别顺序逐个找，时间线写出实际做的那一种
+      for (const category of m === undefined ? [] : typeof m.action === 'string' ? [m.action] : m.action) {
+        const choice = m?.choiceFor?.[category];
+        const action = choice === undefined ? plan.action : { ...plan.action, choice };
+        const g = ctx.useGrant(
+          { action: category, owner: event.owner, ...(m?.matrix === undefined ? {} : { matrix: m.matrix }), facts: { ...(m?.facts ?? {}), failure: plan.failure } },
+          { text: autoText(action, name, plan.attempt), subject },
+        );
+        if (g === undefined) continue;
+        plan = { ...plan, mode: 'auto', action };
+        delete plan.via;
+        break;
+      }
+    }
+    // 只凭授权、又没有授权：只通知（没有交代单的作业不做自动处理）
+    if (plan?.mode === 'grant') plan = undefined;
     if (plan?.mode === 'auto') {
       // 自动重跑：这一格不结束，直接指向新作业
       ctx.log(`[research] auto ${String(plan.action['type'])} ${plan.jobId} (attempt ${plan.attempt + 1})`);
       try {
         await this.executeAction(plan.action, ctx);
+        // 交代单或自主模式的自动处理也记一笔（隐含授权），时间线能说明依据
+        if (plan.via !== undefined) {
+          const subject: AoEvent['subject'] = { job: plan.jobId };
+          if (plan.brief !== undefined) subject.brief = plan.brief;
+          ctx.recordAuto?.(event.owner, plan.via, grantCategory(plan.action), { text: autoText(plan.action, name, plan.attempt), subject });
+        }
         return;
       } catch (error) {
         ctx.log(`[research] auto retry failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -218,13 +269,13 @@ export class ResearchHubPack implements HubPack {
         requestedBy: 'rule:research.retry',
         owner: event.owner,
         user: event.user,
-        duty: plan.brief,
+        ...(plan.brief === undefined ? {} : { duty: plan.brief }),
       });
     }
   }
 
   /** infra 失败的重跑策略（D20）：返回 auto / ask，或不处理。 */
-  #retryPlan(event: AoEvent, ctx: PackContext): { mode: 'auto' | 'ask'; action: Record<string, unknown>; jobId: string; attempt: number; brief: string } | undefined {
+  #retryPlan(event: AoEvent, ctx: PackContext): RetryPlan | undefined {
     const p = event.payload;
     if (p['state'] !== 'failed' && p['state'] !== 'lost') return undefined;
     const failure = p['failure'] as FailureClass | undefined;
@@ -232,17 +283,20 @@ export class ResearchHubPack implements HubPack {
     const jobId = event.subject.job;
     if (jobId === undefined) return undefined;
     const brief = event.subject.brief === undefined ? undefined : ctx.store.duty(event.subject.brief);
-    if (brief === undefined) return undefined; // 没有交代单的作业不做自动处理，只通知
-    const fields = brief.fields as ResearchBriefFields;
+    const fields = (brief?.fields ?? {}) as ResearchBriefFields;
     const attempt = Number(p['attempt'] ?? 1);
     const max = fields.maxRetriesPerCell ?? DEFAULT_MAX_RETRIES;
     if (attempt > max) {
       ctx.log(`[research] ${jobId} infra failure but retry limit ${max} reached`);
       return undefined;
     }
+    const action = { type: 'retry', exec: event.origin, jobId };
+    // 没有交代单的作业：只有适用的常设授权时才自动处理，否则只通知
+    if (brief === undefined) return { mode: 'grant', action, jobId, attempt, brief: undefined, failure };
     // 自主窗口内（L1 起）infra 失败自动原样重跑，仍受每格次数上限约束
-    const auto = fields.retryInfra === 'auto' || this.autonomy.autoRetry();
-    return { mode: auto ? 'auto' : 'ask', action: { type: 'retry', exec: event.origin, jobId }, jobId, attempt, brief: brief.id };
+    if (fields.retryInfra === 'auto') return { mode: 'auto', action, jobId, attempt, brief: brief.id, failure, via: { id: `brief:${brief.id}`, label: '交代单' } };
+    if (this.autonomy.autoRetry()) return { mode: 'auto', action, jobId, attempt, brief: brief.id, failure, via: { id: 'autonomy', label: '自主模式' } };
+    return { mode: 'ask', action, jobId, attempt, brief: brief.id, failure };
   }
 
   executeAction(action: Record<string, unknown>, ctx: PackContext): Promise<unknown> | undefined {
@@ -327,6 +381,8 @@ export class ResearchHubPack implements HubPack {
   /** 把通用的重跑计划换成项目能力对应的动作：external 矩阵 → retryCells；支持续跑 → resume / retry-or-resume。 */
   async #refinePlan(plan: RetryPlan | undefined, event: AoEvent, ctx: PackContext): Promise<RetryPlan | undefined> {
     if (plan === undefined) return undefined;
+    // 只凭授权的计划在没有授权机制的上下文里（例如测试替身）不做任何事
+    if (plan.mode === 'grant' && ctx.useGrant === undefined) return undefined;
     const exec = event.origin;
     const ext = this.matrices.externalByJob(plan.jobId);
     if (ext !== undefined) {
@@ -344,7 +400,7 @@ export class ResearchHubPack implements HubPack {
       }
       return { ...plan, action: { type: 'retryCells', exec, cwd: ext.base.cwd, matrix: ext.name, matrixId: ext.id, jobId: plan.jobId } };
     }
-    const duty = ctx.store.duty(plan.brief);
+    const duty = plan.brief === undefined ? undefined : ctx.store.duty(plan.brief);
     let resume = (duty?.fields as ResearchBriefFields | undefined)?.resume === true;
     if (!resume) {
       try {
@@ -359,8 +415,12 @@ export class ResearchHubPack implements HubPack {
     // D26：续跑默认审批（即使 retryInfra = auto），审批里并列“续跑”与“从头原样重跑”
     // 自主窗口内（L1 起）允许自动续跑（D28）；否则按交代单（D26，默认审批）
     const overrides = this.autonomy.autoRetry() ? { allowAutoResume: true } : undefined;
-    if (resumePolicy(duty, overrides) === 'auto') return { ...plan, mode: 'auto', action: { type: 'resume', exec, jobId: plan.jobId } };
-    return { ...plan, mode: 'ask', action: { type: 'retry-or-resume', exec, jobId: plan.jobId, choices: RESUME_CHOICES.map((c) => ({ ...c })) } };
+    if (resumePolicy(duty, overrides) === 'auto') {
+      const via = overrides !== undefined ? { id: 'autonomy', label: '自主模式' } : { id: `brief:${plan.brief ?? ''}`, label: '交代单' };
+      return { ...plan, mode: 'auto', action: { type: 'resume', exec, jobId: plan.jobId }, via };
+    }
+    const { via: _via, ...rest } = plan;
+    return { ...rest, mode: plan.mode === 'grant' ? 'grant' : 'ask', action: { type: 'retry-or-resume', exec, jobId: plan.jobId, choices: RESUME_CHOICES.map((c) => ({ ...c })) } };
   }
 
   #approvalTitle(plan: RetryPlan, name: string): string {
@@ -421,6 +481,95 @@ export class ResearchHubPack implements HubPack {
     return job;
   }
 
+  // -------------------------------------------------------------------------
+  // 常设授权、审批超时、值守（W2）
+
+  /** 审批动作 → 授权类别。 */
+  grantFor(action: Record<string, unknown>): GrantMapping | undefined {
+    const jobId = typeof action['jobId'] === 'string' ? action['jobId'] : undefined;
+    const matrixOf = (): string | undefined => (typeof action['matrixId'] === 'string' ? action['matrixId'] : jobId === undefined ? undefined : this.matrices.matrixOfJob(jobId)?.id);
+    const withMatrix = (m: GrantMapping): GrantMapping => {
+      const matrix = matrixOf();
+      return matrix === undefined ? m : { ...m, matrix };
+    };
+    switch (action['type']) {
+      case 'submit': {
+        const req = (action['request'] ?? {}) as { category?: string; matrix?: { id?: string } };
+        const category = req.category ?? 'formal';
+        const m: GrantMapping = { action: `submit.${category}`, facts: { category } };
+        return typeof req.matrix?.id === 'string' ? { ...m, matrix: req.matrix.id } : m;
+      }
+      case 'stop':
+        return withMatrix({ action: 'stop' });
+      case 'retry':
+      case 'retryCells':
+        return withMatrix({ action: 'retry.infra' });
+      case 'resume':
+        return withMatrix({ action: 'resume.checkpoint' });
+      case 'retry-or-resume':
+        return withMatrix({ action: ['resume.checkpoint', 'retry.infra'], choiceFor: { 'resume.checkpoint': 'resume', 'retry.infra': 'restart' } });
+      default:
+        return undefined;
+    }
+  }
+
+  /** 审批（pause 策略）超时：暂停相关的矩阵（不再补位新格子），审批继续等待。 */
+  onApprovalTimeout(a: Approval): string[] | undefined {
+    const m = this.#matrixOfAction(a.action);
+    if (m === undefined || m.status !== 'active') return undefined;
+    this.matrices.setStatus(m.id, 'paused', `审批 ${a.id} 超时，等你决定`);
+    return [`矩阵「${m.name}」已暂停（不再提交新格子）`];
+  }
+
+  /** 审批被回答：恢复因它超时而暂停的矩阵。 */
+  onApprovalAnswered(a: Approval): void {
+    for (const m of this.matrices.matrices('paused')) {
+      if (m.pausedReason?.includes(a.id) === true) this.matrices.setStatus(m.id, 'active');
+    }
+  }
+
+  #matrixOfAction(action: Record<string, unknown>): ReturnType<MatrixScheduler['matrix']> {
+    const req = action['request'] as { matrix?: { id?: string } } | undefined;
+    const id = typeof action['matrixId'] === 'string' ? action['matrixId'] : req?.matrix?.id;
+    if (typeof id === 'string') return this.matrices.matrix(id);
+    return typeof action['jobId'] === 'string' ? this.matrices.matrixOfJob(action['jobId']) : undefined;
+  }
+
+  /** 值守页：任务名下未结束的矩阵（格子的作业由矩阵代表，内核不再单列）。 */
+  async watchItems(owner: string, ctx: PackContext): Promise<{ items: WatchItem[]; jobs: string[] }> {
+    const items: WatchItem[] = [];
+    const jobs: string[] = [];
+    for (const m of this.matrices.matrices().filter((x) => x.owner === owner && x.status !== 'done')) {
+      const c = this.matrices.counts(m.id);
+      for (const cell of this.matrices.cells(m.id)) if (cell.jobId !== undefined) jobs.push(cell.jobId);
+      if (m.extJob !== undefined) jobs.push(m.extJob);
+      const queued = m.status === 'paused' && m.pausedReason === 'queued';
+      const item: WatchItem = {
+        id: m.id,
+        kind: 'matrix',
+        title: `矩阵「${m.name}」`,
+        state: m.status === 'paused' ? (queued ? 'queued' : 'paused') : 'running',
+        next: queued ? '排队中，等自主模式或手动启动' : m.status === 'paused' ? `已暂停：${m.pausedReason ?? '手动暂停'}` : `${c.running} 格运行中，${c.pending} 格排队`,
+        progress: { done: c.completed + c.failed + c.lost + c.killed, total: c.total },
+        ref: { type: 'matrix', id: m.id },
+      };
+      const trouble = this.#troubleText(owner, m.id, m.brief, ctx);
+      if (trouble !== undefined) item.onTrouble = trouble;
+      items.push(item);
+    }
+    return { items, jobs };
+  }
+
+  #troubleText(owner: string, matrix: string, brief: string | undefined, ctx: PackContext): string | undefined {
+    const grants = (ctx.activeGrants?.(owner) ?? []).filter(
+      (g) => (g.action === 'retry.infra' || g.action === 'resume.checkpoint') && (!('matrix' in g.scope) || g.scope.matrix === matrix),
+    );
+    if (grants.length > 0) return grants.map((g) => grantSummary(g)).join('；');
+    const duty = brief === undefined ? undefined : ctx.store.duty(brief);
+    if (duty === undefined) return '失败时通知你';
+    return (duty.fields as ResearchBriefFields).retryInfra === 'auto' ? '基础设施失败：按交代单自动原样重跑' : '基础设施失败：先问你';
+  }
+
   validateDuty(duty: { fields: Record<string, unknown> }): string[] {
     const f = duty.fields as ResearchBriefFields;
     const errors: string[] = [];
@@ -434,5 +583,28 @@ export class ResearchHubPack implements HubPack {
       if (typeof t.metric !== 'string' || !Number.isFinite(t.value) || !Number.isFinite(t.tolerance)) errors.push('targets need metric, value, tolerance');
     }
     return errors;
+  }
+}
+
+/** 动作对应的授权类别（时间线用）。 */
+function grantCategory(action: Record<string, unknown>): string {
+  const t = action['type'];
+  if (t === 'resume' || (t === 'retry-or-resume' && action['choice'] === 'resume')) return 'resume.checkpoint';
+  return 'retry.infra';
+}
+
+/** 自动处理的说明（接在“依据授权 g_3 自动”之后）。 */
+function autoText(action: Record<string, unknown>, name: string, attempt: number): string {
+  const n = `（第 ${attempt + 1} 次）`;
+  switch (action['type']) {
+    case 'retryCells':
+      return `补跑 external 矩阵 ${String(action['matrix'])} 未完成的格子${n}`;
+    case 'resume':
+      return `从 checkpoint 续跑「${name}」${n}`;
+    case 'retry-or-resume':
+      if (action['choice'] === 'resume') return `从 checkpoint 续跑「${name}」${n}`;
+      return `原样重跑「${name}」${n}`;
+    default:
+      return `原样重跑「${name}」${n}`;
   }
 }

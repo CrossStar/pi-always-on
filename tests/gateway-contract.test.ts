@@ -487,6 +487,28 @@ test('logs.error: a follower whose reads start failing reports logs.error (LogFo
   assert.ok(notes.some((n) => n.method === 'logs.error'));
 });
 
+test('workspace (W2): grants, tasks.watch, tasks.away, task conversation with agent.message pushes', async () => {
+  await main.call('grants.actions');
+  const g = await main.call<{ id: string; status: string }>('grants.create', { task: taskId, action: 'retry.infra', maxUses: 2, expiresIn: '2h', note: '契约授权', condition: { failure: 'infra' } });
+  assert.equal(g.status, 'active');
+  await main.call('grants.list', {});
+  await main.call('grants.list', { task: taskId });
+  await main.call('grants.update', { id: g.id, maxUses: 1 });
+  await main.callError('grants.create', { task: taskId, action: 'no.such.action' }, /action must be one of/);
+  const watch = await main.call<{ kind: string }[]>('tasks.watch', { task: taskId });
+  assert.ok(Array.isArray(watch));
+  await main.call('tasks.away', { task: taskId, since: 0 });
+  await main.call('tasks.away', { task: taskId });
+  const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId } });
+  const posted = await main.call<{ agent: boolean }>('agent.post', { task: taskId, text: '契约留言' });
+  assert.equal(posted.agent, false);
+  await main.waitNote((n) => n.method === 'agent.message' && n.params['task'] === taskId);
+  const h = await main.call<{ messages: unknown[] }>('agent.history', { task: taskId, limit: 10 });
+  assert.ok(h.messages.length >= 2);
+  await main.call('grants.revoke', { id: g.id });
+  await main.call('events.unsubscribe', { subscription: sub.subscription });
+});
+
 test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
   // daemon.shutdown 放在最后：成功路径会关闭 daemon
   const last = await uiClient('contract-shutdown');

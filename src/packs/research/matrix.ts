@@ -214,6 +214,12 @@ export class MatrixScheduler {
   }
 
   /** 重跑或续跑提交了新作业时，把格子指向新作业。 */
+  /** 作业所在的矩阵（格子的当前作业，或 external 矩阵的 matrix.py 作业）。 */
+  matrixOfJob(jobId: string): MatrixRow | undefined {
+    const r = this.db.prepare('SELECT matrix_id FROM research_cells WHERE job_id = ? LIMIT 1').get(jobId) as { matrix_id: string } | undefined;
+    return r === undefined ? this.externalByJob(jobId) : this.matrix(r.matrix_id);
+  }
+
   rebindCell(matrixId: string, key: string, jobId: string): void {
     this.db.prepare("UPDATE research_cells SET job_id = ?, state = 'running', attempts = attempts + 1, updated_at = ? WHERE matrix_id = ? AND key = ?").run(jobId, Date.now(), matrixId, key);
     // 重跑被批准时矩阵可能已判为结束：重新激活

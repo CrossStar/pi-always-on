@@ -8,7 +8,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { newId } from '../../kernel/common/ids.ts';
-import type { CallerInfo, HubPack, PackContext, PackHandler } from '../../kernel/hub/interfaces.ts';
+import type { CallerInfo, EventLine, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
 import { chatJson, describeKind, keyEnvFor, LlmError, PROVIDERS, type ErrorKind } from './llm.ts';
 import { checkSchema, type JsonSchema } from './schema.ts';
@@ -80,6 +81,15 @@ CREATE TABLE IF NOT EXISTS docs_reviews(batch TEXT NOT NULL, item INTEGER NOT NU
 `;
 
 const ACTIVE_STATES = new Set(['admitting', 'running', 'exiting']);
+
+/** docs 包的 hub 事件（时间线、离开摘要、对话卡片用）。 */
+export const DocsEvents = {
+  batchStarted: 'docs.batch.started',
+  batchFinished: 'docs.batch.finished',
+} as const;
+
+/** 依据授权自动重做失败项的上限：一个批次最多提交这么多个作业（首个 + 重做）。 */
+const MAX_AUTO_JOBS = 3;
 
 type Row = Record<string, string | number | null>;
 
@@ -263,6 +273,15 @@ export class DocsHubPack implements HubPack {
       .prepare('INSERT INTO docs_batches(id, exec, name, template, owner, user, created_at, job_ids, dir, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, exec, name.trim(), typeof p['template'] === 'string' ? p['template'] : null, caller.owner, caller.user, Date.now(), '[]', prep.dir, prep.total);
     const job = await this.#submit(this.batch(id), prep.command, ctx);
+    ctx.emit({
+      type: DocsEvents.batchStarted,
+      severity: 'info',
+      dedupeKey: `docs:batch:${id}:started`,
+      subject: { job: job.id },
+      payload: { batch: id, name: name.trim(), total: prep.total },
+      owner: caller.owner,
+      user: caller.user,
+    });
     return { ...this.batch(id), jobId: job.id };
   }
 
@@ -362,7 +381,90 @@ export class DocsHubPack implements HubPack {
     }
     const state = String(event.payload['state'] ?? '');
     const m = batchMessage(b, state, data, typeof event.payload['summary'] === 'string' ? event.payload['summary'] : undefined);
-    ctx.notify({ ...m, dedupeKey: `docs:batch:${event.subject.job}`, owner: b.owner });
+    const items = data?.items ?? [];
+    const failed = items.filter((i) => i.status === 'failed');
+    const ok = items.filter((i) => i.status === 'ok').length;
+    ctx.emit({
+      type: DocsEvents.batchFinished,
+      severity: 'info',
+      dedupeKey: `docs:batch:${event.subject.job}:finished`,
+      subject: { job: event.subject.job },
+      payload: { batch: b.id, name: b.name, state, title: m.title, ok, failed: failed.length, total: data?.total ?? b.total },
+      owner: b.owner,
+      user: b.user,
+    });
+    // 常设授权（W2）：批次正常结束但有失败项时，依据 retry.format（全部是格式错误）或 docs.redo 授权自动只重做失败项
+    let redo: string | undefined;
+    if (state === 'completed' && failed.length > 0 && b.jobIds.length < MAX_AUTO_JOBS && ctx.useGrant !== undefined) {
+      const kinds = new Set(failed.map((i) => i.result?.errorKind ?? 'model'));
+      const allFormat = kinds.size === 1 && kinds.has('format');
+      const g = ctx.useGrant(
+        { action: allFormat ? ['retry.format', 'docs.redo'] : ['docs.redo'], owner: b.owner, facts: { errorKind: kinds.size === 1 ? [...kinds][0] : 'mixed' } },
+        { text: `重做「${b.name}」失败的 ${failed.length} 份`, subject: { job: event.subject.job } },
+      );
+      if (g !== undefined) {
+        try {
+          const r = await this.resumeBatch(b.id, true, ctx);
+          redo = `已依据授权 ${g.id} 自动重做失败的 ${failed.length} 份（作业 ${String(r['jobId'])}）。`;
+        } catch (error) {
+          redo = `依据授权 ${g.id} 自动重做失败：${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+    }
+    ctx.notify({ ...m, body: redo === undefined ? m.body : `${redo}\n${m.body}`, dedupeKey: `docs:batch:${event.subject.job}`, owner: b.owner });
+  }
+
+  /** 批次事件的中文描述；批次作业自己的结束事件不再单列（由 docs.batch.finished 代表）。 */
+  describeEvent(event: AoEvent): EventLine | null | undefined {
+    const p = event.payload;
+    if (event.type === DocsEvents.batchStarted) {
+      const batch = String(p['batch']);
+      return { icon: 'timer', text: `开始处理「${String(p['name'])}」：共 ${String(p['total'])} 份`, ref: { type: 'batch', id: batch }, card: { type: 'batch', batch, state: 'started', total: p['total'] } };
+    }
+    if (event.type === DocsEvents.batchFinished) {
+      const batch = String(p['batch']);
+      const failed = Number(p['failed'] ?? 0);
+      return {
+        icon: p['state'] === 'completed' && failed === 0 ? 'done' : 'fail',
+        text: String(p['title']),
+        ref: { type: 'batch', id: batch },
+        card: { type: 'batch', batch, state: String(p['state']), ok: p['ok'], failed, total: p['total'] },
+      };
+    }
+    if (event.type === EventTypes.jobTerminal && event.subject.job !== undefined && this.#db !== undefined && this.batchByJob(event.subject.job) !== undefined) return null;
+    return undefined;
+  }
+
+  /** 值守页：任务名下还在处理的批次（批次作业由批次代表，内核不再单列）。 */
+  async watchItems(owner: string, ctx: PackContext): Promise<{ items: WatchItem[]; jobs: string[] }> {
+    const items: WatchItem[] = [];
+    const jobs: string[] = [];
+    for (const b of this.batches().filter((x) => x.owner === owner).slice(0, 20)) {
+      jobs.push(...b.jobIds);
+      const job = await this.#latestJob(b, ctx);
+      if (job === undefined || !ACTIVE_STATES.has(String(job['state']))) continue;
+      let done = 0;
+      let total = b.total;
+      try {
+        const data = await ctx.call<ExecItems>(b.exec, 'exec.docs.batch.items', { batchId: b.id });
+        done = data.items.filter((i) => i.status !== 'pending').length;
+        total = data.total;
+      } catch {
+        // 读不到条目：只报告在运行
+      }
+      const grants = (ctx.activeGrants?.(owner) ?? []).filter((g) => g.action === 'retry.format' || g.action === 'docs.redo');
+      items.push({
+        id: b.id,
+        kind: 'batch',
+        title: `批次「${b.name}」`,
+        state: job['state'] === 'admitting' ? 'queued' : 'running',
+        next: `处理中 ${done}/${total}`,
+        onTrouble: grants.length > 0 ? grants.map((g) => grantSummary(g)).join('；') : '失败的条目留给你审阅后决定是否重做',
+        progress: { done, total },
+        ref: { type: 'batch', id: b.id },
+      });
+    }
+    return { items, jobs };
   }
 
   handlers(ctx: PackContext): Map<string, PackHandler> {

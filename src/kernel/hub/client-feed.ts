@@ -8,7 +8,7 @@ import { RpcError, RpcErrorCode, type RpcPeer } from '../rpc/peer.ts';
 import { isTaskId } from './store.ts';
 
 export type SubscriptionScope = 'all' | { task: string } | { job: string };
-export type ChangedKind = 'job' | 'task' | 'approval' | 'matrix' | 'agent' | 'peer';
+export type ChangedKind = 'job' | 'task' | 'approval' | 'matrix' | 'agent' | 'peer' | 'grant';
 
 interface Subscription {
   id: string;
@@ -100,6 +100,17 @@ export class ClientFeed {
       if (seen.has(sub.peer) || sub.peer.isClosed) continue;
       seen.add(sub.peer);
       sub.peer.notify('changed', { subscription: sub.id, kind, id });
+    }
+  }
+
+  /** 任务对话的新消息（W2）：推给订阅了全部或该任务的连接，每条连接一次。 */
+  message(task: string, message: unknown): void {
+    const seen = new Set<RpcPeer>();
+    for (const sub of this.#subs.values()) {
+      if (seen.has(sub.peer) || sub.peer.isClosed) continue;
+      if (sub.scope !== 'all' && !('task' in sub.scope && sub.scope.task === task)) continue;
+      seen.add(sub.peer);
+      sub.peer.notify('agent.message', { task, message });
     }
   }
 
