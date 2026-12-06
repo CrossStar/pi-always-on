@@ -5,6 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { newId } from '../common/ids.ts';
 import { BatchWriter, Statements, migrate, openDatabase, transaction, type OpenedDatabase } from '../store/db.ts';
 import type { AoEvent, Severity } from '../domain/event.ts';
+import type { NoticeExtra } from './interfaces.ts';
 
 export const HUB_MIGRATIONS: readonly string[] = [
   `CREATE TABLE peers(name TEXT PRIMARY KEY, cursor_seq INTEGER NOT NULL DEFAULT 0, state TEXT,
@@ -68,6 +69,8 @@ export const HUB_MIGRATIONS: readonly string[] = [
   `ALTER TABLE artifacts ADD COLUMN status TEXT;
    ALTER TABLE artifacts ADD COLUMN gates TEXT;
    ALTER TABLE artifacts ADD COLUMN delivery TEXT;`,
+  // 通知的结构化附加内容（字段、可折叠详情），JSON
+  `ALTER TABLE outbox ADD COLUMN extra TEXT;`,
 ];
 
 export interface Task {
@@ -158,6 +161,7 @@ export interface Outgoing {
   ref: string | undefined;
   owner: string;
   createdAt: number;
+  extra?: NoticeExtra;
 }
 
 type Row = Record<string, string | number | null>;
@@ -651,10 +655,10 @@ export class HubStore {
     const id = newId('o');
     const r = this.#st
       .get(
-        `INSERT INTO outbox(id, channel, severity, title, body, dedupe_key, status, owner, created_at)
-         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(channel, dedupe_key) DO NOTHING`,
+        `INSERT INTO outbox(id, channel, severity, title, body, dedupe_key, status, owner, created_at, extra)
+         VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(channel, dedupe_key) DO NOTHING`,
       )
-      .run(id, m.channel, m.severity, m.title, m.body, m.dedupeKey, status, m.owner, Date.now());
+      .run(id, m.channel, m.severity, m.title, m.body, m.dedupeKey, status, m.owner, Date.now(), m.extra === undefined ? null : JSON.stringify(m.extra));
     if (r.changes === 0) return undefined;
     return { ...m, id, status, ref: undefined, createdAt: Date.now() };
   }
@@ -674,6 +678,7 @@ export class HubStore {
       ref: o(r['ref'], String),
       owner: s(r['owner']),
       createdAt: n(r['created_at']),
+      ...(typeof r['extra'] === 'string' ? { extra: JSON.parse(r['extra']) as NoticeExtra } : {}),
     }));
   }
 

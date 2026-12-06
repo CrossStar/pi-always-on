@@ -1,7 +1,7 @@
 // 科研包在 hub 上的钩子（design.md §8.2、§13.1）：准入、infra 失败重跑策略、审批后动作。
 
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
-import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, NoticeContent, PackContext, PackHandler, ReportInput, WatchItem } from '../../kernel/hub/interfaces.ts';
 import type { Approval } from '../../kernel/hub/store.ts';
 import type { GrantActionDef } from '../../kernel/hub/grants.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
@@ -10,6 +10,7 @@ import { Autonomy, type AutonomyProfile } from './autonomy.ts';
 import { expandWatch, type WatchRule } from './domain/watch.ts';
 import { autoRetryAllowed, type FailureClass, type JobCategory, type RunSpec } from './domain/job.ts';
 import { inferCategory } from './exec/adapters.ts';
+import { formatJobNotice, notifyWhenAway, researchReport, type NextStep } from './notices.ts';
 
 export interface ResearchBriefFields {
   goal?: string;
@@ -285,6 +286,40 @@ export class ResearchHubPack implements HubPack {
         ...(plan.brief === undefined ? {} : { duty: plan.brief }),
       });
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 通知内容（飞书等渠道）：中文状态、字段、证据、指标对照目标、下一步、日志末尾
+
+  formatNotice(event: AoEvent, ctx: PackContext): NoticeContent | undefined {
+    if (event.type !== EventTypes.jobTerminal) return undefined;
+    const brief = event.subject.brief === undefined ? undefined : ctx.store.duty(event.subject.brief);
+    const fields = (brief?.fields ?? {}) as ResearchBriefFields;
+    return formatJobNotice(event, { targets: fields.targets ?? [], next: this.#nextStep(event, ctx, fields) });
+  }
+
+  notifyWhenAway(event: AoEvent): boolean {
+    return notifyWhenAway(event);
+  }
+
+  report(input: ReportInput, ctx: PackContext): Promise<NoticeContent | undefined> {
+    return researchReport(input, ctx);
+  }
+
+  /** 失败后会发生什么（只读，不触发任何动作）。 */
+  #nextStep(event: AoEvent, ctx: PackContext, fields: ResearchBriefFields): NextStep {
+    const p = event.payload;
+    if (p['state'] !== 'failed' && p['state'] !== 'lost') return undefined;
+    const failure = p['failure'] as FailureClass | undefined;
+    if (failure === undefined || !autoRetryAllowed(failure)) return undefined;
+    const attempt = Number(p['attempt'] ?? 1);
+    const max = fields.maxRetriesPerCell ?? DEFAULT_MAX_RETRIES;
+    if (attempt > max) return { mode: 'limit', max };
+    if (event.subject.brief === undefined) return { mode: 'grant' };
+    if (fields.retryInfra === 'auto') return { mode: 'auto', via: '交代单', attempt, max };
+    if (this.autonomy.autoRetry()) return { mode: 'auto', via: '自主模式', attempt, max };
+    void ctx;
+    return { mode: 'ask' };
   }
 
   /** infra 失败的重跑策略（D20）：返回 auto / ask，或不处理。 */

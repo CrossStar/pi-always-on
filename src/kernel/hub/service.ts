@@ -11,7 +11,7 @@ import { callerLabel, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -410,6 +410,100 @@ export class HubService implements WorkspaceHub {
     return this.#execKinds.get(exec) === 'relay' && this.links.get(exec)?.connected !== true;
   }
 
+  /**
+   * `ao notify-test --sample`：用示例事件走一遍领域包的通知格式（不写入事件表、不触发任何动作），
+   * 再用真实数据生成一份早报，便于在真实渠道上检查排版。
+   */
+  async #sendSamples(): Promise<void> {
+    const now = Date.now();
+    const base = { seq: 0, origin: 'moon', dedupeKey: 'sample', severity: 'error' as Severity, owner: 'system', user: 'sample', createdAt: now };
+    const samples: AoEvent[] = [
+      {
+        ...base,
+        id: `sample-failed-${now}`,
+        type: EventTypes.jobTerminal,
+        subject: { job: 'j_sample_failed' },
+        payload: {
+          name: '示例 · GRPO seed3 训练',
+          category: 'formal',
+          state: 'failed',
+          verdict: 'consistent',
+          exitCode: 1,
+          failure: 'resource',
+          evidence: 'torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB',
+          attempt: 1,
+          durationMs: 6_060_000,
+          handle: { slurmJobId: '53412' },
+          runDir: '/mnt/home/you/.pi/always-on/runs/r_sample',
+          metrics: { step: 1200, loss: 0.4123, reward: 0.587 },
+          logSource: 'stderr',
+          logTail: ['step 1199 | loss 0.4125 | reward 0.586', 'step 1200 | loss 0.4123 | reward 0.587', 'Traceback (most recent call last):', '  File "train.py", line 212, in <module>', 'torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB'],
+        },
+      },
+      {
+        ...base,
+        severity: 'info',
+        id: `sample-done-${now}`,
+        type: EventTypes.jobTerminal,
+        subject: { job: 'j_sample_done' },
+        payload: {
+          name: '示例 · GRPO seed1 训练',
+          category: 'formal',
+          state: 'completed',
+          verdict: 'consistent',
+          exitCode: 0,
+          attempt: 2,
+          durationMs: 25_380_000,
+          handle: { slurmJobId: '53398' },
+          summary: 'eval_acc=0.634 on 7 datasets',
+          metrics: { eval_acc: 0.634, reward: 0.712, kl: 0.0412 },
+          logSource: 'stdout',
+          logTail: ['eval [7/7] done', 'eval_acc=0.634', 'saved checkpoint to outputs/seed1/final'],
+        },
+      },
+    ];
+    let i = 0;
+    for (const e of samples) {
+      for (const pack of this.#packs) {
+        const n = pack.formatNotice?.(e, this.#ctx());
+        if (n === undefined) continue;
+        i += 1;
+        this.notify({ severity: e.severity, title: n.title, body: n.body, dedupeKey: `channels.test:sample:${now}:${i}`, owner: 'system', ...(n.fields === undefined ? {} : { fields: n.fields }), ...(n.details === undefined ? {} : { details: n.details }) });
+        break;
+      }
+    }
+    await this.#sendReport('daily', now - 86_400_000, now, `channels.test:report:${now}`);
+  }
+
+  /** 早报 / 周报：优先用领域包的版本（按任务分组、作业明细），没有时用通用统计。 */
+  async #sendReport(kind: 'daily' | 'weekly', since: number, now: number, dedupeKey: string): Promise<void> {
+    const events = this.store.eventsSinceTime(since);
+    const pending = this.store.approvals('pending');
+    const title = kind === 'weekly' ? '周报' : '早报';
+    const input: ReportInput = {
+      kind,
+      since,
+      now,
+      events,
+      pendingApprovals: pending.map((a) => ({ id: a.id, title: a.title, owner: a.owner, kind: a.kind })),
+      execs: [...this.links.keys()],
+      label: (o) => this.label(o),
+    };
+    for (const pack of this.#packs) {
+      try {
+        const r = await pack.report?.(input, this.#ctx());
+        if (r !== undefined) {
+          this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system', ...(r.fields === undefined ? {} : { fields: r.fields }), ...(r.details === undefined ? {} : { details: r.details }) });
+          return;
+        }
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} report failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    const r = buildReport(events, pending.length, (o) => this.label(o), title);
+    this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system' });
+  }
+
   #makeLink(name: string, open: PeerOpener, kind: ExecKind): PeerLink {
     this.#execKinds.set(name, kind);
     const link = new PeerLink({
@@ -725,7 +819,8 @@ export class HubService implements WorkspaceHub {
     this.store.addDelivery(event.id, consumer);
     if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
     if (consumer === 'agent') this.signals.emit('agent.available');
-    if ((event.severity === 'error' || event.severity === 'approval') && presence !== 'present' && !this.#uiPresent()) {
+    const important = event.severity === 'error' || event.severity === 'approval' || this.#packs.some((pk) => pk.notifyWhenAway?.(event) === true);
+    if (important && presence !== 'present' && !this.#uiPresent()) {
       this.#notifyChannels(event);
     }
     // agent 做了事（审批、依据授权的自动处理、批次开始与结束）：作为卡片记进任务对话
@@ -777,6 +872,22 @@ export class HubService implements WorkspaceHub {
       this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body: evidence.join('\n'), dedupeKey: `approval:${event.subject.approval}`, owner: event.owner });
       return;
     }
+    // 领域包可以为自己的事件写更完整的通知（中文状态、字段、日志末尾、建议）
+    for (const pack of this.#packs) {
+      let n: NoticeContent | undefined;
+      try {
+        n = pack.formatNotice?.(event, this.#ctx());
+      } catch (error) {
+        this.#log(`[pack] ${pack.name} formatNotice failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (n !== undefined) {
+        const m: Parameters<HubService['notify']>[0] = { severity: event.severity, title: n.title, body: n.body, dedupeKey: `event:${event.id}`, owner: event.owner };
+        if (n.fields !== undefined) m.fields = n.fields;
+        if (n.details !== undefined) m.details = n.details;
+        this.notify(m);
+        return;
+      }
+    }
     const title = event.type === EventTypes.jobTerminal ? `${String(p['name'] ?? event.subject.job)} ${String(p['state'] ?? '')}` : event.type;
     const body = [p['failure'] === undefined ? undefined : `类别 ${String(p['failure'])}`, p['evidence'] === undefined ? undefined : `证据 ${String(p['evidence'])}`, p['summary'] === undefined ? undefined : String(p['summary'])]
       .filter((x) => x !== undefined)
@@ -784,10 +895,13 @@ export class HubService implements WorkspaceHub {
     this.notify({ severity: event.severity, title, body, dedupeKey: `event:${event.id}`, owner: event.owner });
   }
 
-  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void {
+  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string } & NoticeExtra): void {
     const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
+    const extra: NoticeExtra = {};
+    if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
+    if (m.details !== undefined) extra.details = m.details;
     for (const ch of this.#channels) {
-      this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner });
+      this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner, ...(Object.keys(extra).length > 0 ? { extra } : {}) });
     }
   }
 
@@ -847,8 +961,7 @@ export class HubService implements WorkspaceHub {
     for (const t of this.timers.takeDue(now)) {
       if (t.kind === 'report') {
         const since = now - (t.text === 'weekly' ? 7 * 86_400_000 : 86_400_000);
-        const r = buildReport(this.store.eventsSinceTime(since), this.store.approvals('pending').length, (o) => this.label(o), t.text === 'weekly' ? '周报' : '早报');
-        this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey: `report:${t.id}:${now}`, owner: 'system' });
+        await this.#sendReport(t.text === 'weekly' ? 'weekly' : 'daily', since, now, `report:${t.id}:${now}`);
         continue;
       }
       if (t.kind === 'command') {
@@ -920,6 +1033,8 @@ export class HubService implements WorkspaceHub {
   /** 发件箱行 → 卡片：带上任务（话题）、审批状态与运维审批按钮。 */
   #cardFor(m: Outgoing): Card {
     const card: Card = { severity: m.severity, title: m.title, body: m.body };
+    if (m.extra?.fields !== undefined) card.fields = m.extra.fields;
+    if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     const id = m.dedupeKey.startsWith('approval:') ? m.dedupeKey.slice('approval:'.length) : undefined;
@@ -2032,7 +2147,11 @@ export class HubService implements WorkspaceHub {
   handlers(): Map<string, Handler> {
     const h = new Map<string, Handler>();
     // 渠道连通性测试：向所有渠道发一条 warn（不受摘要合并影响，安静时段会推迟）
-    h.set('channels.test', (params) => {
+    h.set('channels.test', async (params) => {
+      if ((params as { sample?: unknown } | undefined)?.sample === true) {
+        await this.#sendSamples();
+        return { channels: this.#channels.map((c) => c.name), sample: true };
+      }
       const text = typeof (params as { text?: unknown } | undefined)?.text === 'string' ? String((params as { text: string }).text) : 'pi-always-on 渠道测试';
       const topic = (params as { topic?: unknown } | undefined)?.topic === true;
       // topic：用固定的伪任务 owner 连发两条，第二条应回复到第一条的话题里（任务首条消息即话题根）

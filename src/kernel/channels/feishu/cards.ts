@@ -101,6 +101,42 @@ function md(content: string): Record<string, unknown> {
   return { tag: 'markdown', content };
 }
 
+/** 字段：每行最多 3 个，标签灰色、值正常色，手机上也能一眼看完。 */
+function fieldRows(fields: readonly { label: string; value: string }[]): Record<string, unknown>[] {
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < fields.length; i += 3) {
+    rows.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: 'default',
+      columns: fields.slice(i, i + 3).map((f) => ({
+        tag: 'column',
+        width: 'weighted',
+        weight: 1,
+        elements: [md(`<font color='grey'>${escapeMd(f.label)}</font>\n${escapeMd(f.value)}`)],
+      })),
+    });
+  }
+  return rows;
+}
+
+/** 可折叠的详情（默认收起），内容按代码块显示，例如最后几行日志。 */
+function detailsPanel(title: string, text: string): Record<string, unknown> {
+  const body = text.replace(/```/g, "'''").split('\n').slice(-40).join('\n').slice(-4_000);
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    header: {
+      title: { tag: 'markdown', content: `**${escapeMd(title)}**` },
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180,
+    },
+    border: { color: 'grey', corner_radius: '5px' },
+    elements: [md(`\`\`\`\n${body}\n\`\`\``)],
+  };
+}
+
 function button(label: string, value: Record<string, unknown>, primary: boolean): Record<string, unknown> {
   return {
     tag: 'button',
@@ -142,7 +178,9 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   if (opts.migrated === true) elements.push(md('**已迁移**：此卡超过更新期限，后续状态见新卡。'));
   const resolved = card.approval === undefined ? undefined : resolvedLine(card.approval);
   if (resolved !== undefined) elements.push(md(`**${escapeMd(resolved)}**`));
+  if (card.fields !== undefined && card.fields.length > 0) elements.push(...fieldRows(card.fields));
   if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
+  if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text));
   if (kind === 'research-approval') elements.push(md('研究类决定只能在 pi 终端中批准，飞书仅作通知。'));
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));

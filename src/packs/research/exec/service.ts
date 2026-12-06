@@ -623,6 +623,7 @@ export class ExecService {
         handle: job.handle,
         attempt: job.attempt,
         durationMs: now - (job.startedAt ?? job.createdAt),
+        ...this.#noticeTail(job, result.state),
         metrics: metrics?.metrics,
         schedulerState: t?.evidence.finalState,
         resumedFrom: spec.resumedFrom,
@@ -658,6 +659,31 @@ export class ExecService {
     if (job.brief !== undefined) subject.brief = job.brief;
     if (job.matrix !== undefined) subject.matrix = job.matrix.id;
     return { type, severity, dedupeKey, subject, payload: dropUndefined(payload), owner: job.owner, user: job.user };
+  }
+
+  /**
+   * 通知用的日志末尾：失败时优先 stderr（没有内容再用 stdout），成功时用 stdout；
+   * 进度条已折叠、颜色已去掉，最多 15 行、每行 200 字符。
+   */
+  #noticeTail(job: StoredJob, state: string): { logTail?: string[]; logSource?: string } {
+    const sources = this.store.sources(job.id).filter((x) => x.kind === 'file');
+    const order = state === 'completed' ? ['stdout', 'run.log', 'stderr'] : ['stderr', 'stdout', 'run.log'];
+    const ranked = [...sources].sort((a, b) => (order.indexOf(a.source) + 1 || 99) - (order.indexOf(b.source) + 1 || 99));
+    for (const src of ranked) {
+      try {
+        const text = readRange(src.path, -32 * 1024, 32 * 1024).text;
+        const lines = stripAnsi(collapseCarriageReturns(text))
+          .split('\n')
+          .map((l) => l.replace(/\s+$/, ''))
+          .filter((l, i, arr) => l.length > 0 || i < arr.length - 1);
+        while (lines.length > 0 && lines.at(-1) === '') lines.pop();
+        if (lines.length === 0) continue;
+        return { logTail: lines.slice(-15).map((l) => (l.length > 200 ? `${l.slice(0, 199)}…` : l)), logSource: src.source };
+      } catch {
+        // 文件不存在，试下一个
+      }
+    }
+    return {};
   }
 
   #logTail(job: StoredJob, lines: number): string[] {

@@ -114,6 +114,12 @@ export interface HubPack {
   readonly ungatedMethods?: readonly string[];
   /** 配置里没写扩展开关时，包自己的状态是否说明用户已在用这个扩展（迁移：是则打开）。在 init 之后调用。 */
   inUse?(ctx: PackContext): boolean;
+  /** 为事件生成通知内容（标题、正文、字段、日志）；不处理的事件返回 undefined，由内核用通用格式。 */
+  formatNotice?(event: AoEvent, ctx: PackContext): NoticeContent | undefined;
+  /** 除失败和审批外，离开时还要推送的事件（例如正式实验成功结束）。 */
+  notifyWhenAway?(event: AoEvent): boolean;
+  /** 早报 / 周报；返回 undefined 时用内核的通用报告。 */
+  report?(input: ReportInput, ctx: PackContext): Promise<NoticeContent | undefined>;
   /** 新事件导入后调用（规则处理，例如重跑策略）。 */
   onEvent?(event: AoEvent, ctx: PackContext): Promise<void> | void;
   /** 审批通过后执行动作；不认识的动作返回 undefined。 */
@@ -193,6 +199,29 @@ export type PackHandler = (params: unknown, caller: CallerInfo) => unknown;
 /** 卡片类型（决定飞书卡片颜色与是否带按钮，design.md §14.4）。 */
 export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' | 'info' | 'report' | 'progress' | 'status';
 
+/** 通知的结构化附加内容：并排显示的字段、可折叠的详情（例如日志末尾）。 */
+export interface NoticeExtra {
+  fields?: { label: string; value: string }[];
+  details?: { title: string; text: string };
+}
+
+/** 包为某个事件定制的通知内容。 */
+export interface NoticeContent extends NoticeExtra {
+  title: string;
+  body: string;
+}
+
+/** 早报 / 周报的输入。 */
+export interface ReportInput {
+  kind: 'daily' | 'weekly';
+  since: number;
+  now: number;
+  events: readonly AoEvent[];
+  pendingApprovals: readonly { id: string; title: string; owner: string; kind: string }[];
+  execs: readonly string[];
+  label(owner: string): string;
+}
+
 export interface Card {
   severity: Severity;
   title: string;
@@ -209,6 +238,10 @@ export interface Card {
   approval?: { id: string; kind: 'ops' | 'research'; status: string; via?: string; answeredAt?: number; expiresAt?: number };
   /** 提示渠道这是重要事项（可加急）。 */
   urgent?: boolean;
+  /** 并排显示的字段（机器、用时、退出码……）。 */
+  fields?: { label: string; value: string }[];
+  /** 可折叠的详情（例如最后几行日志）。 */
+  details?: { title: string; text: string };
 }
 
 export interface Channel {

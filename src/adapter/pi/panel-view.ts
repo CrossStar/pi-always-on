@@ -14,35 +14,8 @@ export interface PanelTheme {
   bg?(color: string, text: string): string;
 }
 
-export const STATE_VIEW: Record<string, { icon: string; label: string; color: string }> = {
-  running: { icon: '●', label: '运行中', color: 'accent' },
-  admitting: { icon: '◌', label: '提交中', color: 'muted' },
-  pending: { icon: '◌', label: '排队中', color: 'muted' },
-  completed: { icon: '✓', label: '完成', color: 'success' },
-  failed: { icon: '✗', label: '失败', color: 'error' },
-  lost: { icon: '?', label: '失联', color: 'error' },
-  killed: { icon: '■', label: '已停止', color: 'warning' },
-};
-
-export const CATEGORY_LABEL: Record<string, string> = { prep: '准备', check: '检查', smoke: '冒烟', formal: '正式', analysis: '分析', explore: '探索' };
-
-/** 判定和失败类别的中文说明；consistent（三方一致）不显示。 */
-const VERDICT_LABEL: Record<string, string> = {
-  stopped: '手动停止',
-  scheduler_only: '仅有调度器记录',
-  self_reported_failure: '程序自报失败',
-  exit_contradicts_result: '退出码与结果矛盾',
-  allocation_gone_without_exit: '分配结束但无退出记录',
-  exec_vanished: '执行进程消失',
-  launch_failed: '启动失败',
-};
-const FAILURE_LABEL: Record<string, string> = { code: '代码错误', resource: '资源不足（OOM/时限）', infra: '节点或集群故障', numeric: '数值异常（NaN/Inf）', unknown: '原因未知' };
-
-export function jobNote(j: Pick<JobSummary, 'failure' | 'verdict'>): string {
-  if (j.failure !== undefined) return FAILURE_LABEL[j.failure] ?? j.failure;
-  if (j.verdict !== undefined && j.verdict !== 'consistent') return VERDICT_LABEL[j.verdict] ?? j.verdict;
-  return '';
-}
+export { CATEGORY_LABEL, STATE_VIEW, jobNote } from '../../packs/research/domain/labels.ts';
+import { CATEGORY_LABEL, STATE_VIEW, jobNote } from '../../packs/research/domain/labels.ts';
 
 /** 按显示宽度（中文占 2 列）补齐或截断。 */
 export function cell(text: string, width: number): string {

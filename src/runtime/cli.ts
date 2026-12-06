@@ -135,7 +135,7 @@ async function main(argv: string[]): Promise<number> {
         process.stdout.write('hub not running; run `pi-always-on start` first\n');
         return 1;
       }
-      const r = await peer.call<{ channels: string[] }>('channels.test', { text: positional.slice(1).join(' ') || 'pi-always-on 渠道测试', topic: flags['topic'] === 'true' });
+      const r = await peer.call<{ channels: string[] }>('channels.test', { text: positional.slice(1).join(' ') || 'pi-always-on 渠道测试', topic: flags['topic'] === 'true', sample: flags['sample'] === 'true' });
       peer.close();
       process.stdout.write(`queued test message for channels: ${r.channels.join(', ') || '(none)'}\n`);
       return 0;
@@ -233,7 +233,7 @@ async function main(argv: string[]): Promise<number> {
           '  start    start the daemon in the background if needed',
           '  stop     ask the daemon to stop',
           '  status   show role status and peers',
-          '  notify-test [TEXT] [--topic]  send a test message to every channel; --topic sends two into one task topic',
+          '  notify-test [TEXT] [--topic | --sample]  test message to every channel; --topic: two into one task topic; --sample: example job cards and a real daily report',
           '  bridge   --role ROLE: connect stdio to a role (used over ssh)',
           '  gateway [--token]  show the local gateway address and the /demo page link',
           '  devices pair [--owner] [--yes-code CODE] | list | revoke <id> | role <id> owner|member   paired devices (relay)',
