@@ -665,3 +665,32 @@ test('strict function calling: blank optional arguments ("" / null) count as abs
   assert.deepEqual(parseWatch({ glob: '作文/*', url: '', tool: null, every: '' }, () => undefined), { glob: '作文/*' });
   assert.match(String(parseWatch({ glob: '', url: '' }, () => undefined)), /恰好有/);
 });
+
+test('files.list / files.upload: the client puts a dropped file into the workspace folder (renamed on clash), lists it, and the conversation notes it', async () => {
+  const task = (await call<{ id: string }>('tasks.create', { title: '资料', project })).id;
+  const data = Buffer.from('评审意见：\n1. 补充储能。\n').toString('base64');
+  const a = await call<{ path: string; size: number; renamed: boolean }>('files.upload', { task, dir: '评审意见', name: '专家意见.txt', data });
+  assert.deepEqual([a.path, a.renamed], ['评审意见/专家意见.txt', false]);
+  assert.equal(readFileSync(join(project, '评审意见', '专家意见.txt'), 'utf8'), '评审意见：\n1. 补充储能。\n');
+  const b = await call<{ path: string; renamed: boolean }>('files.upload', { task, dir: '评审意见', name: '专家意见.txt', data });
+  assert.deepEqual([b.path, b.renamed], ['评审意见/专家意见 (1).txt', true]);
+  const l = await call<{ dir: string; entries: { name: string; kind: string }[] }>('files.list', { task, dir: '评审意见' });
+  assert.deepEqual(l.entries.map((e) => e.name), ['专家意见 (1).txt', '专家意见.txt']);
+  const root = await call<{ entries: { name: string; kind: string }[] }>('files.list', { task });
+  assert.ok(root.entries.some((e) => e.name === '评审意见' && e.kind === 'directory'));
+  await assert.rejects(call('files.upload', { task, dir: '../x', name: 'a.txt', data }), /inside the workspace/);
+  await assert.rejects(call('files.list', { task, dir: '..' }), /inside the workspace/);
+  assert.ok(history(task).some((m) => m.text.startsWith('添加了文件：评审意见/专家意见.txt')));
+});
+
+test('files.upload in parts: later parts append to the name the first part got; one conversation note at the end', async () => {
+  const task = (await call<{ id: string }>('tasks.create', { title: '大文件', project })).id;
+  const before = history(task).length;
+  const a = await call<{ path: string }>('files.upload', { task, name: '大.bin', data: Buffer.from('AAA').toString('base64'), part: 0, parts: 3 });
+  const name = a.path.split('/').pop()!;
+  await call('files.upload', { task, name, data: Buffer.from('BBB').toString('base64'), part: 1, parts: 3 });
+  const c = await call<{ size: number }>('files.upload', { task, name, data: Buffer.from('CC').toString('base64'), part: 2, parts: 3 });
+  assert.equal(readFileSync(join(project, name), 'utf8'), 'AAABBBCC');
+  assert.equal(c.size, 8);
+  assert.equal(history(task).slice(before).filter((m) => m.text.startsWith('添加了文件')).length, 1);
+});

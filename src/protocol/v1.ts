@@ -911,6 +911,16 @@ export const METHODS = {
   'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),
   'tasks.current': m(Empty, Nullable(Type.Object({ ...TaskViewProps, observer: Bool }))),
   'tasks.close': m(Type.Object({ task: Opt(Str) }), Ok),
+  'files.list': m(
+    Type.Object({ task: Str, dir: Opt(Str) }),
+    Type.Object({ dir: Str, entries: Type.Array(Type.Object({ name: Str, kind: Str, size: Int, mtimeMs: Int })) }),
+    '工作区文件夹（或其子目录 dir，相对路径）的内容，在工作区所在的机器上读取；不列出以 . 开头的文件',
+  ),
+  'files.upload': m(
+    Type.Object({ task: Str, dir: Opt(Str), name: Str, data: Str, overwrite: Opt(Bool), part: Opt(Int), parts: Opt(Int) }),
+    Type.Object({ path: Str, size: Int, renamed: Bool }),
+    '把文件（base64）放进工作区文件夹（dir 为相对子目录）；重名时自动改名，除非 overwrite；大文件分段：part 0..parts-1，后续段用第 1 段返回的文件名追加（经中继时每段建议 ≤ 4 MB）；最后一段完成后对话里记一行“添加了文件”。只对本人级调用方',
+  ),
   'tasks.watch': m(Type.Object({ task: Opt(Str) }), Type.Array(WatchItem), '值守项：等你的审批、批次、矩阵、其余进行中的作业与监控、定时器；task 省略时为本连接绑定的任务'),
   'tasks.away': m(
     Type.Object({ task: Opt(Str), since: Opt(Ms) }),

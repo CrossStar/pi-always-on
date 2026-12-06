@@ -504,6 +504,11 @@ ao-desk `design/plugins.md` §3 C5、C9。
 
 **客户端怎么显示**：Word 预览打开 `renderChanges` 显示修订（插入 / 删除）与批注；`plugin-tool` 卡片之外，回复表与修订稿作为 `file` 产出展示。“设置 › 数据”列 `datasets.list`，点开用 `datasets.get` 分页看行（列名后带单位），可导入 CSV（`datasets.import`）、导出（`datasets.export`，加 BOM 保存）、删除；收到 `changed { kind: 'dataset' }` 时刷新。对话里的 `dataset` 卡片显示入库 / 删除了几行。
 
+
+### 工作区文件（客户端）
+
+`files.list { task, dir? }` 列出工作区文件夹（或子目录）的内容；`files.upload { task, dir?, name, data(base64), overwrite?, part?, parts? }` 把文件放进去（图形客户端的拖放添加、“添加文件”按钮）。都在工作区所在的机器上执行（本机、ssh、主动连入的电脑），路径限定在工作区文件夹内；重名自动改名；大文件分段上传（经中继时每段 ≤ 4 MB），最后一段完成后对话里记一行“添加了文件”，agent 看得到。上传只对本人级调用方（pi、本机图形客户端、主设备）。
+
 ## 5. 速查
 
 ### pi 命令

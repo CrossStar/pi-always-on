@@ -276,6 +276,11 @@ test('sessions and tasks: hello, presence, takeover (task.observer), duplicate s
   const scratch = await other.call<{ id: string }>('tasks.create', { title: '临时任务' });
   await other.call('tasks.close', { task: scratch.id });
   await other.call('tasks.list', { status: 'closed' });
+  // 工作区文件：拖放添加与列出
+  const filesDir = mkdtempSync(join(tmpdir(), 'ao-contract-files-'));
+  const ft = await other.call<{ id: string }>('tasks.create', { title: '文件', project: filesDir });
+  await other.call('files.upload', { task: ft.id, dir: '资料', name: 'a.txt', data: Buffer.from('x').toString('base64') });
+  await other.call('files.list', { task: ft.id, dir: '资料' });
   other.close();
 });
 

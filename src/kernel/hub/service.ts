@@ -2261,6 +2261,63 @@ export class HubService implements WorkspaceHub {
       const t = state.task === undefined ? undefined : this.store.task(state.task);
       return t === undefined ? null : { ...this.#taskView(t), observer: state.observer };
     });
+    // 工作区文件（图形客户端的“文件”页与拖放添加）：在工作区所在的机器上列出 / 写入，路径限定在工作区文件夹内
+    const wsFolder = (raw: unknown): { task: string; exec: string; project: string; sep: string } => {
+      const tid = typeof raw === 'string' ? (resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw) : '';
+      const t = this.store.task(tid);
+      if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${String(raw)}`);
+      if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'this workspace has no folder');
+      return { task: t.id, exec: this.workspaceExec(t.id), project: t.project, sep: /^[A-Za-z]:\\|\\/.test(t.project) && !t.project.includes('/') ? '\\' : '/' };
+    };
+    const relPath = (raw: unknown): string[] => {
+      const parts = (typeof raw === 'string' ? raw : '').split(/[\\/]+/).filter((x) => x.length > 0 && x !== '.');
+      if (parts.some((x) => x === '..' || x.includes('\0'))) throw new RpcError(RpcErrorCode.invalidParams, 'path must stay inside the workspace folder');
+      return parts;
+    };
+    const join = (w: { project: string; sep: string }, parts: string[]): string => [w.project.replace(/[\\/]+$/, ''), ...parts].join(w.sep);
+    h.set('files.list', async (p) => {
+      const q = (p ?? {}) as { task?: unknown; dir?: unknown };
+      const w = wsFolder(q.task);
+      const dir = relPath(q.dir);
+      const r = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.list', { path: join(w, dir), roots: [w.project], limit: 2_000 });
+      if (r['ok'] !== true) throw new RpcError(RpcErrorCode.invalidParams, String(r['message'] ?? r['error'] ?? 'cannot list'));
+      const entries = ((r['entries'] ?? []) as { name: string; kind: string; size: number; mtimeMs: number }[]).filter((e) => !e.name.startsWith('.'));
+      return { dir: dir.join('/'), entries };
+    });
+    h.set('files.upload', async (p, { peer }) => {
+      ownerOnly(peer, 'files.upload');
+      const q = (p ?? {}) as { task?: unknown; dir?: unknown; name?: unknown; data?: unknown; overwrite?: unknown; part?: unknown; parts?: unknown };
+      // 大文件分段：第 1 段（part 0）按名字落地（重名改名），之后的段用第 1 段返回的名字追加；最后一段才记进对话
+      const part = typeof q.part === 'number' && Number.isInteger(q.part) && q.part >= 0 ? q.part : 0;
+      const parts = typeof q.parts === 'number' && Number.isInteger(q.parts) && q.parts >= 1 ? q.parts : 1;
+      const w = wsFolder(q.task);
+      const dir = relPath(q.dir);
+      const name = typeof q.name === 'string' ? q.name.replace(/[\\/]/g, '_').trim() : '';
+      if (name.length === 0 || name.startsWith('.') || name.length > 255) throw new RpcError(RpcErrorCode.invalidParams, 'name must be a plain file name');
+      if (typeof q.data !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'data must be base64');
+      // 不覆盖：重名时加 (1)、(2)…
+      let finalName = name;
+      if (q.overwrite !== true && part === 0) {
+        const dot = name.lastIndexOf('.');
+        const stem = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : '';
+        for (let i = 1; i < 100; i++) {
+          const st = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.stat', { path: join(w, [...dir, finalName]), roots: [w.project] });
+          if (st['ok'] !== true) break;
+          finalName = `${stem} (${i})${ext}`;
+        }
+      }
+      const r = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.write', { path: join(w, [...dir, finalName]), roots: [w.project], data: q.data, encoding: 'base64', ...(part > 0 ? { append: true } : {}) });
+      if (r['ok'] !== true) throw new RpcError(RpcErrorCode.invalidParams, String(r['message'] ?? r['error'] ?? 'cannot write'));
+      const rel = [...dir, finalName].join('/');
+      let size = Number(r['size'] ?? 0);
+      if (part > 0) {
+        const st = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.stat', { path: join(w, [...dir, finalName]), roots: [w.project] });
+        size = Number(st['size'] ?? size);
+      }
+      if (part === parts - 1) this.say(w.task, 'system', `添加了文件：${rel}（${size >= 1_048_576 ? `${(size / 1_048_576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`}）`, { type: 'upload', path: rel, size });
+      return { path: rel, size, renamed: finalName !== name };
+    });
     h.set('tasks.close', (p, { peer }) => {
       const { state } = this.#session(peer);
       const raw = (p as { task?: string } | undefined)?.task ?? state.task;
