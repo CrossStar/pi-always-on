@@ -1,23 +1,69 @@
 {
   "id": "core-docs",
   "name": "资料读取与模板填写",
-  "version": "0.1.0",
-  "description": "内置插件：读 PDF / 图片 / Word / Excel / PPT（分页、分块、带锚点；扫描页给出图片交给能看图的模型）、盘点资料文件夹、按模板填写 Excel / Word 并保留公式与样式、读回 Excel 结果（design/plugins.md C3、C4）。",
-  "skills": [{ "file": "skills/core-docs.md", "always": false, "when": "需要读资料、盘点资料或按模板填表时" }],
+  "version": "0.2.0",
+  "description": "内置插件：读 PDF / 图片 / Word / Excel / PPT（分页、分块、带锚点；扫描页给出图片交给能看图的模型）、盘点资料文件夹、按模板填写 Excel / Word 并保留公式与样式、读回 Excel 结果（design/plugins.md C3、C4）；按评审意见修改 Word（修订痕迹 + 批注）与 Excel（标出改动 + 修改记录）、拆分评审意见并生成回复表（C5）。",
+  "skills": [
+    {
+      "file": "skills/core-docs.md",
+      "always": false,
+      "when": "需要读资料、盘点资料或按模板填表时"
+    },
+    {
+      "file": "skills/评审意见修改.md",
+      "always": false,
+      "when": "要按评审意见（或用户的修改要求）改已有的 Word / Excel、读评审人标注过的文档、写评审意见回复表时"
+    }
+  ],
   "tools": [
     {
       "name": "doc_read",
       "title": "读资料",
-      "description": "把一个文件读成分页、分块的文字，每块带锚点（PDF 为页码与块号 p3b2，Word 为段落 p12 / 表格行 t2r3，Excel 为单元格 Sheet1!B3，PPT 为幻灯片 s3sh2）。PDF 的扫描页与图片文件不做 OCR，而是渲染成图片（pages[].image.path，存在工作区的 .ao/pages/ 下），交给能看图的模型读。",
-      "run": { "python": "tools/doc_read.py", "deps": ["pymupdf==2.2", "openpyxl==3.1.5", "python-docx==1.2.0", "python-pptx==1.0.2"] },
+      "description": "把一个文件读成分页、分块的文字，每块带锚点（PDF 为页码与块号 p3b2，Word 为段落 p12 / 表格行 t2r3，Excel 为单元格 Sheet1!B3，PPT 为幻灯片 s3sh2）。PDF 的扫描页与图片文件不做 OCR，而是渲染成图片（pages[].image.path，存在工作区的 .ao/pages/ 下），交给能看图的模型读。Word 里有修订时按接受修订后的文字读（docx_changes 列出修订与批注）。",
+      "run": {
+        "python": "tools/doc_read.py",
+        "deps": [
+          "pymupdf==2.2",
+          "openpyxl==3.1.5",
+          "python-docx==1.2.0",
+          "python-pptx==1.0.2"
+        ]
+      },
       "input": {
         "type": "object",
-        "required": ["path"],
+        "required": [
+          "path"
+        ],
         "properties": {
-          "path": { "type": "string", "description": "工作区内的相对路径" },
-          "pages": { "type": ["array", "string"], "items": { "type": "integer", "minimum": 1 }, "description": "只读这些页（从 1 开始），或 \"1-3,5\"；Excel 为工作表序号，PPT 为幻灯片序号" },
-          "images": { "type": "string", "enum": ["auto", "never", "always"], "description": "auto（默认）：几乎没有文字的页渲染成图片；always：每页都渲染（表格、图表）；never：不渲染" },
-          "maxChars": { "type": "integer", "minimum": 100, "description": "文字总长度上限（默认 200000）" }
+          "path": {
+            "type": "string",
+            "description": "工作区内的相对路径"
+          },
+          "pages": {
+            "type": [
+              "array",
+              "string"
+            ],
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "只读这些页（从 1 开始），或 \"1-3,5\"；Excel 为工作表序号，PPT 为幻灯片序号"
+          },
+          "images": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "never",
+              "always"
+            ],
+            "description": "auto（默认）：几乎没有文字的页渲染成图片；always：每页都渲染（表格、图表）；never：不渲染"
+          },
+          "maxChars": {
+            "type": "integer",
+            "minimum": 100,
+            "description": "文字总长度上限（默认 200000）"
+          }
         }
       },
       "risk": "read",
@@ -27,13 +73,27 @@
       "name": "doc_inventory",
       "title": "盘点资料",
       "description": "盘点文件夹：每个文件的类型、大小、修改时间、页数、sha1、重复文件（duplicate_of）、新旧版本分组（version_group / latest）、按文件名猜的类别（可研、测风、辐照、询价、批复、地勘、政策、合同、评审…）。",
-      "run": { "python": "tools/doc_inventory.py", "deps": ["pymupdf==2.2"] },
+      "run": {
+        "python": "tools/doc_inventory.py",
+        "deps": [
+          "pymupdf==2.2"
+        ]
+      },
       "input": {
         "type": "object",
         "properties": {
-          "dir": { "type": "string", "description": "工作区内的子文件夹；省略为整个工作区" },
-          "recursive": { "type": "boolean", "description": "是否包含子文件夹（默认 true）" },
-          "maxFiles": { "type": "integer", "minimum": 1 }
+          "dir": {
+            "type": "string",
+            "description": "工作区内的子文件夹；省略为整个工作区"
+          },
+          "recursive": {
+            "type": "boolean",
+            "description": "是否包含子文件夹（默认 true）"
+          },
+          "maxFiles": {
+            "type": "integer",
+            "minimum": 1
+          }
         }
       },
       "risk": "read",
@@ -43,25 +103,77 @@
       "name": "xlsx_fill",
       "title": "填 Excel 模板",
       "description": "把值写进 Excel 模板的单元格（B3、Sheet1!B3）或命名区域，明细从某个单元格开始逐行写（可插入行并沿用样式）；模板里的公式、样式、合并单元格保留，已有公式的单元格默认不覆盖；文件设为打开时重算。recalc=true 且装有 LibreOffice 时重算并读回 read 里的单元格。",
-      "run": { "python": "tools/xlsx_fill.py", "deps": ["openpyxl==3.1.5"] },
+      "run": {
+        "python": "tools/xlsx_fill.py",
+        "deps": [
+          "openpyxl==3.1.5"
+        ]
+      },
       "input": {
         "type": "object",
-        "required": ["template", "out"],
+        "required": [
+          "template",
+          "out"
+        ],
         "properties": {
-          "template": { "type": "string" },
-          "out": { "type": "string", "description": "输出文件（.xlsx），重名时加序号" },
-          "values": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null", "array"] } },
+          "template": {
+            "type": "string"
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件（.xlsx），重名时加序号"
+          },
+          "values": {
+            "type": "object",
+            "additionalProperties": {
+              "type": [
+                "string",
+                "number",
+                "boolean",
+                "null",
+                "array"
+              ]
+            }
+          },
           "tables": {
             "type": "array",
             "items": {
               "type": "object",
-              "required": ["start", "rows"],
-              "properties": { "sheet": { "type": "string" }, "start": { "type": "string" }, "rows": { "type": "array", "items": { "type": "array" } }, "insert": { "type": "boolean" } }
+              "required": [
+                "start",
+                "rows"
+              ],
+              "properties": {
+                "sheet": {
+                  "type": "string"
+                },
+                "start": {
+                  "type": "string"
+                },
+                "rows": {
+                  "type": "array",
+                  "items": {
+                    "type": "array"
+                  }
+                },
+                "insert": {
+                  "type": "boolean"
+                }
+              }
             }
           },
-          "recalc": { "type": "boolean" },
-          "read": { "type": "array", "items": { "type": "string" } },
-          "overwriteFormulas": { "type": "boolean" }
+          "recalc": {
+            "type": "boolean"
+          },
+          "read": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "overwriteFormulas": {
+            "type": "boolean"
+          }
         }
       },
       "risk": "write",
@@ -71,11 +183,32 @@
       "name": "docx_fill",
       "title": "填 Word 模板",
       "description": "按 Word 模板生成文档：{{变量}}、表格重复行（{%tr for r in rows %}）、条件段落（{%p if x %}）。返回未给值的占位符（missing）。",
-      "run": { "python": "tools/docx_fill.py", "deps": ["docxtpl==0.20.2", "python-docx==1.2.0"] },
+      "run": {
+        "python": "tools/docx_fill.py",
+        "deps": [
+          "docxtpl==0.20.2",
+          "python-docx==1.2.0"
+        ]
+      },
       "input": {
         "type": "object",
-        "required": ["template", "out", "context"],
-        "properties": { "template": { "type": "string" }, "out": { "type": "string", "description": "输出文件（.docx），重名时加序号" }, "context": { "type": "object" } }
+        "required": [
+          "template",
+          "out",
+          "context"
+        ],
+        "properties": {
+          "template": {
+            "type": "string"
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件（.docx），重名时加序号"
+          },
+          "context": {
+            "type": "object"
+          }
+        }
       },
       "risk": "write",
       "timeoutSec": 180
@@ -84,14 +217,362 @@
       "name": "xlsx_read",
       "title": "读 Excel 结果",
       "description": "读 Excel 的一块区域或若干单元格 / 命名区域的值（公式取缓存的计算结果；uncached 为没有缓存结果的公式数，可用 recalc=true 借 LibreOffice 重算）。",
-      "run": { "python": "tools/xlsx_read.py", "deps": ["openpyxl==3.1.5"] },
+      "run": {
+        "python": "tools/xlsx_read.py",
+        "deps": [
+          "openpyxl==3.1.5"
+        ]
+      },
       "input": {
         "type": "object",
-        "required": ["path"],
-        "properties": { "path": { "type": "string" }, "sheet": { "type": "string" }, "range": { "type": "string" }, "cells": { "type": "array", "items": { "type": "string" } }, "recalc": { "type": "boolean" } }
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sheet": {
+            "type": "string"
+          },
+          "range": {
+            "type": "string"
+          },
+          "cells": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "recalc": {
+            "type": "boolean"
+          }
+        }
       },
       "risk": "read",
       "timeoutSec": 300
+    },
+    {
+      "name": "docx_revise",
+      "title": "修订 Word",
+      "description": "按“原文 + 新文字”批量修改已有的 Word（.docx），每处修改是真正的修订痕迹（删除线 + 插入，带作者与时间，Word / WPS 里可逐条接受或拒绝），可给每处加批注说明原因。find 是段落里逐字的原文（可跨格式，不能跨段落；从 doc_read 复制），只有真正不同的部分标为修订。找到多处时要给 occurrence（第几处或 \"all\"）或用 where 缩小范围（heading：章节标题里的文字；after：某段文字之后；paragraph：doc_read 的锚点 p12 / t2r3）。返回每条的 status（applied / not_found / ambiguous / unchanged）、count 与位置。默认写到 输出/<原名>-修订.docx，原文件不动；inPlace=true 改原文件并留 .bak。",
+      "run": {
+        "python": "tools/docx_revise.py",
+        "deps": [
+          "python-docx==1.2.0"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "path",
+          "edits"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "要修改的 .docx（工作区内的相对路径）"
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件（输出/ 或 outputs/ 下的 .docx）；省略为 输出/<原名>-修订.docx"
+          },
+          "inPlace": {
+            "type": "boolean",
+            "description": "直接改原文件（先复制一份 .bak）；默认 false"
+          },
+          "edits": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 500,
+            "items": {
+              "type": "object",
+              "required": [
+                "find",
+                "replace"
+              ],
+              "properties": {
+                "find": {
+                  "type": "string",
+                  "description": "原文（逐字，一个段落之内）"
+                },
+                "replace": {
+                  "type": "string",
+                  "description": "改成的文字；空字符串为删除"
+                },
+                "occurrence": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ],
+                  "description": "找到多处时改第几处（从 1 开始）或 \"all\""
+                },
+                "where": {
+                  "type": "object",
+                  "properties": {
+                    "heading": {
+                      "type": "string"
+                    },
+                    "after": {
+                      "type": "string"
+                    },
+                    "paragraph": {
+                      "type": "string"
+                    }
+                  },
+                  "description": "缩小查找范围"
+                },
+                "comment": {
+                  "type": "string",
+                  "description": "给这处修改加的批注（例如“按评审意见第 3 条”）"
+                }
+              }
+            }
+          },
+          "author": {
+            "type": "string",
+            "description": "修订与批注的作者（默认 ao agent）"
+          },
+          "initials": {
+            "type": "string"
+          },
+          "trackChanges": {
+            "type": "boolean",
+            "description": "默认 true（留修订痕迹）；false 为直接改"
+          }
+        }
+      },
+      "risk": "write",
+      "timeoutSec": 180
+    },
+    {
+      "name": "docx_changes",
+      "title": "读修订与批注",
+      "description": "列出 Word 里已有的修订（插入 / 删除 / 格式，带作者、时间、文字、所在段落与章节）和批注（作者、内容、批注范围里的文字），用来读评审人标注过的文档。",
+      "run": {
+        "python": "tools/docx_changes.py",
+        "deps": [
+          "python-docx==1.2.0"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "maxItems": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "risk": "read",
+      "timeoutSec": 120
+    },
+    {
+      "name": "xlsx_patch",
+      "title": "修改 Excel",
+      "description": "改已有 Excel 里指定的单元格（B3 或 表名!B3；以 = 开头为公式），其他公式、样式、合并单元格保留；改过的单元格标浅黄底纹（highlight=false 不标），并在“修改记录”表追加 工作表、单元格、原值、新值、说明、时间。返回每个单元格的原值（公式及其缓存结果）与新值。默认写到 输出/<原名>-修改.xlsx；inPlace=true 改原文件并留 .bak。",
+      "run": {
+        "python": "tools/xlsx_patch.py",
+        "deps": [
+          "openpyxl==3.1.5"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "path",
+          "changes"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件（输出/ 或 outputs/ 下，与原文件同类型）"
+          },
+          "inPlace": {
+            "type": "boolean"
+          },
+          "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": [
+                "cell",
+                "value"
+              ],
+              "properties": {
+                "sheet": {
+                  "type": "string"
+                },
+                "cell": {
+                  "type": "string",
+                  "description": "B3 或 表名!B3"
+                },
+                "value": {
+                  "type": [
+                    "string",
+                    "number",
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "note": {
+                  "type": "string",
+                  "description": "修改说明（写进修改记录）"
+                }
+              }
+            }
+          },
+          "highlight": {
+            "type": "boolean"
+          },
+          "log": {
+            "type": "boolean"
+          }
+        }
+      },
+      "risk": "write",
+      "timeoutSec": 180
+    },
+    {
+      "name": "review_parse",
+      "title": "拆分评审意见",
+      "description": "把评审意见文件（.docx / .xlsx / .txt / .md）拆成逐条的意见：意见表（有“意见 / 问题”表头）按行；文字按编号（1. / 1、/ （1）/ ① / 第1条，“一、”作章节）。返回 [{id, text, page?, section?, source}]。",
+      "run": {
+        "python": "tools/review_parse.py",
+        "deps": [
+          "openpyxl==3.1.5",
+          "python-docx==1.2.0"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "maxItems": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "risk": "read",
+      "timeoutSec": 120
+    },
+    {
+      "name": "review_reply",
+      "title": "评审意见回复表",
+      "description": "按你给的逐条处理结果排版回复表，同时生成 .xlsx 与 .docx：序号、评审意见、处理情况（采纳 / 部分采纳 / 不采纳 + 说明）、修改位置、修改前、修改后。comments 给意见清单（或 path 给评审意见文件，自动拆条）；changes 每项对应一条意见（comment 为意见 id 或序号），一条意见可以有多处修改。没有处理的意见标“（待处理）”并在 unhandled 列出。",
+      "run": {
+        "python": "tools/review_reply.py",
+        "deps": [
+          "openpyxl==3.1.5",
+          "python-docx==1.2.0"
+        ]
+      },
+      "input": {
+        "type": "object",
+        "required": [
+          "changes"
+        ],
+        "properties": {
+          "comments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "text"
+              ],
+              "properties": {
+                "id": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ]
+                },
+                "text": {
+                  "type": "string"
+                },
+                "page": {
+                  "type": [
+                    "integer",
+                    "string"
+                  ]
+                },
+                "section": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "path": {
+            "type": "string",
+            "description": "评审意见文件（不给 comments 时）"
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "comment",
+                "action"
+              ],
+              "properties": {
+                "comment": {
+                  "type": [
+                    "string",
+                    "integer"
+                  ],
+                  "description": "意见 id（review_parse 的 id）或序号（从 1 开始）"
+                },
+                "action": {
+                  "type": "string",
+                  "description": "采纳 / 部分采纳 / 不采纳"
+                },
+                "note": {
+                  "type": "string",
+                  "description": "说明（怎么改的，或不采纳的理由）"
+                },
+                "location": {
+                  "type": "string",
+                  "description": "修改位置，例如“报告 第三章 3.2 节”“估算表 估算!B2”"
+                },
+                "before": {
+                  "type": "string"
+                },
+                "after": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "out": {
+            "type": "string",
+            "description": "输出文件名（不含或含扩展名，输出/ 下），默认 输出/评审意见回复表"
+          },
+          "title": {
+            "type": "string"
+          },
+          "project": {
+            "type": "string"
+          }
+        }
+      },
+      "risk": "write",
+      "timeoutSec": 180
     }
   ]
 }

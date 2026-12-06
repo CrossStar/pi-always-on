@@ -1,0 +1,38 @@
+{
+  "id": "dataset-demo",
+  "name": "数据集示例",
+  "version": "0.1.0",
+  "description": "测试用：声明一个带 seed 的决算指标库（主键为项目）和一个 agent 可直接写的价格缓存。",
+  "datasets": [
+    {
+      "id": "final-accounts",
+      "title": "决算指标库",
+      "description": "历史风电 / 光伏项目的决算指标（测试数据）",
+      "schema": {
+        "columns": [
+          { "key": "project", "label": "项目", "type": "text" },
+          { "key": "province", "label": "省份", "type": "text" },
+          { "key": "year", "label": "年份", "type": "number" },
+          { "key": "capacity", "label": "容量", "type": "number", "unit": "MW" },
+          { "key": "unit_cost", "label": "单位造价", "type": "number", "unit": "元/kW" },
+          { "key": "storage", "label": "含储能", "type": "bool" },
+          { "key": "cod", "label": "投产日期", "type": "date" }
+        ],
+        "key": ["project"]
+      },
+      "seed": "data/final-accounts.csv"
+    },
+    {
+      "id": "price-cache",
+      "title": "设备价格缓存",
+      "schema": {
+        "columns": [
+          { "key": "item", "label": "设备", "type": "text" },
+          { "key": "price", "label": "价格", "type": "number", "unit": "元/W" }
+        ],
+        "key": ["item"]
+      },
+      "agentWritable": true
+    }
+  ]
+}

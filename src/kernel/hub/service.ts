@@ -3,7 +3,7 @@
 
 import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
-import { dirname } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
@@ -23,6 +23,7 @@ import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts';
 import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.ts';
 import { PluginStore } from '../plugins/store.ts';
+import { DatasetError, DatasetStore, type Dataset } from '../datasets/store.ts';
 import { PluginError } from '../plugins/manifest.ts';
 import { SHELL_ACTION, WorkspaceTools, type AgentToolsConfig } from './agent-tools.ts';
 import { DELIVER_ACTION, DeliveryGates } from './gates.ts';
@@ -150,6 +151,8 @@ export class HubService implements WorkspaceHub {
   readonly rules: RuleStore;
   /** 监测与触发（P3 C8）。 */
   readonly triggers: TriggerEngine;
+  /** 数据集（P4 C9）：用户级、跨工作区。 */
+  readonly datasets: DatasetStore;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -229,6 +232,7 @@ export class HubService implements WorkspaceHub {
       changed: (id) => this.feed.changed('artifact', id),
     });
     this.rules = new RuleStore(this.store.db);
+    this.datasets = new DatasetStore(this.store.db, join(config.plugins?.home ?? dirname(config.dbPath), 'datasets'));
     this.triggers = new TriggerEngine(
       {
         store: this.store,
@@ -267,6 +271,7 @@ export class HubService implements WorkspaceHub {
   async start(): Promise<void> {
     for (const pack of this.#packs) pack.init?.(this.#ctx());
     this.#inferExtensions();
+    this.syncDatasets();
     const reports = this.config.reports ?? {};
     this.timers.ensureReport('daily', reports.daily === null ? undefined : (reports.daily ?? '30 8 * * *'), 'system', 'system');
     this.timers.ensureReport('weekly', reports.weekly === null ? undefined : (reports.weekly ?? '0 17 * * 5'), 'system', 'system');
@@ -562,7 +567,75 @@ export class HubService implements WorkspaceHub {
     for (const link of this.links.values()) link.close();
     for (const ch of this.#channels) await ch.close?.();
     this.agentDuty.close();
+    this.datasets.close();
     this.store.close();
+  }
+
+  /** 插件声明的数据集（C9）：安装的插件与启用了的内置插件，没有就建立（带 seed）。出错只记日志。 */
+  syncDatasets(): void {
+    let decl: ReturnType<PluginStore['declaredDatasets']>;
+    try {
+      decl = this.plugins.declaredDatasets();
+    } catch (error) {
+      this.#log(`[datasets] ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    for (const p of decl) {
+      for (const d of p.datasets) {
+        try {
+          const existed = this.datasets.get(d.id) !== undefined;
+          const problem = this.datasets.ensureDeclared(p.plugin, d, () => (d.seed === undefined ? undefined : p.readSeed(d.seed)));
+          if (problem !== undefined) this.#log(`[datasets] ${problem}`);
+          else if (!existed) {
+            this.#log(`[datasets] created ${d.id} for plugin ${p.plugin}`);
+            this.feed.changed('dataset', d.id);
+          }
+        } catch (error) {
+          this.#log(`[datasets] plugin ${p.plugin} dataset ${d.id}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+  }
+
+  /** 数据集的参数错误转成 -32602。 */
+  #dataset<T>(fn: () => T): T {
+    try {
+      return fn();
+    } catch (error) {
+      if (error instanceof DatasetError) throw new RpcError(RpcErrorCode.invalidParams, error.message);
+      throw error;
+    }
+  }
+
+  /** agent 的数据集操作（ws_dataset，C9）：读直接做；写由 WorkspaceActions 按风险判定后到这里。 */
+  #datasetAction(action: Record<string, unknown>): unknown {
+    this.syncDatasets();
+    const op = String(action['op']);
+    const id = action['id'];
+    const r = this.#dataset((): unknown => {
+      switch (op) {
+        case 'list':
+          return { datasets: this.datasets.list() };
+        case 'describe': {
+          const d = this.datasets.require(id);
+          return { dataset: d, sample: this.datasets.query(d.id, { limit: 5 }).rows };
+        }
+        case 'query':
+          return this.datasets.query(id, { where: action['where'], select: action['select'], orderBy: action['orderBy'], limit: action['limit'], offset: action['offset'] });
+        case 'stats':
+          return this.datasets.stats(id, { column: action['column'], where: action['where'], groupBy: action['groupBy'] });
+        case 'create':
+          return this.datasets.create({ id, title: action['title'], description: action['description'], schema: action['schema'], createdBy: 'agent' });
+        case 'upsert':
+          return this.datasets.upsert(id, action['rows']);
+        case 'delete':
+          return this.datasets.delete(id, action['where']);
+        default:
+          throw new DatasetError(`unknown dataset op ${op}`);
+      }
+    });
+    if (op === 'create' || op === 'upsert' || op === 'delete') this.feed.changed('dataset', String((r as { id?: unknown }).id ?? id));
+    return r;
   }
 
   #log(line: string): void {
@@ -1009,6 +1082,7 @@ export class HubService implements WorkspaceHub {
     // 交付放行与规则生效总是问用户，不用授权自动批准
     if (action['type'] === DELIVER_ACTION || action['type'] === RULE_ACCEPT) return undefined;
     if (action['type'] === SHELL_ACTION) return { action: 'shell.risky' };
+    if (action['type'] === 'dataset') return { action: 'dataset.write', facts: { dataset: action['id'], op: action['op'] } };
     for (const pack of this.#packs) {
       try {
         const m = pack.grantFor?.(action, this.#ctx());
@@ -1389,6 +1463,8 @@ export class HubService implements WorkspaceHub {
       }
       case 'rule.propose':
         return this.#proposeRule(action);
+      case 'dataset':
+        return this.#datasetAction(action);
       case RULE_ACCEPT: {
         const rule = this.rules.get(String(action['rule']));
         if (rule === undefined) throw new Error(`rule ${String(action['rule'])} no longer exists`);
@@ -1931,6 +2007,7 @@ export class HubService implements WorkspaceHub {
       ownerOnly(peer, 'installing a plugin');
       const v = await this.#plugin(() => this.plugins.install((p as { source?: unknown } | undefined)?.source));
       this.feed.changed('plugin', v.id);
+      this.syncDatasets();
       return v;
     });
     h.set('plugins.remove', (p, { peer }) => {
@@ -1945,6 +2022,7 @@ export class HubService implements WorkspaceHub {
       const task = this.#taskParam(q.task, peer);
       const v = this.#plugin(() => this.plugins.enable(task, q.id, q.settings));
       this.feed.changed('plugin', v.id);
+      this.syncDatasets();
       return { ...v, task, settings: this.plugins.effectiveSettings(task, v.id) };
     });
     h.set('plugins.disable', (p, { peer }) => {
@@ -1954,6 +2032,57 @@ export class HubService implements WorkspaceHub {
       const r = this.#plugin(() => this.plugins.disable(task, q.id));
       this.feed.changed('plugin', String(q.id));
       return r;
+    });
+    // 数据集（C9）：列出、读、导出手机也可；新建、导入、删除只限本人级调用方
+    const datasetMeta = (id: unknown): Dataset => this.#dataset(() => this.datasets.require(id));
+    h.set('datasets.list', () => {
+      this.syncDatasets();
+      return this.datasets.list();
+    });
+    h.set('datasets.get', (p) => {
+      const q = (p ?? {}) as { id?: unknown; limit?: unknown; offset?: unknown; where?: unknown; orderBy?: unknown };
+      const d = datasetMeta(q.id);
+      const r = this.#dataset(() => this.datasets.query(d.id, { where: q.where, orderBy: q.orderBy, limit: q.limit, offset: q.offset }));
+      return { dataset: d, rows: r.rows, total: r.total, offset: r.offset, limit: r.limit };
+    });
+    h.set('datasets.export', (p) => {
+      const q = (p ?? {}) as { id?: unknown; where?: unknown };
+      return this.#dataset(() => this.datasets.exportCsv(datasetMeta(q.id).id, q.where));
+    });
+    h.set('datasets.create', (p, { peer }) => {
+      ownerOnly(peer, 'creating a dataset');
+      const q = (p ?? {}) as { id?: unknown; title?: unknown; description?: unknown; schema?: unknown };
+      const d = this.#dataset(() => this.datasets.create({ id: q.id, title: q.title, description: q.description, schema: q.schema, createdBy: callerLabel(peer) }));
+      this.feed.changed('dataset', d.id);
+      return d;
+    });
+    h.set('datasets.import', (p, { peer }) => {
+      ownerOnly(peer, 'importing into a dataset');
+      const q = (p ?? {}) as { id?: unknown; path?: unknown; csv?: unknown; mode?: unknown };
+      const d = datasetMeta(q.id);
+      if (q.mode !== undefined && q.mode !== 'append' && q.mode !== 'replace') throw new RpcError(RpcErrorCode.invalidParams, 'mode must be append or replace');
+      if ((q.path === undefined) === (q.csv === undefined)) throw new RpcError(RpcErrorCode.invalidParams, 'give exactly one of path (a CSV file on the hub machine) or csv (the CSV text)');
+      let text: string;
+      if (q.path !== undefined) {
+        if (typeof q.path !== 'string' || !isAbsolute(q.path)) throw new RpcError(RpcErrorCode.invalidParams, 'path must be an absolute path on the hub machine');
+        text = this.#dataset(() => DatasetStore.readCsvFile(String(q.path)));
+      } else {
+        if (typeof q.csv !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'csv must be a string');
+        text = q.csv;
+      }
+      const r = this.#dataset(() => this.datasets.importCsv(d.id, text, q.mode === 'replace' ? 'replace' : 'append'));
+      this.feed.changed('dataset', d.id);
+      return r;
+    });
+    h.set('datasets.remove', (p, { peer }) => {
+      ownerOnly(peer, 'removing a dataset');
+      const d = datasetMeta((p as { id?: unknown } | undefined)?.id);
+      if (d.plugin !== undefined && this.plugins.has(d.plugin)) {
+        throw new RpcError(RpcErrorCode.conflict, `dataset ${d.id} is declared by plugin ${d.plugin}; remove the plugin first, or clear it with datasets.import { mode: 'replace' }`);
+      }
+      this.datasets.remove(d.id);
+      this.feed.changed('dataset', d.id);
+      return { ok: true, id: d.id };
     });
     h.set('peers.list', () => {
       const known = new Set(this.store.peers().map((p) => p.name));

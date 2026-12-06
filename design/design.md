@@ -925,6 +925,28 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 
 **取舍**。关卡、规则、触发器都只用已有的审批、通知、唤醒路径，没有新的推送通道；模型关卡借用 agent 宿主（宿主离线时模型关卡不通过）而不是在 hub 里另接模型；`host.complete` 的花费不计入宿主的每日花费统计（只在调用前检查预算）。文件监测按轮询而不是文件系统事件：中继电脑、ssh 机器与本机一套做法，代价是最长一个间隔的延迟。
 
+### 12.13 修改已有文档与数据集（D48；ao-desk design/plugins.md §3 C5、C9）
+
+**Word 修订**（`plugins/core-docs/tools/docx_revise.py`、`docxrev.py`）。不引入新的 Python 依赖：python-docx 1.2 打开文档，修订直接改 OOXML（lxml 元素），批注部件（`comments.xml`、关系、内容类型）用 python-docx 1.2 的 `Comments.add_comment` 建，范围标记自己放。步骤：
+1. 遍历正文段落（`p<n>`，与 doc_read 编号一致）、表格单元格里的段落（`t<表>r<行>c<列>p<段>`，按 XML 的 `w:tc`，不重复合并单元格）、正文内容控件（`sdt<n>p<段>`），同时维护标题栈（样式名 Heading N / 标题 N、样式或段落的 `outlineLvl`）。
+2. 段落的可见文字 = 段落里（含 `w:hyperlink`、`w:ins`、`w:smartTag`、`w:customXml`、`w:fldSimple`、`w:sdt`）各 `w:r` 的文字，`w:del` / `w:moveFrom` 不算；`w:tab` 为 `\t`，`w:br` 为 `\n`，其他非文字内容为占位符 U+FFFC（匹配跨不过去，避免删掉半个域代码或图片）。
+3. 找到匹配后：把这个段落里含多个内容元素的 run 拆成每个 run 一个内容元素（格式照抄，丢掉 `lastRenderedPageBreak`），再在匹配的起止字符位置把文字 run 切开；范围内的 run 移进 `w:del`（相邻的同父 run 共用一个 `w:del`），`w:t` 改为 `w:delText`、`w:instrText` 改为 `w:delInstrText`；新文字的 run（复制第一个被改 run 的 rPr，去掉 rPrChange）放进 `w:ins`，紧跟最后一个 `w:del`（纯插入时跟在插入点前一个 run 后）。
+4. 只标真正不同的部分：find 与 replace 的共同前缀、后缀，按词边界（ASCII 字母数字、`.`、`%` 不从中间切）后退。
+5. ID：从文档里已有 `w:id` 的最大值加一开始编（修订与批注范围分开编号也不冲突）；同一次调用里所有修订共用一个 UTC 时间。
+6. 多处匹配按“段落顺序、位置”倒序应用，前面的位置不受影响；每处应用前重新核对原文。
+
+`docx_changes` 反向读：`w:ins` / `w:del`（段落标记的修订、`rPrChange` / `pPrChange` 算 format）与批注（批注范围里未删除的文字为 anchor）。doc_read 的 Word 读取改用同一套可见文字（接受修订后的样子），修订稿可以继续 doc_read → docx_revise。
+
+**Excel 修改**（`xlsx_patch.py`）沿用 xlsx_fill 的单元格解析与合并单元格规则；另开一份 `data_only` 的工作簿取公式的缓存结果作为 `old_value`。修改记录里的公式文字按字符串保存（`data_type = 's'`），不在记录表里计算。
+
+**评审意见**（`review_parse.py`、`review_reply.py`）：解析与排版都是确定性的；处理意见的内容由 agent 给（工具不判断采纳与否）。
+
+**数据集**（`src/kernel/datasets/schema.ts`、`store.ts`）。登记表在 `hub.db`；每个数据集一个 SQLite 文件（`rows(_id INTEGER PRIMARY KEY, _updated, <每列一个 SQL 列>)`，number 为 REAL、bool 为 INTEGER、text 与 date 为 TEXT；主键列建唯一索引）。列名以双引号转义作标识符，值全部参数化；where 只接受已声明的列与固定运算符（`= != > < >= <= like in`），orderBy 只接受列名与方向——模型给不出 SQL 片段。upsert 与导入在一个事务里，任何一行不合格都回滚；有主键时按主键查已有行再 UPDATE（只改给出的列）或 INSERT。stats 在 JS 里算（取出该列的值排序，线性插值分位数）。插件数据集由 `HubService.syncDatasets()` 在启动、安装、启用时建立（`PluginStore.declaredDatasets()`：安装的插件，或在某个工作区启用了的内置插件），清单变了只补列、更新标题与 agentWritable，不删列。
+
+**agent 动作**：WsAction `{ kind: 'dataset', op, … }`；读为 direct，写为 spend（授权映射 `dataset.write`，facts `{ dataset, op }`）；`agentWritable` 的插件数据集写入为 direct。hub 执行时（`#datasetAction`）先 `syncDatasets()`，写入后推送 `changed { kind: 'dataset' }`，`resultCard` 给 `dataset` 卡片。宿主的 `ws_dataset` 自己渲染结果（查询为 `|` 分隔的表格、stats 为一行摘要加分组），不走通用的 1500 字符 JSON 摘要。
+
+**取舍**。修订只在测试里按 XML 结构核对（标准元素与属性、ID 唯一、批注部件齐全），没有在 Word / WPS 里实际打开；页眉页脚、脚注、文本框里的文字不在修改范围内；跨段落的 find 不支持（报 not_found 并提示）。数据集不做表结构的删列与改类型（插件升级只加列）；导出不带 BOM（由客户端保存时加）。
+
 ### 12.7 LLM 参与点与模型可替换（D30）
 
 **系统中只有以下几处调用 LLM，其余全部是确定性代码：**

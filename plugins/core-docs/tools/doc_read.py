@@ -174,17 +174,19 @@ def read_image(path: str, images: str) -> list[dict[str, Any]]:
 def read_docx(path: str) -> list[dict[str, Any]]:
     import docx
     from docx.table import Table
-    from docx.text.paragraph import Paragraph
+
+    from docxrev import q, visible_text
 
     d = docx.Document(path)
     blocks = []
     pi = 0
     ti = 0
+    # 文字按“接受修订后”的样子读：含修订插入（w:ins）的文字，不含删除（w:del）的文字（C5）
     for el in d.element.body.iterchildren():
         tag = el.tag.rsplit("}", 1)[-1]
         if tag == "p":
             pi += 1
-            t = clean(Paragraph(el, d).text)
+            t = clean(visible_text(el))
             if t:
                 blocks.append({"id": f"p{pi}", "text": t})
         elif tag == "tbl":
@@ -192,7 +194,7 @@ def read_docx(path: str) -> list[dict[str, Any]]:
             for ri, row in enumerate(Table(el, d).rows, start=1):
                 cells: list[str] = []
                 for c in row.cells:
-                    ct = clean(c.text)
+                    ct = clean("\n".join(visible_text(p) for p in c._tc.iter(q("p"))))
                     # 合并单元格在 python-docx 里会重复出现：相邻重复的只留一个
                     if not cells or cells[-1] != ct:
                         cells.append(ct)

@@ -77,6 +77,8 @@ export interface PluginView {
   skills: { file: string; title: string; always: boolean; when?: string }[];
   schemas: { id: string; title: string }[];
   templates: { id: string; title: string }[];
+  /** 声明的数据集（P4 C9）。 */
+  datasets?: { id: string; title: string }[];
   settings: NonNullable<PluginManifest['settings']>;
   /** 启用了它的工作区（任务 ID）。 */
   enabledIn: string[];
@@ -229,7 +231,24 @@ export class PluginStore {
       enabledIn: rows.filter((r) => r.plugin === m.id).map((r) => r.task),
     };
     if (m.description !== undefined) v.description = m.description;
+    if (m.datasets !== undefined && m.datasets.length > 0) v.datasets = m.datasets.map((d) => ({ id: d.id, title: d.title }));
     return v;
+  }
+
+  /**
+   * 要建立的插件数据集（P4 C9）：安装的插件，以及至少在一个工作区启用了的内置插件。
+   * readSeed 读插件里的 seed CSV。
+   */
+  declaredDatasets(): { plugin: string; datasets: NonNullable<PluginManifest['datasets']>; readSeed: (file: string) => string }[] {
+    const rows = this.#enabledRows();
+    const out: { plugin: string; datasets: NonNullable<PluginManifest['datasets']>; readSeed: (file: string) => string }[] = [];
+    for (const l of this.#all().values()) {
+      const ds = l.manifest.datasets ?? [];
+      if (ds.length === 0) continue;
+      if (l.builtin && !rows.some((r) => r.plugin === l.manifest.id)) continue;
+      out.push({ plugin: l.manifest.id, datasets: ds, readSeed: (file) => readFileSync(join(l.dir, ...file.split('/')), 'utf8') });
+    }
+    return out;
   }
 
   list(): PluginView[] {

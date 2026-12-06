@@ -235,6 +235,66 @@ export function renderArtifacts(input: object): string {
   return lines.join('\n');
 }
 
+/** 数据集结果（ws_dataset，C9）给模型看的文字：查询结果为表格（| 分隔），超长截断。 */
+export function renderDataset(op: string, result: unknown, maxChars = 24_000): string {
+  const r = (result ?? {}) as Record<string, unknown>;
+  const cell = (v: unknown): string => (v === null || v === undefined ? '' : String(v).replace(/[\r\n|]+/g, ' '));
+  const colLine = (c: { key: string; label: string; type: string; unit?: string }): string => `${c.key}${c.label !== c.key ? `「${c.label}」` : ''}（${c.type}${c.unit === undefined ? '' : `，${c.unit}`}）`;
+  const meta = (d: Record<string, unknown>): string => {
+    const schema = d['schema'] as { columns: { key: string; label: string; type: string; unit?: string }[]; key?: string[] };
+    return (
+      `${String(d['id'])}「${String(d['title'])}」${String(d['rows'])} 行${d['plugin'] === undefined ? '' : `（插件 ${String(d['plugin'])}${d['agentWritable'] === true ? '，可直接写' : ''}）`}` +
+      `${d['description'] === undefined ? '' : `：${String(d['description'])}`}\n  列：${schema.columns.map(colLine).join('、')}${schema.key === undefined ? '' : `\n  主键：${schema.key.join('、')}`}`
+    );
+  };
+  const table = (cols: { key: string; label: string }[], rows: Record<string, unknown>[]): string[] => {
+    const lines = [cols.map((c) => c.key).join(' | ')];
+    let used = lines[0]!.length;
+    for (const row of rows) {
+      const line = cols.map((c) => cell(row[c.key])).join(' | ');
+      if (used + line.length + 1 > maxChars) {
+        lines.push(`…（超出长度，后面 ${rows.length - lines.length + 1} 行没有列出；用 select 少取几列或 limit / offset 分页）`);
+        break;
+      }
+      lines.push(line);
+      used += line.length + 1;
+    }
+    return lines;
+  };
+  switch (op) {
+    case 'list': {
+      const ds = (r['datasets'] ?? []) as Record<string, unknown>[];
+      return ds.length === 0 ? '还没有数据集（可以 create 一个，或请用户在客户端导入 CSV）。' : `数据集 ${ds.length} 个：\n${ds.map(meta).join('\n')}`;
+    }
+    case 'describe': {
+      const d = r['dataset'] as Record<string, unknown>;
+      const schema = d['schema'] as { columns: { key: string; label: string }[] };
+      return [meta(d), '样例：', ...table(schema.columns, (r['sample'] ?? []) as Record<string, unknown>[])].join('\n');
+    }
+    case 'query': {
+      const rows = (r['rows'] ?? []) as Record<string, unknown>[];
+      const offset = Number(r['offset'] ?? 0);
+      const head = `数据集 ${String(r['id'])}：符合条件 ${String(r['total'])} 行${rows.length === 0 ? '' : `，这里是第 ${offset + 1}–${offset + rows.length} 行`}${r['truncated'] === true ? '（还有更多：用 offset 翻页，或加条件）' : ''}`;
+      return rows.length === 0 ? head : [head, ...table((r['columns'] ?? []) as { key: string; label: string }[], rows)].join('\n');
+    }
+    case 'stats': {
+      const f = (v: unknown): string => (typeof v === 'number' ? String(Math.round(v * 10_000) / 10_000) : '—');
+      const line = (s: Record<string, unknown>): string =>
+        `个数 ${String(s['count'])}${Number(s['nulls'] ?? 0) > 0 ? `（另有 ${String(s['nulls'])} 个空值）` : ''}，最小 ${f(s['min'])}，P25 ${f(s['p25'])}，中位数 ${f(s['median'])}，平均 ${f(s['mean'])}，P75 ${f(s['p75'])}，最大 ${f(s['max'])}，标准差 ${f(s['stdev'])}`;
+      const lines = [`数据集 ${String(r['id'])} 列 ${String(r['column'])}${r['unit'] === undefined ? '' : `（${String(r['unit'])}）`}：${line(r)}`];
+      for (const g of (r['groups'] ?? []) as Record<string, unknown>[]) lines.push(`  ${cell(g['group']) || '（空）'}：${line(g)}`);
+      return lines.join('\n');
+    }
+    case 'create':
+      return `已新建数据集 ${meta(r)}`;
+    case 'upsert':
+      return `已写入数据集 ${String(r['id'])}：新增 ${String(r['inserted'])} 行、更新 ${String(r['updated'])} 行，现在共 ${String(r['rows'])} 行。`;
+    case 'delete':
+      return `已从数据集 ${String(r['id'])} 删除 ${String(r['deleted'])} 行，剩 ${String(r['rows'])} 行。`;
+    default:
+      return JSON.stringify(r).slice(0, maxChars);
+  }
+}
 
 /** 交付关卡、规则记忆与触发器（P3，D47）：两种工具集共用的提示。 */
 const WORKSPACE_P3_LINES = [
@@ -244,6 +304,9 @@ const WORKSPACE_P3_LINES = [
   '  用 ws_rule propose 把它整理成一条简短、可执行、以后也适用的规则（text 一两句话，scope 写适用范围，reason 引用用户的原话；演示得来的 source=demonstration），系统会请用户确认；不要为一次性的要求提议规则，同样的规则不要重复提议。',
   '监测与触发：用户要你“文件放进来就处理”“价格表变了就重算”“政策页更新了提醒我”时，用 ws_trigger create（glob：工作区里的文件通配；url：网页，至少每小时一次；tool：插件的检查工具），say 写触发时要做什么。',
   '  触发时系统以 [触发] 开头的通知叫醒你，按 say 与当时的要求处理，需要用户确认的改动走审批或交付关卡，做完一两句话告诉用户。',
+  '数据集：跨项目的参考数据（决算指标库、设备价格库、各省政策参数等）在 ws_dataset 里：先 list / describe 看有哪些列，再 query 取数、stats 对标（同类项目的中位数、四分位），引用时写明数据集与筛选条件。',
+  '  决算入库、价格更新用 upsert（用户不在时会请他确认）；不要把一次性的中间结果写进数据集。',
+  '修改已有文档（评审意见逐条改）：用 core-docs 插件的 docx_revise（Word 修订痕迹 + 批注）、xlsx_patch（Excel 标出改动 + 修改记录）、review_parse / review_reply（拆意见、出回复表）；流程见它的技能文档。',
 ];
 
 /** 工作区对话的系统提示。 */

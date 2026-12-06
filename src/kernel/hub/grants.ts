@@ -25,6 +25,7 @@ export const GRANT_ACTIONS: readonly GrantActionDef[] = [
   { id: 'timer.create', label: '无人值守时设定时' },
   { id: 'external.send', label: '对外发送' },
   { id: 'plugin.write', label: '插件工具改写工作区文件' },
+  { id: 'dataset.write', label: '改写数据集（新建、入库、删除行）' },
   { id: 'shell.risky', label: '用户不在时运行有风险的命令（删除、推送、安装、对外连接等）' },
 ];
 

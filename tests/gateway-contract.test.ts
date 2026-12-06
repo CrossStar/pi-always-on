@@ -713,6 +713,42 @@ test('P3 (D47): artifacts.deliver through gates, rules.* (proposal answered, upd
   await main.call('events.unsubscribe', { subscription: sub.subscription });
 });
 
+test('P4 (D48): datasets.* (plugin-declared with seed, list / get / create / import / export / remove) and ws dataset actions, changed { kind: dataset }', async () => {
+  const fixture = join(root, 'tests', 'fixtures', 'plugins', 'dataset-demo');
+  const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: 'all' });
+  await main.call('plugins.install', { source: fixture });
+  const all = await main.call<{ id: string; rows: number; plugin?: string }[]>('datasets.list', {});
+  const fa = all.find((d) => d.id === 'final-accounts');
+  assert.equal(fa?.rows, 6, 'seed rows imported on install');
+  assert.equal(fa?.plugin, 'dataset-demo');
+  const page = await main.call<{ rows: { project: string }[]; total: number }>('datasets.get', { id: 'final-accounts', where: { province: '江苏' }, orderBy: '-unit_cost', limit: 2 });
+  assert.equal(page.total, 3);
+  assert.deepEqual(page.rows.map((r) => r.project), ['己风电,二期', '甲风电']);
+  await main.call('datasets.create', { id: 'contract-prices', title: '契约价格', schema: { columns: [{ key: 'item', label: '设备', type: 'text' }, { key: 'price', label: '价格', type: 'number', unit: '元/W' }], key: ['item'] } });
+  await main.waitNote((n) => n.method === 'changed' && n.params['kind'] === 'dataset' && n.params['id'] === 'contract-prices');
+  const imp = await main.call<{ inserted: number; updated: number; rows: number }>('datasets.import', { id: 'contract-prices', csv: '设备,价格\n组件,0.9\n逆变器,0.12\n', mode: 'append' });
+  assert.deepEqual([imp.inserted, imp.rows], [2, 2]);
+  const exp = await main.call<{ csv: string; rows: number }>('datasets.export', { id: 'contract-prices' });
+  assert.match(exp.csv, /^设备,价格\r\n组件,0.9\r\n/);
+  await main.callError('datasets.import', { id: 'contract-prices', csv: '设备,价格\n组件,很贵\n' }, /不是合法的数字/);
+  await main.callError('datasets.remove', { id: 'final-accounts' }, /declared by plugin dataset-demo/);
+  // agent 的数据集动作（只读直接做）
+  const host = await uiClient('contract-p4-host');
+  await host.call('agent.hello', { host: 'contract-p4-host', protocol: 1, version: 'test' });
+  const { token } = await host.call<{ token: number }>('agent.attach', {});
+  const st = await host.call<{ status: string; result: { median: number } }>('agent.wsAct', { token, task: taskId, action: { kind: 'dataset', op: 'stats', id: 'final-accounts', column: 'unit_cost', where: { year: { op: '>=', value: 2022 } } } });
+  assert.equal(st.status, 'done');
+  assert.equal(st.result.median, 5100);
+  const w = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'dataset', op: 'upsert', id: 'price-cache', rows: [{ item: '组件', price: 0.88 }] } });
+  assert.equal(w.status, 'done', 'agentWritable plugin datasets are written directly');
+  host.close();
+  await main.call('datasets.remove', { id: 'contract-prices' });
+  await main.call('plugins.remove', { id: 'dataset-demo' });
+  await main.call('datasets.remove', { id: 'final-accounts' });
+  await main.call('datasets.remove', { id: 'price-cache' });
+  await main.call('events.unsubscribe', { subscription: sub.subscription });
+});
+
 test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
   // daemon.shutdown 放在最后：成功路径会关闭 daemon
   const last = await uiClient('contract-shutdown');

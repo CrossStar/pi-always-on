@@ -68,6 +68,10 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'triggers.list',
   'triggers.pause',
   'triggers.resume',
+  // 数据集（P4 C9）：手机只能看与导出；新建、导入、删除只在本人级调用方
+  'datasets.list',
+  'datasets.get',
+  'datasets.export',
 ];
 
 export const PHONE_DENIED = 'not allowed from a phone';

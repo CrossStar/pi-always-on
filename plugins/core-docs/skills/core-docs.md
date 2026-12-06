@@ -5,3 +5,4 @@
 - 一个文件夹里资料多、版本乱时，先用 doc_inventory 盘点：看类别、重复文件（duplicate_of）和新旧版本（version_group、latest），只用最新版本，重复的不要重复处理。
 - 填院内模板：Excel 用 xlsx_fill（单元格 / 命名区域 / 明细行；模板里的公式不覆盖，打开时自动重算），Word 用 docx_fill（{{变量}}、表格重复行）。输出只写到工作区的 输出/ 下。
 - 填完要核对结果时用 xlsx_read 读回；文件刚由程序写出、公式还没有缓存结果时（uncached > 0），用 recalc=true（需要 LibreOffice），否则请用户用 Excel 打开后再读。
+- 修改已有的 Word / Excel（评审意见、用户的修改要求）：Word 用 docx_revise（修订痕迹 + 批注），Excel 用 xlsx_patch（标出改动 + 修改记录表），评审意见用 review_parse 拆条、review_reply 出回复表；评审人标注过的 Word 用 docx_changes 读修订与批注。完整流程见技能文档 skills/评审意见修改.md（ws_skill read）。

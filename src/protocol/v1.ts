@@ -51,7 +51,7 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact', 'plugin', 'rule', 'trigger'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact', 'plugin', 'rule', 'trigger', 'dataset'] as const);
 /** 审批超时策略（W2）。 */
 export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
@@ -564,6 +564,28 @@ export const Rule = Type.Object({
 });
 
 /** 触发器（P3 C8）：watch 为 { glob } / { tool } / { url }，可带 every。 */
+/** 数据集（P4 C9）：用户级、跨工作区；数据在 <home>/datasets/<id>.sqlite。 */
+export const DatasetColumn = Type.Object({ key: Str, label: Str, type: Lits(['text', 'number', 'date', 'bool'] as const), unit: Opt(Str) });
+export const DatasetSchema = Type.Object({ columns: Type.Array(DatasetColumn), key: Opt(StrList) });
+export const DatasetValue = Type.Union([Str, Type.Number(), Bool, Type.Null()]);
+export const Dataset = Type.Object({
+  id: Str,
+  title: Str,
+  description: Opt(Str),
+  /** 声明它的插件；插件在时不能删除。 */
+  plugin: Opt(Str),
+  /** agent 写入不用审批（插件声明）。 */
+  agentWritable: Bool,
+  schema: DatasetSchema,
+  rows: Int,
+  createdAt: Ms,
+  updatedAt: Ms,
+  createdBy: Str,
+});
+/** 结构化的条件：{ 列: 值 | 值数组（in）| { op: = != > < >= <= like in, value } | [条件…] }。 */
+const DatasetWhere = OpenObject;
+const DatasetOrderBy = Type.Union([Str, StrList]);
+
 export const Trigger = Type.Object({
   id: Str,
   task: Str,
@@ -680,6 +702,23 @@ const WsAction = Type.Union([
   Type.Object({ kind: Type.Literal('trigger.create'), title: Str, watch: OpenObject, say: Str }),
   Type.Object({ kind: Type.Literal('trigger.list') }),
   Type.Object({ kind: Type.Literal('trigger.remove'), id: Str }),
+  // 数据集（P4 C9）
+  Type.Object({
+    kind: Type.Literal('dataset'),
+    op: Lits(['list', 'describe', 'query', 'stats', 'create', 'upsert', 'delete'] as const),
+    id: Opt(Str),
+    where: Opt(DatasetWhere),
+    select: Opt(StrList),
+    orderBy: Opt(DatasetOrderBy),
+    limit: Opt(Int),
+    offset: Opt(Int),
+    rows: Opt(Type.Array(OpenObject)),
+    title: Opt(Str),
+    description: Opt(Str),
+    schema: Opt(OpenObject),
+    column: Opt(Str),
+    groupBy: Opt(Str),
+  }),
 ]);
 /** 工作区 agent 的模型（D46）。 */
 export const ThinkingLevel = Lits(['off', 'minimal', 'low', 'medium', 'high'] as const);
@@ -729,6 +768,8 @@ export const Plugin = Type.Object({
   skills: Type.Array(Type.Object({ file: Str, title: Str, always: Bool, when: Opt(Str) })),
   schemas: Type.Array(Type.Object({ id: Str, title: Str })),
   templates: Type.Array(Type.Object({ id: Str, title: Str })),
+  /** 插件声明的数据集（P4 C9；装上 / 启用时建立，见 datasets.list）。 */
+  datasets: Opt(Type.Array(Type.Object({ id: Str, title: Str }))),
   settings: Type.Array(PluginSetting),
   /** 启用了它的工作区（任务 ID）。 */
   enabledIn: StrList,
@@ -981,6 +1022,21 @@ export const METHODS = {
   'triggers.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Bool, id: Str })),
   'triggers.pause': m(Type.Object({ id: Str }), Trigger),
   'triggers.resume': m(Type.Object({ id: Str }), Trigger),
+  // 数据集（P4 C9）：list / get / export 手机也可；create / import / remove 只限本人级
+  'datasets.list': m(Empty, Type.Array(Dataset), '所有数据集（用户建的与插件声明的）；变化推送 changed { kind: "dataset", id }'),
+  'datasets.get': m(
+    Type.Object({ id: Str, limit: Opt(Int), offset: Opt(Int), where: Opt(DatasetWhere), orderBy: Opt(DatasetOrderBy) }),
+    Type.Object({ dataset: Dataset, rows: Type.Array(Type.Record(Type.String(), DatasetValue)), total: Int, offset: Int, limit: Int }),
+    '一页行（limit 默认 200、最多 2000）；where 为结构化条件；orderBy 为 "列"、"-列"（倒序）或数组',
+  ),
+  'datasets.create': m(Type.Object({ id: Str, title: Str, description: Opt(Str), schema: DatasetSchema }), Dataset, 'id 为小写字母开头的标识符；schema.key 为主键列（导入 / 写入时按它更新已有行）'),
+  'datasets.import': m(
+    Type.Object({ id: Str, path: Opt(Str), csv: Opt(Str), mode: Opt(Lits(['append', 'replace'] as const)) }),
+    Type.Object({ id: Str, inserted: Int, updated: Int, rows: Int }),
+    'CSV（表头为列 key、列名或“列名（单位）”；UTF-8 或 GB18030）：path 为 hub 机器上的绝对路径，或 csv 直接给文字；append（默认，有主键时按主键更新）/ replace（先清空）；任何一行不合格整批不导入',
+  ),
+  'datasets.export': m(Type.Object({ id: Str, where: Opt(DatasetWhere) }), Type.Object({ id: Str, csv: Str, rows: Int }), 'CSV 文字（表头为列名，CRLF 换行，不带 BOM；存成文件给 Excel 打开时请加 UTF-8 BOM）'),
+  'datasets.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Bool, id: Str }), '插件声明的数据集在插件还在时不能删除（-32009）'),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
   // 工作区 agent 的模型（D46，本人级：手机不能调用）
   'agent.model.get': m(Empty, AgentModelInfo, '工作区 agent 用的模型：inherited 为 true 时沿用 docs 模型；thinkingAuto 为 true 时 thinking 是默认值（推理模型 medium，其余 off）；legacy 表示 config.json 里有 hub.agent.models，这里改不了'),
@@ -1283,7 +1339,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo, DocsProvider, ModelApi,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
-  ArtifactType, ChartSpec, CellSource, TableData, FileData, GateResult, Artifact, DeliverResult, Rule, Trigger,
+  ArtifactType, ChartSpec, CellSource, TableData, FileData, GateResult, Artifact, DeliverResult, Rule, Trigger, DatasetColumn, DatasetSchema, Dataset,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

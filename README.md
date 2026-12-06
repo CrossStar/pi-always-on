@@ -378,6 +378,7 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
   "schemas": [{ "id": "params", "title": "参数表", "file": "schemas/params.json" }],
   "templates": [{ "id": "estimate", "title": "估算表", "file": "templates/估算表.xlsx", "map": "templates/估算表.map.json" }],
   "gates": […], "triggers": […],                       // 交付关卡与触发器（P3，见 4.16）
+  "datasets": [{ "id": "final-accounts", "title": "决算指标库", "schema": { "columns": […], "key": ["project"] }, "seed": "data/x.csv" }],  // 数据集（P4，见 4.17）
   "settings": [{ "key": "province", "title": "项目所在省", "type": "string" }] }   // type：string / number / boolean / enum（配 options）
 ```
 
@@ -462,6 +463,46 @@ ao-desk `design/plugins.md` §3 C6–C8。三件事都只用已有的审批、�
 第一次检查只建基线。变化时：对话里一张 `trigger` 卡片（`{ trigger, title, summary, kind, plugin? }`），并以“[触发] 标题：摘要” + `say` 叫醒工作区 agent（计入没有你的消息时的连续自动叫醒上限，每天的唤醒上限与预算照常）；同一变化只触发一次；agent 还没处理上一次触发时这个触发器不再检查，之后的变化合并到下一次。没有启用工作区 agent 时改为通知你。网关：`triggers.list { task? }`、`triggers.pause / resume { id }`（手机也可）、`triggers.create`、`triggers.remove`（本人级；插件声明的不能删）；变化推送 `changed { kind: 'trigger' }`。
 
 **客户端怎么显示**：产出上显示 `status` 与 `gate` 徽标（草稿 / 已交付 / 关卡不通过 / 仍然交付），`gate` 卡片可展开为 `artifacts.get` 的 `gates`（每道关卡、每一项的结论与依据）；“交代”页的“工作规则”一组列 `rules.list`，提议中的显示接受 / 改写 / 拒绝；触发器列表显示上次检查、上次触发与错误。
+
+### 4.17 修改已有文档与数据集（D48）
+
+ao-desk `design/plugins.md` §3 C5、C9。
+
+**修改已有文档**（内置插件 core-docs 0.2.0 的新工具，agent 里为 `core_docs__<工具>`；依赖同 4.15，固定版本）：
+
+| 工具 | 输入 → 输出 | 风险 |
+|---|---|---|
+| `docx_revise` | `{ path, out?, inPlace?, edits: [{ find, replace, occurrence?: N \| "all", where?: { heading?, after?, paragraph? }, comment? }], author?: "ao agent", initials?, trackChanges?: true }` → `{ out, backup?, track_changes, author, applied, comments, edits: [{ index, status: applied \| not_found \| ambiguous \| unchanged, count, location?: { paragraph, heading?, offset, text }, locations?, hint? }] }` | write |
+| `docx_changes` | `{ path, maxItems? }` → `{ changes: [{ type: insert \| delete \| format, id, author, date, text, paragraph, heading? }], comments: [{ id, author, initials?, date, text, anchor, paragraph?, heading? }], counts, authors, truncated }` | read |
+| `xlsx_patch` | `{ path, out?, inPlace?, changes: [{ sheet?, cell, value, note? }], highlight?: true, log?: true }` → `{ out, backup?, changed: [{ sheet, cell, old, old_value?, new, note? }], skipped, log_sheet? }` | write |
+| `review_parse` | `{ path, maxItems? }`（.docx / .xlsx / .txt / .md）→ `{ style, count, comments: [{ id, text, page?, section?, source }], truncated }` | read |
+| `review_reply` | `{ comments?: [{ id?, text, page?, section? }] \| path?, changes: [{ comment: id \| 序号, action, note?, location?, before?, after? }], out?, title?, project? }` → `{ xlsx, docx, rows, unhandled, counts }` | write |
+
+- **修订痕迹**：每处修改是标准的 WordprocessingML 修订——`<w:del w:id w:author w:date><w:r><w:delText>…` 加 `<w:ins w:id w:author w:date><w:r>…<w:t>…`（ID 接在文档已有的 ID 之后，日期为 UTC `YYYY-MM-DDTHH:MM:SSZ`），Word / WPS 显示为修订、可逐条接受或拒绝，ao-desk 的 Word 预览（docx-preview `renderChanges`）显示为绿色插入、红色删除。`find` 是一个段落里的原文，可以跨格式不同的几个 run（先把涉及的 run 拆成单一内容，再按字符位置切开）；只把真正不同的部分标为修订（共同的开头和结尾按词边界保留，例如“100”→“120”整体替换而不是只换一个数字）；新文字沿用第一个被改动的 run 的格式（rPr）。表格单元格、内容控件、超链接、已有修订里的文字都能改；图片、域代码等是边界，匹配不能跨过它们；删除线里的文字不参与匹配。
+- **定位**：段落锚点与 doc_read 相同（正文 `p12`；表格单元格里的段落 `t2r3c1p1`，`where.paragraph: "t2r3"` 指整行）；`where.heading` 只在标题文字包含它的章节里找（样式 Heading N / 标题 N 或大纲级别）；`where.after` 只在包含这段文字的第一个段落之后找。找到多处又没给 `occurrence` 时不改（`ambiguous`，列出位置）；找不到时 `not_found`，忽略空白与全角半角能找到时 `hint` 指出段落。
+- **批注**：`edits[].comment` 给这处修改加 Word 批注（python-docx 建 `comments.xml`、关系与内容类型；范围 `commentRangeStart` / `commentRangeEnd` 包住删除与插入，后面跟 `commentReference`）。
+- **输出**：默认 `输出/<原名>-修订.docx` / `输出/<原名>-修改.xlsx`（只能在 `输出/` 或 `outputs/` 下，重名加序号），原文件不动；`inPlace: true` 改原文件并先复制 `<原名>.bak`。`trackChanges: false` 直接改文字。
+- **Excel**：openpyxl 打开（`.xlsm` 保留宏），其他公式、样式、合并单元格保留，改过的单元格加浅黄底纹（`FFF2CC`，其余格式不变），“修改记录”表（没有就新建，有就追加）记 工作表、单元格、原值、新值、说明、时间；原值为公式时 `old_value` 是文件里缓存的结果。工作簿设为打开时重算（openpyxl 不写公式缓存）。
+- **doc_read 读修订稿**：Word 里有修订时按接受修订后的文字读（插入的算、删除的不算）；`docx_changes` 列出修订与批注（评审人在 Word 里标注过的文档）。
+- **评审意见**：`review_parse` 先找意见表（表头含“意见 / 问题 / 内容”，“序号 / 页码 / 章节”列可选），否则按编号拆文字（1. / 1、/ （1）/ ① / 第1条；“一、”作章节；紧跟一条且从 1 开始的另一种编号视为它的小项；页码取“第 12 页 / P.12 / 12 页”）。`review_reply` 只排版：序号、评审意见、处理情况（action + 说明）、修改位置、修改前、修改后，同时生成 `.xlsx`（表头加粗底纹、冻结、横向）与 `.docx`（横向、表头每页重复）；没对应修改的意见标“（待处理）”并列在 `unhandled`。
+- **技能文档**：`skills/评审意见修改.md`（不常驻，列在插件说明里，`ws_skill read` 读）：review_parse → doc_read 定位 → docx_revise（修订 + 批注）→ xlsx_patch → 需要时重算 → review_reply → `ws_artifact file` 交付。
+
+**数据集**（hub 侧、用户级、跨工作区）：决算指标库、设备价格库、各省政策参数表这类参考数据。
+
+- **存储**：登记表 `datasets` 在 `hub.db`（`{ id, title, description?, plugin?, agentWritable, schema, rows, createdAt, updatedAt, createdBy }`），数据在 `<home>/datasets/<id>.sqlite`（node:sqlite，WAL）。`schema = { columns: [{ key, label, type: text | number | date | bool, unit? }], key?: [列…] }`：列 key 为字母（可中文）开头的标识符，不区分大小写唯一；`key` 为主键列（upsert 与导入按它更新已有行，主键列不能为空）。取值按列类型规整：数字（去千分位，`12%` 为 0.12）、日期（`2024/6/3` → `2024-06-03`，也接受 `2024-06`、`2024`）、是否（是 / 否、true / false、1 / 0）；不合格时整批不写，错误指出行与列。
+- **插件声明**：`plugin.json` 的 `datasets: [{ id, title, description?, schema, seed?: "data/x.csv", agentWritable? }]`（清单校验同其他字段）。安装的插件、以及至少在一个工作区启用了的内置插件，在 hub 启动、`plugins.install`、`plugins.enable` 时建立（第一次建立时导入 seed）；插件升级加的列会补上；同 id 已被用户或别的插件占用时不动（记日志）。插件还在时不能删除它声明的数据集。
+- **agent 工具 `ws_dataset`**（pi 与 classic 两种工具集都有）：`{ op: list | describe | query | stats | create | upsert | delete, id?, where?, select?, orderBy?, limit?, offset?, column?, groupBy?, rows?, title?, description?, columns?, key?, cite? }`。查询是结构化的，不接受 SQL：`where` 为 `{ 列: 值 }`（相等，null 为空）、`{ 列: [值…] }`（in）、`{ 列: { op, value } }`（op 为 `= != > < >= <= like in`；like 不含 `%` 时按包含）或同一列的条件数组（范围）；`orderBy` 为 `"列"`、`"-列"`、`"列 desc"` 或数组；`limit` 默认 200、最多 2000。`stats { column, where?, groupBy? }` 给数字列的个数、空值数、最小、P25、中位数、平均、P75、最大、标准差（分位数同 Excel PERCENTILE.INC），`groupBy` 时按组（最多 50 组）——用于对标。结果以文字表格交给模型（≤ 24000 字符）。
+- **风险**：list / describe / query / stats 直接做；create / upsert / delete 同 spend——用户在场、引用了用户刚说的话（cite）、或有授权 `dataset.write`（“改写数据集（新建、入库、删除行）”）时直接做，否则发审批卡（批准后执行）；插件声明 `agentWritable: true` 的数据集写入直接做（新建仍要确认）。delete 必须带 where。写入在对话里记一张 `dataset` 卡片 `{ type: 'dataset', dataset, op, inserted?, updated?, deleted?, rows }`。
+- **网关**（list / get / export 手机也可；create / import / remove 只限本人级，手机 -32003）：
+  - `datasets.list {}` → `Dataset[]`；
+  - `datasets.get { id, limit?, offset?, where?, orderBy? }` → `{ dataset, rows, total, offset, limit }`；
+  - `datasets.create { id, title, description?, schema }` → `Dataset`；
+  - `datasets.import { id, path? | csv?, mode?: append | replace }` → `{ id, inserted, updated, rows }`（CSV 表头为列 key、列名或“列名（单位）”；UTF-8 或 GB18030；`path` 为 hub 机器上的绝对路径；append 时空单元格不覆盖原值；≤ 32 MB、20 万行）；
+  - `datasets.export { id, where? }` → `{ id, csv, rows }`（表头为列名，CRLF，不带 BOM——存文件给 Excel 时加 UTF-8 BOM）；
+  - `datasets.remove { id }` → `{ ok, id }`（插件声明的、插件还在时 -32009）；
+  - 变化推送 `changed { kind: 'dataset', id }`。
+
+**客户端怎么显示**：Word 预览打开 `renderChanges` 显示修订（插入 / 删除）与批注；`plugin-tool` 卡片之外，回复表与修订稿作为 `file` 产出展示。“设置 › 数据”列 `datasets.list`，点开用 `datasets.get` 分页看行（列名后带单位），可导入 CSV（`datasets.import`）、导出（`datasets.export`，加 BOM 保存）、删除；收到 `changed { kind: 'dataset' }` 时刷新。对话里的 `dataset` 卡片显示入库 / 删除了几行。
 
 ## 5. 速查
 
@@ -642,6 +683,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 文件产出（D43）：`ws_artifact` 生成 docx / xlsx / pptx（自写 OOXML + ZIP）、展示文件夹里已有的文件（`exec.fileReadBase64`，≤ 8 MB） | ✅ 生成器结构与 XML 检查、CJK、数字、越界与上限、经中继读 5 MB 文件与写回 docx、契约；装有 LibreOffice 时转 PDF（否则跳过；开发时用 LibreOffice 7 转换并目检过三种样例） |
 | pi 工具集（D46）：工作区 agent 的 read / bash / edit / write / grep / find / ls / web_search / web_fetch（`exec.agent.*` 原语，本机 / ssh / 中继）、bash 分级与审批（授权 `shell.risky`）、SSRF 防护、`agent.model.get/set` 与默认 thinking | ✅ 分级器、原语、web（DuckDuckGo 样例页、本地 HTTP 服务、SSRF）单元测试；faux 模型端到端（读改写、命令、越界、审批批准 / 拒绝、授权、web_fetch、thinking=medium 到 pi-ai）；经中继的电脑上读写、大文件与命令；契约；**未连真实搜索服务与真实厂商的 thinking 参数** |
 | P3 交付关卡、规则记忆、监测与触发（D47，§4.16）：工具 / 模型清单关卡、“仍然交付”审批、规则提议与系统提示、文件 / 插件工具 / 网址触发器（`exec.agent.fs.snapshot`） | ✅ 单元、契约与 faux 模型端到端（关卡拦截与放行、清单检查、规则进提示与停用、触发叫醒一次、阈值、ETag 与 SSRF、连续叫醒上限）；中继电脑上的文件触发；**未连真实厂商** |
+| P4 修改已有文档与数据集（D48，§4.17）：docx_revise（修订 + 批注）/ docx_changes / xlsx_patch / review_parse / review_reply；数据集（`<home>/datasets/*.sqlite`、插件声明与 seed、`ws_dataset` 结构化查询与 stats、`datasets.*`、`dataset.write` 授权） | ✅ Python 工具测试（跨 run 的修订 XML、表格单元格、批注部件、not_found / ambiguous、修订稿续改、xlsx 公式保留与修改记录、意见拆条、回复表两种格式）；数据集单元、清单、风险判定（审批 / 授权 / cite / agentWritable）、手机只读、契约；faux 模型端到端（经插件工具在本机 exec 上修订 Word、ws_dataset 对标）；**生成的 docx 未用 Word / WPS / LibreOffice 实际打开核对** |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |

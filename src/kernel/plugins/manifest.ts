@@ -7,12 +7,14 @@
 //   - schemas、templates 的 id 唯一，schema 文件与模板映射是合法 JSON；settings 的 key 唯一、类型与默认值一致；
 //   - gates（交付前检查关卡，P3 C6）：id、title、on（'deliver' 或 'deliver:<键>'，键为产出类型、文件扩展名或交付时给的标签）、
 //     check 为 { tool: 同一插件的工具名 } 或 { llm: 'skills/<清单>.md' }、block；
-//   - triggers（监测与触发，P3 C8）：id、title、watch 为 { glob }（别名 file）/ { tool, every? } / { url, every? }、say。
+//   - triggers（监测与触发，P3 C8）：id、title、watch 为 { glob }（别名 file）/ { tool, every? } / { url, every? }、say；
+//   - datasets（跨项目数据集，P4 C9）：id、title、schema（列与主键）、可选 seed（插件里的 .csv）、description、agentWritable。
 // 出错时抛 PluginError，message 列出全部问题（每条带字段路径），便于插件作者一次改完。
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { checkDatasetSchema, DATASET_ID, type DatasetSchema } from '../datasets/schema.ts';
 
 export const MANIFEST_FILE = 'plugin.json';
 export const PLUGIN_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -134,6 +136,17 @@ export interface PluginTrigger {
   say: string;
 }
 
+/** 插件声明的数据集（P4 C9）：装上 / 启用时建立，seed 为插件里的 CSV（第一次建立时导入）。 */
+export interface PluginDataset {
+  id: string;
+  title: string;
+  description?: string;
+  schema: DatasetSchema;
+  seed?: string;
+  /** agent 写这个数据集不用审批（例如插件自己维护的缓存表）。 */
+  agentWritable?: boolean;
+}
+
 export interface PluginManifest {
   id: string;
   name: string;
@@ -145,6 +158,7 @@ export interface PluginManifest {
   templates?: PluginTemplate[];
   gates?: PluginGate[];
   triggers?: PluginTrigger[];
+  datasets?: PluginDataset[];
   settings?: PluginSetting[];
 }
 
@@ -156,7 +170,7 @@ export class PluginError extends Error {
   }
 }
 
-const TOP_KEYS = new Set(['id', 'name', 'version', 'description', 'skills', 'tools', 'schemas', 'templates', 'gates', 'triggers', 'settings']);
+const TOP_KEYS = new Set(['id', 'name', 'version', 'description', 'skills', 'tools', 'schemas', 'templates', 'gates', 'triggers', 'datasets', 'settings']);
 const TOOL_KEYS = new Set(['name', 'title', 'description', 'run', 'input', 'output', 'risk', 'timeoutSec']);
 
 function isObj(v: unknown): v is Record<string, unknown> {
@@ -446,6 +460,34 @@ export function validateManifest(raw: unknown, dir: string): PluginManifest {
       const parsed = parseWatch(g['watch'], (w) => (toolNames.has(w) ? undefined : `不是本插件的工具（有：${[...toolNames].join('、') || '无'}）`));
       if (typeof parsed === 'string') p.push(`${at}.watch ${parsed}`);
       out.triggers!.push({ id: String(g['id']), title: typeof g['title'] === 'string' ? g['title'] : String(g['id']), watch: typeof parsed === 'string' ? { glob: '' } : parsed, say: String(g['say'] ?? '') });
+    });
+  }
+
+  const datasets = list('datasets');
+  if (datasets !== undefined) {
+    out.datasets = [];
+    const ids = new Set<string>();
+    datasets.forEach((g, i) => {
+      const at = `datasets[${i}]`;
+      if (!isObj(g)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(g)) if (!['id', 'title', 'description', 'schema', 'seed', 'agentWritable'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      if (typeof g['id'] !== 'string' || !DATASET_ID.test(g['id'])) p.push(`${at}.id 必须是小写字母开头的标识符（小写字母、数字、_ 与 -，≤ 60 字符）`);
+      else if (ids.has(g['id'])) p.push(`${at}.id ${g['id']} 重复`);
+      ids.add(String(g['id']));
+      if (!str(g['title'], 120)) p.push(`${at}.title 必须是非空字符串（≤ 120 字符）`);
+      if (g['description'] !== undefined && !str(g['description'], 2_000)) p.push(`${at}.description 必须是非空字符串（≤ 2000 字符）`);
+      const sc = checkDatasetSchema(g['schema'], `${at}.schema`);
+      p.push(...sc.problems);
+      if (g['seed'] !== undefined) {
+        const prob = pluginPathProblem(dir, g['seed'], { exts: /\.csv$/i });
+        if (prob !== undefined) p.push(`${at}.seed ${prob}`);
+      }
+      if (g['agentWritable'] !== undefined && typeof g['agentWritable'] !== 'boolean') p.push(`${at}.agentWritable 必须是布尔值`);
+      const ds: PluginDataset = { id: String(g['id']), title: String(g['title'] ?? ''), schema: sc.schema };
+      if (typeof g['description'] === 'string') ds.description = g['description'];
+      if (typeof g['seed'] === 'string') ds.seed = g['seed'];
+      if (g['agentWritable'] === true) ds.agentWritable = true;
+      out.datasets!.push(ds);
     });
   }
 

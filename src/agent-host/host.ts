@@ -39,7 +39,7 @@ import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
@@ -910,6 +910,67 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  const DatasetColumnParam = obj({
+    key: str({ maxLength: 60, description: '列标识：字母（可为中文）开头，字母数字与 _，例如 capacity_mw 或 装机容量' }),
+    label: opt(str({ maxLength: 120, description: '列名（给人看）' })),
+    type: oneOf(['text', 'number', 'date', 'bool'], { description: 'text 文字；number 数字；date 日期（2024-06-30、2024-06 或 2024）；bool 是 / 否' }),
+    unit: opt(str({ maxLength: 40, description: '单位，例如 元/kW、MW、万元' })),
+  });
+  const DatasetParams = obj({
+    op: oneOf(['list', 'describe', 'query', 'stats', 'create', 'upsert', 'delete'], {
+      description: 'list：列出数据集；describe：表结构与样例；query：按条件查行；stats：数字列的分布（对标）；create：新建（要 schema）；upsert：写入行（有主键时按主键更新）；delete：按条件删行',
+    }),
+    id: opt(str({ maxLength: 60, description: '数据集 id（list 之外都要）' })),
+    where: opt(
+      map(unknown(), {
+        description: '条件（各列之间为“且”）：{ 列: 值 } 相等；{ 列: [值…] } 其中之一；{ 列: { op: ">=", value: 2020 } }，op 为 = != > < >= <= like in；同一列多个条件写成数组 [{op,value},{op,value}]',
+      }),
+    ),
+    select: opt(arr(str({ maxLength: 60 }), { maxItems: 50, description: 'query：只取这些列' })),
+    orderBy: opt(arr(str({ maxLength: 80 }), { maxItems: 5, description: 'query：排序，例如 ["-单位造价"]（- 为倒序）或 ["年份 desc"]' })),
+    limit: opt(int({ minimum: 1, maximum: 2000, description: 'query：最多返回几行（默认 200）' })),
+    offset: opt(int({ minimum: 0 })),
+    column: opt(str({ maxLength: 60, description: 'stats：数字列' })),
+    groupBy: opt(str({ maxLength: 60, description: 'stats：按这一列分组（例如 省份）' })),
+    rows: opt(arr(map(unknown()), { maxItems: 5000, description: 'upsert：每行 { 列: 值 }；有主键时主键列必填，只改给出的列' })),
+    title: opt(str({ maxLength: 120, description: 'create：数据集名称' })),
+    description: opt(str({ maxLength: 2000, description: 'create：说明（口径、来源）' })),
+    columns: opt(arr(DatasetColumnParam, { maxItems: 200, description: 'create：列' })),
+    key: opt(arr(str({ maxLength: 60 }), { maxItems: 8, description: 'create：主键列（upsert 按它们匹配已有行），例如 ["项目名称"]' })),
+    cite: CiteParam,
+  });
+  const wsDataset = defineTool({
+    name: 'ws_dataset',
+    description:
+      '数据集（跨项目、用户级，例如决算指标库、设备价格库、各省政策参数表）：list / describe / query / stats 只读，直接做；create / upsert / delete 会改数据：用户不在且没有授权（dataset.write）时变成审批。' +
+      '查询是结构化的（where / select / orderBy），不写 SQL；对标用 stats（个数、最小、最大、平均、中位数、四分位）。',
+    parameters: DatasetParams,
+    async execute(args, api) {
+      const task = wsTaskOf(api);
+      if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+      const action: WsAction = {
+        kind: 'dataset',
+        op: args.op as 'list',
+        ...(args.id === undefined ? {} : { id: args.id }),
+        ...(args.where === undefined ? {} : { where: args.where as Record<string, unknown> }),
+        ...(args.select === undefined ? {} : { select: args.select }),
+        ...(args.orderBy === undefined ? {} : { orderBy: args.orderBy }),
+        ...(args.limit === undefined ? {} : { limit: args.limit }),
+        ...(args.offset === undefined ? {} : { offset: args.offset }),
+        ...(args.column === undefined ? {} : { column: args.column }),
+        ...(args.groupBy === undefined ? {} : { groupBy: args.groupBy }),
+        ...(args.rows === undefined ? {} : { rows: args.rows as Record<string, unknown>[] }),
+        ...(args.title === undefined ? {} : { title: args.title }),
+        ...(args.description === undefined ? {} : { description: args.description }),
+        ...(args.columns === undefined ? {} : { schema: { columns: args.columns, ...(args.key === undefined ? {} : { key: args.key }) } }),
+      };
+      const c = args.cite;
+      const r = await hub.wsAct({ task, action, ...(c === undefined ? {} : { cite: { message: c.message, quote: c.quote } }) });
+      if (r.status === 'done') return text(renderDataset(args.op, r.result));
+      return text(`${r.text}${r.via === undefined ? '' : `（依据：${r.via}）`}`, r.status === 'denied' || r.status === 'failed');
+    },
+  });
+
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
   // pi 工具集（D46）：read / bash / edit / write / grep / find / ls / web_search / web_fetch，经 hub 在工作区所在的机器上执行
@@ -928,7 +989,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       }, context);
     },
   });
-  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill, wsRule, wsTrigger] as unknown as ToolRegistration[];
+  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill, wsRule, wsTrigger, wsDataset] as unknown as ToolRegistration[];
   const wsClassicTools: ToolRegistration[] = [wsFiles as unknown as ToolRegistration, ...wsDomainTools.slice(0, 3), wsWrite as unknown as ToolRegistration, ...wsDomainTools.slice(3)];
   /** 扩展里登记两种模式的全部工具；每个对话用 tools 过滤出本模式的（classic 去掉 pi 工具，pi 去掉 ws_files / ws_write）。 */
   const wsOwnTools: ToolRegistration[] = [...wsClassicTools, ...piTools];

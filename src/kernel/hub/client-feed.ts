@@ -8,7 +8,7 @@ import { RpcError, RpcErrorCode, type RpcPeer } from '../rpc/peer.ts';
 import { isTaskId } from './store.ts';
 
 export type SubscriptionScope = 'all' | { task: string } | { job: string };
-export type ChangedKind = 'job' | 'task' | 'approval' | 'matrix' | 'agent' | 'peer' | 'grant' | 'extension' | 'artifact' | 'plugin' | 'rule' | 'trigger';
+export type ChangedKind = 'job' | 'task' | 'approval' | 'matrix' | 'agent' | 'peer' | 'grant' | 'extension' | 'artifact' | 'plugin' | 'rule' | 'trigger' | 'dataset';
 
 interface Subscription {
   id: string;

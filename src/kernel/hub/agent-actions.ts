@@ -47,6 +47,7 @@ import {
 import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
 import { failureLines, type DeliverResult } from './gates.ts';
 import type { AgentPluginView, PluginStore } from '../plugins/store.ts';
+import type { DatasetStore } from '../datasets/store.ts';
 import { schemaErrors, type ToolRunResult } from '../plugins/runtime.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
@@ -130,9 +131,30 @@ export type WsAction =
   | { kind: 'trigger.create'; title: string; watch: Record<string, unknown>; say: string }
   | { kind: 'trigger.list' }
   | { kind: 'trigger.remove'; id: string }
+  /** 数据集（C9）：list / describe / query / stats 只读；create / upsert / delete 同 spend（插件声明 agentWritable 的直接做）。 */
+  | {
+      kind: 'dataset';
+      op: DatasetOp;
+      id?: string;
+      where?: Record<string, unknown>;
+      select?: string[];
+      orderBy?: string | string[];
+      limit?: number;
+      offset?: number;
+      rows?: Record<string, unknown>[];
+      title?: string;
+      description?: string;
+      schema?: Record<string, unknown>;
+      column?: string;
+      groupBy?: string;
+    }
   | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string }
   /** 运行本工作区启用的插件工具（D44）：read / compute 直接做，write 同 spend（在场、cite、授权 plugin.write、否则审批）。 */
   | { kind: 'plugin.tool'; plugin: string; tool: string; input: Record<string, unknown> };
+
+export type DatasetOp = 'list' | 'describe' | 'query' | 'stats' | 'create' | 'upsert' | 'delete';
+export const DATASET_OPS: readonly DatasetOp[] = ['list', 'describe', 'query', 'stats', 'create', 'upsert', 'delete'];
+const DATASET_WRITES: readonly DatasetOp[] = ['create', 'upsert', 'delete'];
 
 export type WsKind = WsAction['kind'];
 export const WS_KINDS: readonly WsKind[] = [
@@ -153,6 +175,7 @@ export const WS_KINDS: readonly WsKind[] = [
   'trigger.create',
   'trigger.list',
   'trigger.remove',
+  'dataset',
 ];
 
 /** 引用的用户消息：ID 与原文片段。 */
@@ -190,6 +213,8 @@ export interface WorkspaceHub {
   readonly artifacts: ArtifactStore;
   /** 插件（D44）。 */
   readonly plugins: PluginStore;
+  /** 数据集（C9）。 */
+  readonly datasets: DatasetStore;
   workspaceExec(task: string): string;
   /** exec 名是否指本机（V4）。 */
   isLocalExec(name: string): boolean;
@@ -749,6 +774,29 @@ export class WorkspaceActions {
         if (this.#hub.triggerTask(id) !== t.id) throw bad(`unknown trigger ${id} in this workspace; use ws_trigger list`);
         return { gate: 'direct', risk: 'reversible', action: { type: 'trigger.remove', ws, id }, title: `删除触发器 ${id}`, evidence: [] };
       }
+      case 'dataset': {
+        const op = a.op;
+        if (!DATASET_OPS.includes(op)) throw bad(`op must be one of ${DATASET_OPS.join(', ')}`);
+        const action: Record<string, unknown> = { type: 'dataset', ws, owner: t.id, user: t.user, op };
+        for (const k of ['id', 'where', 'select', 'orderBy', 'limit', 'offset', 'rows', 'title', 'description', 'schema', 'column', 'groupBy'] as const) {
+          if (a[k] !== undefined) action[k] = a[k];
+        }
+        if (op !== 'list' && (typeof a.id !== 'string' || a.id.trim() === '')) throw bad(`${op} needs id (ws_dataset list shows the datasets)`);
+        const id = typeof a.id === 'string' ? a.id.trim() : '';
+        if (!DATASET_WRITES.includes(op)) return { gate: 'direct', risk: 'read', action, title: op === 'list' ? '列出数据集' : `读数据集 ${id}`, evidence: [] };
+        const d = op === 'create' ? undefined : this.#hub.datasets.get(id);
+        if (op !== 'create' && d === undefined) throw bad(`没有数据集 ${id}（ws_dataset list 查看已有的）`);
+        if (op === 'upsert' && (!Array.isArray(a.rows) || a.rows.length === 0)) throw bad('upsert needs rows: [{ 列: 值 }]');
+        if (op === 'delete' && (a.where === undefined || Object.keys(a.where).length === 0)) throw bad('delete needs where');
+        if (op === 'create' && (typeof a.title !== 'string' || a.schema === undefined)) throw bad('create needs title and schema: { columns: [{ key, label, type: text|number|date|bool, unit? }], key?: [列…] }');
+        const name = d === undefined ? id : `「${d.title}」（${id}）`;
+        const title =
+          op === 'create' ? `新建数据集 ${id}「${String(a.title)}」` : op === 'upsert' ? `写入数据集${name}：${a.rows!.length} 行` : `删除数据集${name}里符合条件的行：${JSON.stringify(a.where).slice(0, 200)}`;
+        const evidence = op === 'upsert' ? [JSON.stringify(a.rows!.slice(0, 5)).slice(0, 600) + (a.rows!.length > 5 ? ` …（共 ${a.rows!.length} 行）` : '')] : [title];
+        // 插件声明 agentWritable 的数据集：直接写（插件自己维护的表）
+        if (d?.agentWritable === true && op !== 'create') return { gate: 'direct', risk: 'reversible', action, title, evidence };
+        return { gate: 'spend', risk: 'reversible', action, title, evidence };
+      }
       default:
         throw bad(`unknown action kind ${String((a as { kind?: unknown }).kind)}`);
     }
@@ -915,6 +963,20 @@ export function resultCard(action: Record<string, unknown>, result: unknown): { 
         text: version > 1 ? `更新了产出「${title}」（v${version}）` : `新产出「${title}」（${label}）`,
         card: { type: 'artifact', artifact: String(r['id'] ?? ''), version, title, artifactType: t, ...(file === undefined ? {} : { fileName: file.name, mime: file.mime, size: file.size }) },
       };
+    }
+    case 'dataset': {
+      const op = String(action['op']);
+      if (op !== 'create' && op !== 'upsert' && op !== 'delete') return undefined;
+      const id = String(r['id'] ?? action['id'] ?? '');
+      const text =
+        op === 'create'
+          ? `新建了数据集 ${id}`
+          : op === 'upsert'
+            ? `数据集 ${id}：新增 ${Number(r['inserted'] ?? 0)} 行、更新 ${Number(r['updated'] ?? 0)} 行（共 ${Number(r['rows'] ?? 0)} 行）`
+            : `数据集 ${id}：删除 ${Number(r['deleted'] ?? 0)} 行（剩 ${Number(r['rows'] ?? 0)} 行）`;
+      const card: Record<string, unknown> = { type: 'dataset', dataset: id, op };
+      for (const k of ['inserted', 'updated', 'deleted', 'rows'] as const) if (typeof r[k] === 'number') card[k] = r[k];
+      return { text, card };
     }
     default:
       return undefined;
