@@ -1262,9 +1262,9 @@ export const METHODS = {
 
   // 设备配对（中继渠道，gateway.md §9）：只对本人级调用方开放（pi、local-ui、主设备 remote-owner），普通设备（remote-device）不能调用
   'setup.devices.pair': m(
-    Type.Object({ role: Opt(DeviceRole), kind: Opt(DeviceKind), name: Opt(Str), makeDefault: Opt(Bool) }),
-    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str, role: DeviceRole, kind: DeviceKind, name: Opt(Str) }),
-    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret; role (default member) is the role the paired device gets. kind exec (T3) pairs a computer as exec node `name` (it runs `exec join <uri>`; role does not apply); makeDefault makes it the default exec',
+    Type.Object({ role: Opt(DeviceRole), kind: Opt(DeviceKind), name: Opt(Str), makeDefault: Opt(Bool), autoAccept: Opt(Bool) }),
+    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str, role: DeviceRole, kind: DeviceKind, name: Opt(Str), autoAccept: Opt(Bool) }),
+    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret; role (default member) is the role the paired device gets. kind exec (T3) pairs a computer as exec node `name` (it runs `exec join <uri>`; role does not apply); makeDefault makes it the default exec. autoAccept (local pi callers only, e.g. hosted provisioning via docker exec): the first request that opens with the slot secret is accepted without a confirmation code',
   ),
   'setup.devices.wait': m(
     Type.Object({ slot: Str, timeoutMs: Opt(Int) }),

@@ -1,5 +1,6 @@
-// `pi-always-on devices pair [--owner] [--yes-code CODE] | pair --exec NAME | list | revoke <id>`（T1、T3，gateway.md §9.4–§9.5）：
+// `pi-always-on devices pair [--owner] [--yes-code CODE] [--auto [--json]] | pair --exec NAME | list | revoke <id>`（T1、T3、T5，gateway.md §9.4–§9.5）：
 // 无界面的值守机器上，第一台主设备从这里配对：打印 aodesk://pair?… 链接，等设备扫码，显示确认码，终端里 y/N 确认。
+// --auto：免确认的配对码（托管开通用），打印后立即退出。
 // 走本机 hub socket（pi 级调用方）；依赖全部经参数注入，便于单元测试。
 
 export interface DevicesCliDeps {
@@ -94,9 +95,24 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
         return 2;
       }
       const role = flags['owner'] === 'true' ? 'owner' : 'member';
+      const auto = flags['auto'] === 'true';
+      if (flags['json'] === 'true' && !auto) {
+        out('--json needs --auto (an interactive pairing prints its progress as text)');
+        return 2;
+      }
       const params: Record<string, unknown> =
         execFlag === undefined ? { role } : { kind: 'exec', ...(execFlag === 'true' ? {} : { name: execFlag }), ...(flags['default'] === 'true' ? { makeDefault: true } : {}) };
+      if (auto) params['autoAccept'] = true;
       const p = await call<{ uri: string; slot: string; expiresAt: number; relay: string }>('setup.devices.pair', params);
+      if (auto) {
+        // 免确认：只打印配对码就退出，第一个用它的设备由 hub 直接接受（托管开通：docker exec 拿到后经 HTTPS 交给账号本人）
+        if (flags['json'] === 'true') out(JSON.stringify(p));
+        else {
+          out(`auto-accept pairing code (valid until ${new Date(p.expiresAt).toLocaleTimeString()}); whoever uses it first is paired without a confirmation code:`);
+          out(p.uri);
+        }
+        return 0;
+      }
       if (execFlag !== undefined) {
         out(`pairing an exec node via ${p.relay}; this code is valid until ${new Date(p.expiresAt).toLocaleTimeString()}`);
         out('on the computer run:');
@@ -154,6 +170,7 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
           'usage: pi-always-on devices <command>',
           '  pair [--owner] [--yes-code CODE]   pair a device through the relay (--owner: full rights; first owner of a headless hub)',
           '  pair --exec NAME [--default]       pair a computer as exec node NAME (it runs `exec join <code>`); --default makes it the default exec',
+          '  pair ... --auto [--json]           print a code that is accepted without confirmation and exit (hosted provisioning)',
           '  list                               show paired devices and their roles',
           '  revoke <id>                        revoke a device (id or unique prefix)',
           '  role <id> owner|member             change a device role',

@@ -29,8 +29,8 @@ export type ClientToRelay =
   | { t: 'pair.open'; slot: string }
   /** device: send the sealed join message into a hub's pairing slot. */
   | { t: 'pair.join'; slot: string; body: Sealed }
-  /** hub: allow traffic between itself and a device (after the user confirmed the code). */
-  | { t: 'route.add'; device: string; signPub: string }
+  /** hub: allow traffic between itself and a device (after the user confirmed the code). slot: the pairing slot used (newer relays drop only that slot). */
+  | { t: 'route.add'; device: string; signPub: string; slot?: string }
   | { t: 'route.remove'; device: string }
   | { t: 'env'; to: string; seq: number; body: Sealed }
   /** device: where to send content-free wake-ups. */

@@ -12,7 +12,7 @@ import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import type { GatewayInfoFile } from '../src/kernel/gateway/server.ts';
 import { DeviceStore } from '../src/kernel/relay/devices.ts';
 import { RelayHub, ownerLocalOnly } from '../src/kernel/relay/hub-relay.ts';
-import type { Handler } from '../src/kernel/rpc/peer.ts';
+import { connectLocal, socketAddress, type Handler } from '../src/kernel/rpc/peer.ts';
 import { devicesCommand, sameCode } from '../src/runtime/devices-cli.ts';
 import { FakeRelay } from './fixtures/fake-relay.ts';
 import { Device, Ui, until, wait } from './fixtures/relay-clients.ts';
@@ -306,6 +306,55 @@ test('owner idle timeout closes the device session (subscriptions are cleaned up
     desk.close();
   } finally {
     await hub.close();
+    await relay.close();
+  }
+});
+
+test('auto-accept pairing codes (hosted provisioning): pi caller only; first device is paired without confirmation; other open codes stay valid; CLI --auto --json', async () => {
+  const relay = await new FakeRelay().start();
+  const env = await boot(relay);
+  const pi = await connectLocal(socketAddress(env.home, 'hub'));
+  try {
+    // 本机图形客户端不能开免确认的配对码
+    await assert.rejects(env.ui.call('setup.devices.pair', { role: 'owner', autoAccept: true }), /autoAccept pairing codes can only be opened on the hub machine/);
+    const a = await pi.call<{ uri: string; slot: string; role: string; autoAccept?: boolean }>('setup.devices.pair', { role: 'owner', autoAccept: true });
+    assert.equal(a.autoAccept, true);
+    const b = await pi.call<{ uri: string; slot: string }>('setup.devices.pair', { role: 'member', autoAccept: true });
+    const desk = await Device.create('电脑', 'linux');
+    await desk.join(a.uri);
+    await until(() => desk.inbox.find((m) => (m as { type?: string }).type === 'paired'), 'owner paired without confirmation');
+    assert.equal(env.ui.notes.some((n) => n.method === 'devices.pairing' && n.params['slot'] === a.slot), false, 'no confirmation prompt for an auto-accept code');
+    // 第二个码在第一个设备配对后仍然有效（route.add 只删用掉的槽）
+    assert.ok(relay.slots.has(b.slot));
+    const phone = await Device.create('手机', 'android');
+    await phone.join(b.uri);
+    await until(() => phone.inbox.find((m) => (m as { type?: string }).type === 'paired'), 'member paired without confirmation');
+    const list = await env.ui.call<{ devices: { id: string; role: string }[] }>('setup.devices.list');
+    assert.equal(list.devices.find((d) => d.id === desk.identity.id)?.role, 'owner');
+    assert.equal(list.devices.find((d) => d.id === phone.identity.id)?.role, 'member');
+    assert.equal((await desk.call('auth.hello', { client: 'local-ui', name: 'ao-desk' })).error, undefined);
+    // 用过的码不能再用
+    const late = await Device.create('晚到的设备', 'linux');
+    await late.join(a.uri);
+    await until(() => late.relayErrors.find((e) => e.code === 'no_slot'), 'used slot is gone');
+    desk.close();
+    phone.close();
+    late.close();
+
+    // CLI：--auto --json 打印一行 JSON 后立即退出；--json 不带 --auto 报用法错误
+    const out: string[] = [];
+    const call = <T>(method: string, params?: unknown): Promise<T> => pi.call<T>(method, params);
+    assert.equal(await devicesCommand('pair', [], { owner: 'true', auto: 'true', json: 'true' }, { call, out: (l) => out.push(l), ask: async () => undefined }), 0);
+    const printed = JSON.parse(out.at(-1) ?? '') as { uri: string; role: string; autoAccept: boolean };
+    assert.match(printed.uri, /^aodesk:\/\/pair\?/);
+    assert.equal(printed.role, 'owner');
+    assert.equal(printed.autoAccept, true);
+    assert.equal(await devicesCommand('pair', [], { exec: 'pc', auto: 'true', json: 'true', default: 'true' }, { call, out: (l) => out.push(l), ask: async () => undefined }), 0);
+    assert.match((JSON.parse(out.at(-1) ?? '') as { uri: string }).uri, /&x=exec/);
+    assert.equal(await devicesCommand('pair', [], { owner: 'true', json: 'true' }, { call, out: (l) => out.push(l), ask: async () => undefined }), 2);
+  } finally {
+    pi.close();
+    await shutdown(env);
     await relay.close();
   }
 });

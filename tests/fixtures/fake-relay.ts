@@ -151,7 +151,9 @@ export class FakeRelay {
         let set = this.routes.get(me);
         if (set === undefined) this.routes.set(me, (set = new Set()));
         set.add(m.device);
-        for (const [k, v] of this.slots) if (v.hub === me) this.slots.delete(k);
+        // 带 slot：只删用掉的槽；不带（旧版 hub）：删这台 hub 的全部槽（与 ao-desk relay 一致）
+        if (typeof m.slot === 'string') this.slots.delete(m.slot);
+        else for (const [k, v] of this.slots) if (v.hub === me) this.slots.delete(k);
         this.#send(c, { t: 'routed', device: m.device });
         return;
       }

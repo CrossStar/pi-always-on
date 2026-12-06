@@ -10,7 +10,7 @@
 import { Duplex } from 'node:stream';
 import type { DatabaseSync } from 'node:sqlite';
 import { describeApi, GATEWAY_API_VERSION, type ProtocolDescription } from '../gateway/server.ts';
-import { isOwnerLevel, viaOf } from '../common/caller.ts';
+import { callerClass, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { FEED_SUBSCRIPTIONS } from '../hub/client-feed.ts';
 import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { b64, deriveSession, idOf, importSessionKey, open, PROTOCOL, randomBytes, seal, type CryptoKey, type Identity, type Sealed, type Session } from './protocol/crypto.ts';
@@ -266,6 +266,11 @@ interface Slot {
   /** 执行节点：hub 端指定的名字（优先于电脑报的名字）。 */
   execName?: string;
   makeDefault?: boolean;
+  /**
+   * 免确认：第一条能用槽密钥解开的配对请求直接接受（托管开通用，配对码经已认证的 HTTPS 交给账号本人）。
+   * 只有本机 socket 上的 pi 级调用方能开这种槽。
+   */
+  autoAccept?: boolean;
   pending?: { join: JoinRequest; session: Session; requestedAt: number };
 }
 
@@ -763,6 +768,15 @@ export class RelayHub {
       return;
     }
     slot.pending = { join: { ...join, name: finalName, platform }, session, requestedAt: this.#now() };
+    if (slot.autoAccept === true) {
+      this.#log(`[relay] pairing request from ${slot.kind === 'exec' ? 'exec node ' : ''}"${finalName}" (${platform}) device ${m.from.slice(0, 8)}${slot.kind === 'exec' ? '' : ` as ${slot.role}`}; accepted without confirmation (auto-accept code)`);
+      try {
+        await this.confirm(m.slot, true);
+      } catch (error) {
+        this.#log(`[relay] auto-accept on slot ${m.slot.slice(0, 6)} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
     this.#log(`[relay] pairing request from ${slot.kind === 'exec' ? 'exec node ' : ''}"${finalName}" (${platform}) device ${m.from.slice(0, 8)}${slot.kind === 'exec' ? '' : ` as ${slot.role}`}; waiting for confirmation`);
     const request = this.#pendingView(m.slot, slot)!;
     // 本机图形客户端、在线的主设备、等在 setup.devices.wait 上的调用方（例如 CLI）都会看到确认码
@@ -820,8 +834,8 @@ export class RelayHub {
    */
   async pair(
     role: DeviceRole = 'member',
-    opts: { kind?: DeviceKind; name?: string; makeDefault?: boolean } = {},
-  ): Promise<{ uri: string; slot: string; expiresAt: number; hub: string; relay: string; role: DeviceRole; kind: DeviceKind; name?: string }> {
+    opts: { kind?: DeviceKind; name?: string; makeDefault?: boolean; autoAccept?: boolean } = {},
+  ): Promise<{ uri: string; slot: string; expiresAt: number; hub: string; relay: string; role: DeviceRole; kind: DeviceKind; name?: string; autoAccept?: boolean }> {
     const kind = opts.kind ?? 'device';
     if (kind === 'exec') {
       if (this.#opts.execs === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'this hub cannot take exec nodes');
@@ -845,12 +859,20 @@ export class RelayHub {
     } catch {
       throw new RpcError(RpcErrorCode.timeout, 'the relay did not open a pairing slot in time');
     }
-    this.#slots.set(slot, { secret, expiresAt, role, kind, ...(opts.name === undefined ? {} : { execName: opts.name }), ...(opts.makeDefault === undefined ? {} : { makeDefault: opts.makeDefault }) });
+    this.#slots.set(slot, {
+      secret,
+      expiresAt,
+      role,
+      kind,
+      ...(opts.name === undefined ? {} : { execName: opts.name }),
+      ...(opts.makeDefault === undefined ? {} : { makeDefault: opts.makeDefault }),
+      ...(opts.autoAccept === true ? { autoAccept: true } : {}),
+    });
     const relay = this.#opts.url!;
-    this.#log(`[relay] pairing slot ${slot.slice(0, 6)} (${kind === 'exec' ? 'exec node' : role}) open until ${new Date(expiresAt).toISOString()}`);
+    this.#log(`[relay] pairing slot ${slot.slice(0, 6)} (${kind === 'exec' ? 'exec node' : role}${opts.autoAccept === true ? ', auto-accept' : ''}) open until ${new Date(expiresAt).toISOString()}`);
     let uri = inviteUri({ relay, hub: identity.id, hubSignPub: identity.signPub, hubDhPub: identity.dhPub, slot, secret: b64(secret) });
     if (kind === 'exec') uri += `&${EXEC_INVITE_PARAM}=${EXEC_INVITE_VALUE}`;
-    return { uri, slot, expiresAt, hub: identity.id, relay, role, kind, ...(opts.name === undefined ? {} : { name: opts.name }) };
+    return { uri, slot, expiresAt, hub: identity.id, relay, role, kind, ...(opts.name === undefined ? {} : { name: opts.name }), ...(opts.autoAccept === true ? { autoAccept: true } : {}) };
   }
 
   #confirmTtl(): number {
@@ -894,7 +916,8 @@ export class RelayHub {
     });
     this.#warnedUnknown.delete(record.id);
     const routed = conn.next((x): x is Extract<RelayToClient, { t: 'routed' }> => x.t === 'routed' && x.device === record.id, this.#opts.replyTimeoutMs ?? 10_000);
-    conn.send({ t: 'route.add', device: record.id, signPub: record.signPub });
+    // slot：新版中继只删用掉的这个槽（同一台 hub 同时开着的其他配对码继续有效）；旧版中继忽略它，删掉这台 hub 的全部槽
+    conn.send({ t: 'route.add', device: record.id, signPub: record.signPub, slot: slotId });
     try {
       await routed;
     } catch {
@@ -977,16 +1000,20 @@ export class RelayHub {
       if (!isOwnerLevel(peer)) throw new RpcError(RpcErrorCode.denied, `${what} is owner-only (pi, the desktop client or an owner device)`);
     };
     h.set('setup.devices.pair', (p, { peer }) => {
-      const q = (p ?? {}) as { role?: unknown; kind?: unknown; name?: unknown; makeDefault?: unknown };
+      const q = (p ?? {}) as { role?: unknown; kind?: unknown; name?: unknown; makeDefault?: unknown; autoAccept?: unknown };
       const role = roleParam(q.role, 'member');
       if (q.kind !== undefined && q.kind !== 'device' && q.kind !== 'exec') throw new RpcError(RpcErrorCode.invalidParams, 'kind must be "device" or "exec"');
       if (q.name !== undefined && typeof q.name !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'name must be a string');
       if (q.makeDefault !== undefined && typeof q.makeDefault !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'makeDefault must be a boolean');
       ownerOnly(peer, q.kind === 'exec' ? 'pairing an exec node' : 'pairing a device');
+      if (q.autoAccept !== undefined && typeof q.autoAccept !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'autoAccept must be a boolean');
+      // 免确认的配对码等于一把设备钥匙：只给本机 socket 上的调用方（值守机器上的 CLI、托管开通服务经 docker exec）
+      if (q.autoAccept === true && callerClass(peer) !== 'pi') throw new RpcError(RpcErrorCode.denied, 'autoAccept pairing codes can only be opened on the hub machine itself (pi-always-on devices pair --auto)');
       return this.pair(role, {
         ...(q.kind === undefined ? {} : { kind: q.kind }),
         ...(q.name === undefined ? {} : { name: q.name }),
         ...(q.makeDefault === undefined ? {} : { makeDefault: q.makeDefault }),
+        ...(q.autoAccept === true ? { autoAccept: true } : {}),
       });
     });
     h.set('setup.devices.wait', (p, { peer }) => {
