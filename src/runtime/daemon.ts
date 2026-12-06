@@ -152,6 +152,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         dbPath: join(home, 'hub.db'),
         execs,
         defaultExec: config.hub.defaultExec,
+        ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack()],
         channels,
         agentEnabled: config.hub.agentEnabled,

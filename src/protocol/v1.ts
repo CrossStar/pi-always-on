@@ -345,7 +345,7 @@ export const METHODS = {
   // hub 与 peer
   'hub.info': m(
     Empty,
-    Type.Object({ host: Str, pid: Int, execs: StrList, defaultExec: Str, agentEnabled: Bool, channels: StrList, fs: FsInfo, time: Ms }),
+    Type.Object({ host: Str, pid: Int, execs: StrList, localExec: Opt(Str), defaultExec: Str, agentEnabled: Bool, channels: StrList, fs: FsInfo, time: Ms }),
   ),
   'peers.list': m(
     Empty,

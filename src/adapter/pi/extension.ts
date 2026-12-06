@@ -250,7 +250,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       name: Type.String({ description: 'Short human-readable job name' }),
       command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'argv array, or a shell string (run with bash -c)' })),
       cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host; defaults to the session cwd' })),
-      exec: Type.Optional(Type.String({ description: 'Exec name (a configured machine). Omit to use the hub default. If the name is unknown the error lists the configured execs; only the user can add a machine (/ao peers add <name> --ssh <host>), so ask them instead of editing config files.' })),
+      exec: Type.Optional(Type.String({ description: 'Exec name (a configured machine); "local" is the machine the hub runs on. Omit to use the hub default. cwd must exist on that machine. If the name is unknown the error lists the configured execs; only the user can add a machine (/ao peers add <name> --ssh <host>), so ask them instead of editing config files.' })),
       launcher: Type.Optional(Type.String({ description: 'local (default), sbatch, or a registered template name' })),
       launcherArgs: Type.Optional(Type.Record(Type.String(), Type.String())),
       category: Type.Optional(lit(['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'])),
@@ -449,7 +449,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       id: Type.Optional(Type.String()),
       command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'Run this (shell string via bash -c, or argv) when the timer fires instead of waking the agent' })),
       cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host (required with command)' })),
-      exec: Type.Optional(Type.String({ description: 'Exec to run the command on; defaults to the hub default' })),
+      exec: Type.Optional(Type.String({ description: 'Exec to run the command on; "local" is the hub machine itself; defaults to the hub default' })),
       category: Type.Optional(lit(['prep', 'check', 'analysis'])),
     }),
     async execute(_id, params, _signal, _onUpdate, ctx) {

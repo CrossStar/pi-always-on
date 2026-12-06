@@ -18,6 +18,8 @@ export interface HubConfig {
   /** exec peers：名字 → 打开连接的方式。 */
   execs: Record<string, PeerOpener>;
   defaultExec: string;
+  /** hub 所在机器上的 exec 名（同进程 exec）。exec 名 "local" 是它的别名。 */
+  localExec?: string;
   packs?: HubPack[];
   channels?: Channel[];
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
@@ -616,12 +618,20 @@ export class HubService {
     };
   }
 
-  async callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T> {
+  /** 把用户给的 exec 名解析成真实名字："local" 指 hub 所在机器的 exec（除非真有一台叫 local 的 peer）。 */
+  resolveExec(exec: string): string {
+    if (this.links.has(exec)) return exec;
+    if (exec === 'local' && this.config.localExec !== undefined) return this.config.localExec;
+    return exec;
+  }
+
+  async callExec<T = unknown>(execIn: string, method: string, params?: unknown): Promise<T> {
+    const exec = this.resolveExec(execIn);
     const link = this.links.get(exec);
     if (link === undefined) {
       throw new RpcError(
         RpcErrorCode.invalidParams,
-        `unknown exec "${exec}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}. A remote machine is added with \`/ao peers add <name> --ssh <host>\` (or hub.peers in ~/.pi/always-on/config.json, then restart the daemon)`,
+        `unknown exec "${exec}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}${this.config.localExec === undefined ? '' : ` ("local" = ${this.config.localExec})`}. A remote machine is added with \`/ao peers add <name> --ssh <host>\` (or hub.peers in ~/.pi/always-on/config.json, then restart the daemon)`,
       );
     }
     return link.call<T>(method, params);
@@ -761,6 +771,7 @@ export class HubService {
       host: hostname(),
       pid: process.pid,
       execs: [...this.links.keys()],
+      ...(this.config.localExec === undefined ? {} : { localExec: this.config.localExec }),
       defaultExec: this.config.defaultExec,
       agentEnabled: this.config.agentEnabled === true,
       channels: this.#channels.map((c) => c.name),
@@ -977,7 +988,7 @@ export class HubService {
     h.set('jobs.list', async (p, { peer }) => {
       const params = (p ?? {}) as { exec?: string; active?: boolean; limit?: number; scope?: Scope };
       const allowed = this.#allowedOwners(peer, params.scope ?? 'all');
-      const execs = params.exec === undefined ? [...this.links.keys()] : [params.exec];
+      const execs = params.exec === undefined ? [...this.links.keys()] : [this.resolveExec(params.exec)];
       const out: { exec: string; jobs: unknown[]; error?: string }[] = [];
       for (const exec of execs) {
         try {
@@ -1130,7 +1141,7 @@ export class HubService {
         if ((typeof c.command !== 'string' && !Array.isArray(c.command)) || c.command.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command must be a non-empty string or argv array');
         if (typeof c.cwd !== 'string' || c.cwd.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command timers need an absolute cwd');
         if (c.category !== undefined && !['prep', 'check', 'analysis'].includes(c.category)) throw new RpcError(RpcErrorCode.invalidParams, 'scheduled commands can only be prep, check or analysis');
-        if (c.exec !== undefined && !this.links.has(c.exec)) await this.callExec(c.exec, 'exec.info'); // 产生带可用列表的报错
+        if (c.exec !== undefined && !this.links.has(this.resolveExec(c.exec))) await this.callExec(c.exec, 'exec.info'); // 产生带可用列表的报错
       }
       const kind = q.command !== undefined ? 'command' : q.cron === undefined ? 'followup' : 'schedule';
       const req: Parameters<Timers['create']>[0] = { owner: this.ownerFor(id), user: state.user, kind, text: q.text };

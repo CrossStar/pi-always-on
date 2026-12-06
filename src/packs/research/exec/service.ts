@@ -153,6 +153,7 @@ export class ExecService {
     }
     if (!JOB_CATEGORIES.includes(category)) throw new RpcError(RpcErrorCode.invalidParams, `invalid category ${category}`);
     if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
+    this.#requireDir(req.spec.cwd, 'spec.cwd');
     if (category === 'formal' && onAgentBranch(req.spec.cwd)) {
       // D29：自主改代码只发生在 agent/* 分支；基于它的运行只能是探索实验
       throw new RpcError(RpcErrorCode.denied, 'runs from an agent/* branch can only be explore runs (D29); merge after review first');
@@ -315,9 +316,29 @@ export class ExecService {
     return warnings;
   }
 
+  /**
+   * 工作目录必须在本 exec 所在机器上存在。否则 spawn 会报 “spawn <node> ENOENT”，看起来像 node 路径错了；
+   * 最常见的原因是把一台机器上的路径提交到了另一台（例如默认 exec 是 moon，路径却是本机的）。
+   */
+  #requireDir(dir: string, field: string): void {
+    let ok = false;
+    try {
+      ok = statSync(dir).isDirectory();
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      throw new RpcError(
+        RpcErrorCode.invalidParams,
+        `${field} does not exist on exec "${this.config.origin}" (${hostname()}): ${dir}. If the path is on another machine, pass exec (use "local" for the hub's own machine).`,
+      );
+    }
+  }
+
   /** 补跑 external 矩阵中未完成的格子：作为新的 formal 作业提交（gate 照常生效）。 */
   async retryCells(req: RetryCellsRequest): Promise<StoredJob> {
     if (typeof req.cwd !== 'string' || !isAbsolute(req.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'cwd must be absolute');
+    this.#requireDir(req.cwd, 'cwd');
     if (typeof req.matrix !== 'string' || !/^[A-Za-z0-9_-]+$/.test(req.matrix)) throw new RpcError(RpcErrorCode.invalidParams, 'invalid matrix name');
     const caps = projectCapabilities(req.cwd);
     if (!caps.retryCell) {
