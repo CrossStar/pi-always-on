@@ -94,6 +94,13 @@ test('InstanceLock excludes live owners and takes over stale ones', () => {
   const taken = InstanceLock.acquire(path, { host: 'me' });
   assert.ok(taken.held());
   taken.release();
+  // 本机、记录的是本进程号但本进程并不持有（容器里 pid 1 被强杀后重启）：接管
+  writeFileSync(path, JSON.stringify({ host: 'box', pid: process.pid, token: 'old', acquiredAt: '' }));
+  const restarted = InstanceLock.acquire(path, { host: 'box' });
+  assert.ok(restarted.held());
+  // 本进程真的持有时仍然拒绝
+  assert.throws(() => InstanceLock.acquire(path, { host: 'box' }), LockHeldError);
+  restarted.release();
 });
 
 test('RpcPeer supports calls, errors and notifications in both directions', async () => {

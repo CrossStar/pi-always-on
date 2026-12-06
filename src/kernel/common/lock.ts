@@ -4,6 +4,7 @@
 
 import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
+import { resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { sleepSync } from './atomic-file.ts';
 
@@ -44,6 +45,9 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+/** 本进程当前持有的锁（路径 → token）：用于识别“记录里是本机本进程号、但其实是上一个同号进程留下的”旧锁。 */
+const heldHere = new Map<string, string>();
+
 function readOwner(path: string): LockOwner | undefined {
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as Partial<LockOwner>;
@@ -83,6 +87,7 @@ export class InstanceLock {
         } finally {
           closeSync(fd);
         }
+        heldHere.set(resolve(path), owner.token);
         return new InstanceLock(path, owner, options.heartbeatMs ?? 10_000);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
@@ -98,6 +103,10 @@ export class InstanceLock {
       if (current === undefined) {
         // 内容不完整：看 mtime 是否也已过期
         stale = isOlderThan(path, staleMs, now());
+      } else if (current.host === host && current.pid === process.pid) {
+        // 记录的是本进程号：容器里的 daemon 总是 pid 1，被强杀（OOM、docker rm -f）后重启会看到上一个 pid 1 留下的锁。
+        // 本进程确实持有这把锁时才算占用，否则是旧锁
+        stale = heldHere.get(resolve(path)) !== current.token;
       } else if (current.host === host) {
         stale = !pidAlive(current.pid);
       } else {
@@ -147,6 +156,7 @@ export class InstanceLock {
     if (this.#released) return;
     this.#stop();
     this.#released = true;
+    if (heldHere.get(resolve(this.path)) === this.owner.token) heldHere.delete(resolve(this.path));
     if (readOwner(this.path)?.token === this.owner.token) {
       try {
         unlinkSync(this.path);
