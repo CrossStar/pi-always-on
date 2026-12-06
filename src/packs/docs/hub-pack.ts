@@ -2,16 +2,15 @@
 // 一个批次是一个 ao-batch 作业；续跑 = 对同一批次目录再提交一个作业（已有结果的条目跳过）。
 // 模型设置（docs.models.*）把 key 写进 <home>/secrets.env，非机密的选择写进 config.json 的 docs.model。
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
-import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { newId } from '../../kernel/common/ids.ts';
 import type { AgentNotice, CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, ResultTable, WatchItem } from '../../kernel/hub/interfaces.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
-import { chatJson, describeKind, keyEnvFor, LlmError, PROVIDERS, type ErrorKind } from './llm.ts';
+import { describeKind, keyEnvFor, type ErrorKind } from './llm.ts';
+import { ModelSettings, type ModelChoice } from './models.ts';
+import type { SourceRef } from './sources.ts';
 import { checkSchema, type JsonSchema } from './schema.ts';
 import type { BatchModel, ItemResult } from './batch.ts';
 
@@ -45,12 +44,6 @@ export interface ReviewState {
   status: ReviewStatus;
   edits?: Record<string, unknown>;
   updatedAt: number;
-}
-
-interface ModelChoice {
-  provider: string;
-  model: string;
-  baseUrl: string;
 }
 
 interface ExecItem {
@@ -124,11 +117,12 @@ export class DocsHubPack implements HubPack {
   readonly name = 'docs';
   /** docs 包增加的授权类别（docs.redo 由内核定义）。 */
   readonly grantActions = [{ id: 'docs.batch', label: '无人值守时开始或续跑批量处理' }] as const;
-  readonly #cfg: DocsHubConfig;
   #db: DatabaseSync | undefined;
 
+  readonly #models: ModelSettings;
+
   constructor(cfg: DocsHubConfig) {
-    this.#cfg = cfg;
+    this.#models = new ModelSettings({ home: cfg.home, env: cfg.env, saveSecret: (k, v) => cfg.saveSecret(k, v), ...(cfg.fetchImpl === undefined ? {} : { fetchImpl: cfg.fetchImpl }) });
   }
 
   init(ctx: PackContext): void {
@@ -178,86 +172,30 @@ export class DocsHubPack implements HubPack {
   }
 
   // -------------------------------------------------------------------------
-  // 模型设置
+  // 模型设置（models.ts，D45）
 
-  #readConfig(): Record<string, unknown> {
-    const file = join(this.#cfg.home, 'config.json');
-    return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>) : {};
+  get models(): ModelSettings {
+    return this.#models;
   }
 
   configuredModel(): ModelChoice | undefined {
-    const docs = this.#readConfig()['docs'] as { model?: Partial<ModelChoice> } | undefined;
-    const m = docs?.model;
-    if (m === undefined || typeof m.provider !== 'string' || typeof m.model !== 'string' || typeof m.baseUrl !== 'string') return undefined;
-    return { provider: m.provider, model: m.model, baseUrl: m.baseUrl };
+    return this.#models.configured();
   }
 
-  /** 参数里的选择优先，其次 config.json 的 docs.model，再其次内置厂商的默认值。 */
   resolveModel(p: { provider?: string; model?: string; baseUrl?: string } | undefined): ModelChoice {
-    const cfg = this.configuredModel();
-    const provider = p?.provider ?? cfg?.provider;
-    if (provider === undefined) throw bad('no model configured; choose one with docs.models.set');
-    const preset = PROVIDERS.find((x) => x.id === provider);
-    const same = cfg?.provider === provider ? cfg : undefined;
-    const model = p?.model ?? same?.model ?? (preset?.model || undefined);
-    const baseUrl = p?.baseUrl ?? same?.baseUrl ?? (preset?.baseUrl || undefined);
-    if (model === undefined || model.length === 0) throw bad(`provider ${provider} needs a model name`);
-    if (baseUrl === undefined || !/^https?:\/\//.test(baseUrl)) throw bad(`provider ${provider} needs an http(s) baseUrl`);
-    return { provider, model, baseUrl };
+    return this.#models.resolve(p);
   }
 
   modelInfo(): Record<string, unknown> {
-    const m = this.configuredModel();
-    if (m === undefined) return { configured: false, keyPresent: false };
-    const keyEnv = keyEnvFor(m.provider);
-    const key = this.#cfg.env[keyEnv];
-    const present = key !== undefined && key.length > 0;
-    return { configured: true, ...m, keyEnv, keyPresent: present, ...(present ? { keyHint: `…${key.slice(-4)}` } : {}) };
+    return this.#models.info();
   }
 
   setModel(p: { provider?: unknown; model?: unknown; baseUrl?: unknown; apiKey?: unknown }): Record<string, unknown> {
-    if (typeof p.provider !== 'string' || !/^[a-z0-9_-]{1,40}$/i.test(p.provider)) throw bad('provider must be one of deepseek, qwen, kimi, zhipu, custom (or a short name)');
-    const choice = this.resolveModel({
-      provider: p.provider,
-      ...(typeof p.model === 'string' && p.model.length > 0 ? { model: p.model } : {}),
-      ...(typeof p.baseUrl === 'string' && p.baseUrl.length > 0 ? { baseUrl: p.baseUrl } : {}),
-    });
-    if (p.apiKey !== undefined) {
-      if (typeof p.apiKey !== 'string' || p.apiKey.trim().length < 8 || /\s/.test(p.apiKey.trim())) throw bad('apiKey looks invalid (expected a single token)');
-      const keyEnv = keyEnvFor(choice.provider);
-      this.#cfg.saveSecret(keyEnv, p.apiKey.trim());
-      this.#cfg.env[keyEnv] = p.apiKey.trim();
-    }
-    const raw = this.#readConfig();
-    const docs = (typeof raw['docs'] === 'object' && raw['docs'] !== null ? raw['docs'] : {}) as Record<string, unknown>;
-    raw['docs'] = { ...docs, model: choice };
-    writeFileAtomic(join(this.#cfg.home, 'config.json'), `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
-    return this.modelInfo();
+    return this.#models.set(p);
   }
 
-  async testModel(p: { provider?: string; model?: string; baseUrl?: string; apiKey?: string }): Promise<Record<string, unknown>> {
-    const choice = this.resolveModel(p);
-    const apiKey = p.apiKey ?? this.#cfg.env[keyEnvFor(choice.provider)];
-    if (apiKey === undefined || apiKey.length === 0) return { ok: false, ...choice, latencyMs: 0, errorKind: 'auth', error: `no API key for ${choice.provider}` };
-    const t0 = Date.now();
-    try {
-      const req: Parameters<typeof chatJson>[0] = {
-        baseUrl: choice.baseUrl,
-        model: choice.model,
-        apiKey,
-        tries: 1,
-        timeoutMs: 20_000,
-        maxTokens: 16,
-        messages: [{ role: 'user', content: 'Reply with the JSON object {"ok": true} and nothing else.' }],
-      };
-      if (this.#cfg.fetchImpl !== undefined) req.fetchImpl = this.#cfg.fetchImpl;
-      await chatJson(req);
-      return { ok: true, ...choice, latencyMs: Date.now() - t0 };
-    } catch (error) {
-      const kind: ErrorKind = error instanceof LlmError ? error.kind : 'network';
-      const msg = error instanceof Error ? error.message : String(error);
-      return { ok: false, ...choice, latencyMs: Date.now() - t0, errorKind: kind, error: `${describeKind(kind)}: ${msg.split(apiKey).join('***')}` };
-    }
+  testModel(p: { provider?: string; model?: string; baseUrl?: string; apiKey?: string }): Promise<Record<string, unknown>> {
+    return this.#models.test(p);
   }
 
   // -------------------------------------------------------------------------
@@ -334,6 +272,12 @@ export class DocsHubPack implements HubPack {
       if (review !== undefined) out['review'] = review;
       // 导出与审阅表用改后的值，原值保留在 result.output
       if (it.result?.output !== undefined) out['effective'] = { ...it.result.output, ...(review?.edits ?? {}) };
+      // 来源（D45）：审阅改过的字段不再沿用模型给的来源
+      const srcs = it.result?.sources;
+      if (srcs !== undefined) {
+        const kept = Object.fromEntries(Object.entries(srcs).filter(([k]) => review?.edits === undefined || !(k in review.edits)));
+        if (Object.keys(kept).length > 0) out['sources'] = kept;
+      }
       return out;
     });
     const job = await this.#latestJob(b, ctx);
@@ -521,13 +465,14 @@ export class DocsHubPack implements HubPack {
       if (b.owner !== task) throw bad(`batch ${id} does not belong to this workspace`);
       const d = await this.getBatch(b.id, ctx);
       const max = opts.maxChars ?? 24_000;
-      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown>; review?: ReviewState })[];
+      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown>; review?: ReviewState; sources?: Record<string, SourceRef> })[];
       const out: Record<string, unknown>[] = [];
       let used = 0;
       let omitted = 0;
       for (const it of items) {
         const row: Record<string, unknown> = { index: it.index, file: it.label, path: it.path, status: it.status };
         if (it.effective !== undefined) row['output'] = clipValues(it.effective, 1_500);
+        if (it.sources !== undefined) row['sources'] = Object.fromEntries(Object.entries(it.sources).map(([k, v]) => [k, { page: v.page, quote: v.quote.slice(0, 200), verified: v.verified }]));
         if (it.status === 'failed') {
           row['error'] = String(it.result?.error ?? '').slice(0, 300);
           row['errorKind'] = it.result?.errorKind ?? 'model';
@@ -565,8 +510,9 @@ export class DocsHubPack implements HubPack {
         const t = p['type'];
         columns.push({ key: k, label, kind: t === 'number' || t === 'integer' ? 'number' : 'text' });
       }
-      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown> })[];
+      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown>; sources?: Record<string, SourceRef> })[];
       const rows: ResultTable['rows'] = [];
+      const sources: NonNullable<ResultTable['sources']> = [];
       for (const it of items) {
         if (it.status !== 'ok' || it.effective === undefined) continue;
         const row: ResultTable['rows'][number] = { [fileKey]: it.label };
@@ -575,10 +521,15 @@ export class DocsHubPack implements HubPack {
           row[k] = v === undefined || v === null ? null : typeof v === 'number' ? v : typeof v === 'string' ? v : typeof v === 'boolean' ? (v ? '是' : '否') : JSON.stringify(v);
         }
         rows.push(row);
+        // 每行的单元格来源（与 rows 平行，D45）：没有来源的行为 null
+        const src = it.sources === undefined ? undefined : Object.fromEntries(Object.entries(it.sources).filter(([k]) => keys.includes(k)).map(([k, v]) => [k, { file: v.file, ...(v.path === undefined ? {} : { path: v.path }), page: v.page, quote: v.quote, verified: v.verified }]));
+        sources.push(src !== undefined && Object.keys(src).length > 0 ? src : null);
       }
       if (rows.length === 0) return undefined;
       const counts = (d['counts'] ?? {}) as { total?: number; ok?: number; failed?: number };
-      return { title: `${b.name} 结果表`, columns, rows, note: `批次 ${b.id}：${counts.ok ?? rows.length}/${counts.total ?? b.total} 份成功${(counts.failed ?? 0) > 0 ? `，${counts.failed} 份失败` : ''}` };
+      const table: ResultTable = { title: `${b.name} 结果表`, columns, rows, note: `批次 ${b.id}：${counts.ok ?? rows.length}/${counts.total ?? b.total} 份成功${(counts.failed ?? 0) > 0 ? `，${counts.failed} 份失败` : ''}` };
+      if (sources.some((x) => x !== null)) table.sources = sources;
+      return table;
     })();
   }
 
@@ -660,7 +611,9 @@ export class DocsHubPack implements HubPack {
       return deferred ?? this.resumeBatch(String(q.id ?? ''), q.onlyFailed === true, ctx);
     });
     h.set('docs.review.set', (p) => this.setReview((p ?? {}) as Record<string, unknown>));
-    h.set('docs.models.providers', () => PROVIDERS.map((x) => ({ ...x, keyEnv: keyEnvFor(x.id) })));
+    h.set('docs.models.providers', () => this.#models.providers());
+    h.set('docs.models.providers.save', (p) => this.#models.saveProvider((p ?? {}) as Record<string, unknown>));
+    h.set('docs.models.providers.remove', (p) => this.#models.removeProvider((p ?? {}) as { id?: unknown }));
     h.set('docs.models.get', () => this.modelInfo());
     h.set('docs.models.set', (p) => this.setModel((p ?? {}) as Record<string, unknown>));
     h.set('docs.models.test', (p) => this.testModel((p ?? {}) as { provider?: string; model?: string; baseUrl?: string; apiKey?: string }));

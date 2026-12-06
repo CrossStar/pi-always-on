@@ -396,6 +396,14 @@ test('docs pack: model setup, files, batch create/get/list/resume, review (fake 
     await main.call('docs.models.get');
     await main.call('docs.models.set', { provider: 'custom', model: 'fake-model', baseUrl: llm.url, apiKey: 'sk-contract-0000' });
     await main.call('docs.models.test', {});
+    // 用户自定义厂商（D45）：保存（id 由名字生成）、列出、选中时不能删、换回后删除
+    const saved = await main.call<{ id: string; custom: boolean; api: string; keyPresent: boolean }>('docs.models.providers.save', { name: 'My Gateway', api: 'responses', baseUrl: `${llm.url}/`, vision: true, models: ['gw-1', 'gw-2'], headers: { 'X-Org': 'o1' }, apiKey: 'sk-gateway-0000' });
+    assert.deepEqual([saved.id, saved.custom, saved.api, saved.keyPresent], ['my-gateway', true, 'responses', true]);
+    await assert.rejects(main.call('docs.models.providers.save', { id: 'openai', name: 'x', api: 'responses', baseUrl: llm.url, models: ['m'] }), /built-in provider/);
+    await main.call('docs.models.set', { provider: 'my-gateway', model: 'gw-2' });
+    await assert.rejects(main.call('docs.models.providers.remove', { id: 'my-gateway' }), /selected model's provider/);
+    await main.call('docs.models.set', { provider: 'custom', model: 'fake-model' });
+    await main.call('docs.models.providers.remove', { id: 'my-gateway' });
     const dir = mkdtempSync(join(tmpdir(), 'ao-gw-contract-docs-'));
     writeFileSync(join(dir, '甲.txt'), '甲的作文');
     writeFileSync(join(dir, '乙.docx'), docx(['乙的作文']));
@@ -605,8 +613,10 @@ test('plugins (D44): list, install, get, enable, agent.wsInfo / wsSkill / wsAct 
   const host = await uiClient('contract-plugin-host');
   await host.call('agent.hello', { host: 'contract-plugin-host', protocol: 1, version: 'test' });
   const { token } = await host.call<{ token: number }>('agent.attach', {});
-  const info = await host.call<{ plugins?: { tools: { name: string }[] }[]; pluginPrompt?: string }>('agent.wsInfo', { token, task: taskId });
-  assert.equal(info.plugins?.[0]?.tools[0]?.name, 'hello_calc__compound');
+  const info = await host.call<{ plugins?: { id: string; tools: { name: string }[] }[]; pluginPrompt?: string }>('agent.wsInfo', { token, task: taskId });
+  assert.equal(info.plugins?.find((p) => p.id === 'hello-calc')?.tools[0]?.name, 'hello_calc__compound');
+  // core-docs 是基础能力：每个工作区默认启用（D45）
+  assert.ok(info.plugins?.some((p) => p.id === 'core-docs'), 'core-docs is enabled by default');
   assert.match(info.pluginPrompt ?? '', /HELLO-CALC-ALWAYS-MARKER/);
   const skill = await host.call<{ text: string }>('agent.wsSkill', { token, task: taskId, plugin: 'hello-calc', file: 'skills/进阶.md' });
   assert.match(skill.text, /HELLO-CALC-ON-DEMAND-MARKER/);

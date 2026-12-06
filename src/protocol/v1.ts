@@ -332,10 +332,15 @@ export const MatrixSpecParams = Type.Object({ ...RunSpecParams.properties, comma
 
 // docs 包（framework.md §2–§5）：文件、批次、条目结果、审阅、模型设置
 
-export const DocsErrorKind = Lits(['format', 'auth', 'quota', 'rate', 'network', 'model', 'unsupported', 'missing'] as const);
+/** 单元格来源（D45）：verified true 文字层里核对到，false 没核对到，null 来自页面图片（无法机器核对，显示“来自图片”）。 */
+export const CellSource = Type.Object({ file: Str, path: Opt(Str), page: Opt(Nullable(Int)), quote: Opt(Str), verified: Opt(Nullable(Bool)) });
+/** vision：资料是扫描件 / 图片，而选中的模型不能看图（D45）。 */
+export const DocsErrorKind = Lits(['format', 'auth', 'quota', 'rate', 'network', 'model', 'unsupported', 'missing', 'vision'] as const);
+/** 模型接口格式（D45）：由厂商决定。 */
+export const ModelApi = Lits(['chat-completions', 'responses', 'anthropic-messages'] as const);
 export const DocsReviewStatus = Lits(['pending', 'accepted', 'edited', 'rejected'] as const);
 export const DocsFileEntry = Type.Object({ name: Str, path: Str, isDir: Bool, size: Int, mtime: Ms, supported: Bool });
-const DocsModelChoice = Type.Object({ provider: Str, model: Str, baseUrl: Str });
+const DocsModelChoice = Type.Object({ provider: Str, model: Str, baseUrl: Str, api: Opt(ModelApi), vision: Opt(Bool) });
 const DocsModelParams = Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str) });
 export const DocsBatch = Type.Object({
   id: Str,
@@ -363,6 +368,10 @@ export const DocsItemResult = Type.Object({
   truncated: Bool,
   ms: Int,
   usage: Opt(DocsUsage),
+  /** x-source 字段的来源（D45）。 */
+  sources: Opt(Type.Record(Type.String(), CellSource)),
+  /** 交给模型的页面图片数。 */
+  images: Opt(Int),
 });
 export const DocsReview = Type.Object({ status: DocsReviewStatus, edits: Opt(OpenObject), updatedAt: Ms });
 export const DocsItem = Type.Object({
@@ -374,6 +383,8 @@ export const DocsItem = Type.Object({
   review: Opt(DocsReview),
   /** 模型输出合并审阅修改后的值（导出用它）。 */
   effective: Opt(OpenObject),
+  /** 来源（审阅改过的字段除外，D45）。 */
+  sources: Opt(Type.Record(Type.String(), CellSource)),
 });
 export const DocsBatchDetail = Type.Object({
   ...DocsBatch.properties,
@@ -395,10 +406,29 @@ export const DocsModelInfo = Type.Object({
   provider: Opt(Str),
   model: Opt(Str),
   baseUrl: Opt(Str),
+  /** 接口格式与能否看图：由厂商决定（D45）。 */
+  api: Opt(ModelApi),
+  vision: Opt(Bool),
   keyEnv: Opt(Str),
   keyPresent: Bool,
   /** key 的末 4 位（例如 …abcd）；完整 key 从不返回。 */
   keyHint: Opt(Str),
+});
+
+/** 模型厂商（D45）：内置预设（custom false，api 固定）或用户自定义（custom true）。 */
+export const DocsProvider = Type.Object({
+  id: Str,
+  name: Str,
+  api: ModelApi,
+  baseUrl: Str,
+  /** 默认模型。 */
+  model: Str,
+  /** 自定义厂商的模型列表（第一个为默认）。 */
+  models: Opt(StrList),
+  vision: Bool,
+  custom: Bool,
+  keyEnv: Str,
+  keyPresent: Bool,
 });
 
 // 工作区（W2）：常设授权、值守项、离开摘要、任务对话
@@ -466,6 +496,8 @@ export const ChartSpec = Type.Object({
 export const TableData = Type.Object({
   columns: Type.Array(Type.Object({ key: Str, label: Str, kind: Opt(Lits(['number', 'text'] as const)) })),
   rows: Type.Array(Type.Record(Type.String(), Type.Union([Str, Type.Number(), Type.Null()]))),
+  /** 与 rows 平行的单元格来源：第 i 项为第 i 行 { 列 key: CellSource }，没有来源的行为 null（D45，可选）。 */
+  sources: Opt(Type.Array(Nullable(Type.Record(Type.String(), CellSource)))),
 });
 export const Artifact = Type.Object({
   id: Str,
@@ -966,16 +998,22 @@ export const METHODS = {
     Type.Object({ batch: Str, item: Int, status: DocsReviewStatus, edits: Opt(OpenObject) }),
     Type.Object({ batch: Str, item: Int, status: DocsReviewStatus, edits: Opt(OpenObject), updatedAt: Ms }),
   ),
-  'docs.models.providers': m(Empty, Type.Array(Type.Object({ id: Str, name: Str, baseUrl: Str, model: Str, keyEnv: Str }))),
+  'docs.models.providers': m(Empty, Type.Array(DocsProvider), 'built-in presets (custom: false, fixed api) and user-defined providers (custom: true)'),
+  'docs.models.providers.save': m(
+    Type.Object({ id: Opt(Str), name: Str, api: ModelApi, baseUrl: Str, vision: Opt(Bool), models: StrList, headers: Opt(Type.Record(Type.String(), Str)), apiKey: Opt(Str) }),
+    DocsProvider,
+    'create or update a user-defined provider (id from the name when absent; built-in ids refused); the key goes into secrets.env as AO_LLM_API_KEY_<ID>',
+  ),
+  'docs.models.providers.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Type.Literal(true), id: Str }), 'remove a user-defined provider; refused (-32009 conflict) while it is the selected provider'),
   'docs.models.get': m(Empty, DocsModelInfo),
   'docs.models.set': m(
     Type.Object({ provider: Str, model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
     DocsModelInfo,
-    'the key goes into <home>/secrets.env (mode 600) and the daemon environment; it is never returned',
+    'api / vision come from the provider; baseUrl only for the legacy provider "custom" (kept as a user-defined provider). the key goes into <home>/secrets.env (mode 600) and the daemon environment; it is never returned',
   ),
   'docs.models.test': m(
     Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
-    Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
+    Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, api: ModelApi, vision: Bool, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
   ),
 
   // 设备配对（中继渠道，gateway.md §9）：只对本人级调用方开放（pi、local-ui、主设备 remote-owner），普通设备（remote-device）不能调用
@@ -1079,9 +1117,9 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   EventSubject, AoEvent, JobSpec, Job, JobListItem, JobDetail, LogRead, Approval, Duty, Timer, Digest, TaskView, TaskBinding,
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
-  DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
+  DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo, DocsProvider, ModelApi,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
-  ArtifactType, ChartSpec, TableData, FileData, Artifact,
+  ArtifactType, ChartSpec, CellSource, TableData, FileData, Artifact,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

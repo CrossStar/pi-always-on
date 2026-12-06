@@ -28,7 +28,10 @@ export const DOCS_MODEL_PROVIDER = 'ao-docs';
  * hub 配置中的宿主配置（接任时下发给宿主）。hub.agent.models 优先；没有时用 docs 包设好的模型
  * （provider/model/baseUrl 来自 config.json 的 docs.model，key 在宿主环境变量 AO_LLM_API_KEY_<厂商> 里，不下发）。
  */
-export function hubAgentHostConfig(agent: AoConfig['hub']['agent'], docsModel?: { provider: string; model: string; baseUrl: string }): Record<string, unknown> | undefined {
+export function hubAgentHostConfig(
+  agent: AoConfig['hub']['agent'],
+  docsModel?: { provider: string; model: string; baseUrl: string; api?: 'chat-completions' | 'responses' | 'anthropic-messages'; vision?: boolean; headers?: Record<string, string> },
+): Record<string, unknown> | undefined {
   let out: Record<string, unknown>;
   if (agent?.models !== undefined) {
     out = { models: agent.models };
@@ -36,7 +39,20 @@ export function hubAgentHostConfig(agent: AoConfig['hub']['agent'], docsModel?: 
   } else if (docsModel !== undefined) {
     out = {
       models: { default: { model: `${DOCS_MODEL_PROVIDER}/${docsModel.model}` } },
-      providers: [...(agent?.providers ?? []), { id: DOCS_MODEL_PROVIDER, name: `docs 模型（${docsModel.provider}）`, baseUrl: docsModel.baseUrl, keyEnv: keyEnvFor(docsModel.provider), models: [docsModel.model] }],
+      providers: [
+        ...(agent?.providers ?? []),
+        {
+          id: DOCS_MODEL_PROVIDER,
+          name: `docs 模型（${docsModel.provider}）`,
+          baseUrl: docsModel.baseUrl,
+          keyEnv: keyEnvFor(docsModel.provider),
+          // 接口格式与能否看图跟随选中的厂商（D45）
+          api: docsModel.api ?? 'chat-completions',
+          vision: docsModel.vision === true,
+          ...(docsModel.headers === undefined ? {} : { headers: docsModel.headers }),
+          models: [docsModel.model],
+        },
+      ],
     };
   } else return undefined;
   if (agent?.dailyBudgetUsd !== undefined) out['dailyBudgetUsd'] = agent.dailyBudgetUsd;

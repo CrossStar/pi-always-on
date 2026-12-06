@@ -55,8 +55,17 @@ export interface AoConfig {
       host?: string;
       storageDir?: string;
       models?: { default: { model: string; thinking?: string }; roles?: Record<string, { model: string; thinking?: string }>; fallback?: string[] };
-      /** 自定义 OpenAI 兼容模型服务（W3）：模型写成 "<id>/<model>"，key 在宿主的环境变量 keyEnv 里。 */
-      providers?: { id: string; name?: string; baseUrl: string; keyEnv: string; models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[] }[];
+      /** 自定义模型服务（W3，D45）：模型写成 "<id>/<model>"，key 在宿主的环境变量 keyEnv 里；api 为接口格式（默认 chat-completions），vision 能否看图。 */
+      providers?: {
+        id: string;
+        name?: string;
+        baseUrl: string;
+        keyEnv: string;
+        api?: 'chat-completions' | 'responses' | 'anthropic-messages';
+        vision?: boolean;
+        headers?: Record<string, string>;
+        models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; vision?: boolean })[];
+      }[];
       /** 工作区 agent 的 cite 窗口（分钟，默认 30，W3）。 */
       requestWindowMinutes?: number;
       /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */

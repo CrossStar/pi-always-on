@@ -107,10 +107,16 @@ export interface DutyHubApi extends AgentHubApi {
 export interface CustomProviderConfig {
   id: string;
   name?: string;
-  /** OpenAI 兼容的 baseUrl（一般以 /v1 结尾）。 */
+  /** baseUrl（一般以 /v1 结尾；anthropic-messages 也写 …/v1）。 */
   baseUrl: string;
   keyEnv: string;
-  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean })[];
+  /** 接口格式（D45），默认 chat-completions。 */
+  api?: 'chat-completions' | 'responses' | 'anthropic-messages';
+  /** 模型能否看图（默认 false；单个模型可覆盖）。 */
+  vision?: boolean;
+  /** 额外请求头。 */
+  headers?: Record<string, string>;
+  models: (string | { id: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean; vision?: boolean })[];
 }
 
 /** 按角色配置的模型（D30）。 */

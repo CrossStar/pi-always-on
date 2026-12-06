@@ -194,8 +194,9 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 对一个文件夹里的文件逐个按同一条指令调用模型，产出结构化结果（例如批改作文、从合同里提取字段）。目前由图形客户端经网关调用（`docs.*` 方法），pi 里没有对应命令。
 
-- **模型**：用户自带国内厂商的 key（DeepSeek、通义千问、Kimi、智谱，或任意 OpenAI 兼容接口）。`docs.models.set { provider, model?, baseUrl?, apiKey? }` 把 key 写进 `<home>/secrets.env`（`AO_LLM_API_KEY_<厂商>`，权限 600），选择写进 `config.json` 的 `docs.model`；返回值只带 key 的末 4 位。`docs.models.test` 发一个很小的请求验证。
-- **批次 = 一个作业**：`docs.batch.create { name, dir | files, instruction, schema, concurrency? }` 在 exec 的 `<home>/batches/<批次 ID>/` 写 `batch.json`，再提交一个运行 `dist/runtime/ao-batch.mjs` 的作业（类别 analysis）。支持 `.txt`、`.md`、`.docx`；其他格式记为“格式不支持”。
+- **模型**：用户自带厂商的 key，厂商决定接口格式与能否看图（见 4.15）。`docs.models.set { provider, model?, apiKey? }` 把 key 写进 `<home>/secrets.env`（`AO_LLM_API_KEY_<厂商 ID 大写>`，权限 600），选择写进 `config.json` 的 `docs.model`；返回值只带 key 的末 4 位。`docs.models.test` 用选中的接口格式发一个很小的请求验证。
+- **批次 = 一个作业**：`docs.batch.create { name, dir | files, instruction, schema, concurrency? }` 在 exec 的 `<home>/batches/<批次 ID>/` 写 `batch.json`，再提交一个运行 `dist/runtime/ao-batch.mjs` 的作业（类别 analysis）。支持 `.txt`、`.md`、`.docx`（引擎自己读），以及 `.pdf`、图片（png/jpg/bmp/tif/webp）、`.xlsx`、`.pptx`（经内置插件 core-docs 读，需要 uv，见 4.15）；其他格式记为“格式不支持”。
+- **带来源的抽取**：schema 字段加 `"x-source": true` 时，模型要给出 `{ value, source: { page, quote } }`；结果里 `output` 仍是值，来源另存在条目的 `sources { 字段: { file, path, page, quote, verified } }`，并核对摘录是否真在那一页的文字里（见 4.15）。
 - **结果**：每份文件一个 `items/<序号>.json`（模型输出、按 schema 的校验、字数、是否截断、耗时、token）。输出不符合 schema 时带着错误重试一次；429 / 5xx 退避重试 3 次；key 无效（401/403）时整批停止。
 - **续跑**：已有结果的条目跳过，所以 `docs.batch.resume { id }` 就是续跑（作业被停、电脑睡眠之后都可以）；`onlyFailed: true` 先删掉失败条目的结果，只重做失败的。
 - **进度与通知**：进度、失败条目和结论写成 ao.log 事件，作业列表、早报照常可用；批次结束时发一条通知，例如“「三班作文」完成：44/46 份，2 份失败（输出格式不符）”。
@@ -375,6 +376,45 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
 - **同步到执行节点**：第一次在某台机器上用某个版本时，hub 按内容哈希把插件文件经现有 exec RPC 发过去（`exec.plugin.status` / `exec.plugin.put`，每批 ≤ 4 MB，中继链路自动分段），执行节点核对哈希后放在 `<exec home>/plugins/<id>/<hash>/`。
 - **运行**（`exec.tool.run { plugin, hash, tool, input, cwd, timeoutSec, settings }` → `{ ok, output, error?, stderrTail, durationMs, exitCode, timedOut?, log }`）：Python 工具用 **uv**：`uv run --no-project --quiet [--python <ver>] --with <dep>… python <file>`（uv 在 PATH 或 `<home>/bin/uv`；缓存 `<home>/cache/uv`，uv 下载的 Python 在 `<home>/python`）；Node 工具用 exec 的 node。stdin 是输入 JSON，stdout 的整段或最后一行是输出 JSON（上限 8 MB），有 `output` schema 时校验；stderr 进 `<exec home>/plugins/logs/<id>/…log` 并返回末尾；超时杀整个进程树；环境变量只传 PATH、HOME、临时目录、语言、代理与 `UV_*`，另加 `AO_WORKSPACE`、`AO_PLUGIN_DIR`、`AO_SETTINGS`（daemon 的 key 等不传）。执行节点上没有 uv 时工具失败并提示 `执行节点上没有 uv：…`（含安装命令）；目前不自动下载。
 - **写插件**：示例见 `tests/fixtures/plugins/hello-calc/`（Python 复利计算、Node 统计、写文件、超时）。工具从 stdin 读 JSON、把结果 JSON 写到 stdout（日志写 stderr），工作目录就是工作区文件夹。
+
+### 4.15 读资料与按模板填写（core-docs，D45）
+
+内置插件 `plugins/core-docs/`（ao-desk `design/plugins.md` C3、C4）。**每个工作区默认启用**（读 PDF 是基础能力；工作区第一次用到插件时自动启用一次，之后用户停用就保持停用）。工具（agent 里的名字为 `core_docs__<工具>`）：
+
+| 工具 | 输入 → 输出 | 风险 |
+|---|---|---|
+| `doc_read` | `{ path, pages?, images?: auto\|never\|always, maxChars? }` → `{ file, path, kind, page_count, pages: [{ page, label?, text, blocks: [{ id, text, bbox? }], image? }], image_pages, truncated, chars }` | read |
+| `doc_inventory` | `{ dir?, recursive?, maxFiles? }` → `{ dir, files: [{ path, name, kind, size, modified, pages, sha1, duplicate_of, version_group, version, latest, category }], counts, truncated }` | read |
+| `xlsx_fill` | `{ template, out, values?: { "B3" \| "表!B3" \| 命名区域: 值 }, tables?: [{ sheet?, start, rows, insert? }], recalc?, read?, overwriteFormulas? }` → `{ out, written, skipped_formulas, warnings, recalc: done\|skipped\|off, results? }` | write |
+| `docx_fill` | `{ template, out, context }`（docxtpl：`{{变量}}`、`{%tr for r in rows %}` 重复行、`{%p if x %}`）→ `{ out, placeholders, missing }` | write |
+| `xlsx_read` | `{ path, sheet?, range?, cells?, recalc? }` → `{ sheets, sheet, range, rows, cells?, formulas, uncached, recalc }` | read |
+
+- **锚点**：PDF 块 `p<页>b<序号>`（带 bbox，pt）；Word 段落 `p12`、表格行 `t2r3`（没有页码，page 为 null）；Excel 每张工作表一页（label 为表名），单元格 `Sheet1!B3`（值取文件里缓存的计算结果）；PPT 每张幻灯片一页，形状 `s3sh2`、表格行 `s3t1r2`。
+- **扫描件不做本地 OCR**：几乎没有文字层的 PDF 页（`images: auto`）和图片文件渲染成图片（约 150 dpi，长边 ≤ 1600 px，单张 ≤ 约 1.5 MB，PNG / JPEG 取小的），存到工作区的 `.ao/pages/<文件 sha1 前 16 位>-p<页>.<png|jpg>`，在页里给出 `image: { path, width, height, mime, bytes }`；交给**能看图的模型**读。工作区 agent 调 `core_docs__doc_read` 时，hub 把这些图片（最多 8 张、共 8 MB）读出来，模型能看图时作为图片内容给它，不能看图时只说明“这些页读不到”。批量处理遇到扫描页而选中的模型不能看图时，该份直接失败（`errorKind: 'vision'`：“这份资料是扫描件/图片，需要能看图的模型（在 设置 › 模型 里选择支持图片的模型）”），不会只发文字让模型编造。
+- **填写**：模板不动，输出只能写到工作区的 `输出/` 或 `outputs/` 下，重名加序号；Excel 用 openpyxl 打开（`.xlsm` 的宏不保留），公式、样式、合并单元格、列宽都保留，已有公式的单元格默认不覆盖（列在 `skipped_formulas`），工作簿设为打开时完全重算（`fullCalcOnLoad`）。`recalc: true` 且机器上装了 LibreOffice 时无界面重算一份临时副本并读回 `read` 的单元格，没有时 `recalc: "skipped"`（Excel / WPS 打开即重算）。
+- **依赖**（uv 按清单装，固定版本）：`pymupdf==2.2`、`openpyxl==3.1.5`、`python-docx==1.2.0`、`python-pptx==1.0.2`、`docxtpl==0.20.2`（Linux x86_64 / Windows 都有轮子；不指定 Python 版本，用机器上已有的 ≥ 3.10）。首次运行下载约 30 秒、uv 缓存约 300 MB（本机实测：空缓存装 doc_read 的依赖 30.7 s，docxtpl 再 2.6 s；有缓存时启动约 0.1 s）。
+- **两条运行路径**：工作区 agent 经 P1 的插件机制（`exec.tool.run`，插件按哈希同步到执行节点，uv 缓存 `<home>/cache/uv`）；批量处理的 `ao-batch` 是执行节点上的独立进程，直接运行 bundle 里的 `plugins/core-docs`（同样的 uv 命令，缓存同为 `<home>/cache/uv`）。
+
+**带来源的抽取（批量处理）**：schema 字段 `"x-source": true`（工作区 agent 的 `ws_batch` 字段 `source: true`）。发给模型的 schema 里这个字段换成 `{ value, source: { page, quote } | null }`，提示要求逐字摘录（图片页照图上的字转写）；用户消息按页标出 `[第 N 页]`、`[工作表 X]`，扫描页附图片。结果：`output.<字段>` 为值，`sources.<字段> = { file, path, page, quote, verified }`。`verified`：`true` 摘录（NFKC、去空白后）在该页文字层里找到（在别的文字页找到时改正页码）；`false` 哪里都找不到；`null` 来自页面图片，无法机器核对。审阅改过的字段不再沿用来源。批次结束时自动生成的表格产出带单元格来源（下面的 `TableData.sources`）。
+
+**表格产出的单元格来源**（`TableData.sources`，可选，客户端可忽略）：与 `rows` 平行的数组，第 i 项是第 i 行 `{ 列 key: { file, path?, page?, quote?, verified? } }`，没有来源的行为 `null`；单元格值的类型不变。客户端显示：`verified: true` 已核对、`false` 未核对到（提示人工核对）、`null` 显示“来自图片”；`path` 与 `page` 用来打开文件并跳到那一页。
+
+**模型厂商与接口格式**：厂商（provider）决定接口格式 `api` 与能否看图 `vision`。
+
+| `api` | 请求 | 图片 | JSON 输出 |
+|---|---|---|---|
+| `chat-completions` | `POST {baseUrl}/chat/completions`，`Authorization: Bearer` | `image_url` 部分（data URL） | `response_format: json_object` |
+| `responses` | `POST {baseUrl}/responses`，`instructions` + `input`（`input_text` / `input_image`） | `input_image`（data URL） | `text.format: json_schema`（非 strict） |
+| `anthropic-messages` | `POST {baseUrl}/messages`，`x-api-key` + `anthropic-version: 2023-06-01`，`system` 在顶层，`max_tokens` | `{ type: 'image', source: { type: 'base64', media_type, data } }` | 只靠指令，从回复里取第一个能解析的 JSON 对象 |
+
+内置预设（不可改）：DeepSeek（chat-completions）、通义千问 DashScope 兼容模式（chat-completions；`qwen-vl*` / `qvq*` 等模型能看图）、豆包 火山方舟（chat-completions，默认模型能看图）、Kimi、智谱（chat-completions；`glm-4v*` 能看图）、OpenAI（responses，能看图）、Anthropic（anthropic-messages，能看图）。预设的默认模型用预设的 `vision`，换了模型按名字猜。用户自定义厂商存在 `config.json` 的 `docs.customProviders: [{ id, name, api, baseUrl, vision, models, headers? }]`，key 只在 `secrets.env`（`AO_LLM_API_KEY_<ID 大写>`）：
+
+- `docs.models.providers` → `[{ id, name, api, baseUrl, model（默认模型）, models?（自定义厂商）, vision, custom, keyEnv, keyPresent }]`（预设在前）；
+- `docs.models.providers.save { id?, name, api, baseUrl, vision?, models, headers?, apiKey? }` → 同上一项（没给 id 时由名字生成小写 slug，全中文名为 `provider`、`provider-2`…；不能用预设的 id；`headers` 不能含鉴权头）；
+- `docs.models.providers.remove { id }` → `{ ok: true, id }`（正被选中时 -32009）；
+- `docs.models.set { provider, model?, apiKey? }`：api / vision / baseUrl 来自厂商；只有旧的 `provider: 'custom'` 还接受 `baseUrl`（兼容：建立或更新 id 为 `custom` 的自定义厂商）；旧配置里的 `docs.model.provider = 'custom'` 读取时迁成这个自定义厂商。`docs.models.get` / `test` 的返回多了 `api`、`vision`。
+
+工作区 agent 没有单独配置模型时借用这个选择：`api` 映射到 pi-ai 的 `openai-completions` / `openai-responses` / `anthropic-messages`，`vision` 时模型的 `input` 含 `image`；`hub.agent.providers[]` 也可以直接写 `api`、`vision`、`headers`（单个模型可写 `{ id, vision }` 覆盖）。
 
 ## 5. 速查
 

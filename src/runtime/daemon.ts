@@ -125,7 +125,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (config.exec.maxActiveSchedulerJobs !== undefined) execConfig.maxActiveSchedulerJobs = config.exec.maxActiveSchedulerJobs;
       exec = new ExecService(execConfig);
       // docs 包的 exec 方法（批次目录、文件预览）与科研包的方法合在一张表里
-      const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env });
+      const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env, pluginsDir: paths.pluginsDir });
       // 插件工具运行时（D44）：插件文件按哈希同步到 <home>/plugins/<id>/<hash>/，Python 工具用 uv、Node 工具用 execNode
       const pluginRuntime = new PluginRuntime({ home, node: config.exec.execNode, log });
       execHandlers = new Map([...exec.handlers(), ...docs.handlers(), ...pluginRuntime.handlers()]);
@@ -224,7 +224,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack(), docsPack],
         // 插件（D44）：内置插件随 bundle 发布（dist/plugins，开发时为仓库的 plugins/），安装的在 <home>/plugins
-        plugins: { home, builtinDirs: [paths.pluginsDir] },
+        // core-docs（读 PDF / 扫描件 / Office、按模板填写）是基础能力：每个工作区默认启用，可以停用（D45）
+        plugins: { home, builtinDirs: [paths.pluginsDir], defaultEnabled: ['core-docs'] },
         // 扩展开关（V4）：config.json 为准；没写时按迁移规则推断（配置里的远程执行端、launcher；hub 启动时再看包的状态）
         extensions: resolveExtensions(config, KNOWN_EXTENSIONS.map((e) => e.id)),
         persistExtensions: (snapshot) =>

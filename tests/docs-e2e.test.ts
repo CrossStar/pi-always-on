@@ -67,17 +67,23 @@ const waitTerminal = (id: string, jobId: string): Promise<Batch> =>
 
 test('models: providers, set (key into secrets.env, 600, other lines kept, never echoed), get, test', async () => {
   const providers = (await client.call('docs.models.providers')) as { id: string; keyEnv: string }[];
-  assert.deepEqual(providers.map((p) => p.id), ['deepseek', 'qwen', 'kimi', 'zhipu', 'custom']);
+  assert.deepEqual(providers.map((p) => p.id), ['deepseek', 'qwen', 'doubao', 'kimi', 'zhipu', 'openai', 'anthropic']);
   assert.equal(((await client.call('docs.models.get')) as { configured: boolean }).configured, false);
   const set = await client.call('docs.models.set', { provider: 'custom', model: 'fake-model', baseUrl: llm.url, apiKey: KEY });
   assert.ok(!JSON.stringify(set).includes(KEY), 'the key must not be echoed');
-  assert.deepEqual(set, { configured: true, provider: 'custom', model: 'fake-model', baseUrl: llm.url, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true, keyHint: '…9876' });
+  assert.deepEqual(set, { configured: true, provider: 'custom', model: 'fake-model', baseUrl: llm.url, api: 'chat-completions', vision: false, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true, keyHint: '…9876' });
+  // 旧版的 custom + baseUrl 变成一个用户自定义厂商（D45）
+  const after = (await client.call('docs.models.providers')) as { id: string; custom: boolean; api: string; models?: string[] }[];
+  assert.deepEqual(after.at(-1), { id: 'custom', name: '自定义', api: 'chat-completions', baseUrl: llm.url, model: 'fake-model', models: ['fake-model'], vision: false, custom: true, keyEnv: 'AO_LLM_API_KEY_CUSTOM', keyPresent: true });
   const secrets = readFileSync(join(home, 'secrets.env'), 'utf8');
   assert.equal(secrets, `# 其他凭据\nFEISHU_APP_ID=cli_keep\nAO_LLM_API_KEY_CUSTOM=${KEY}\n`);
   if (process.platform !== 'win32') assert.equal(statSync(join(home, 'secrets.env')).mode & 0o777, 0o600);
   const config = readFileSync(join(home, 'config.json'), 'utf8');
   assert.ok(!config.includes(KEY));
-  assert.deepEqual((JSON.parse(config) as { docs: unknown }).docs, { model: { provider: 'custom', model: 'fake-model', baseUrl: llm.url } });
+  assert.deepEqual((JSON.parse(config) as { docs: unknown }).docs, {
+    customProviders: [{ id: 'custom', name: '自定义', api: 'chat-completions', baseUrl: llm.url, vision: false, models: ['fake-model'] }],
+    model: { provider: 'custom', model: 'fake-model', baseUrl: llm.url, api: 'chat-completions', vision: false },
+  });
   assert.equal(((JSON.parse(config) as { exec: { tickMs: number } }).exec.tickMs), 100, 'other config kept');
   assert.ok(!logLines.join('\n').includes(KEY));
   const t = (await client.call('docs.models.test', {})) as { ok: boolean; latencyMs: number };
@@ -97,8 +103,8 @@ test('20 files: kill mid-way, resume runs only the remaining items; onlyFailed r
     labels.push(name);
     let path: string;
     if (i === 20) {
-      path = join(docsDir, `${name}.pdf`);
-      writeFileSync(path, '%PDF-1.4 scanned');
+      path = join(docsDir, `${name}.rtf`);
+      writeFileSync(path, '{\\rtf1 scanned}');
     } else if (i % 3 === 0) {
       path = join(docsDir, `${name}.docx`);
       writeFileSync(path, docx([`${name}的作文`, '春天来了，'.repeat(i)]));
@@ -187,12 +193,12 @@ test('review.set: states and edits merge into batch.get; edited value wins in ef
 test('files.list / files.read and a batch from a directory (supported files only, sorted)', async () => {
   const listed = (await client.call('docs.files.list', { dir: docsDir })) as { entries: { name: string; supported: boolean }[] };
   assert.equal(listed.entries.length, 20);
-  assert.equal(listed.entries.filter((e) => !e.supported).map((e) => e.name).join(), '学生20.pdf');
+  assert.equal(listed.entries.filter((e) => !e.supported).map((e) => e.name).join(), '学生20.rtf');
   const read = (await client.call('docs.files.read', { path: join(docsDir, '学生03.docx'), maxChars: 9 })) as { text: string; truncated: boolean; format: string };
   assert.equal(read.format, 'docx');
   assert.equal(read.text, '学生03的作文\n春');
   assert.equal(read.truncated, true);
-  await assert.rejects(client.call('docs.files.read', { path: join(docsDir, '学生20.pdf') }), /unsupported format/);
+  await assert.rejects(client.call('docs.files.read', { path: join(docsDir, '学生20.rtf') }), /unsupported format/);
   await assert.rejects(client.call('docs.files.list', { dir: 'relative/dir' }), /absolute path/);
   const fromDir = (await client.call('docs.batch.create', { name: '目录批次', dir: docsDir, instruction: '打分', schema: ESSAY_SCHEMA, concurrency: 4 })) as { id: string; total: number; jobId: string };
   assert.equal(fromDir.total, 19);

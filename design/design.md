@@ -887,6 +887,15 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 - **权限**：`plugins.list / get` 在 remote-device 白名单里；`install / remove / enable / disable` 在 hub 的 handler 里要求本人级调用方（`isOwnerLevel`，手机 -32003）。电脑离线时插件工具与其他查询一样返回 -32005（不排队：工具调用是同步的）。
 - **限制**：不自动下载 uv；执行节点上旧哈希目录不清理；`gates` / `triggers` 没有行为；插件工具不进离线队列；内置插件的文件哈希每个进程算一次（升级 bundle 后重启 daemon 生效）。
 
+### 12.10 读资料、带来源的抽取与模板填写（D45；ao-desk design/plugins.md §3 C3、C4）
+
+- **内置插件 `plugins/core-docs/`**：`doc_read`、`doc_inventory`、`xlsx_fill`、`docx_fill`、`xlsx_read`（Python，uv 按清单装固定版本的 PyMuPDF / openpyxl / python-docx / python-pptx / docxtpl）。公共部分 `tools/aocommon.py`：stdin JSON → stdout JSON（失败为 `{"error"}` + 退出码 1），日志只写 stderr；路径按真实路径限制在 `AO_WORKSPACE` 内，填写结果只写 `输出/` 或 `outputs/`、不覆盖。PluginStore 的 `defaultEnabled`（daemon 传 `['core-docs']`）让每个工作区第一次用到插件时自动启用一次（`plugin_defaults` 表记下，停用后不再自动启用）。
+- **不做本地 OCR**：扫描页 / 图片渲染成 PNG 或 JPEG（约 150 dpi，长边 ≤ 1600 px，≤ 约 1.5 MB）缓存在工作区 `.ao/pages/`；靠多模态模型读。工作区 agent 调 `core_docs__doc_read` 时，`WorkspaceActions` 对插件输出里 `pages[].image.path` 的图片经 `exec.fileReadBase64` 读出字节附上（≤ 8 张、8 MB），宿主在当前模型 `input` 含 `image` 时把它们作为图片内容交给模型（`docReadOutput`）。
+- **批量处理的读取**（`src/packs/docs/reader.ts`、`pytool.ts`）：txt / md / docx 仍用引擎自带的提取；pdf / 图片 / xlsx / pptx 由 ao-batch 在执行节点上直接运行 bundle 里的 `plugins/core-docs/tools/doc_read.py`（以文件所在目录为工作区；uv 先找 `AO_UV`、PATH、`<home>/bin`、`~/.local/bin`，缓存 `<home>/cache/uv`，与 `exec.tool.run` 共用）。ao-batch 是独立进程、不经 hub，所以不走 P1 的哈希同步。用户消息按页分段（`[第 N 页]` / `[工作表 X]`），扫描页插入图片部分（每份 ≤ 30 张）；模型 `vision` 不为 true 时这份直接失败（`errorKind: 'vision'`）。
+- **来源**（`src/packs/docs/sources.ts`）：`x-source` 字段在发给模型与校验时换成 `{ value, source: { page, quote } | null }`；通过后拆回值，来源存 `ItemResult.sources`。核对：NFKC + 去空白后在所引页的文字里找，找不到再找其他文字页（改正页码），都没有时若相关页是图片页为 `null`，否则 `false`。`docs.batch.get` 的条目带 `sources`（审阅改过的字段除外），`ws_batch get` 带摘要，结果表（`ResultTable.sources` → `TableData.sources`）带平行的单元格来源。
+- **模型接口格式**（`src/packs/docs/llm.ts`、`models.ts`）：`chatJson` 按 `api` 构造请求与解析回复（chat-completions / responses / anthropic-messages），图片为统一的 `ContentPart`；JSON 提取容忍代码块与前后说明文字（取第一个能解析的配平对象）。厂商决定 `api` 与 `vision`：内置预设固定，用户自定义厂商在 `docs.customProviders`（`docs.models.providers.save / remove`），选中的模型 `docs.model` 只记 `{ provider, model }`（另存解析结果便于人读），读取时以厂商为准；旧版 `custom` + baseUrl 读取时迁成 id 为 `custom` 的自定义厂商。agent 宿主（`agent-host/providers.ts`）把 `api` 映射到 pi-ai 的 `openai-completions` / `openai-responses` / `anthropic-messages`（Anthropic 的 baseUrl 去掉末尾 `/v1`，pi-ai 自己加），`vision` 时 `input: ['text', 'image']`。
+- **还没做**：续跑沿用批次创建时的模型（换了能看图的模型后要新建批次才生效）；LibreOffice 重算的路径在本机没有 LibreOffice，未实测；单位统一换算留给领域插件。
+
 ### 12.7 LLM 参与点与模型可替换（D30）
 
 **系统中只有以下几处调用 LLM，其余全部是确定性代码：**

@@ -7,7 +7,8 @@ import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { ARTIFACT_BINARY_EXTS, ARTIFACT_FILE_EXTS } from '../../kernel/hub/artifacts.ts';
 import { RpcError, RpcErrorCode, type Handler } from '../../kernel/rpc/peer.ts';
 import { DEFAULT_MAX_INPUT_CHARS, labelOf, manifestErrors, readItem, readManifest, resetFailed, type BatchFile, type BatchManifest, type BatchModel } from './batch.ts';
-import { extractText, formatOf, isSupported, truncate } from './extract.ts';
+import { extractText, formatOf, truncate } from './extract.ts';
+import { isBatchSupported, needsTool, readDocument } from './reader.ts';
 import type { JsonSchema } from './schema.ts';
 
 export interface DocsExecConfig {
@@ -19,6 +20,8 @@ export interface DocsExecConfig {
   script: string;
   /** 用来检查 key 是否已配置（不读出值）。 */
   env: NodeJS.ProcessEnv;
+  /** 内置插件根目录（含 core-docs/，D45）；没有时 PDF / 图片 / Excel / PPT 读不了。 */
+  pluginsDir?: string;
 }
 
 export interface FileEntry {
@@ -61,7 +64,7 @@ export function listDir(dir: string): FileEntry[] {
     try {
       const st = statSync(path);
       const isDir = st.isDirectory();
-      out.push({ name: d.name, path, isDir, size: isDir ? 0 : st.size, mtime: Math.round(st.mtimeMs), supported: !isDir && isSupported(d.name) });
+      out.push({ name: d.name, path, isDir, size: isDir ? 0 : st.size, mtime: Math.round(st.mtimeMs), supported: !isDir && isBatchSupported(d.name) });
     } catch {
       // 坏链接等：跳过
     }
@@ -85,18 +88,25 @@ export class DocsExec {
     return [this.#cfg.node, this.#cfg.script, this.batchDir(batchId)];
   }
 
-  read(path: string, maxChars = 20_000): { path: string; text: string; chars: number; truncated: boolean; format: string } {
+  async read(path: string, maxChars = 20_000): Promise<{ path: string; text: string; chars: number; truncated: boolean; format: string; images?: number }> {
     if (typeof path !== 'string' || !isAbsolute(path)) throw bad('path must be an absolute path');
-    const format = formatOf(path);
+    const tool = needsTool(path);
+    const format = tool ? path.slice(path.lastIndexOf('.') + 1).toLowerCase() : formatOf(path);
     if (format === undefined) throw bad(`unsupported format: ${path}`);
     let text: string;
+    let images = 0;
     try {
-      text = extractText(path).text;
+      if (tool) {
+        const doc = await readDocument(path, { maxChars: Math.max(1, maxChars) + 1, images: 'never', env: this.#cfg.env, aoHome: this.#cfg.home, ...(this.#cfg.pluginsDir === undefined ? {} : { pluginsDir: this.#cfg.pluginsDir }) });
+        const paged = doc.pages.some((p) => p.page !== null);
+        text = doc.pages.map((p) => `${paged ? (p.label !== undefined ? `[工作表 ${p.label}]\n` : `[第 ${p.page} 页]\n`) : ''}${p.text}`).join('\n\n');
+        images = doc.pages.filter((p) => p.text.trim().length === 0).length;
+      } else text = extractText(path).text;
     } catch (error) {
       throw bad(error instanceof Error ? error.message : String(error));
     }
     const cut = truncate(text, Math.max(1, maxChars));
-    return { path, text: cut.text, chars: text.length, truncated: cut.truncated, format };
+    return { path, text: cut.text, chars: text.length, truncated: cut.truncated, format, ...(images > 0 ? { images } : {}) };
   }
 
   prepare(req: PrepareRequest): { batchId: string; dir: string; total: number; command: string[]; keyPresent: boolean } {
@@ -106,14 +116,22 @@ export class DocsExec {
     if (req.files !== undefined && req.files.length > 0) files = req.files.map((f) => (f.label === undefined ? { path: f.path } : { path: f.path, label: f.label }));
     else if (req.dir !== undefined) files = listDir(req.dir).filter((e) => e.supported).map((e) => ({ path: e.path }));
     else throw bad('give dir or files');
-    if (files.length === 0) throw bad(`no supported files (.txt, .md, .docx) in ${req.dir ?? 'files'}`);
+    if (files.length === 0) throw bad(`no supported files (.txt, .md, .docx, .pdf, images, .xlsx, .pptx) in ${req.dir ?? 'files'}`);
     const manifest: BatchManifest = {
       id: req.batchId,
       name: req.name,
       files: files.map((f) => ({ ...f, label: labelOf(f) })),
       instruction: req.instruction,
       schema: req.schema,
-      model: { provider: req.model.provider, model: req.model.model, baseUrl: req.model.baseUrl, keyEnv: req.model.keyEnv },
+      model: {
+        provider: req.model.provider,
+        model: req.model.model,
+        baseUrl: req.model.baseUrl,
+        keyEnv: req.model.keyEnv,
+        ...(req.model.api === undefined ? {} : { api: req.model.api }),
+        ...(req.model.vision === undefined ? {} : { vision: req.model.vision }),
+        ...(req.model.headers === undefined ? {} : { headers: req.model.headers }),
+      },
       concurrency: req.concurrency ?? 4,
       maxInputChars: req.maxInputChars ?? DEFAULT_MAX_INPUT_CHARS,
       createdAt: Date.now(),
@@ -147,7 +165,7 @@ export class DocsExec {
       name: m.name,
       instruction: m.instruction,
       schema: m.schema,
-      model: { provider: m.model.provider, model: m.model.model, baseUrl: m.model.baseUrl },
+      model: { provider: m.model.provider, model: m.model.model, baseUrl: m.model.baseUrl, api: m.model.api ?? 'chat-completions', vision: m.model.vision === true },
       concurrency: m.concurrency,
       maxInputChars: m.maxInputChars,
       total: m.files.length,

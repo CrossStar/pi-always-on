@@ -44,7 +44,7 @@ export interface HubConfig {
   /** extensions.set 时把开关写进配置（daemon 原子写 config.json）；抛错则不改。 */
   persistExtensions?: (snapshot: Record<string, { enabled: boolean }>) => void;
   /** 插件（D44）：安装目录在 <home>/plugins（默认 home 为 hub.db 所在目录）；builtinDirs 是内置插件所在的目录。 */
-  plugins?: { home?: string; builtinDirs?: string[] };
+  plugins?: { home?: string; builtinDirs?: string[]; defaultEnabled?: string[] };
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
   agentEnabled?: boolean;
   /** agent 宿主离线多久后提醒并改走摘要（毫秒，默认 15 分钟，§16.4）。 */
@@ -148,6 +148,7 @@ export class HubService implements WorkspaceHub {
     this.plugins = new PluginStore({
       home: config.plugins?.home ?? dirname(config.dbPath),
       builtinDirs: config.plugins?.builtinDirs ?? [],
+      defaultEnabled: config.plugins?.defaultEnabled ?? [],
       db: this.store.db,
       callExec: (exec, method, params, timeoutMs) => this.callExec(exec, method, params, timeoutMs),
       log: (line) => this.#log(line),
@@ -1452,7 +1453,7 @@ export class HubService implements WorkspaceHub {
       const cut = table.rows.length > MAX_TABLE_ROWS;
       let payload: ArtifactPayload;
       try {
-        payload = artifactPayload('table', { table: { columns: table.columns, rows: table.rows.slice(0, MAX_TABLE_ROWS) } });
+        payload = artifactPayload('table', { table: { columns: table.columns, rows: table.rows.slice(0, MAX_TABLE_ROWS), ...(table.sources === undefined ? {} : { sources: table.sources.slice(0, MAX_TABLE_ROWS) }) } });
       } catch (error) {
         this.#log(`[artifact] result table of ${notice.ref}: ${error instanceof Error ? error.message : String(error)}`);
         return undefined;

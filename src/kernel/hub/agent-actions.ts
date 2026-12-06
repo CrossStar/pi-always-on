@@ -54,7 +54,10 @@ export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
 export const DEFAULT_REQUEST_WINDOW_MS = 30 * 60_000;
 const WRITE_EXTS = /\.(txt|md|csv|tsv|json)$/i;
 const MAX_WRITE_BYTES = 2 * 1024 * 1024;
-const DOCS_FORMATS = /\.(txt|md|docx)$/i;
+const DOCS_FORMATS = /\.(txt|md|docx|pdf|png|jpe?g|bmp|tiff?|webp|xlsx|xlsm|pptx)$/i;
+/** ws_doc read 交给 agent 的页面图片：张数与总字节上限。 */
+const DOC_IMAGES_MAX = 8;
+const DOC_IMAGES_MAX_BYTES = 8 * 1024 * 1024;
 const JOB_CATEGORIES = ['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'];
 
 // ---------------------------------------------------------------------------------------------
@@ -687,13 +690,15 @@ export class WorkspaceActions {
     const plan = await this.#plan(t, action);
     const run = async (via: string): Promise<WsActResult> => {
       try {
-        const result = await this.#hub.executeAction(plan.action);
+        let result = await this.#hub.executeAction(plan.action);
         // 插件工具自己失败（退出码、超时、输出不合格、没有 uv）：结果里 ok=false，连同 stderr 末尾交给模型
         const r = result as Partial<ToolRunResult> | undefined;
         if (plan.action['type'] === 'plugin.tool' && r !== undefined && r.ok === false) {
           const tail = (r.stderrTail ?? '').trim();
           return { status: 'failed', via, result, text: `插件工具失败：${plan.title}：${r.error ?? 'unknown error'}${tail === '' ? '' : `\nstderr 末尾：\n${tail.slice(-1_500)}`}` };
         }
+        // 输出里的页面图片（core-docs doc_read 的扫描页，D45）：读出字节附上，交给能看图的 agent
+        if (plan.action['type'] === 'plugin.tool' && r?.ok === true) result = await this.#attachImages(plan.action, result);
         return { status: 'done', via, result, text: `已完成：${plan.title}` };
       } catch (error) {
         return { status: 'failed', via, text: `执行失败：${plan.title}：${error instanceof Error ? error.message : String(error)}` };
@@ -725,6 +730,30 @@ export class WorkspaceActions {
     }
     const r = await ask(plan.risk, plan.title);
     return note === undefined ? r : { ...r, text: `${r.text}（cite 未采用：${note}）` };
+  }
+
+  /**
+   * 插件工具输出里的页面图片（约定：output.pages[].image.path 为工作区内的相对路径，例如 core-docs doc_read 的扫描页，D45）：
+   * 读出字节（base64）附在 image.data 上，交给能看图的 agent（最多 DOC_IMAGES_MAX 张、DOC_IMAGES_MAX_BYTES 字节）。
+   */
+  async #attachImages(action: Record<string, unknown>, result: unknown): Promise<unknown> {
+    const r = (result as { output?: unknown } | undefined)?.output as { pages?: { image?: { path?: unknown; data?: string; bytes?: number } }[] } | undefined;
+    if (r === undefined || r === null || !Array.isArray(r.pages)) return result;
+    let n = 0;
+    let bytes = 0;
+    for (const p of r.pages) {
+      if (p?.image === undefined || typeof p.image.path !== 'string') continue;
+      if (n >= DOC_IMAGES_MAX || bytes + (p.image.bytes ?? 0) > DOC_IMAGES_MAX_BYTES) break;
+      try {
+        const f = await this.#hub.callExec<{ data: string; size: number }>(String(action['exec']), 'exec.fileReadBase64', { project: action['cwd'], path: p.image.path, maxBytes: 4 * 1024 * 1024 });
+        p.image.data = f.data;
+        n += 1;
+        bytes += f.size;
+      } catch {
+        // 图片读不到：agent 仍然拿到文字与路径
+      }
+    }
+    return result;
   }
 
   async #ask(t: Task, plan: Plan, risk: Risk, title: string, kind: 'ops' | 'research'): Promise<WsActResult> {

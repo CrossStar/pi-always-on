@@ -1,0 +1,97 @@
+{
+  "id": "core-docs",
+  "name": "资料读取与模板填写",
+  "version": "0.1.0",
+  "description": "内置插件：读 PDF / 图片 / Word / Excel / PPT（分页、分块、带锚点；扫描页给出图片交给能看图的模型）、盘点资料文件夹、按模板填写 Excel / Word 并保留公式与样式、读回 Excel 结果（design/plugins.md C3、C4）。",
+  "skills": [{ "file": "skills/core-docs.md", "always": false, "when": "需要读资料、盘点资料或按模板填表时" }],
+  "tools": [
+    {
+      "name": "doc_read",
+      "title": "读资料",
+      "description": "把一个文件读成分页、分块的文字，每块带锚点（PDF 为页码与块号 p3b2，Word 为段落 p12 / 表格行 t2r3，Excel 为单元格 Sheet1!B3，PPT 为幻灯片 s3sh2）。PDF 的扫描页与图片文件不做 OCR，而是渲染成图片（pages[].image.path，存在工作区的 .ao/pages/ 下），交给能看图的模型读。",
+      "run": { "python": "tools/doc_read.py", "deps": ["pymupdf==2.2", "openpyxl==3.1.5", "python-docx==1.2.0", "python-pptx==1.0.2"] },
+      "input": {
+        "type": "object",
+        "required": ["path"],
+        "properties": {
+          "path": { "type": "string", "description": "工作区内的相对路径" },
+          "pages": { "type": ["array", "string"], "items": { "type": "integer", "minimum": 1 }, "description": "只读这些页（从 1 开始），或 \"1-3,5\"；Excel 为工作表序号，PPT 为幻灯片序号" },
+          "images": { "type": "string", "enum": ["auto", "never", "always"], "description": "auto（默认）：几乎没有文字的页渲染成图片；always：每页都渲染（表格、图表）；never：不渲染" },
+          "maxChars": { "type": "integer", "minimum": 100, "description": "文字总长度上限（默认 200000）" }
+        }
+      },
+      "risk": "read",
+      "timeoutSec": 300
+    },
+    {
+      "name": "doc_inventory",
+      "title": "盘点资料",
+      "description": "盘点文件夹：每个文件的类型、大小、修改时间、页数、sha1、重复文件（duplicate_of）、新旧版本分组（version_group / latest）、按文件名猜的类别（可研、测风、辐照、询价、批复、地勘、政策、合同、评审…）。",
+      "run": { "python": "tools/doc_inventory.py", "deps": ["pymupdf==2.2"] },
+      "input": {
+        "type": "object",
+        "properties": {
+          "dir": { "type": "string", "description": "工作区内的子文件夹；省略为整个工作区" },
+          "recursive": { "type": "boolean", "description": "是否包含子文件夹（默认 true）" },
+          "maxFiles": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "risk": "read",
+      "timeoutSec": 300
+    },
+    {
+      "name": "xlsx_fill",
+      "title": "填 Excel 模板",
+      "description": "把值写进 Excel 模板的单元格（B3、Sheet1!B3）或命名区域，明细从某个单元格开始逐行写（可插入行并沿用样式）；模板里的公式、样式、合并单元格保留，已有公式的单元格默认不覆盖；文件设为打开时重算。recalc=true 且装有 LibreOffice 时重算并读回 read 里的单元格。",
+      "run": { "python": "tools/xlsx_fill.py", "deps": ["openpyxl==3.1.5"] },
+      "input": {
+        "type": "object",
+        "required": ["template", "out"],
+        "properties": {
+          "template": { "type": "string" },
+          "out": { "type": "string", "description": "输出文件（.xlsx），重名时加序号" },
+          "values": { "type": "object", "additionalProperties": { "type": ["string", "number", "boolean", "null", "array"] } },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["start", "rows"],
+              "properties": { "sheet": { "type": "string" }, "start": { "type": "string" }, "rows": { "type": "array", "items": { "type": "array" } }, "insert": { "type": "boolean" } }
+            }
+          },
+          "recalc": { "type": "boolean" },
+          "read": { "type": "array", "items": { "type": "string" } },
+          "overwriteFormulas": { "type": "boolean" }
+        }
+      },
+      "risk": "write",
+      "timeoutSec": 300
+    },
+    {
+      "name": "docx_fill",
+      "title": "填 Word 模板",
+      "description": "按 Word 模板生成文档：{{变量}}、表格重复行（{%tr for r in rows %}）、条件段落（{%p if x %}）。返回未给值的占位符（missing）。",
+      "run": { "python": "tools/docx_fill.py", "deps": ["docxtpl==0.20.2", "python-docx==1.2.0"] },
+      "input": {
+        "type": "object",
+        "required": ["template", "out", "context"],
+        "properties": { "template": { "type": "string" }, "out": { "type": "string", "description": "输出文件（.docx），重名时加序号" }, "context": { "type": "object" } }
+      },
+      "risk": "write",
+      "timeoutSec": 180
+    },
+    {
+      "name": "xlsx_read",
+      "title": "读 Excel 结果",
+      "description": "读 Excel 的一块区域或若干单元格 / 命名区域的值（公式取缓存的计算结果；uncached 为没有缓存结果的公式数，可用 recalc=true 借 LibreOffice 重算）。",
+      "run": { "python": "tools/xlsx_read.py", "deps": ["openpyxl==3.1.5"] },
+      "input": {
+        "type": "object",
+        "required": ["path"],
+        "properties": { "path": { "type": "string" }, "sheet": { "type": "string" }, "range": { "type": "string" }, "cells": { "type": "array", "items": { "type": "string" } }, "recalc": { "type": "boolean" } }
+      },
+      "risk": "read",
+      "timeoutSec": 300
+    }
+  ]
+}

@@ -318,7 +318,18 @@ test('models: a custom OpenAI-compatible provider; without hub.agent.models the 
   assert.equal(hubAgentHostConfig(undefined), undefined);
   const fromDocs = hubAgentHostConfig({ enabled: true, dailyBudgetUsd: 2 }, { provider: 'deepseek', model: 'deepseek-chat', baseUrl: 'https://api.deepseek.com/v1' })!;
   assert.deepEqual(fromDocs['models'], { default: { model: `${DOCS_MODEL_PROVIDER}/deepseek-chat` } });
-  assert.deepEqual(fromDocs['providers'], [{ id: DOCS_MODEL_PROVIDER, name: 'docs 模型（deepseek）', baseUrl: 'https://api.deepseek.com/v1', keyEnv: 'AO_LLM_API_KEY_DEEPSEEK', models: ['deepseek-chat'] }]);
+  assert.deepEqual(fromDocs['providers'], [{ id: DOCS_MODEL_PROVIDER, name: 'docs 模型（deepseek）', baseUrl: 'https://api.deepseek.com/v1', keyEnv: 'AO_LLM_API_KEY_DEEPSEEK', api: 'chat-completions', vision: false, models: ['deepseek-chat'] }]);
+  // 接口格式与看图跟随选中的厂商（D45）
+  const claude = hubAgentHostConfig({}, { provider: 'anthropic', model: 'claude-sonnet-4-5', baseUrl: 'https://api.anthropic.com/v1', api: 'anthropic-messages', vision: true })!;
+  const spec = (claude['providers'] as Parameters<typeof customProvider>[0][])[0]!;
+  assert.deepEqual([spec.api, spec.vision], ['anthropic-messages', true]);
+  const cm = customProvider(spec).getModels()[0]!;
+  assert.equal(cm.api, 'anthropic-messages');
+  assert.equal(cm.baseUrl, 'https://api.anthropic.com', 'pi-ai adds /v1/messages itself');
+  assert.deepEqual(cm.input, ['text', 'image']);
+  const resp = customProvider({ id: 'oa', baseUrl: 'https://api.openai.com/v1', keyEnv: 'K', api: 'responses', models: ['gpt-4.1', { id: 'gpt-text', vision: false }], vision: true }).getModels();
+  assert.deepEqual(resp.map((m) => [m.api, m.baseUrl, m.input.join('+')]), [['openai-responses', 'https://api.openai.com/v1', 'text+image'], ['openai-responses', 'https://api.openai.com/v1', 'text']]);
+  assert.throws(() => customProvider({ id: 'x', baseUrl: 'https://x', keyEnv: 'K', models: ['m'], api: 'grpc' as never }), /unknown model api/);
   assert.equal(fromDocs['dailyBudgetUsd'], 2);
   assert.ok(!JSON.stringify(fromDocs).includes('sk-'), 'no key in the host config');
   const explicit = hubAgentHostConfig({ models: { default: { model: 'deepseek/deepseek-v4-pro' } } }, { provider: 'kimi', model: 'k', baseUrl: 'https://k' })!;

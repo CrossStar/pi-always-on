@@ -34,7 +34,7 @@ import {
   type ToolExecutionApi,
   type ToolRegistration,
 } from '@earendil-works/pi-durable';
-import { arr, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
+import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
@@ -132,6 +132,40 @@ function localDay(ms: number): string {
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+interface DocReadResult {
+  file?: string;
+  path?: string;
+  kind?: string;
+  page_count?: number;
+  truncated?: boolean;
+  pages?: { page: number | null; label?: string; text?: string; image?: { path: string; mime: string; width?: number; height?: number; data?: string } }[];
+}
+
+/** ws_doc read 的结果 → 工具输出：分页文字；扫描页的图片在模型能看图时作为图片内容附上（D45）。 */
+export function docReadOutput(r: DocReadResult, vision: boolean): { output: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[]; isError?: boolean } {
+  const out: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] = [];
+  let buf = `--- ${r.path ?? r.file ?? ''}（${r.kind ?? ''}${r.page_count === undefined ? '' : `，共 ${r.page_count} 页`}${r.truncated === true ? '，已截断' : ''}）---\n`;
+  let skipped = 0;
+  for (const p of r.pages ?? []) {
+    const head = p.label !== undefined ? `[工作表 ${p.label}]` : p.page === null ? '' : `[第 ${p.page} 页]`;
+    buf += `${head}${head.length > 0 ? '\n' : ''}${p.text ?? ''}\n\n`;
+    if (p.image !== undefined) {
+      if (vision && p.image.data !== undefined) {
+        buf += `（第 ${p.page ?? 1} 页是图片，见下图；引用时原文照图上的字转写，并说明来自图片）\n`;
+        out.push({ type: 'text', text: buf });
+        out.push({ type: 'image', data: p.image.data, mimeType: p.image.mime });
+        buf = '';
+      } else {
+        skipped += 1;
+        buf += `（第 ${p.page ?? 1} 页是扫描页 / 图片：${p.image.path}）\n`;
+      }
+    }
+  }
+  if (skipped > 0) buf += vision ? `\n另有 ${skipped} 页图片超过一次能看的上限，可以用 pages 分批读。` : `\n有 ${skipped} 页是扫描页 / 图片，当前模型不能看图：这些页的内容读不到（需要能看图的模型，在 设置 › 模型 里选择支持图片的模型）。`;
+  if (buf.length > 0) out.push({ type: 'text', text: buf });
+  return { output: out };
 }
 
 function text(s: string, isError = false): { output: { type: 'text'; text: string }[]; isError?: boolean } {
@@ -519,6 +553,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     type: opt(oneOf(['string', 'number', 'integer', 'boolean'])),
     description: opt(str({ maxLength: 300 })),
     enum: opt(arr(str({ maxLength: 60 }), { maxItems: 30 })),
+    source: opt(bool({ description: '要求注明来源（文件、页码、原文摘录），系统会核对摘录是否真在原文里；参数表类的数值字段建议打开' })),
   });
   const BatchParams = obj({
     op: oneOf(['start', 'resume', 'redo', 'get'], { description: 'start：对一批文件开始处理；resume：续跑未完成的；redo：只重做失败的；get：读批次的结果（只读）' }),
@@ -547,7 +582,13 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         if (args.name === undefined || args.instruction === undefined || args.fields === undefined) return text('start 需要 name、instruction 与 fields。', true);
         const properties: Record<string, unknown> = {};
         for (const f of args.fields) {
-          properties[f.name] = { type: f.type ?? 'string', ...(f.description === undefined ? {} : { description: f.description }), ...(f.enum === undefined ? {} : { enum: f.enum }) };
+          properties[f.name] = {
+            // 带来源的字段允许 null（资料里找不到时）
+            type: f.source === true ? [f.type ?? 'string', 'null'] : (f.type ?? 'string'),
+            ...(f.description === undefined ? {} : { description: f.description }),
+            ...(f.enum === undefined ? {} : { enum: f.enum }),
+            ...(f.source === true ? { 'x-source': true } : {}),
+          };
         }
         const schema = { type: 'object', required: args.fields.map((f) => f.name), properties };
         const action: WsAction = { kind: 'batch.create', name: args.name, instruction: args.instruction, schema, ...(args.dir === undefined ? {} : { dir: args.dir }), ...(args.files === undefined ? {} : { files: args.files }) };
@@ -630,6 +671,17 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       return act(api, { kind: 'file.write', path: args.path, content: args.content }, undefined);
     },
   });
+
+  /** 当前对话的模型能否看图（pi-ai 目录里的 input 含 image）。 */
+  async function canSeeImages(api: ToolExecutionApi, context: Context): Promise<boolean> {
+    try {
+      const ref = (await api.agent(context)).model;
+      if (ref === undefined || ref === null) return false;
+      return api.models.getModel(ref.provider, ref.modelId)?.input.includes('image') === true;
+    } catch {
+      return false;
+    }
+  }
 
   const ChartParam = obj(
     {
@@ -825,13 +877,16 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         `【插件 ${p.name}】${t.title}：${t.description}` +
         (write ? '（会改写工作区文件：用户不在且没有授权时变成审批；用户刚要求过就在 _cite 里引用他的原话）' : t.risk === 'compute' ? '（确定性计算，直接运行）' : '（只读）'),
       parameters,
-      async execute(args, api) {
+      async execute(args, api, context) {
         const task = wsTaskOf(api);
         if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
         const { _cite, ...input } = (args ?? {}) as Record<string, unknown>;
         const c = _cite as { message?: unknown; quote?: unknown } | undefined;
         const cite: WsCite | undefined = write && c !== undefined && typeof c.message === 'number' && typeof c.quote === 'string' ? { message: c.message, quote: c.quote } : undefined;
         const r = await hub.wsAct({ task, action: { kind: 'plugin.tool', plugin: p.id, tool: t.tool, input }, ...(cite === undefined ? {} : { cite }) });
+        // 分页的读取结果（core-docs doc_read 等，D45）：按页给文字，扫描页在模型能看图时作为图片附上
+        const out = (r.result as { ok?: unknown; output?: unknown } | undefined)?.output as DocReadResult | undefined;
+        if (r.status === 'done' && out !== undefined && out !== null && Array.isArray(out.pages)) return docReadOutput(out, await canSeeImages(api, context));
         return text(renderPluginResult(r), r.status === 'denied' || r.status === 'failed');
       },
     }) as unknown as ToolRegistration;
