@@ -66,7 +66,9 @@ export interface AoConfig {
   /** 本机网关（gateway.md）：给图形客户端用的 WebSocket 入口，默认关闭。 */
   gateway: { enabled: boolean; port?: number; allowedOrigins?: string[] };
   /** 手机中继（gateway.md §9）：设置后 hub 保持一条到中继的出站连接，可以配对手机。url 形如 wss://relay.example.com/v1。 */
-  relay?: { url: string };
+  relay?: { url: string; proxy?: string };
+  /** 出站代理（http://、socks5://、socks5h://，或 'direct'）：hub 连中继、调用模型接口时使用；未设置时看 HTTPS_PROXY / ALL_PROXY。 */
+  proxy?: string;
   /** 作为客户端时连接的 hub：本机或 ssh。 */
   client: { hub?: { ssh: string; node?: string; home?: string } };
   /** 本机担任 agent 角色时的设置（§16.4）：宿主名、存储目录；模型等配置由 hub 在接任时下发。 */
@@ -82,6 +84,11 @@ export function defaultHome(): string {
 /** 本机路径里开头的 `~` 展开为用户目录（接受 `~/x` 与 Windows 的 `~\x`）。 */
 export function expandHome(path: string): string {
   return /^~(?=[\\/]|$)/.test(path) ? join(homedir(), path.slice(1)) : path;
+}
+
+/** 代理地址的粗校验（详细解析在 kernel/net/proxy.ts）。 */
+function isProxyUrl(v: string): boolean {
+  return /^(http|socks5h?|socks):\/\/[^\s/]+(:\d+)?\/?$/.test(v);
 }
 
 export function loadConfig(home: string = defaultHome()): AoConfig {
@@ -115,10 +122,20 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   };
   if (raw.gateway?.port !== undefined) cfg.gateway.port = raw.gateway.port;
   if (raw.gateway?.allowedOrigins !== undefined) cfg.gateway.allowedOrigins = raw.gateway.allowedOrigins;
+  const proxyRaw = (raw as { proxy?: unknown }).proxy;
+  if (proxyRaw !== undefined && proxyRaw !== null && proxyRaw !== '') {
+    if (typeof proxyRaw !== 'string' || (proxyRaw !== 'direct' && !isProxyUrl(proxyRaw))) throw new Error(`config.json: proxy must be http://, socks5:// or socks5h:// (or "direct"), got ${JSON.stringify(proxyRaw)}`);
+    cfg.proxy = proxyRaw;
+  }
   const relayRaw = (raw as { relay?: { url?: unknown } }).relay;
   if (relayRaw?.url !== undefined) {
     if (typeof relayRaw.url !== 'string' || !/^wss?:\/\/\S+$/.test(relayRaw.url)) throw new Error(`config.json: relay.url must be a ws:// or wss:// URL (got ${JSON.stringify(relayRaw.url)})`);
     cfg.relay = { url: relayRaw.url };
+    const rp = (relayRaw as { proxy?: unknown }).proxy;
+    if (rp !== undefined) {
+      if (typeof rp !== 'string' || (rp !== 'direct' && !isProxyUrl(rp))) throw new Error(`config.json: relay.proxy must be a proxy URL or "direct" (got ${JSON.stringify(rp)})`);
+      cfg.relay.proxy = rp;
+    }
   }
   if (execRaw.maxActiveSchedulerJobs !== undefined) cfg.exec.maxActiveSchedulerJobs = execRaw.maxActiveSchedulerJobs;
   if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;

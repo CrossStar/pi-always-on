@@ -216,6 +216,12 @@ test('hub, daemon, peers and channel info', async () => {
   await ui.waitNote((n) => n.method === 'notification' && String(n.params['title']).includes('contract channel test'));
   // 成功路径需要 ssh 部署远端 exec
   await ui.callError('peers.add', { name: 'bad name!', ssh: 'x' }, /peer name/);
+  // 网络代理：读取、设置为直连、测试（直连到本机）、清除
+  await ui.call('setup.proxy.get', {});
+  await ui.call('setup.proxy.set', { proxy: 'direct' });
+  await ui.call('setup.proxy.test', { target: 'http://127.0.0.1:9/' });
+  await ui.callError('setup.proxy.set', { proxy: 'ftp://nope:1' }, /unsupported proxy scheme/);
+  await ui.call('setup.proxy.set', { proxy: null });
 });
 
 let main: GwClient;

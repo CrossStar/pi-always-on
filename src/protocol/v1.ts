@@ -452,6 +452,14 @@ const PendingApproval = Type.Object({ pendingApproval: Str });
 // ---------------------------------------------------------------------------
 // 方法
 
+const ProxyStatus = Type.Object({
+  proxy: Nullable(Str),
+  source: Lits(['config', 'env', 'none'] as const),
+  env: Nullable(Str),
+  relayOverride: Nullable(Str),
+  effectiveForRelay: Nullable(Str),
+});
+
 export interface MethodSchema {
   params: TSchema;
   result: TSchema;
@@ -496,6 +504,13 @@ export const METHODS = {
   'peers.add': m(
     Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
     Type.Object({ ok: Bool, saved: Bool, error: Opt(Str), default: Opt(Bool) }),
+  ),
+  // 网络代理（local-ui / pi）
+  'setup.proxy.get': m(Empty, ProxyStatus),
+  'setup.proxy.set': m(Type.Object({ proxy: Nullable(Str) }), ProxyStatus, 'proxy: http:// / socks5:// / socks5h:// 地址，"direct" 表示不用代理，null 表示交给环境变量'),
+  'setup.proxy.test': m(
+    Type.Object({ proxy: Opt(Str), target: Opt(Str) }),
+    Type.Object({ ok: Bool, direct: Bool, target: Str, ms: Int, proxy: Opt(Str), error: Opt(Str), note: Opt(Str) }),
   ),
   'channels.test': m(Type.Object({ text: Opt(Str), topic: Opt(Bool) }), Type.Object({ channels: StrList })),
 

@@ -302,7 +302,9 @@ ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gat
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
     "agent": { "enabled": false }
   },
-  "gateway": { "enabled": false },  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
+  "gateway": { "enabled": false },
+  "proxy": "socks5h://127.0.0.1:7890",  // 出站代理：hub 连中继、调用模型接口、批量处理都经它；http:// 或 socks5(h)://，可带 user:pass@；
+                                        // "direct" 表示不用代理；不写时看 HTTPS_PROXY / ALL_PROXY，NO_PROXY 照常生效，本机地址始终直连  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
   "relay": { "url": "wss://relay.example.com/v1" },  // 可选：手机中继（§4.9）；不写则不连中继
   "client": { "hub": { "ssh": "lab-desktop" } }   // 只在“本机不跑 hub、连别处的 hub”时写
 }

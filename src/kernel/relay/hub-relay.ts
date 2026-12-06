@@ -237,6 +237,11 @@ export class RelayHub {
     this.#connect();
   }
 
+  /** 立即断开并重连（例如代理设置变了）。 */
+  reconnectNow(): void {
+    this.#conn?.close();
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
     if (this.#reconnectTimer !== undefined) clearTimeout(this.#reconnectTimer);

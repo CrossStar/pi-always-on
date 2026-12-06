@@ -13,6 +13,7 @@ import { HubService } from '../kernel/hub/service.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
 import { RelayHub } from '../kernel/relay/hub-relay.ts';
+import { fetchVia, parseProxy, redactProxy, resolveProxy, testProxy, webSocketVia } from '../kernel/net/proxy.ts';
 import { RelayChannel } from '../kernel/relay/channel.ts';
 import { resolveId } from '../kernel/common/ids.ts';
 import { PROTOCOL_V1 } from '../protocol/v1.ts';
@@ -145,6 +146,15 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (desktop !== undefined) channels.push(desktop);
       // 手机（中继，gateway.md §9）：密封通知 + 只带密封摘要的 wake；角标为待处理审批数
       let relayRef: RelayHub | undefined;
+      // 出站代理（config.proxy；未设置时看 HTTPS_PROXY / ALL_PROXY）：运行中可改，所以都通过取值函数读取
+      let proxySetting: string | undefined = config.proxy;
+      const applyProxyEnv = (): void => {
+        // ao-batch 等子进程继承 daemon 的环境变量，从 AO_PROXY 读设置
+        if (proxySetting === undefined) delete process.env['AO_PROXY'];
+        else process.env['AO_PROXY'] = proxySetting;
+      };
+      applyProxyEnv();
+      const relayProxy = (): string | undefined => config.relay?.proxy ?? proxySetting;
       let hubRef: HubService | undefined;
       if (config.relay !== undefined) {
         channels.push(
@@ -172,7 +182,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         execs,
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
-        packs: [new ResearchHubPack(), new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value) })],
+        packs: [new ResearchHubPack(), new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting) })],
         channels,
         agentEnabled: config.hub.agentEnabled,
         idleAwayMs: config.hub.idleAwayMinutes * 60_000,
@@ -209,6 +219,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           for (const p of gatewayRef?.peers ?? []) if (p.state.get('clientClass') === 'local-ui' && !p.isClosed) p.notify(method, params);
         },
         protocol: PROTOCOL_V1,
+        createSocket: webSocketVia(relayProxy),
         log,
       });
       relayRef = relay;
@@ -239,7 +250,59 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         log(`[peer] ${name} added (ssh ${ssh})${q.makeDefault === true ? ' as default exec' : ''}`);
         return { ok: true, saved: true, default: q.makeDefault === true };
       };
-      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const]);
+      // 网络代理设置（local-ui / pi；手机不可用）：读取、保存（写 config.json 并立即生效）、测试
+      const proxyGet: Handler = () => {
+        const envProxy = process.env['HTTPS_PROXY'] ?? process.env['https_proxy'] ?? process.env['ALL_PROXY'] ?? process.env['all_proxy'];
+        return {
+          proxy: redactProxy(proxySetting) ?? null,
+          source: proxySetting === undefined ? (envProxy === undefined ? 'none' : 'env') : 'config',
+          env: redactProxy(envProxy) ?? null,
+          relayOverride: redactProxy(config.relay?.proxy) ?? null,
+          effectiveForRelay: config.relay === undefined ? null : (resolveProxy(config.relay.url, relayProxy())?.display ?? 'direct'),
+        };
+      };
+      const proxySet: Handler = (p) => {
+        const raw = (p as { proxy?: unknown } | undefined)?.proxy;
+        let next: string | undefined;
+        if (raw === null || raw === undefined || raw === '') next = undefined;
+        else if (raw === 'direct') next = 'direct';
+        else if (typeof raw === 'string') {
+          try {
+            parseProxy(raw);
+          } catch (e) {
+            throw new RpcError(RpcErrorCode.invalidParams, e instanceof Error ? e.message : String(e));
+          }
+          next = raw;
+        } else throw new RpcError(RpcErrorCode.invalidParams, 'proxy must be a URL, "direct" or null');
+        const file = join(home, 'config.json');
+        const rawCfg = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as Record<string, unknown>;
+        if (next === undefined) delete rawCfg['proxy'];
+        else rawCfg['proxy'] = next;
+        writeFileAtomic(file, `${JSON.stringify(rawCfg, null, 2)}\n`, { mode: 0o600 });
+        proxySetting = next;
+        applyProxyEnv();
+        relayRef?.reconnectNow();
+        log(`[net] proxy ${next === undefined ? 'cleared (environment variables apply)' : next === 'direct' ? 'set to direct' : `set to ${redactProxy(next) ?? ''}`}`);
+        return proxyGet(undefined, undefined as never);
+      };
+      const proxyTest: Handler = async (p) => {
+        const q = (p ?? {}) as { proxy?: unknown; target?: unknown };
+        const target = typeof q.target === 'string' && /^(https?|wss?):\/\//.test(q.target) ? q.target : (config.relay?.url ?? 'https://api.deepseek.com');
+        const candidate = typeof q.proxy === 'string' && q.proxy !== '' ? q.proxy : relayProxy();
+        if (candidate === 'direct' || candidate === undefined) {
+          const proxy = resolveProxy(target, candidate);
+          if (proxy === undefined) return { ok: true, direct: true, target, ms: 0, note: '直连，不经代理' };
+          return { ...(await testProxy(proxy, target)), direct: false, target, proxy: proxy.display };
+        }
+        let proxy;
+        try {
+          proxy = parseProxy(candidate);
+        } catch (e) {
+          return { ok: false, direct: false, target, ms: 0, error: e instanceof Error ? e.message : String(e) };
+        }
+        return { ...(await testProxy(proxy, target)), direct: false, target, proxy: proxy.display };
+      };
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['setup.proxy.get', proxyGet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
       hubHandlersRef = hubHandlers;
       servers.push(await listen(socketAddress(home, 'hub'), hubHandlers));
       await hub.start();

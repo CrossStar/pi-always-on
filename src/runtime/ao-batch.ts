@@ -4,6 +4,7 @@
 // 进度、失败条目与最终结论写进 $PI_AO_RUN_DIR/events.jsonl（ao.log.v1），由 exec 的监控读取。
 // 退出码：0 全部成功；2 有条目失败；1 致命错误（清单无效、key 缺失或无效）。key 从环境变量读，从不打印或写盘。
 
+import { fetchVia } from '../kernel/net/proxy.ts';
 import { appendFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fmtMs, readManifest, runBatch } from '../packs/docs/batch.ts';
@@ -51,7 +52,8 @@ async function main(): Promise<number> {
     return 1;
   }
   emit('phase.start', 'info', undefined, { name: 'batch' });
-  const out = await runBatch(dir, { env: process.env, say, emit });
+  // 代理：daemon 把设置放在 AO_PROXY（未设置时看 HTTPS_PROXY / ALL_PROXY）
+  const out = await runBatch(dir, { env: process.env, say, emit, fetchImpl: fetchVia(() => process.env['AO_PROXY']) });
   if (out.fatal !== undefined) say('batch', `FATAL ${out.fatal}`);
   say('batch', `ran=${out.ran} skipped=${out.skipped} ok=${out.ok} failed=${out.failed} pending=${out.pending}`);
   process.stdout.write(`=== ao-batch ${out.exitCode === 0 ? 'SUCCEEDED' : 'FAILED'} | ${name}: ${out.summary} | total ${fmtMs(Date.now() - t0)} ===\n`);
