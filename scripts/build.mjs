@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 打包运行时：dist/runtime/{cli,ao-exec}.mjs，导出网关协议 schema 到 dist/protocol/，并复制日志库到 dist/lib/。
+// 打包运行时：dist/runtime/{cli,ao-exec,ao-batch}.mjs，导出网关协议 schema 到 dist/protocol/，并复制日志库到 dist/lib/。
 // 用法：node scripts/build.mjs [--quiet]
 import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, statSync, renameSync, existsSync } from 'node:fs';
@@ -51,7 +51,7 @@ try {
   // 因此部署到执行节点的 bundle 不依赖它们（design.md §12.1、§16.2）。
   await build({
     ...common,
-    entryPoints: { cli: join(root, 'src/runtime/cli.ts'), 'ao-exec': join(root, 'src/runtime/ao-exec.ts') },
+    entryPoints: { cli: join(root, 'src/runtime/cli.ts'), 'ao-exec': join(root, 'src/runtime/ao-exec.ts'), 'ao-batch': join(root, 'src/runtime/ao-batch.ts') },
     outdir: join(staging, 'runtime'),
     splitting: true,
     entryNames: '[name]',
@@ -60,7 +60,7 @@ try {
     external: ['@earendil-works/*', '@larksuiteoapi/*'],
     banner: { js: `#!/usr/bin/env node\n${common.banner.js}` },
   });
-  log('cli.mjs, ao-exec.mjs (+ chunks)');
+  log('cli.mjs, ao-exec.mjs, ao-batch.mjs (+ chunks)');
   // 网关协议 schema（gateway.md §5.2）：把 src/protocol/v1.ts 打成临时模块，导出为一份 JSON 文档供客户端生成类型
   const gen = join(staging, '.protocol-gen.mjs');
   await build({ ...common, entryPoints: [join(root, 'src/protocol/v1.ts')], outfile: gen });

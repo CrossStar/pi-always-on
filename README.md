@@ -188,6 +188,18 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 `/ao away --autonomy` 会顺便建一个 `agent/<日期>` 分支的 worktree：夜里需要改代码只能在这个分支上改，基于它的运行一律算探索实验，合不合并由你早上决定。
 
+### 4.8 文档批处理（docs 包）
+
+对一个文件夹里的文件逐个按同一条指令调用模型，产出结构化结果（例如批改作文、从合同里提取字段）。目前由图形客户端经网关调用（`docs.*` 方法），pi 里没有对应命令。
+
+- **模型**：用户自带国内厂商的 key（DeepSeek、通义千问、Kimi、智谱，或任意 OpenAI 兼容接口）。`docs.models.set { provider, model?, baseUrl?, apiKey? }` 把 key 写进 `<home>/secrets.env`（`AO_LLM_API_KEY_<厂商>`，权限 600），选择写进 `config.json` 的 `docs.model`；返回值只带 key 的末 4 位。`docs.models.test` 发一个很小的请求验证。
+- **批次 = 一个作业**：`docs.batch.create { name, dir | files, instruction, schema, concurrency? }` 在 exec 的 `<home>/batches/<批次 ID>/` 写 `batch.json`，再提交一个运行 `dist/runtime/ao-batch.mjs` 的作业（类别 analysis）。支持 `.txt`、`.md`、`.docx`；其他格式记为“格式不支持”。
+- **结果**：每份文件一个 `items/<序号>.json`（模型输出、按 schema 的校验、字数、是否截断、耗时、token）。输出不符合 schema 时带着错误重试一次；429 / 5xx 退避重试 3 次；key 无效（401/403）时整批停止。
+- **续跑**：已有结果的条目跳过，所以 `docs.batch.resume { id }` 就是续跑（作业被停、电脑睡眠之后都可以）；`onlyFailed: true` 先删掉失败条目的结果，只重做失败的。
+- **进度与通知**：进度、失败条目和结论写成 ao.log 事件，作业列表、早报照常可用；批次结束时发一条通知，例如“「三班作文」完成：44/46 份，2 份失败（输出格式不符）”。
+- **审阅**：`docs.review.set { batch, item, status, edits? }`（pending / accepted / edited / rejected）存在 hub；`docs.batch.get` 返回条目、审阅状态和合并修改后的值（`effective`），原值保留。
+- 远端 exec 上跑批次时，key 要在那台机器的 `secrets.env` 里（不随作业传输）。
+
 ## 5. 速查
 
 ### pi 命令
@@ -343,6 +355,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 任务（D35）：会话绑定、主驾驶接管、按任务投递、`--worktree` | ✅ |
 | 飞书渠道（D18、D33） | ✅ 代码与假接口测试；**未连真实飞书**。接入教程见 [docs/feishu.md](docs/feishu.md) |
 | 本机网关 G1（design/gateway.md）：WebSocket、令牌与 Host/Origin 校验、`gateway.json`、`/demo` 调试页 | ✅ G2–G6 进行中 |
+| docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 
 仓库外的改动（已执行，记录在 `design/patches/`）：

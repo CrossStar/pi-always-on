@@ -314,6 +314,78 @@ export const RunSpecParams = Type.Object({
 /** research.matrix.create 的基础规格：external 模式下 command、launcher 可省略。 */
 export const MatrixSpecParams = Type.Object({ ...RunSpecParams.properties, command: Opt(Type.Union([Str, StrList])), launcher: Opt(Str) });
 
+
+// docs 包（framework.md §2–§5）：文件、批次、条目结果、审阅、模型设置
+
+export const DocsErrorKind = Lits(['format', 'auth', 'quota', 'rate', 'network', 'model', 'unsupported'] as const);
+export const DocsReviewStatus = Lits(['pending', 'accepted', 'edited', 'rejected'] as const);
+export const DocsFileEntry = Type.Object({ name: Str, path: Str, isDir: Bool, size: Int, mtime: Ms, supported: Bool });
+const DocsModelChoice = Type.Object({ provider: Str, model: Str, baseUrl: Str });
+const DocsModelParams = Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str) });
+export const DocsBatch = Type.Object({
+  id: Str,
+  exec: Str,
+  name: Str,
+  template: Opt(Str),
+  owner: Str,
+  user: Str,
+  createdAt: Ms,
+  jobIds: StrList,
+  dir: Str,
+  total: Int,
+});
+const DocsUsage = Type.Object({ promptTokens: Opt(Int), completionTokens: Opt(Int), totalTokens: Opt(Int) });
+/** ao-batch 写的条目结果（items/<序号>.json）。 */
+export const DocsItemResult = Type.Object({
+  index: Int,
+  path: Str,
+  label: Str,
+  ok: Bool,
+  output: Opt(OpenObject),
+  error: Opt(Str),
+  errorKind: Opt(DocsErrorKind),
+  chars: Int,
+  truncated: Bool,
+  ms: Int,
+  usage: Opt(DocsUsage),
+});
+export const DocsReview = Type.Object({ status: DocsReviewStatus, edits: Opt(OpenObject), updatedAt: Ms });
+export const DocsItem = Type.Object({
+  index: Int,
+  path: Str,
+  label: Str,
+  status: Lits(['pending', 'ok', 'failed'] as const),
+  result: Opt(DocsItemResult),
+  review: Opt(DocsReview),
+  /** 模型输出合并审阅修改后的值（导出用它）。 */
+  effective: Opt(OpenObject),
+});
+export const DocsBatchDetail = Type.Object({
+  ...DocsBatch.properties,
+  instruction: Str,
+  schema: OpenObject,
+  model: DocsModelChoice,
+  job: Nullable(Type.Object({ id: Str, state: Str, startedAt: Opt(Ms), endedAt: Opt(Ms), exitCode: Opt(Int), summary: Opt(Str) })),
+  counts: Type.Object({
+    total: Int,
+    ok: Int,
+    failed: Int,
+    pending: Int,
+    review: Type.Object({ pending: Int, accepted: Int, edited: Int, rejected: Int }),
+  }),
+  items: Type.Array(DocsItem),
+});
+export const DocsModelInfo = Type.Object({
+  configured: Bool,
+  provider: Opt(Str),
+  model: Opt(Str),
+  baseUrl: Opt(Str),
+  keyEnv: Opt(Str),
+  keyPresent: Bool,
+  /** key 的末 4 位（例如 …abcd）；完整 key 从不返回。 */
+  keyHint: Opt(Str),
+});
+
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
 const PendingApproval = Type.Object({ pendingApproval: Str });
 
@@ -526,6 +598,52 @@ export const METHODS = {
   'research.matrix.resume': m(Type.Object({ id: Str }), Ok),
   'research.pipeline.start': m(Type.Object({ brief: Str }), Type.Object({ stages: Type.Array(PipelineStage) })),
   'research.pipeline.status': m(Type.Object({ brief: Str }), Type.Array(PipelineStage)),
+
+  // docs 包（docs.*）：只对已 session.hello 的连接开放；exec 省略时为 "local"（hub 所在机器）
+  'docs.files.list': m(Type.Object({ exec: Opt(Str), dir: Str }), Type.Object({ dir: Str, entries: Type.Array(DocsFileEntry) })),
+  'docs.files.read': m(
+    Type.Object({ exec: Opt(Str), path: Str, maxChars: Opt(Int) }),
+    Type.Object({ path: Str, text: Str, chars: Int, truncated: Bool, format: Lits(['text', 'docx'] as const) }),
+  ),
+  'docs.batch.create': m(
+    Type.Object({
+      exec: Opt(Str),
+      name: Str,
+      dir: Opt(Str),
+      files: Opt(Type.Array(Type.Object({ path: Str, label: Opt(Str) }))),
+      instruction: Str,
+      schema: OpenObject,
+      model: Opt(DocsModelParams),
+      concurrency: Opt(Int),
+      maxInputChars: Opt(Int),
+      retryBaseMs: Opt(Int),
+      template: Opt(Str),
+    }),
+    Type.Object({ ...DocsBatch.properties, jobId: Str }),
+    'prepare the batch directory on the exec and submit one ao-batch job; dir takes the supported files in it, sorted by name',
+  ),
+  'docs.batch.list': m(Empty, Type.Array(DocsBatch)),
+  'docs.batch.get': m(Type.Object({ id: Str }), DocsBatchDetail),
+  'docs.batch.resume': m(
+    Type.Object({ id: Str, onlyFailed: Opt(Bool) }),
+    Type.Object({ id: Str, jobId: Str, reset: Type.Array(Int) }),
+    'submit a new job for the batch; items with results are skipped; onlyFailed first deletes the failed results',
+  ),
+  'docs.review.set': m(
+    Type.Object({ batch: Str, item: Int, status: DocsReviewStatus, edits: Opt(OpenObject) }),
+    Type.Object({ batch: Str, item: Int, status: DocsReviewStatus, edits: Opt(OpenObject), updatedAt: Ms }),
+  ),
+  'docs.models.providers': m(Empty, Type.Array(Type.Object({ id: Str, name: Str, baseUrl: Str, model: Str, keyEnv: Str }))),
+  'docs.models.get': m(Empty, DocsModelInfo),
+  'docs.models.set': m(
+    Type.Object({ provider: Str, model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
+    DocsModelInfo,
+    'the key goes into <home>/secrets.env (mode 600) and the daemon environment; it is never returned',
+  ),
+  'docs.models.test': m(
+    Type.Object({ provider: Opt(Str), model: Opt(Str), baseUrl: Opt(Str), apiKey: Opt(Str) }),
+    Type.Object({ ok: Bool, provider: Str, model: Str, baseUrl: Str, latencyMs: Int, errorKind: Opt(DocsErrorKind), error: Opt(Str) }),
+  ),
 } satisfies Record<string, MethodSchema>;
 
 export type MethodName = keyof typeof METHODS;
@@ -593,6 +711,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   EventSubject, AoEvent, JobSpec, Job, JobListItem, JobDetail, LogRead, Approval, Duty, Timer, Digest, TaskView, TaskBinding,
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification,
+  DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

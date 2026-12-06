@@ -105,6 +105,7 @@ logs.unfollow { stream }
 | 定时器 | `timers.list/create/cancel` | |
 | agent | `agent.status` · `agent.ask` · `agent.conversations` **新** · `agent.history` **新** | 对话记录用于客户端的聊天界面 |
 | 自主 | `research.autonomy.status/draft/confirm/off` | `confirm` 只允许 `local-ui` |
+| 文档批处理 | `docs.files.list/read` · `docs.batch.create/list/get/resume` · `docs.review.set` · `docs.models.providers/get/set/test` | docs 包（framework.md F1）；包的方法名以包名为前缀；`docs.models.*` 是 docs 包自己的模型设置（国内 OpenAI 兼容厂商，key 写 `secrets.env`），与后台 agent 的 `setup.models.*` 分开 |
 | 早报 | `digest.get` · `reports.latest` **新** | |
 | 配置 | `setup.*` **新**，见 §6 | 只允许 `local-ui` |
 | 协议 | `api.describe` **新** | 返回 api 版本、方法列表和 schema 哈希 |

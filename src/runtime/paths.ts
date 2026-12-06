@@ -31,24 +31,27 @@ export function packageRoot(): string {
 
 export interface RuntimePaths {
   aoExec: string;
+  /** docs 包的批处理工具（framework.md §2）。 */
+  aoBatch: string;
   cli: string;
   logLibDir: string;
 }
 
 /**
  * 打包产物路径。
- * 打包后的布局是 <bundle>/runtime/{cli,ao-exec}.mjs、<bundle>/runtime/chunks/*.mjs、<bundle>/lib/、<bundle>/BUNDLE_SHA256。
+ * 打包后的布局是 <bundle>/runtime/{cli,ao-exec,ao-batch}.mjs、<bundle>/runtime/chunks/*.mjs、<bundle>/lib/、<bundle>/BUNDLE_SHA256。
  * 本函数可能被代码分割进 chunks/，所以从当前文件向上找含 runtime/ao-exec.mjs 的目录。
  * 远端 bundle 不含 package.json，只有找不到 bundle 布局时（tsx 开发模式）才退回 packageRoot()。
  */
 export function runtimePaths(from: string = fileURLToPath(import.meta.url)): RuntimePaths {
   const root = bundleRoot(dirname(from));
   if (root !== undefined) {
-    return { aoExec: join(root, 'runtime', 'ao-exec.mjs'), cli: join(root, 'runtime', 'cli.mjs'), logLibDir: join(root, 'lib') };
+    return { aoExec: join(root, 'runtime', 'ao-exec.mjs'), aoBatch: join(root, 'runtime', 'ao-batch.mjs'), cli: join(root, 'runtime', 'cli.mjs'), logLibDir: join(root, 'lib') };
   }
   const pkg = packageRoot();
   return {
     aoExec: join(pkg, 'dist', 'runtime', 'ao-exec.mjs'),
+    aoBatch: join(pkg, 'dist', 'runtime', 'ao-batch.mjs'),
     cli: join(pkg, 'dist', 'runtime', 'cli.mjs'),
     logLibDir: join(pkg, 'lib'),
   };

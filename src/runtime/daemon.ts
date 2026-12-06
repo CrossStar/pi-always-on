@@ -18,9 +18,11 @@ import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
+import { DocsExec } from '../packs/docs/exec.ts';
+import { DocsHubPack } from '../packs/docs/hub-pack.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { currentBundleSha, runtimePaths } from './paths.ts';
-import { loadSecrets } from './secrets.ts';
+import { loadSecrets, saveSecret } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
 import { agentPeerLink, agentPeerOpener, hubAgentHostConfig, startAgentRole, startInProcessAgent } from './agent-role.ts';
 
@@ -79,6 +81,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   else if (secrets.loaded.length > 0) log(`[daemon] secrets.env: ${secrets.loaded.length} variable(s) loaded (${secrets.loaded.join(', ')})`);
 
   let exec: ExecService | undefined;
+  let execHandlers: Map<string, Handler> | undefined;
   let hub: HubService | undefined;
   let agent: { close(): Promise<void> } | undefined;
   const agentLinks: { close(): void }[] = [];
@@ -107,7 +110,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       if (config.exec.maxActiveSchedulerJobs !== undefined) execConfig.maxActiveSchedulerJobs = config.exec.maxActiveSchedulerJobs;
       exec = new ExecService(execConfig);
-      const handlers = new Map([...common('exec'), ...exec.handlers()]);
+      // docs 包的 exec 方法（批次目录、文件预览）与科研包的方法合在一张表里
+      const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env });
+      execHandlers = new Map([...exec.handlers(), ...docs.handlers()]);
+      const handlers = new Map([...common('exec'), ...execHandlers]);
       servers.push(await listen(socketAddress(home, 'exec'), handlers));
       exec.start();
       log(`[exec] ready origin=${config.origin} fs=${exec.store.opened.fs.name}/${exec.store.opened.journalMode} runs=${config.exec.runsRoot}`);
@@ -115,7 +121,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
     if (config.roles.includes('hub')) {
       locks.push(InstanceLock.acquire(join(home, 'hub.lock')));
       const execs: Record<string, PeerOpener> = {};
-      if (exec !== undefined) execs[config.origin] = inProcessOpener(exec.handlers(), config.origin);
+      if (execHandlers !== undefined) execs[config.origin] = inProcessOpener(execHandlers, config.origin);
       for (const [name, peer] of Object.entries(config.hub.peers)) {
         // agent 宿主（模式 A）不是 exec：在 hub 启动后单独连接
         if (peer.roles !== undefined && !peer.roles.includes('exec')) continue;
@@ -153,7 +159,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         execs,
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
-        packs: [new ResearchHubPack()],
+        packs: [new ResearchHubPack(), new DocsHubPack({ home, env: process.env, saveSecret: (key, value) => saveSecret(home, key, value) })],
         channels,
         agentEnabled: config.hub.agentEnabled,
         idleAwayMs: config.hub.idleAwayMinutes * 60_000,

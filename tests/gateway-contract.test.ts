@@ -6,6 +6,7 @@
 // - peers.add：成功路径要 ssh 部署远端 exec；这里校验参数错误。
 // - agent.ask：后台 agent 未启用时报错；启用需要模型（pi-durable）。
 // - agent.snapshotRead：需要迁移产生的快照。
+// docs.* 用测试里的假模型服务（tests/fixtures/fake-llm.ts）走成功路径。
 // 调度器（sbatch）作业的 job.stop 审批路径需要 Slurm，这里只走 local 作业。
 
 import { test, before, after } from 'node:test';
@@ -22,6 +23,7 @@ import type { GatewayInfoFile } from '../src/kernel/gateway/server.ts';
 import { LogFollower } from '../src/kernel/hub/client-feed.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 import { METHODS, NOTIFICATIONS, protocolDocument } from '../src/protocol/v1.ts';
+import { docx, ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 let daemon: Daemon;
@@ -362,6 +364,44 @@ test('autonomy (research pack)', async () => {
   await main.call('research.autonomy.status');
   await main.call('research.autonomy.off');
   await main.call('research.autonomy.status');
+});
+
+test('docs pack: model setup, files, batch create/get/list/resume, review (fake OpenAI-compatible server)', async () => {
+  const llm = await new FakeLlm().start();
+  try {
+    await main.call('docs.models.providers');
+    await main.call('docs.models.get');
+    await main.call('docs.models.set', { provider: 'custom', model: 'fake-model', baseUrl: llm.url, apiKey: 'sk-contract-0000' });
+    await main.call('docs.models.test', {});
+    const dir = mkdtempSync(join(tmpdir(), 'ao-gw-contract-docs-'));
+    writeFileSync(join(dir, '甲.txt'), '甲的作文');
+    writeFileSync(join(dir, '乙.docx'), docx(['乙的作文']));
+    await main.call('docs.files.list', { dir });
+    await main.call('docs.files.read', { path: join(dir, '乙.docx') });
+    llm.invalidAlways.add('甲');
+    const b = await main.call<{ id: string; jobId: string }>('docs.batch.create', { name: '契约批次', dir, instruction: '打分', schema: ESSAY_SCHEMA, concurrency: 2 });
+    const waitJob = async (jobId: string): Promise<void> => {
+      const deadline = Date.now() + 20_000;
+      for (;;) {
+        const d = await main.call<{ job: { id: string; state: string } | null }>('docs.batch.get', { id: b.id });
+        if (d.job?.id === jobId && ['completed', 'failed', 'killed', 'lost'].includes(d.job.state)) return;
+        if (Date.now() > deadline) throw new Error('batch job did not finish');
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+    await waitJob(b.jobId);
+    await main.call('docs.batch.list');
+    llm.invalidAlways.delete('甲');
+    const r = await main.call<{ jobId: string; reset: number[] }>('docs.batch.resume', { id: b.id, onlyFailed: true });
+    assert.deepEqual(r.reset, [0]);
+    await waitJob(r.jobId);
+    await main.call('docs.review.set', { batch: b.id, item: 0, status: 'edited', edits: { score: 39 } });
+    const d = await main.call<{ counts: { ok: number }; items: { effective?: Record<string, unknown> }[] }>('docs.batch.get', { id: b.id });
+    assert.equal(d.counts.ok, 2);
+    assert.equal(d.items[0]?.effective?.['score'], 39);
+  } finally {
+    await llm.close();
+  }
 });
 
 test('agent: session side and host side (agent.* host RPC), approval answers reach the host', async () => {
