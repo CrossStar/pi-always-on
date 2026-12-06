@@ -114,7 +114,11 @@ export interface WorkspaceHub {
   workspaceExec(): string;
   /** exec 名是否指本机（V4）。 */
   isLocalExec(name: string): boolean;
-  /** 除本机外已配置的执行端。 */
+  /** 用户自己的机器：本机或经中继主动连出的电脑（T3），不属于“远程计算”扩展。 */
+  isOwnMachine(name: string): boolean;
+  /** 主动连出的电脑此刻离线（T3）。 */
+  execOffline(name: string): boolean;
+  /** 除本机与用户电脑外已配置的执行端。 */
   remoteExecs(): string[];
   /** 扩展是否启用（V4）。 */
   extensionEnabled(id: string): boolean;
@@ -333,6 +337,8 @@ export class WorkspaceActions {
   }
 
   async #requireFiles(exec: string, paths: string[], project: string | undefined): Promise<void> {
+    // 电脑离线（T3）：核对不了，批次排队后由电脑上的 prepare 再核对
+    if (this.#hub.execOffline(exec)) return;
     const byDir = new Map<string, string[]>();
     for (const p of paths) byDir.set(dirname(p), [...(byDir.get(dirname(p)) ?? []), p]);
     const missing: string[] = [];
@@ -347,6 +353,7 @@ export class WorkspaceActions {
   }
 
   async #requireSupportedIn(exec: string, dir: string, project: string | undefined): Promise<void> {
+    if (this.#hub.execOffline(exec)) return;
     const entries = await this.#list(exec, dir);
     if (entries === undefined) throw bad(`文件夹不存在：${dir}。${await this.#inventory(exec, project)}`);
     if (!entries.some((e) => !e.isDir && e.supported)) throw bad(`${dir} 里没有可以批量处理的文件（支持 .txt、.md、.docx）。${await this.#inventory(exec, project)}`);
@@ -397,12 +404,12 @@ export class WorkspaceActions {
         const name = str(a.name, 'name', 80);
         if (!JOB_CATEGORIES.includes(a.category)) throw bad(`category must be one of ${JOB_CATEGORIES.join(', ')}`);
         if ((typeof a.command !== 'string' && !Array.isArray(a.command)) || a.command.length === 0) throw bad('command is required');
-        // 本机以外的执行端与调度器 launcher 属于“远程计算”扩展（V4）
+        // 本机与用户自己的电脑（T3）以外的执行端、调度器 launcher 属于“远程计算”扩展（V4）
         const target = a.exec === undefined || a.exec === '' ? exec : a.exec;
         const launcher = a.launcher ?? 'local';
-        if (!this.#hub.isLocalExec(target) || launcher !== 'local') {
+        if (!this.#hub.isOwnMachine(target) || launcher !== 'local') {
           if (!this.#hub.extensionEnabled(REMOTE_COMPUTE)) throw notEnabledError(REMOTE_COMPUTE);
-          if (!this.#hub.isLocalExec(target) && !this.#hub.remoteExecs().includes(target)) throw bad(`unknown machine ${target}; available: ${this.#hub.remoteExecs().join(', ') || '(none)'}`);
+          if (!this.#hub.isOwnMachine(target) && !this.#hub.remoteExecs().includes(target)) throw bad(`unknown machine ${target}; available: ${this.#hub.remoteExecs().join(', ') || '(none)'}`);
         }
         const cwd = scopedPath(a.cwd, t.project, userTexts());
         const request: Record<string, unknown> = {

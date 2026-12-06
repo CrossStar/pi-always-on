@@ -7,10 +7,10 @@ import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/ev
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
 import { callerLabel, isOwnerLevel, viaOf } from '../common/caller.ts';
-import { PeerLink, type PeerOpener } from './peers.ts';
+import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -20,11 +20,14 @@ import { AgentWake } from './agent-wake.ts';
 import { ArtifactError, ArtifactStore, MAX_TABLE_ROWS, artifactFile, artifactPayload, type ArtifactPayload, type ArtifactRow, type ArtifactType } from './artifacts.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts';
+import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.ts';
 
 export interface HubConfig {
   dbPath: string;
   /** exec peers：名字 → 打开连接的方式。 */
   execs: Record<string, PeerOpener>;
+  /** exec 的连接方式（peers.list 的 kind；省略时本机为 local，其余为 ssh）。relay 的 exec 由 registerExec 登记。 */
+  execKinds?: Record<string, ExecKind>;
   defaultExec: string;
   /** hub 所在机器上的 exec 名（同进程 exec）。exec 名 "local" 是它的别名。 */
   localExec?: string;
@@ -90,6 +93,11 @@ export class HubService implements WorkspaceHub {
   #logFollower: LogFollower | undefined;
   readonly config: HubConfig;
   readonly links = new Map<string, PeerLink>();
+  readonly #execKinds = new Map<string, ExecKind>();
+  /** 电脑离线时的离线队列（T3）。 */
+  readonly execQueue: ExecQueue;
+  readonly #draining = new Set<string>();
+  #started = false;
   readonly #sessions = new Map<string, SessionState>();
   readonly #offlineSince = new Map<string, number>();
   readonly #packs: HubPack[];
@@ -126,6 +134,7 @@ export class HubService implements WorkspaceHub {
     this.extensions = new Extensions(config.extensions ?? 'all');
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
+    this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
     this.artifacts = new ArtifactStore(this.store.db);
@@ -164,7 +173,7 @@ export class HubService implements WorkspaceHub {
       },
       config.agentAutoWakeCap === undefined ? {} : { cap: config.agentAutoWakeCap },
     );
-    for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open);
+    for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open, config.execKinds?.[name] ?? (name === config.localExec ? 'local' : 'ssh'));
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
       ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context));
@@ -178,6 +187,7 @@ export class HubService implements WorkspaceHub {
     this.timers.ensureReport('daily', reports.daily === null ? undefined : (reports.daily ?? '30 8 * * *'), 'system', 'system');
     this.timers.ensureReport('weekly', reports.weekly === null ? undefined : (reports.weekly ?? '0 17 * * 5'), 'system', 'system');
     for (const link of this.links.values()) void link.start();
+    this.#started = true;
     for (const ch of this.#channels) await ch.start?.();
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
   }
@@ -187,6 +197,15 @@ export class HubService implements WorkspaceHub {
     const cmd = t.command;
     if (cmd === undefined) return;
     const exec = cmd.exec ?? this.config.defaultExec;
+    // 电脑离线（T3）：这次运行排队，电脑上线后补跑；离线期间同一个定时器到点多次只补跑一次
+    if (this.execOffline(exec)) {
+      const { duplicate } = this.execQueue.add(
+        { exec: this.resolveExec(exec), kind: 'timer', payload: { timer: t.id }, owner: t.owner, user: t.user, title: `定时任务「${t.text}」`, dedupe: `timer:${t.id}` },
+        now,
+      );
+      if (!duplicate) this.#log(`[timer] ${t.id} queued: exec ${exec} is offline`);
+      return;
+    }
     try {
       if (t.lastJob !== undefined) {
         const prev = await this.callExec<{ job?: { state: string } }>(t.lastJob.exec, 'exec.job', { id: t.lastJob.id }).catch(() => undefined);
@@ -263,12 +282,32 @@ export class HubService implements WorkspaceHub {
     return this.config.localExec !== undefined && (name === 'local' || name === this.config.localExec);
   }
 
-  /** 除本机外已配置的执行端（远程机器）。 */
+  /** 除本机与用户自己的电脑外已配置的执行端（远程机器，属于“远程计算”扩展）。 */
   remoteExecs(): string[] {
-    return [...this.links.keys()].filter((n) => !this.isLocalExec(n));
+    return [...this.links.keys()].filter((n) => !this.isOwnMachine(n));
   }
 
-  #makeLink(name: string, open: PeerOpener): PeerLink {
+  /** exec 的连接方式。 */
+  execKind(name: string): ExecKind | undefined {
+    return this.#execKinds.get(this.resolveExec(name));
+  }
+
+  /**
+   * 用户自己的机器：hub 本机的 exec，或经中继主动连出的电脑（T3）。在它们上跑作业是基础的“本地模式”，
+   * 不需要“远程计算”扩展；ssh 机器仍然需要。
+   */
+  isOwnMachine(name: string): boolean {
+    return this.isLocalExec(name) || this.execKind(name) === 'relay';
+  }
+
+  /** exec 是主动连出的电脑并且此刻离线（派发类工作该排队）。 */
+  execOffline(name: string): boolean {
+    const exec = this.resolveExec(name);
+    return this.#execKinds.get(exec) === 'relay' && this.links.get(exec)?.connected !== true;
+  }
+
+  #makeLink(name: string, open: PeerOpener, kind: ExecKind): PeerLink {
+    this.#execKinds.set(name, kind);
     const link = new PeerLink({
       name,
       open,
@@ -277,10 +316,137 @@ export class HubService implements WorkspaceHub {
       onState: (state, error) => {
         this.store.setPeerState(name, state, error);
         this.#log(`[peer] ${name} ${state}${error === undefined ? '' : ` (${error})`}`);
+        this.feed.changed('peer', name);
+        if (state === 'connected' && kind === 'relay') void this.#drainQueue(name);
       },
+      ...(kind === 'relay' ? { offlineError: () => new RpcError(RpcErrorCode.execOffline, EXEC_OFFLINE_MESSAGE, { exec: name }) } : {}),
     });
     this.links.set(name, link);
     return link;
+  }
+
+  /**
+   * 登记一台主动连出的电脑为 exec（T3）：不等它连上（电脑可能关着）。同名的 relay exec 已登记时什么都不做。
+   */
+  registerExec(name: string, open: PeerOpener, kind: ExecKind): void {
+    const existing = this.links.get(name);
+    if (existing !== undefined) {
+      if (this.#execKinds.get(name) === kind) return;
+      throw new RpcError(RpcErrorCode.conflict, `exec ${name} already exists`);
+    }
+    const link = this.#makeLink(name, open, kind);
+    this.#log(`[peer] ${name} registered (${kind})`);
+    this.feed.changed('peer', name);
+    if (this.#started && kind !== 'relay') void link.start();
+  }
+
+  /** 电脑上线（新会话）：立刻连上并订阅事件；连上后派发离线队列。 */
+  async execUp(name: string, available: () => boolean): Promise<void> {
+    const link = this.links.get(name);
+    if (link === undefined) return;
+    await link.start();
+    // 上一次连接正在建立时会话被替换：再试一次
+    if (!link.connected && available()) await link.start();
+  }
+
+  /** 移除一台 exec（吐销电脑）。已排队的工作一并删除。 */
+  removeExec(name: string): void {
+    const link = this.links.get(name);
+    if (link === undefined) return;
+    link.close();
+    this.links.delete(name);
+    this.#execKinds.delete(name);
+    for (const w of this.execQueue.pending(name)) this.execQueue.remove(w.id);
+    this.store.setPeerState(name, 'removed');
+    this.#log(`[peer] ${name} removed`);
+    this.feed.changed('peer', name);
+  }
+
+  // -------------------------------------------------------------------------
+  // 离线队列（T3）
+
+  /** 动作的目标 exec 与说明：内核认识 submit，其余问包。 */
+  #deferrable(action: Record<string, unknown>): { exec: string; title: string } | undefined {
+    if (action['type'] === 'submit' && typeof action['exec'] === 'string') {
+      const req = (action['request'] ?? {}) as { name?: unknown };
+      return { exec: action['exec'], title: `作业「${String(req.name ?? '')}」` };
+    }
+    for (const pack of this.#packs) {
+      const d = pack.deferrable?.(action, this.#ctx());
+      if (d !== undefined) return d;
+    }
+    return undefined;
+  }
+
+  /** 动作要去的电脑离线时排队并返回排队结果；否则 undefined。 */
+  deferIfOffline(action: Record<string, unknown>, owner: string, user: string): DeferredWork | undefined {
+    const d = this.#deferrable(action);
+    if (d === undefined || !this.execOffline(d.exec)) return undefined;
+    return this.#enqueue({ exec: this.resolveExec(d.exec), kind: 'action', payload: action, owner, user, title: d.title });
+  }
+
+  #enqueue(w: Omit<QueuedWork, 'id' | 'createdAt'>): DeferredWork {
+    const { work } = this.execQueue.add(w);
+    this.#log(`[queue] ${work.id} ${work.title} queued for ${work.exec} (offline; ${this.execQueue.count(work.exec)} waiting)`);
+    this.feed.changed('peer', work.exec);
+    return { deferred: true, queued: work.id, exec: work.exec, title: work.title, message: `电脑离线：${work.title}已排队，电脑开机后自动执行` };
+  }
+
+  /** 电脑重新上线：按先后派发队列，并说明推迟到了什么时候。 */
+  async #drainQueue(exec: string): Promise<void> {
+    if (this.#draining.has(exec)) return;
+    this.#draining.add(exec);
+    try {
+      for (;;) {
+        const w = this.execQueue.pending(exec)[0];
+        if (w === undefined) return;
+        if (this.links.get(exec)?.connected !== true) return; // 又离线了：留到下次上线
+        this.execQueue.remove(w.id);
+        const at = Date.now();
+        const hhmm = new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: this.timers.tz });
+        let error: string | undefined;
+        let result: unknown;
+        try {
+          result = await this.#dispatchQueued(w, at);
+        } catch (e) {
+          if (e instanceof RpcError && e.code === RpcErrorCode.execOffline) {
+            // 派发途中又离线：放回队列
+            this.execQueue.add({ exec: w.exec, kind: w.kind, payload: w.payload, owner: w.owner, user: w.user, title: w.title }, w.createdAt);
+            return;
+          }
+          error = e instanceof Error ? e.message : String(e);
+        }
+        const r = result as { error?: unknown } | undefined;
+        if (error === undefined && typeof r?.error === 'string') error = r.error;
+        const text = error === undefined ? `因电脑离线，${w.title}推迟到 ${hhmm} 执行` : `因电脑离线推迟的${w.title}在 ${hhmm} 执行失败：${error}`;
+        this.#log(`[queue] ${w.id} ${error === undefined ? 'dispatched' : `failed: ${error}`} (${exec}, waited ${Math.round((at - w.createdAt) / 60_000)} min)`);
+        if (isTaskId(w.owner)) this.say(w.owner, 'system', text, { type: 'deferred', exec, queued: w.id, ok: error === undefined });
+        this.notify({ severity: error === undefined ? 'info' : 'warn', title: text, body: `排队于 ${new Date(w.createdAt).toLocaleString('zh-CN', { hour12: false, timeZone: this.timers.tz })}`, dedupeKey: `queue:${w.id}`, owner: w.owner });
+      }
+    } finally {
+      this.#draining.delete(exec);
+    }
+  }
+
+  async #dispatchQueued(w: QueuedWork, now: number): Promise<unknown> {
+    switch (w.kind) {
+      case 'action':
+        return this.executeAction(w.payload);
+      case 'submit': {
+        const job = await this.callExec<{ id: string }>(w.exec, 'exec.submit', w.payload);
+        this.store.indexJob(job.id, w.exec);
+        return job;
+      }
+      case 'timer': {
+        const t = this.timers.get(String(w.payload['timer']));
+        // 周期定时器被暂停或取消就不补跑；一次性的到点后已标为 done，照常补跑
+        if (t === undefined || (t.cron !== undefined && t.status !== 'active')) return { error: '定时器已取消' };
+        await this.#runCommandTimer(t, now);
+        return undefined;
+      }
+      default:
+        return { error: `unknown queued work ${String(w.kind)}` };
+    }
   }
 
   /**
@@ -289,7 +455,7 @@ export class HubService implements WorkspaceHub {
    */
   async addExec(name: string, open: PeerOpener, timeoutMs = 120_000): Promise<{ ok: boolean; error?: string }> {
     if (this.links.has(name)) throw new RpcError(RpcErrorCode.conflict, `exec ${name} already exists`);
-    const link = this.#makeLink(name, open);
+    const link = this.#makeLink(name, open, 'ssh');
     const deadline = Date.now() + timeoutMs;
     await link.start();
     while (!link.connected && link.lastError === undefined && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
@@ -297,6 +463,7 @@ export class HubService implements WorkspaceHub {
     const error = link.lastError ?? `no connection within ${Math.round(timeoutMs / 1000)}s`;
     link.close();
     this.links.delete(name);
+    this.#execKinds.delete(name);
     return { ok: false, error };
   }
 
@@ -1022,6 +1189,16 @@ export class HubService implements WorkspaceHub {
   }
 
   async executeAction(action: Record<string, unknown>): Promise<unknown> {
+    // 目标是离线的电脑（T3）：排队，电脑上线后再执行（上线时再走一遍这里，登记作业、记卡片）
+    const req = (action['request'] ?? {}) as { owner?: unknown; user?: unknown };
+    const pick = (...vs: unknown[]): string | undefined => vs.find((v): v is string => typeof v === 'string' && v.length > 0);
+    const owner = pick(action['owner'], action['ws'], req.owner) ?? 'system';
+    const deferred = this.deferIfOffline(action, owner, pick(action['user'], req.user) ?? 'user');
+    if (deferred !== undefined) {
+      const ws = action['ws'];
+      if (typeof ws === 'string' && isTaskId(ws)) this.say(ws, 'system', deferred.message, { type: 'deferred', exec: deferred.exec, queued: deferred.queued });
+      return deferred;
+    }
     const result = await this.#executeAction(action);
     // 工作区 agent 发起的动作（直接做、审批通过、授权自动批准都走这里）：登记作业、在对话里记卡片
     const ws = action['ws'];
@@ -1344,13 +1521,18 @@ export class HubService implements WorkspaceHub {
       useGrant: (q, what) => this.useGrant(q, what),
       recordAuto: (owner, via, action, what) => this.recordAuto(owner, via, action, what),
       activeGrants: (owner) => this.activeGrants(owner),
+      deferIfOffline: (action, owner, user) => this.deferIfOffline(action, owner, user),
     };
   }
 
-  /** 把用户给的 exec 名解析成真实名字："local" 指 hub 所在机器的 exec（除非真有一台叫 local 的 peer）。 */
+  /**
+   * 把用户给的 exec 名解析成真实名字："local" 指 hub 所在机器的 exec（除非真有一台叫 local 的 peer）；
+   * hub 自己没有 exec（托管的值守机器，T3）时，"local" 指默认 exec（通常是用户的电脑）。
+   */
   resolveExec(exec: string): string {
     if (this.links.has(exec)) return exec;
     if (exec === 'local' && this.config.localExec !== undefined) return this.config.localExec;
+    if (exec === 'local' && this.config.localExec === undefined && this.links.has(this.config.defaultExec)) return this.config.defaultExec;
     return exec;
   }
 
@@ -1518,9 +1700,19 @@ export class HubService implements WorkspaceHub {
     });
     h.set('peers.list', () => {
       const known = new Set(this.store.peers().map((p) => p.name));
-      const rows: Record<string, unknown>[] = this.store.peers().map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false, lastError: this.links.get(p.name)?.lastError ?? p.lastError }));
-      // 已配置但还没连上过的 peer 也要列出来
-      for (const name of this.links.keys()) if (!known.has(name)) rows.push({ name, state: 'connecting', connected: false, lastError: this.links.get(name)?.lastError });
+      const extra = (name: string): Record<string, unknown> => {
+        const kind = this.#execKinds.get(name);
+        const queued = kind === 'relay' ? this.execQueue.count(name) : 0;
+        return { ...(kind === undefined ? {} : { kind }), ...(queued > 0 ? { queued } : {}) };
+      };
+      const rows: Record<string, unknown>[] = this.store
+        .peers()
+        .filter((p) => p.state !== 'removed' || this.links.has(p.name))
+        .map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false, lastError: this.links.get(p.name)?.lastError ?? p.lastError, ...extra(p.name) }));
+      // 已配置但还没连上过的 peer 也要列出来（主动连出的电脑在第一次上线前是 offline）
+      for (const name of this.links.keys()) {
+        if (!known.has(name)) rows.push({ name, state: this.#execKinds.get(name) === 'relay' ? 'offline' : 'connecting', connected: false, lastError: this.links.get(name)?.lastError, ...extra(name) });
+      }
       return rows;
     });
 
@@ -1722,6 +1914,11 @@ export class HubService implements WorkspaceHub {
           return { job: result, exec, hints: [...hints, `approved by grant ${r.grant.id} (${r.approval.id})`] };
         }
         return { pendingApproval: r.approval.id, hints };
+      }
+      if (this.execOffline(exec)) {
+        // 电脑离线（T3）：作业排队，电脑上线后提交
+        const deferred = this.#enqueue({ exec: this.resolveExec(exec), kind: 'submit', payload: request, owner, user: state.user, title: `作业「${String(request['name'] ?? '')}」` });
+        return { deferred, exec, hints: [...hints, deferred.message] };
       }
       const job = await this.callExec<{ id: string }>(exec, 'exec.submit', request);
       this.store.indexJob(job.id, exec);

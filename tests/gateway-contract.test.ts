@@ -518,6 +518,10 @@ test('devices (relay channel): pair, devices.pairing, confirm, list, revoke', as
   await ui.call('setup.devices.update', { id: phone.id, role: 'owner' });
   await ui.callError('setup.devices.update', { id: 'missing', role: 'member' }, /unknown device/);
   await ui.call('setup.devices.list');
+  // 电脑执行节点的配对码（T3）：参数与结果走同一个方法的 schema
+  const ep = await ui.call<{ uri: string; kind: string; name?: string }>('setup.devices.pair', { kind: 'exec', name: 'contract-pc' });
+  assert.equal(ep.kind, 'exec');
+  assert.match(ep.uri, /&x=exec$/);
   await ui.call('setup.devices.revoke', { id: phone.id });
   await ui.callError('setup.devices.revoke', { id: 'missing' }, /unknown device/);
   conn.close();

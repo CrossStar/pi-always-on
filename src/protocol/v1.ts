@@ -553,10 +553,13 @@ export interface MethodSchema {
 
 /** 设备角色（T1）：owner 主设备（与本机图形客户端同等），member 普通设备（白名单）。 */
 export const DeviceRole = Lits(['owner', 'member'] as const);
+/** 配对的是客户端（device：手机、电脑客户端）还是主动连出的执行节点（exec，T3；name 即 exec 名，role 恒为 member、无意义）。 */
+export const DeviceKind = Lits(['device', 'exec'] as const);
 
-/** 已配对的设备（中继渠道，gateway.md §9）；不含任何密钥。 */
+/** 已配对的设备与执行节点（中继渠道，gateway.md §9）；不含任何密钥。 */
 export const Device = Type.Object({
   id: Str,
+  kind: DeviceKind,
   name: Str,
   platform: Str,
   role: DeviceRole,
@@ -564,6 +567,11 @@ export const Device = Type.Object({
   lastSeenAt: Nullable(Ms),
   revokedAt: Nullable(Ms),
 });
+
+/** 电脑离线时排队的工作（T3）：电脑上线后自动执行，并在任务对话 / 通知里说明推迟到了几点。 */
+export const DeferredWork = Type.Object({ deferred: Type.Literal(true), queued: Str, exec: Str, title: Str, message: Str });
+/** exec 的连接方式：local 同进程、ssh、socket（本机另一个 home）、relay（用户电脑经中继主动连出，T3）。 */
+export const ExecKind = Lits(['local', 'ssh', 'socket', 'relay'] as const);
 
 const m = (params: TSchema, result: TSchema, description?: string): MethodSchema => (description === undefined ? { params, result } : { params, result, description });
 
@@ -588,7 +596,8 @@ export const METHODS = {
   ),
   'peers.list': m(
     Empty,
-    Type.Array(Type.Object({ name: Str, cursor: Opt(Int), state: Str, lastOkAt: Opt(Ms), lastError: Opt(Str), connected: Bool })),
+    Type.Array(Type.Object({ name: Str, cursor: Opt(Int), state: Str, lastOkAt: Opt(Ms), lastError: Opt(Str), connected: Bool, kind: Opt(ExecKind), queued: Opt(Int) })),
+    'kind relay = the user\'s computer dialing out through the relay (T3); queued = work waiting for it to come online',
   ),
   'peers.add': m(
     Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
@@ -688,7 +697,8 @@ export const METHODS = {
       brief: Opt(Str),
       runDir: Opt(Str),
     }),
-    Type.Union([Type.Object({ job: Job, exec: Str, hints: StrList }), Type.Object({ pendingApproval: Str, hints: StrList })]),
+    Type.Union([Type.Object({ job: Job, exec: Str, hints: StrList }), Type.Object({ pendingApproval: Str, hints: StrList }), Type.Object({ deferred: DeferredWork, exec: Str, hints: StrList })]),
+    'deferred: the exec is the user\'s computer and it is offline; the job is submitted when it comes back (T3)',
   ),
   'run.attach': m(
     Type.Object({
@@ -859,14 +869,14 @@ export const METHODS = {
       retryBaseMs: Opt(Int),
       template: Opt(Str),
     }),
-    Type.Object({ ...DocsBatch.properties, jobId: Str }),
-    'prepare the batch directory on the exec and submit one ao-batch job; dir takes the supported files in it, sorted by name',
+    Type.Union([Type.Object({ ...DocsBatch.properties, jobId: Str }), DeferredWork]),
+    'prepare the batch directory on the exec and submit one ao-batch job; dir takes the supported files in it, sorted by name. DeferredWork when the exec is an offline computer (T3)',
   ),
   'docs.batch.list': m(Empty, Type.Array(DocsBatch)),
   'docs.batch.get': m(Type.Object({ id: Str }), DocsBatchDetail),
   'docs.batch.resume': m(
     Type.Object({ id: Str, onlyFailed: Opt(Bool) }),
-    Type.Object({ id: Str, jobId: Str, reset: Type.Array(Int) }),
+    Type.Union([Type.Object({ id: Str, jobId: Str, reset: Type.Array(Int) }), DeferredWork]),
     'submit a new job for the batch; items with results are skipped; onlyFailed first deletes the failed results',
   ),
   'docs.review.set': m(
@@ -887,13 +897,13 @@ export const METHODS = {
 
   // 设备配对（中继渠道，gateway.md §9）：只对本人级调用方开放（pi、local-ui、主设备 remote-owner），普通设备（remote-device）不能调用
   'setup.devices.pair': m(
-    Type.Object({ role: Opt(DeviceRole) }),
-    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str, role: DeviceRole }),
-    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret; role (default member) is the role the paired device gets',
+    Type.Object({ role: Opt(DeviceRole), kind: Opt(DeviceKind), name: Opt(Str), makeDefault: Opt(Bool) }),
+    Type.Object({ uri: Str, slot: Str, expiresAt: Ms, hub: Str, relay: Str, role: DeviceRole, kind: DeviceKind, name: Opt(Str) }),
+    'open a 10-minute pairing slot on the relay; uri (aodesk://pair?…) goes into the QR code and carries the one-time secret; role (default member) is the role the paired device gets. kind exec (T3) pairs a computer as exec node `name` (it runs `exec join <uri>`; role does not apply); makeDefault makes it the default exec',
   ),
   'setup.devices.wait': m(
     Type.Object({ slot: Str, timeoutMs: Opt(Int) }),
-    Type.Object({ pending: Nullable(Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole })), expired: Bool }),
+    Type.Object({ pending: Nullable(Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole, kind: DeviceKind })), expired: Bool }),
     'long-poll for the pairing request on a slot (for the CLI; UIs get devices.pairing); timeoutMs default 30 000, at most 120 000',
   ),
   'setup.devices.update': m(
@@ -958,8 +968,8 @@ export const NOTIFICATIONS = {
   'agent.available': Empty,
   'agent.approvalAnswered': Type.Object({ id: Str, status: ApprovalStatus, result: Opt(Type.Unknown()) }),
   'agent.revoked': Type.Object({ token: Int, host: Str }),
-  /** 设备扫码后请求配对（发给 local-ui 与主设备）：显示确认码，用户核对后调用 setup.devices.confirm。 */
-  'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole }),
+  /** 扫码后请求配对（发给 local-ui、主设备与 hub socket 上的客户端）：显示确认码，用户核对后调用 setup.devices.confirm。kind exec 是电脑执行节点（T3）。 */
+  'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole, kind: DeviceKind }),
   /** 任务对话的新消息（W2）：发给订阅了全部或该任务事件的连接，也经中继发给手机。 */
   'agent.message': Type.Object({ task: Str, message: AgentMessage }),
 } satisfies Record<string, TSchema>;
@@ -985,7 +995,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   Severity, Presence, Scope, Risk, ApprovalStatus, ApprovalKind, JobState, JobCategory, Verdict, FailureClass, ChangedKind,
   EventSubject, AoEvent, JobSpec, Job, JobListItem, JobDetail, LogRead, Approval, Duty, Timer, Digest, TaskView, TaskBinding,
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
-  RunSpecParams, MatrixSpecParams, DesktopNotification, Device,
+  RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
   ArtifactType, ChartSpec, TableData, Artifact,

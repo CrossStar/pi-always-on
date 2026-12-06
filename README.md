@@ -311,6 +311,31 @@ agent 发起的批量处理结束时，hub 在叫醒 agent **之前**把成功�
 - 开关写进 `config.json` 并**立即生效**，不用重启（`restartRequired` 恒为 false）；改动推送 `changed`（kind = `extension`）。`extensions.set` 只限本机界面和 pi，手机只能看（`extensions.list`）。
 - **老配置迁移**：`config.json` 里没有 `extensions` 时，满足任一条件就视为已在用远程计算、保持开启：`hub.peers` 里有执行端（roles 省略或含 `exec`；只做 agent 宿主的不算）、`hub.defaultExec` 不是本机、配置了 `exec.launchers` 或 `exec.maxActiveSchedulerJobs`、hub 数据库里已有矩阵 / 流水线阶段 / 自主模式档案。否则关闭。推断结果在下一次 daemon 写配置时（`extensions.set`、`setup.proxy.set`、`peers.add`）写进文件。
 
+### 4.13 本地执行节点（电脑主动连出）
+
+hub 放在一台常开的服务器上（例如托管实例），文件在用户自己的电脑上（NAT 后面，hub 连不进去）。电脑跑一个只有 exec 角色的 daemon，经中继**主动连出**到 hub，成为 hub 的一个 exec（ao-desk `design/topology.md` §3.2 “本地模式”，里程碑 T3；设计见 `design/gateway.md` §9.5）。作业、批改、工作区 agent 的文件与命令都在电脑上执行，结果留在电脑上。
+
+```bash
+# hub（服务器）：config.json 已有 "relay": { "url": "wss://relay.sydneystory.qzz.io/v1" }
+pi-always-on devices pair --exec pc        # 显示配对码，等电脑加入后核对确认码（输入 y）
+# 电脑：粘贴上一步显示的命令
+pi-always-on exec join 'aodesk://pair?…&x=exec' [--name pc]
+pi-always-on exec status                   # 电脑上查看配对与 daemon
+pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手机与电脑一起列）
+```
+
+（没有装命令时用 `node dist/runtime/cli.mjs …`。）
+
+- **配对**：与手机同一套（一次性密钥、ECDH、两边显示同一个 6 位确认码），网关方法是 `setup.devices.pair { kind: 'exec', name?, makeDefault? }`，确认仍是 `setup.devices.confirm`（只限 pi、本机界面与 hub 的命令行；`devices.pairing` 通知带 `kind`）。配对码里多一个 `x=exec`：手机扫到它、或电脑用手机的码，都会被拒绝。exec 名以 hub 端 `--exec <名字>` 为准（没给时用电脑的 `--name`，默认主机名），不能与已有 exec 重名。
+- **电脑上写下的文件**：`<home>/relay/exec-node.json`（权限 600：本机身份、hub 公钥、会话密钥、收发序号）；`config.json` 没写 `roles` 时设为 `["exec"]`（电脑上不再起 hub）。之后 `exec join` 重启本机 daemon；daemon 发现这个文件就保持到中继的出站连接（断线指数退避重连，走 `relay.proxy` / `proxy` 代理设置），日志 `[exec-node] …`。
+- **hub 上**：电脑登记在 `hub.db` 的 `relay_devices`（`kind = 'exec'`），启动时恢复为 exec；`peers.list` 里 `kind: 'relay'`（ssh 机器为 `ssh`，本机为 `local`），`connected` 表示电脑此刻在线，`queued` 是等它上线的工作数；状态变化推送 `changed { kind: 'peer' }`。hub 自己没有 exec（只有 hub 角色）时，第一台配对的电脑成为默认 exec（写进 `hub.defaultExec`；`--default` 强制），`exec: "local"` 也指向它。
+- **能做什么**：与 ssh 机器相同——`run.submit`、作业与日志、docs 批次（文件在电脑上，`ao-batch` 在电脑上跑，模型 key 要在电脑的环境里）、`docs.files.list/read`、工作区的 `ws_files / ws_run / ws_write`。电脑是用户自己的机器：**不需要“远程计算”扩展**（ssh 机器仍然需要）。大结果（文件内容、批次条目）分段传输，不受中继单帧与离线信箱上限影响。
+- **安全**：电脑只接受已配对 hub 的密封信封（来源、序号、AES-GCM 校验）；每次连上中继换一个新会话号，中继信箱里发给旧会话的请求一律丢弃，关机期间积压的请求不会在开机后被执行。hub 能调的方法与 ssh bridge 相同（去掉 `daemon.shutdown`），电脑不能调 hub 的任何方法；hub 的 agent 只能经已有的工作区动作（风险判定、审批、授权不变）碰到电脑。吐销后电脑停止重连。
+- **电脑离线**（合盖、关机、断网；hub 每 15 秒 ping，45 秒没有回音即视为离线，正常退出时立刻知道）：
+  - **查询**（`jobs.get`、`logs.read`、`docs.batch.get`、`docs.files.*`、`ws_files` 等要读电脑上数据的）返回错误 **-32005** `电脑离线：结果在电脑上，电脑开机后可查看`（`data.exec` 为 exec 名）；`jobs.list` 把它放在该 exec 的 `error` 里。
+  - **派发类工作排队**（存在 `hub.db` 的 `exec_queue`，hub 重启不丢）：`run.submit`、`docs.batch.create / resume`、工作区 agent 与审批通过的动作（提交作业、开始 / 续跑批次、写文件）、到点的 command 定时器（同一个定时器离线期间到点多次只补跑一次）。调用方得到 `DeferredWork { deferred: true, queued, exec, title, message }`（`run.submit` 是 `{ deferred, exec, hints }`）；工作区对话里记一条“电脑离线：…已排队”。工作区 agent 开批次前的文件核对在离线时跳过（由电脑上的 prepare 再核对）。
+  - **重新上线**：hub 按先后派发队列，每一项在任务对话（属于任务时）和通知里说明“因电脑离线，批次「三班作文」推迟到 08:47 执行”（时间按 hub 的时区），失败时说明原因；派发途中又离线的放回队列。已在电脑上运行的作业由电脑上的 exec 继续托管，上线后事件按游标补传。
+
 ## 5. 速查
 
 ### pi 命令
@@ -352,6 +377,10 @@ ao notify-test [文字] [--topic]   # 给所有通知渠道发一条测试消息
 ao agent doctor [--probe] # 检查本机能否当后台 agent 宿主
 ao agent install --hub <ssh>      # 本机作为 agent 宿主连到远端 hub，并注册开机自启
 ao gateway [--token]      # 本机网关地址和调试页链接（需开启 gateway）
+ao devices pair [--exec <名字>] [--default]   # hub：配对手机或电脑执行节点（§4.13）
+ao devices list | devices revoke <id>
+ao exec join '<配对码>' [--name <名字>]      # 电脑：作为执行节点加入 hub 并启动
+ao exec status
 ```
 
 ### 从 pi-background-tasks 迁移
@@ -477,6 +506,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
+| T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 

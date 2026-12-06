@@ -272,6 +272,21 @@ ao-desk `design/topology.md` §2：值守放在常开的服务器上，电脑和
 - **TODO（暂缓）二次验证**：设计要求主设备在放宽权限、研究类决定、修改配置前做一次新鲜的二次验证（系统密码或生物识别，电脑上为系统密码）。目前只按角色授权；实现时需要设备端签名的短时凭据（例如对 `{method, params 哈希, 时间}` 用设备签名密钥签名，hub 用配对时的 `signPub` 验证并限定有效期），并在 `isOwnerLevel` 之外加 `requiresStepUp(method)`。
 - 测试：`tests/relay-owner.test.ts`。
 
+### 9.5 执行节点主动连出（T3，D42）
+
+hub 放在常开的服务器上时（ao-desk `design/topology.md`），用户的电脑在 NAT 后面，hub 不能用 ssh 连过去。电脑上的 exec 以**设备**身份连中继（中继协议不变，仍是 `role: 'device'`），在端到端层上跑一条 exec 链路，作为 hub 的 exec peer 的传输。
+
+实现（`src/kernel/relay/`）：
+- **配对**：`setup.devices.pair { kind: 'exec', name?, makeDefault? }` 开配对槽，配对码末尾加 `&x=exec`；电脑的 join（密封）里带 `kind: 'exec'`。槽的 kind 与 join 的 kind 不一致时 hub 忽略请求，电脑也拒绝不带 `x=exec` 的码。确认码、会话密钥派生、`route.add` 与手机完全相同。hub 把它登记在 `relay_devices`（新列 `kind`，旧库自动补列），名字即 exec 名；确认后的第一帧是 `{ x: 'paired', hub, name }`。电脑端状态存 `<home>/relay/exec-node.json`（600：身份、hub 公钥、会话密钥、序号；发送序号按 1000 预留后落盘，意外退出后不会被 hub 当作重放）。命令行：hub 上 `devices pair --exec <名字>`（`devices.pairing` 通知也发给 hub socket 上的客户端），电脑上 `exec join '<码>'`。
+- **帧**（`exec-link.ts`）：信封里是 `{ x, s, … }`。电脑每次连上中继生成新的会话号 `s` 并发 `hello`；hub 为该会话建 RpcPeer（hub 端 handler 表为空），回 `welcome`。JSON-RPC 行装在 `m` 帧里，超过 32 000 字符切段（`id/i/n`），接收方重组（单条上限 64 M 字符）；每段加密后远小于中继离线信箱的 256 KB。会话号不对的帧丢弃：中继信箱里发给旧会话的请求不会在电脑开机后执行。hub 每 15 秒 `ping`，45 秒没有任何帧就关闭会话；电脑正常退出发 `bye`；hub 重启或重连中继后给离线的电脑发 `probe`，电脑 60 秒没有收到 hub 的帧也会重新 `hello`。
+- **hub 端**（`hub-execs.ts`、daemon）：每台电脑是 kind 为 `relay` 的 exec（`HubService.registerExec`），PeerLink 的 opener 取当前会话的 RpcPeer；离线时不轮询，`call` 直接得到 -32005（`PeerLinkOptions.offlineError`），上线（`hello`）时由组装层调用 `start`。已配对的电脑在 hub 启动时先于 `hub.start()` 登记，到点的定时器能认出它们。hub 没有本机 exec 时第一台电脑成为默认 exec，`exec: "local"` 也解析到默认 exec。
+- **电脑端**（`exec-node.ts`）：exec 角色的 daemon 发现 `exec-node.json` 就启动 `ExecNode`，出站 WebSocket 断线指数退避重连；handler 表 = exec 的全部方法 + `daemon.info`（与 ssh bridge 相同，去掉 `daemon.shutdown`）。只接受 `from` 为配对 hub 的信封。收到 `unrouted`（被吐销）后停止重连。
+- **扩展门控**：`HubService.isOwnMachine`（本机或 relay exec）不属于“远程计算”；`remoteExecs()`（工作区的 `<machines>`）不含它们。ssh peer 与 `peers.add` 不变。
+- **离线队列**（`kernel/hub/exec-queue.ts`，表 `exec_queue`）：`run.submit`、`executeAction`（内核认识 `submit`，其余问包的 `HubPack.deferrable`；docs 包给 `docs.batch.create/resume` 与 `docs.files.write`）、网关的 `docs.batch.create/resume`（`PackContext.deferIfOffline`）、到点的 command 定时器（按定时器去重）在目标是离线的 relay exec 时入队，返回 `DeferredWork`。PeerLink 变为 connected 时按先后派发，在任务对话与通知里写“因电脑离线，…推迟到 HH:MM 执行”（hub 时区）；派发中再次离线的放回队列。查询类调用不排队，返回 -32005 `电脑离线：结果在电脑上，电脑开机后可查看`。
+- **协议**：`Device.kind`、`devices.pairing.kind`、`setup.devices.pair` 的参数与 `kind/name`、`peers.list` 的 `kind`（`local | ssh | socket | relay`）与 `queued`、`run.submit` 与 `docs.batch.create/resume` 的 `DeferredWork` 分支；peer 状态变化推送 `changed { kind: 'peer' }`。
+- 测试：`tests/exec-relay.test.ts`。
+- 未做：电脑离线时中断的批次不自动续跑（作业由电脑上的 exec 重启后对账）；模型 key 在电脑上的设置流程属于 T4；Windows 开机自启由桌面安装包负责。
+
 ## 10. 里程碑
 
 | 编号 | 内容 | 验收 |
@@ -283,6 +298,7 @@ ao-desk `design/topology.md` §2：值守放在常开的服务器上，电脑和
 | G5 | Sidecar：单文件 CJS 构建 + Node SEA，三平台 CI 产出可执行文件 | 下载产物后不装 Node，`ao-sidecar daemon --gateway` 能跑通 G2 的测试 |
 | G6 ✅ | `relay` 渠道与设备配对（阶段 2，与 ao-desk 的中继一起做） | 见 ao-desk。实现：`src/kernel/relay/`（§9.1），`setup.devices.*` 四个方法与 `devices.pairing` 通知；测试 `tests/relay-pairing.test.ts` 用进程内假中继和模拟手机走完配对、白名单、审批等级、密封通知与 wake、吊销、重启恢复、重放拒绝 |
 | T1 ✅ | 设备角色（ao-desk topology.md §6）：owner / member、主设备经中继拿到完整方法与通知、`devices pair --owner` CLI | §9.4；测试 `tests/relay-owner.test.ts`（角色迁移、主设备完整方法与通知、普通设备白名单、只有本人级能发起主设备配对、重连与闲置清理订阅、约 2 MB 消息、CLI 配对流程）。二次验证暂缓 |
+| T3 ✅ | 执行节点主动连出（ao-desk topology.md §6）：电脑上的 exec 经中继拨入 hub、离线 -32005 与离线队列、`devices pair --exec` / `exec join` CLI | §9.5；测试 `tests/exec-relay.test.ts`（两个真实 daemon + 假中继：配对、作业、大文件、docs 批次、扩展门控、离线排队与补跑、断网重连、hub 重启、吊销） |
 
 | W2 ✅ | 工作区的引擎部分（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | 实现：`src/kernel/hub/grants.ts`、`conversation.ts`、`workspace.ts`，科研包与 docs 包的 `grantFor`/`describeEvent`/`watchItems`；测试 `tests/workspace.test.ts`，契约测试覆盖新方法与 `agent.message`，`tests/relay-pairing.test.ts` 覆盖手机端的授权权限 |
 

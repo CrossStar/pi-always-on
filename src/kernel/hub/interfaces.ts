@@ -80,6 +80,20 @@ export interface PackContext {
   recordAuto?(owner: string, via: { id: string; label: string }, action: string, what: GrantUse): void;
   /** 任务当前有效的授权（值守页的 onTrouble）。 */
   activeGrants?(owner: string): Grant[];
+  /**
+   * 动作要去的 exec 是离线的电脑（T3）时把它放进离线队列，返回排队结果；否则 undefined（照常执行）。
+   * 动作的目标与说明来自包的 deferrable。
+   */
+  deferIfOffline?(action: Record<string, unknown>, owner: string, user: string): DeferredWork | undefined;
+}
+
+/** 电脑离线时排队的结果（T3）。 */
+export interface DeferredWork {
+  deferred: true;
+  queued: string;
+  exec: string;
+  title: string;
+  message: string;
 }
 
 export interface AdmissionRequest {
@@ -103,6 +117,11 @@ export interface HubPack {
   onEvent?(event: AoEvent, ctx: PackContext): Promise<void> | void;
   /** 审批通过后执行动作；不认识的动作返回 undefined。 */
   executeAction?(action: Record<string, unknown>, ctx: PackContext): Promise<unknown> | undefined;
+  /**
+   * 动作要在哪台 exec 上执行（T3：电脑离线时把它放进离线队列），以及给人看的说明。
+   * 不认识、或不该排队的动作返回 undefined（离线时直接报错）。
+   */
+  deferrable?(action: Record<string, unknown>, ctx: PackContext): { exec: string; title: string } | undefined;
   /** 动作准入：按风险等级与包自己的硬约束判定。不认识的方法返回 undefined。 */
   admit?(req: AdmissionRequest, ctx: PackContext): AdmissionDecision | undefined;
   /** 委托字段校验（DutySchema）。 */

@@ -393,6 +393,29 @@ export class DocsHubPack implements HubPack {
     }
   }
 
+  /** 电脑离线时可以排队的动作（T3）：开始 / 续跑批次、写文件。 */
+  deferrable(action: Record<string, unknown>): { exec: string; title: string } | undefined {
+    switch (action['type']) {
+      case 'docs.batch.create': {
+        const p = (action['params'] ?? {}) as Record<string, unknown>;
+        return { exec: typeof p['exec'] === 'string' && p['exec'].length > 0 ? p['exec'] : 'local', title: `批次「${String(p['name'] ?? '')}」` };
+      }
+      case 'docs.batch.resume': {
+        let b: DocsBatch;
+        try {
+          b = this.batch(String(action['batch']));
+        } catch {
+          return undefined;
+        }
+        return { exec: b.exec, title: action['onlyFailed'] === true ? `重做批次「${b.name}」失败的条目` : `续跑批次「${b.name}」` };
+      }
+      case 'docs.files.write':
+        return { exec: String(action['exec']), title: `写入 ${String(action['sub'] ?? '')}/${String(action['path'] ?? '')}` };
+      default:
+        return undefined;
+    }
+  }
+
   /** 工作区动作 → 授权类别：开始 / 续跑批次用 docs.batch，只重做失败项用 docs.redo。 */
   grantFor(action: Record<string, unknown>): GrantMapping | undefined {
     if (action['type'] === 'docs.batch.create') return { action: 'docs.batch' };
@@ -623,12 +646,18 @@ export class DocsHubPack implements HubPack {
       const q = p as { path?: unknown; maxChars?: unknown };
       return ctx.call(execOf(p), 'exec.docs.files.read', { path: q.path, ...(typeof q.maxChars === 'number' ? { maxChars: q.maxChars } : {}) });
     });
-    h.set('docs.batch.create', (p, caller) => this.createBatch((p ?? {}) as Record<string, unknown>, caller, ctx));
+    h.set('docs.batch.create', (p, caller) => {
+      const params = (p ?? {}) as Record<string, unknown>;
+      // 电脑离线（T3）：整个批次排队，电脑上线后再列文件、开始处理
+      const deferred = ctx.deferIfOffline?.({ type: 'docs.batch.create', owner: caller.owner, user: caller.user, params }, caller.owner, caller.user);
+      return deferred ?? this.createBatch(params, caller, ctx);
+    });
     h.set('docs.batch.list', () => this.batches());
     h.set('docs.batch.get', (p) => this.getBatch(String((p as { id?: unknown }).id ?? ''), ctx));
-    h.set('docs.batch.resume', (p) => {
+    h.set('docs.batch.resume', (p, caller) => {
       const q = p as { id?: unknown; onlyFailed?: unknown };
-      return this.resumeBatch(String(q.id ?? ''), q.onlyFailed === true, ctx);
+      const deferred = ctx.deferIfOffline?.({ type: 'docs.batch.resume', batch: String(q.id ?? ''), onlyFailed: q.onlyFailed === true }, caller.owner, caller.user);
+      return deferred ?? this.resumeBatch(String(q.id ?? ''), q.onlyFailed === true, ctx);
     });
     h.set('docs.review.set', (p) => this.setReview((p ?? {}) as Record<string, unknown>));
     h.set('docs.models.providers', () => PROVIDERS.map((x) => ({ ...x, keyEnv: keyEnvFor(x.id) })));

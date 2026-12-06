@@ -31,6 +31,8 @@ export const RpcErrorCode = {
   denied: -32003,
   /** 功能所属的扩展未启用（V4）。 */
   notEnabled: -32004,
+  /** 执行端是主动连出的电脑（T3），此刻离线；结果在电脑上，电脑开机后可查看。 */
+  execOffline: -32005,
   conflict: -32009,
 } as const;
 

@@ -7,6 +7,12 @@ import type { AoEvent } from '../domain/event.ts';
 
 export type PeerOpener = () => Promise<RpcPeer>;
 
+/**
+ * exec 的连接方式：local = hub 同进程；ssh = hub 经 ssh 部署并连过去；socket = 本机另一个 home（测试）；
+ * relay = 用户电脑上的执行节点经中继主动连出（T3）。
+ */
+export type ExecKind = 'local' | 'ssh' | 'socket' | 'relay';
+
 /** 进程内回环：同一个 daemon 同时担任 hub 与 exec 时使用。 */
 export function inProcessOpener(handlers: ReadonlyMap<string, Handler>, name: string): PeerOpener {
   return async () => {
@@ -75,6 +81,11 @@ export interface PeerLinkOptions {
   onState: (state: 'connected' | 'disconnected', error?: string) => void;
   minBackoffMs?: number;
   maxBackoffMs?: number;
+  /**
+   * 未连上时 call 抛的错误（例如主动连出的电脑离线：-32005）。省略时为通用的 “peer … is not connected”。
+   * 设置了它的连接不在 call 里重试打开（对方上线时由组装层调用 start）。
+   */
+  offlineError?: () => Error;
 }
 
 /** 维持一条到 peer 的长连接；断线按指数退避重连，并从游标续传。 */
@@ -101,6 +112,11 @@ export class PeerLink {
   }
 
   start(): Promise<void> {
+    // 对方主动上线时会提前调用：取消等待中的退避重试
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
     this.#connecting ??= this.#connect().finally(() => {
       this.#connecting = undefined;
     });
@@ -108,7 +124,7 @@ export class PeerLink {
   }
 
   async #connect(): Promise<void> {
-    if (this.#closed) return;
+    if (this.#closed || this.connected) return;
     try {
       const peer = await this.#opts.open();
       this.#peer = peer;
@@ -140,6 +156,8 @@ export class PeerLink {
   }
 
   #schedule(): void {
+    // 主动连出的对方：不轮询，等它上线时由组装层调用 start
+    if (this.#opts.offlineError !== undefined) return;
     if (this.#closed || this.#timer !== undefined) return;
     const delay = this.#backoff;
     this.#backoff = Math.min(this.#backoff * 2, this.#opts.maxBackoffMs ?? 30_000);
@@ -151,7 +169,10 @@ export class PeerLink {
   }
 
   async call<T = unknown>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
-    if (!this.connected) await this.start();
+    if (!this.connected) {
+      if (this.#opts.offlineError !== undefined) throw this.#opts.offlineError();
+      await this.start();
+    }
     const peer = this.#peer;
     if (peer === undefined) throw new Error(`peer ${this.name} is not connected${this.lastError === undefined ? '' : `: ${this.lastError}`}`);
     return peer.call<T>(method, params, { timeoutMs });

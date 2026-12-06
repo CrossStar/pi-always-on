@@ -187,6 +187,8 @@ async function main(argv: string[]): Promise<number> {
       const { agentCommand } = await import('./agent-cli.ts');
       return agentCommand(positional[1], flags, home);
     }
+    case 'exec':
+      return execCommand(positional[1], positional.slice(2), flags, home);
     case 'bridge': {
       // stdio ↔ 本机角色 socket；由远端 ssh 调用
       const role = flags['role'] ?? 'exec';
@@ -237,6 +239,10 @@ async function main(argv: string[]): Promise<number> {
           '  devices pair [--owner] [--yes-code CODE] | list | revoke <id> | role <id> owner|member   paired devices (relay)',
           '  agent doctor [--probe]          check this machine can host the background agent',
           '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',
+          '  devices pair [--owner] [--exec NAME [--default]]  (hub) pair a device or, with --exec, a computer as exec node NAME',
+          '  devices list | revoke ID | role ID owner|member   (hub) paired devices and exec nodes',
+          "  exec join '<aodesk://pair?...>' [--name NAME]  (computer) pair this computer as an exec node and start it",
+          '  exec status                              (computer) show the exec node pairing',
           '',
         ].join('\n'),
       );
@@ -277,4 +283,63 @@ function pidAlive(pid: number): boolean {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+// ---------------------------------------------------------------------------
+// 执行节点（T3）：电脑上的命令
+
+/** 电脑上：`exec join '<uri>' [--name NAME]`、`exec status`。 */
+async function execCommand(sub: string | undefined, args: string[], flags: Record<string, string>, home: string): Promise<number> {
+  const { execNodePath, joinHub, loadExecNodeState } = await import('../kernel/relay/exec-node.ts');
+  if (sub === 'status') {
+    const st = loadExecNodeState(home);
+    if (st === undefined) {
+      process.stdout.write(`not paired (no ${execNodePath(home)}); run \`exec join '<code>'\`\n`);
+      return 1;
+    }
+    const running = await tryConnect(home, 'exec');
+    running?.close();
+    process.stdout.write(`exec node "${st.name}" → hub ${st.hub.name} (${st.hub.id.slice(0, 12)}) via ${st.relay}; paired ${new Date(st.pairedAt).toLocaleString()}; daemon ${running === undefined ? 'not running' : 'running'}\n`);
+    return 0;
+  }
+  if (sub !== 'join' || args[0] === undefined) {
+    process.stdout.write("usage: exec join '<aodesk://pair?...>' [--name NAME] | exec status\n");
+    return 2;
+  }
+  const name = flags['name'] !== undefined && flags['name'] !== 'true' ? flags['name'] : (hostname().split('.')[0] ?? 'pc');
+  const { webSocketVia } = await import('../kernel/net/proxy.ts');
+  const cfg = loadConfig(home);
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  process.stdout.write('connecting to the relay…\n');
+  const state = await joinHub({
+    home,
+    uri: args[0],
+    name,
+    createSocket: webSocketVia(() => cfg.relay?.proxy ?? cfg.proxy),
+    onCode: (code) => process.stdout.write(`Confirmation code ${code}. Check that the hub shows the same code and confirm there.\n`),
+  });
+  process.stdout.write(`paired as exec node "${state.name}" of hub ${state.hub.name}; pairing saved in ${execNodePath(home)}\n`);
+  // 这台电脑只担任执行节点（配置里没写角色时）：不在电脑上再起一个 hub
+  const configPath = join(home, 'config.json');
+  const raw = (existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf8')) : {}) as { roles?: string[]; origin?: string };
+  if (raw.roles === undefined || !raw.roles.includes('exec')) {
+    raw.roles = raw.roles === undefined ? ['exec'] : [...raw.roles, 'exec'];
+    raw.origin ??= state.name;
+    writeFileSync(configPath, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+    process.stdout.write(`roles set to ${raw.roles.join(', ')} in ${configPath}\n`);
+  }
+  // 重启本机 daemon，让它读到新的配对并连上 hub
+  const role = loadConfig(home).roles[0] ?? 'exec';
+  const running = await tryConnect(home, role);
+  if (running !== undefined) {
+    const info = await running.call<{ pid: number }>('daemon.info').catch(() => undefined);
+    await running.call('daemon.shutdown').catch(() => undefined);
+    running.close();
+    const deadline = Date.now() + 30_000;
+    while (info !== undefined && Date.now() < deadline && pidAlive(info.pid)) await new Promise((r) => setTimeout(r, 100));
+  }
+  const peer = await ensureDaemon(home, role);
+  peer.close();
+  process.stdout.write(`exec node started; it reconnects to the hub on its own (log: ${join(home, 'logs', 'daemon.log')})\n`);
+  return 0;
 }

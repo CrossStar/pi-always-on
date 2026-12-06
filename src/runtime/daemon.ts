@@ -13,12 +13,14 @@ import { HubService } from '../kernel/hub/service.ts';
 import { KNOWN_EXTENSIONS, notEnabledError, REMOTE_COMPUTE } from '../kernel/hub/extensions.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
-import { RelayHub } from '../kernel/relay/hub-relay.ts';
+import { RelayHub, type RelayExecHooks } from '../kernel/relay/hub-relay.ts';
+import { ExecNode, loadExecNodeState } from '../kernel/relay/exec-node.ts';
+import { EXEC_OFFLINE_MESSAGE } from '../kernel/hub/exec-queue.ts';
 import { fetchVia, parseProxy, redactProxy, resolveProxy, testProxy, webSocketVia } from '../kernel/net/proxy.ts';
 import { RelayChannel } from '../kernel/relay/channel.ts';
 import { resolveId } from '../kernel/common/ids.ts';
 import { PROTOCOL_V1 } from '../protocol/v1.ts';
-import { inProcessOpener, localSocketOpener, sshOpener, type PeerOpener } from '../kernel/hub/peers.ts';
+import { inProcessOpener, localSocketOpener, sshOpener, type ExecKind, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
@@ -72,6 +74,8 @@ export interface Daemon {
   exec?: ExecService;
   /** 手机中继（config.relay；未配置时仍存在，只能列出与吊销设备）。 */
   relay?: RelayHub;
+  /** 本机作为执行节点经中继连到某个 hub（T3；<home>/relay/exec-node.json 存在时）。 */
+  execNode?: ExecNode;
   servers: RpcServer[];
   shutdown(reason: string): Promise<void>;
 }
@@ -91,6 +95,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   let execHandlers: Map<string, Handler> | undefined;
   let hub: HubService | undefined;
   let relay: RelayHub | undefined;
+  let execNode: ExecNode | undefined;
   let agent: { close(): Promise<void> } | undefined;
   const agentLinks: { close(): void }[] = [];
   const common = (role: string): Map<string, Handler> =>
@@ -125,18 +130,39 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       servers.push(await listen(socketAddress(home, 'exec'), handlers));
       exec.start();
       log(`[exec] ready origin=${config.origin} fs=${exec.store.opened.fs.name}/${exec.store.opened.journalMode} runs=${config.exec.runsRoot}`);
+      // 执行节点（T3）：已用 `exec join` 配对过就经中继主动连到 hub。hub 能调的方法与 ssh bridge 相同，但不能关闭本机 daemon
+      const nodeState = loadExecNodeState(home);
+      if (nodeState !== undefined) {
+        const info = handlers.get('daemon.info');
+        const nodeHandlers = new Map<string, Handler>([...(info === undefined ? [] : [['daemon.info', info] as const]), ...execHandlers]);
+        execNode = new ExecNode({
+          home,
+          state: nodeState,
+          handlers: nodeHandlers,
+          version: VERSION,
+          log,
+          createSocket: webSocketVia(() => config.relay?.proxy ?? config.proxy),
+        });
+        await execNode.start();
+      }
     }
     if (config.roles.includes('hub')) {
       locks.push(InstanceLock.acquire(join(home, 'hub.lock')));
       const execs: Record<string, PeerOpener> = {};
-      if (execHandlers !== undefined) execs[config.origin] = inProcessOpener(execHandlers, config.origin);
+      const execKinds: Record<string, ExecKind> = {};
+      if (execHandlers !== undefined) {
+        execs[config.origin] = inProcessOpener(execHandlers, config.origin);
+        execKinds[config.origin] = 'local';
+      }
       for (const [name, peer] of Object.entries(config.hub.peers)) {
         // agent 宿主（模式 A）不是 exec：在 hub 启动后单独连接
         if (peer.roles !== undefined && !peer.roles.includes('exec')) continue;
         if (peer.ssh !== undefined) {
           execs[name] = sshExecOpener(name, { ssh: peer.ssh, ...(peer.home === undefined ? {} : { home: peer.home }), ...(peer.node === undefined ? {} : { node: peer.node }) }, log);
+          execKinds[name] = 'ssh';
         } else if (peer.socket !== undefined) {
           execs[name] = localSocketOpener(peer.socket, name);
+          execKinds[name] = 'socket';
         }
       }
       const channels: Channel[] = [];
@@ -190,6 +216,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
         execs,
+        execKinds,
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack(), docsPack],
@@ -227,12 +254,50 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       const hubForPeers = hub;
       // 设备配对与设备 RPC（主设备 remote-owner、普通设备 remote-device）：setup.devices.* 并入 handler 表（本人级调用方可用）
       let hubHandlersRef: ReadonlyMap<string, Handler> = new Map();
+      let hubServerRef: RpcServer | undefined;
+      let relayForExecs: RelayHub | undefined;
+      // 主动连出的执行节点（T3）：每台已配对的电脑是一个 exec，传输是它当前的中继会话
+      const relayExecOpener =
+        (name: string): PeerOpener =>
+        async () => {
+          const p = relayForExecs?.execPeer(name);
+          if (p === undefined) throw new RpcError(RpcErrorCode.execOffline, EXEC_OFFLINE_MESSAGE, { exec: name });
+          return p;
+        };
+      const execHooks: RelayExecHooks = {
+        nameTaken: (name) => name === 'local' || (hubForPeers.links.has(name) && hubForPeers.execKind(name) !== 'relay'),
+        onPaired: (name, o) => {
+          try {
+            hubForPeers.registerExec(name, relayExecOpener(name), 'relay');
+          } catch (error) {
+            log(`[peer] exec node ${name}: ${error instanceof Error ? error.message : String(error)}`);
+            return;
+          }
+          // 默认 exec：配对时要求的，或 hub 自己没有 exec、默认 exec 又不存在时（托管的值守机器）
+          const current = hubForPeers.config.defaultExec;
+          if (!o.restored && (o.makeDefault || (hubForPeers.config.localExec === undefined && (current === name || !hubForPeers.links.has(current))))) {
+            if (current !== name) {
+              hubForPeers.config.defaultExec = name;
+              writeConfig((rawCfg) => {
+                const raw = rawCfg as { hub?: { defaultExec?: string } };
+                raw.hub ??= {};
+                raw.hub.defaultExec = name;
+              });
+              log(`[peer] ${name} is now the default exec`);
+            }
+          }
+        },
+        onRevoked: (name) => hubForPeers.removeExec(name),
+        onUp: (name) => void hubForPeers.execUp(name, () => relayForExecs?.execPeer(name) !== undefined),
+        onDown: (name, reason) => log(`[relay] exec ${name} offline (${reason})`),
+      };
       relay = new RelayHub({
         home,
         db: hub.store.db,
         ...(config.relay === undefined ? {} : { url: config.relay.url }),
         hubName: hostname(),
         handlers: () => hubHandlersRef,
+        execs: execHooks,
         approvals: {
           lookup: (id) => {
             const resolved = resolveId(id, hubForPeers.store.approvals().map((a) => a.id)) ?? id;
@@ -244,12 +309,17 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         hubInfo: () => ({ version: VERSION, host: hostname(), origin: config.origin, pid: process.pid }),
         notifyLocal: (method, params) => {
           for (const p of gatewayRef?.peers ?? []) if (p.state.get('clientClass') === 'local-ui' && !p.isClosed) p.notify(method, params);
+          // 本机 socket 上的客户端（pi 与命令行 `devices pair`）也收到配对请求
+          if (method === 'devices.pairing') for (const p of hubServerRef?.peers ?? []) if (!p.isClosed) p.notify(method, params);
         },
         protocol: PROTOCOL_V1,
         createSocket: webSocketVia(relayProxy),
         log,
       });
       relayRef = relay;
+      relayForExecs = relay;
+      // 已配对的执行节点先登记为 exec（离线状态），再启动 hub：到点的定时器要能认出它们并排队
+      for (const d of relay.store.active()) if (d.kind === 'exec' && d.sessionKey.length > 0) execHooks.onPaired(d.name, { restored: true, makeDefault: false });
       // 任务对话的新消息（W2）也推给手机（密封通知，不发 wake）；已订阅事件的设备会话（主设备）从订阅收到
       const relayForMessages = relay;
       hub.signals.on('agent.message', (m: unknown) => relayForMessages.broadcast('agent.message', m));
@@ -332,7 +402,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['setup.proxy.get', proxyGet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
       hubHandlersRef = hubHandlers;
-      servers.push(await listen(socketAddress(home, 'hub'), hubHandlers));
+      const hubServer = await listen(socketAddress(home, 'hub'), hubHandlers);
+      hubServerRef = hubServer;
+      servers.push(hubServer);
       await hub.start();
       // 本机网关（gateway.md）：图形客户端与 pi 终端共用同一套 handler
       if (config.gateway.enabled) {
@@ -388,6 +460,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       agent = role;
     }
   } catch (error) {
+    await execNode?.close().catch(() => undefined);
     for (const l of locks) l.release();
     throw error;
   }
@@ -401,6 +474,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       stopping = true;
       log(`[daemon] shutting down (${reason})`);
       for (const s of servers) await s.close();
+      await execNode?.close();
       await relay?.close();
       for (const l of agentLinks) l.close();
       await agent?.close();
@@ -413,5 +487,6 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   if (hub !== undefined) daemon.hub = hub;
   if (relay !== undefined) daemon.relay = relay;
   if (exec !== undefined) daemon.exec = exec;
+  if (execNode !== undefined) daemon.execNode = execNode;
   return daemon;
 }

@@ -1,4 +1,4 @@
-// `pi-always-on devices pair [--owner] [--yes-code CODE] | list | revoke <id>`（T1，gateway.md §9.4）：
+// `pi-always-on devices pair [--owner] [--yes-code CODE] | pair --exec NAME | list | revoke <id>`（T1、T3，gateway.md §9.4–§9.5）：
 // 无界面的值守机器上，第一台主设备从这里配对：打印 aodesk://pair?… 链接，等设备扫码，显示确认码，终端里 y/N 确认。
 // 走本机 hub socket（pi 级调用方）；依赖全部经参数注入，便于单元测试。
 
@@ -13,6 +13,7 @@ export interface DevicesCliDeps {
 
 interface DeviceRow {
   id: string;
+  kind?: string;
   name: string;
   platform: string;
   role: string;
@@ -28,6 +29,7 @@ interface PairingRequest {
   platform: string;
   code: string;
   role: string;
+  kind?: string;
 }
 
 const fmt = (ms: number | null): string => (ms === null ? '-' : new Date(ms).toISOString().replace('T', ' ').slice(0, 16));
@@ -50,7 +52,7 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
         return 0;
       }
       for (const d of r.devices) {
-        out(`${d.id.slice(0, 12)}  ${d.role.padEnd(6)}  ${d.revokedAt === null ? 'active ' : 'revoked'}  ${d.platform.padEnd(8)}  paired ${fmt(d.pairedAt)}  seen ${fmt(d.lastSeenAt)}  ${d.name}`);
+        out(`${d.id.slice(0, 12)}  ${d.kind === 'exec' ? 'exec  ' : d.role.padEnd(6)}  ${d.revokedAt === null ? 'active ' : 'revoked'}  ${d.platform.padEnd(8)}  paired ${fmt(d.pairedAt)}  seen ${fmt(d.lastSeenAt)}  ${d.name}`);
       }
       return 0;
     }
@@ -85,14 +87,31 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
       return 0;
     }
     case 'pair': {
+      // --exec NAME（T3）：配对的是用户电脑上的执行节点，电脑上运行 exec join
+      const execFlag = flags['exec'];
+      if (execFlag !== undefined && flags['owner'] === 'true') {
+        out('--exec and --owner cannot be combined: an exec node is not a client');
+        return 2;
+      }
       const role = flags['owner'] === 'true' ? 'owner' : 'member';
-      const p = await call<{ uri: string; slot: string; expiresAt: number; relay: string }>('setup.devices.pair', { role });
-      out(`pairing a${role === 'owner' ? 'n owner' : ' member'} device via ${p.relay}; this code is valid until ${new Date(p.expiresAt).toLocaleTimeString()}`);
-      out('open ao-desk on the device and scan or paste this pairing link:');
-      out('');
-      out(p.uri);
-      out('');
-      out('waiting for the device…');
+      const params: Record<string, unknown> =
+        execFlag === undefined ? { role } : { kind: 'exec', ...(execFlag === 'true' ? {} : { name: execFlag }), ...(flags['default'] === 'true' ? { makeDefault: true } : {}) };
+      const p = await call<{ uri: string; slot: string; expiresAt: number; relay: string }>('setup.devices.pair', params);
+      if (execFlag !== undefined) {
+        out(`pairing an exec node via ${p.relay}; this code is valid until ${new Date(p.expiresAt).toLocaleTimeString()}`);
+        out('on the computer run:');
+        out('');
+        out(`  pi-always-on exec join '${p.uri}'${execFlag === 'true' ? ' --name <name>' : ''}`);
+        out('');
+        out('waiting for the computer…');
+      } else {
+        out(`pairing a${role === 'owner' ? 'n owner' : ' member'} device via ${p.relay}; this code is valid until ${new Date(p.expiresAt).toLocaleTimeString()}`);
+        out('open ao-desk on the device and scan or paste this pairing link:');
+        out('');
+        out(p.uri);
+        out('');
+        out('waiting for the device…');
+      }
       let request: PairingRequest | undefined;
       while (request === undefined) {
         const left = p.expiresAt - now();
@@ -107,7 +126,7 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
           return 1;
         }
       }
-      out(`pairing request from "${request.name}" (${request.platform}), device ${request.device.slice(0, 12)}, role ${request.role}`);
+      out(request.kind === 'exec' ? `pairing request from exec node "${request.name}" (${request.platform}), device ${request.device.slice(0, 12)}` : `pairing request from "${request.name}" (${request.platform}), device ${request.device.slice(0, 12)}, role ${request.role}`);
       out(`confirmation code: ${request.code}`);
       let accept: boolean;
       const expected = flags['yes-code'];
@@ -123,7 +142,7 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
       }
       const r = await call<{ accepted: boolean; device?: DeviceRow }>('setup.devices.confirm', { slot: p.slot, accept });
       if (r.accepted && r.device !== undefined) {
-        out(`paired: ${r.device.name} (${r.device.id.slice(0, 12)}) as ${r.device.role}`);
+        out(r.device.kind === 'exec' ? `paired: exec node ${r.device.name} (${r.device.id.slice(0, 12)})` : `paired: ${r.device.name} (${r.device.id.slice(0, 12)}) as ${r.device.role}`);
         return 0;
       }
       out('pairing rejected');
@@ -134,6 +153,7 @@ export async function devicesCommand(sub: string | undefined, args: string[], fl
         [
           'usage: pi-always-on devices <command>',
           '  pair [--owner] [--yes-code CODE]   pair a device through the relay (--owner: full rights; first owner of a headless hub)',
+          '  pair --exec NAME [--default]       pair a computer as exec node NAME (it runs `exec join <code>`); --default makes it the default exec',
           '  list                               show paired devices and their roles',
           '  revoke <id>                        revoke a device (id or unique prefix)',
           '  role <id> owner|member             change a device role',

@@ -16,8 +16,10 @@ import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { b64, deriveSession, idOf, importSessionKey, open, PROTOCOL, randomBytes, seal, type CryptoKey, type Identity, type Sealed, type Session } from './protocol/crypto.ts';
 import { inviteUri, openJoin, SecureChannel, type ClientToRelay, type JoinRequest, type RelayToClient } from './protocol/messages.ts';
 import { RelayConnection, type SocketLike } from './protocol/connection.ts';
-import { DeviceStore, deviceView, isDeviceRole, type DeviceRecord, type DeviceRole, type DeviceView } from './devices.ts';
+import { DeviceStore, deviceView, isDeviceRole, type DeviceKind, type DeviceRecord, type DeviceRole, type DeviceView } from './devices.ts';
 import { loadOrCreateHubIdentity } from './identity.ts';
+import { EXEC_INVITE_PARAM, EXEC_INVITE_VALUE, isExecFrame, type ExecFrame } from './exec-link.ts';
+import { HubExecEndpoint } from './hub-execs.ts';
 
 /**
  * remote-device（经中继接入的手机）可调用的方法（gateway.md §3.2）：查询、运维类审批、收紧权限、提问。
@@ -141,6 +143,32 @@ export interface RelayHubOptions {
   /** 收到配对请求后等待用户确认的时长。 */
   confirmTtlMs?: number;
   now?: () => number;
+  /** 主动连出的执行节点（T3）：由组装层把它们登记为 hub 的 exec。 */
+  execs?: RelayExecHooks;
+  /** 执行节点的心跳：每 pingMs 发一次 ping，超过 deadMs 没有任何帧即视为离线。 */
+  execLiveness?: { pingMs?: number; deadMs?: number };
+}
+
+export interface RelayExecHooks {
+  /** 名字已被别的 exec（本机、ssh peer）占用。 */
+  nameTaken(name: string): boolean;
+  /** 配对确认后（以及 hub 启动时恢复的每一台）：登记为 exec。 */
+  onPaired(name: string, opts: { restored: boolean; makeDefault: boolean }): void;
+  onRevoked(name: string): void;
+  /** 电脑上线（新会话）。 */
+  onUp(name: string): void;
+  onDown(name: string, reason: string): void;
+}
+
+/** 执行节点名：与 peers.add 的规则一致。 */
+export const EXEC_NAME_RE = /^[A-Za-z0-9_.-]{1,40}$/;
+
+interface ExecLink {
+  record: DeviceRecord;
+  channel: SecureChannel;
+  endpoint: HubExecEndpoint;
+  sendChain: Promise<void>;
+  recvChain: Promise<void>;
 }
 
 /** 断线期间暂存的出站帧上限（超过后丢弃最早的）。 */
@@ -218,6 +246,11 @@ interface Slot {
   secret: Uint8Array<ArrayBuffer>;
   expiresAt: number;
   role: DeviceRole;
+  /** 配对的是客户端还是执行节点（T3）。 */
+  kind: DeviceKind;
+  /** 执行节点：hub 端指定的名字（优先于电脑报的名字）。 */
+  execName?: string;
+  makeDefault?: boolean;
   pending?: { join: JoinRequest; session: Session; requestedAt: number };
 }
 
@@ -229,6 +262,8 @@ export interface PairingRequest {
   platform: string;
   code: string;
   role: DeviceRole;
+  /** device 或 exec（T3）。 */
+  kind: DeviceKind;
 }
 
 const clean = (v: unknown, fallback: string, max = 80): string => (typeof v === 'string' && v.trim().length > 0 ? v.trim().slice(0, max) : fallback);
@@ -239,6 +274,8 @@ export class RelayHub {
   readonly #now: () => number;
   readonly store: DeviceStore;
   readonly #links = new Map<string, DeviceLink>();
+  readonly #execLinks = new Map<string, ExecLink>();
+  #execTimer: NodeJS.Timeout | undefined;
   readonly #slots = new Map<string, Slot>();
   #identity: Identity | undefined;
   #conn: RelayConnection | undefined;
@@ -279,12 +316,19 @@ export class RelayHub {
     for (const d of this.store.active()) {
       if (d.sessionKey.length === 0) continue;
       try {
-        await this.#attach(d);
+        if (d.kind === 'exec') await this.#attachExec(d, true, false);
+        else await this.#attach(d);
       } catch (error) {
         this.#log(`[relay] device ${d.id.slice(0, 8)} could not be restored: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
     if (this.#links.size > 0) this.#log(`[relay] restored ${this.#links.size} paired device(s)`);
+    if (this.#execLinks.size > 0) this.#log(`[relay] restored ${this.#execLinks.size} exec node(s): ${[...this.#execLinks.values()].map((l) => l.record.name).join(', ')}`);
+    const pingMs = this.#opts.execLiveness?.pingMs ?? 15_000;
+    this.#execTimer = setInterval(() => {
+      for (const l of this.#execLinks.values()) l.endpoint.tick();
+    }, pingMs);
+    this.#execTimer.unref();
     this.#connect();
     const idleMs = this.#opts.ownerIdleMs ?? OWNER_IDLE_MS;
     this.#idleTimer = setInterval(() => this.#sweepIdle(idleMs), Math.max(50, Math.min(30_000, Math.floor(idleMs / 4))));
@@ -310,12 +354,15 @@ export class RelayHub {
     this.#closed = true;
     if (this.#reconnectTimer !== undefined) clearTimeout(this.#reconnectTimer);
     if (this.#idleTimer !== undefined) clearInterval(this.#idleTimer);
+    if (this.#execTimer !== undefined) clearInterval(this.#execTimer);
     for (const list of this.#waiters.values()) for (const w of list) w(undefined);
     this.#waiters.clear();
     // 等已排队的密封发送完成，再断开
-    await Promise.allSettled([...this.#links.values()].map((l) => l.sendChain));
+    await Promise.allSettled([...this.#links.values(), ...this.#execLinks.values()].map((l) => l.sendChain));
     for (const link of this.#links.values()) link.peer.close('relay closing');
     this.#links.clear();
+    for (const link of this.#execLinks.values()) link.endpoint.close('hub closing', false);
+    this.#execLinks.clear();
     this.#ready = false;
     this.#conn?.close();
     this.#conn = undefined;
@@ -351,6 +398,8 @@ export class RelayHub {
         for (const m of queued) conn.send(m);
         // 吊销后中继还没确认删除的路由
         for (const d of this.store.list()) if (d.revokedAt !== undefined && !d.unrouted) conn.send({ t: 'route.remove', device: d.id });
+        // 执行节点：请已配对的电脑报到（hub 重启后不知道它们是否在线；离线的电脑上线后自己会报到）
+        for (const l of this.#execLinks.values()) if (!l.endpoint.online) l.endpoint.probe();
       },
       () => {},
     );
@@ -523,6 +572,11 @@ export class RelayHub {
   }
 
   #onEnvelope(m: Extract<RelayToClient, { t: 'env' }>): void {
+    const execLink = this.#execLinks.get(m.from);
+    if (execLink !== undefined) {
+      this.#onExecEnvelope(execLink, m);
+      return;
+    }
     const link = this.#links.get(m.from);
     if (link === undefined) {
       if (!this.#warnedUnknown.has(m.from)) {
@@ -569,6 +623,85 @@ export class RelayHub {
   }
 
   // -------------------------------------------------------------------------
+  // 执行节点（T3）
+
+  /** 为一台已配对的执行节点建立会话通道；RpcPeer 要等电脑报到（hello）后才有。 */
+  async #attachExec(record: DeviceRecord, restored: boolean, makeDefault: boolean): Promise<ExecLink> {
+    const identity = this.#identity;
+    if (identity === undefined) throw new Error('relay identity not loaded');
+    const key = await importSessionKey(record.sessionKey);
+    const channel = new SecureChannel(key, identity.id, record.id, { sendSeq: record.sendSeq, recvSeq: record.recvSeq });
+    const hooks = this.#opts.execs;
+    let link!: ExecLink;
+    const endpoint = new HubExecEndpoint({
+      name: record.name,
+      send: (frame) => this.#sealExec(link, frame),
+      onUp: (name) => hooks?.onUp(name),
+      onDown: (name, reason) => hooks?.onDown(name, reason),
+      log: this.#log,
+      now: this.#now,
+      deadMs: this.#opts.execLiveness?.deadMs ?? 45_000,
+    });
+    link = { record, channel, endpoint, sendChain: Promise.resolve(), recvChain: Promise.resolve() };
+    this.#execLinks.get(record.id)?.endpoint.close('replaced', false);
+    this.#execLinks.set(record.id, link);
+    hooks?.onPaired(record.name, { restored, makeDefault });
+    return link;
+  }
+
+  #sealExec(link: ExecLink, frame: ExecFrame): Promise<void> {
+    link.sendChain = link.sendChain
+      .then(async () => {
+        if (this.#execLinks.get(link.record.id) !== link) return;
+        const env = await link.channel.seal(frame);
+        this.store.setSendSeq(link.record.id, link.channel.state.sendSeq);
+        this.#send(env);
+      })
+      .catch((error: unknown) => this.#log(`[relay] seal for exec ${link.record.name} failed: ${error instanceof Error ? error.message : String(error)}`));
+    return link.sendChain;
+  }
+
+  #onExecEnvelope(link: ExecLink, m: Extract<RelayToClient, { t: 'env' }>): void {
+    link.recvChain = link.recvChain.then(async () => {
+      if (this.#execLinks.get(m.from) !== link) return;
+      let frame: unknown;
+      try {
+        frame = await link.channel.open(m);
+      } catch (error) {
+        this.#log(`[relay] rejected envelope from exec ${link.record.name}: ${error instanceof Error ? error.message : String(error)}`);
+        return;
+      }
+      this.store.received(link.record.id, link.channel.state.recvSeq, this.#now());
+      if (!isExecFrame(frame)) {
+        this.#log(`[relay] ignored a non-exec message from exec ${link.record.name}`);
+        return;
+      }
+      link.endpoint.onFrame(frame);
+    });
+  }
+
+  /** 执行节点当前在线会话的 RpcPeer（离线或未配对时 undefined）。 */
+  execPeer(name: string): RpcPeer | undefined {
+    for (const l of this.#execLinks.values()) if (l.record.name === name) return l.endpoint.peer();
+    return undefined;
+  }
+
+  /** 已配对（未吐销）的执行节点。 */
+  execNodes(): { name: string; id: string; online: boolean; lastSeenAt: number | null; platform: string; version?: string }[] {
+    return [...this.#execLinks.values()].map((l) => {
+      const rec = this.store.get(l.record.id) ?? l.record;
+      return {
+        name: l.record.name,
+        id: l.record.id,
+        online: l.endpoint.online,
+        lastSeenAt: rec.lastSeenAt ?? null,
+        platform: l.endpoint.info.platform ?? l.record.platform,
+        ...(l.endpoint.info.version === undefined ? {} : { version: l.endpoint.info.version }),
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
   // 配对
 
   async #onPairRequest(m: Extract<RelayToClient, { t: 'pair.request' }>): Promise<void> {
@@ -603,8 +736,19 @@ export class RelayHub {
     }
     const name = clean(join.name, 'phone');
     const platform = clean(join.platform, 'unknown', 20);
-    slot.pending = { join: { ...join, name, platform }, session, requestedAt: this.#now() };
-    this.#log(`[relay] pairing request from "${name}" (${platform}) device ${m.from.slice(0, 8)} as ${slot.role}; waiting for confirmation`);
+    // 客户端与执行节点的配对码不能互用：执行节点会拿到在这台 hub 上被派活的身份，客户端会拿到 remote-device 权限
+    const joinKind: DeviceKind = (join as JoinRequest & { kind?: unknown }).kind === 'exec' ? 'exec' : 'device';
+    if (joinKind !== slot.kind) {
+      this.#log(`[relay] pairing request from ${m.from.slice(0, 8)} is a ${joinKind} but the code was opened for a ${slot.kind}; ignored`);
+      return;
+    }
+    const finalName = slot.kind === 'exec' ? (slot.execName ?? name) : name;
+    if (slot.kind === 'exec' && (!EXEC_NAME_RE.test(finalName) || this.#execNameTaken(finalName, join.deviceId))) {
+      this.#log(`[relay] exec pairing request from ${m.from.slice(0, 8)}: name "${finalName}" is invalid or already used; ignored (pair again with --exec <name>)`);
+      return;
+    }
+    slot.pending = { join: { ...join, name: finalName, platform }, session, requestedAt: this.#now() };
+    this.#log(`[relay] pairing request from ${slot.kind === 'exec' ? 'exec node ' : ''}"${finalName}" (${platform}) device ${m.from.slice(0, 8)}${slot.kind === 'exec' ? '' : ` as ${slot.role}`}; waiting for confirmation`);
     const request = this.#pendingView(m.slot, slot)!;
     // 本机图形客户端、在线的主设备、等在 setup.devices.wait 上的调用方（例如 CLI）都会看到确认码
     this.#opts.notifyLocal?.('devices.pairing', request);
@@ -614,10 +758,16 @@ export class RelayHub {
     for (const w of waiters) w(request);
   }
 
+  /** 执行节点名是否已被占用（同一台电脑重新配对时不算）。 */
+  #execNameTaken(name: string, self?: string): boolean {
+    for (const l of this.#execLinks.values()) if (l.record.name === name && l.record.id !== self) return true;
+    return this.#execLinks.get(self ?? '')?.record.name !== name && (this.#opts.execs?.nameTaken(name) ?? false);
+  }
+
   #pendingView(slotId: string, slot: Slot): PairingRequest | undefined {
     const p = slot.pending;
     if (p === undefined) return undefined;
-    return { slot: slotId, device: p.join.deviceId, name: p.join.name, platform: p.join.platform, code: p.session.confirmCode, role: slot.role };
+    return { slot: slotId, device: p.join.deviceId, name: p.join.name, platform: p.join.platform, code: p.session.confirmCode, role: slot.role, kind: slot.kind };
   }
 
   /**
@@ -649,8 +799,23 @@ export class RelayHub {
     return { pending: r ?? null, expired: r === undefined && (this.#slots.get(slotId) === undefined || slot.expiresAt < this.#now()) };
   }
 
-  /** 在中继上开一个 10 分钟的配对槽，返回二维码内容。role 是对方配对成功后的设备角色。 */
-  async pair(role: DeviceRole = 'member'): Promise<{ uri: string; slot: string; expiresAt: number; hub: string; relay: string; role: DeviceRole }> {
+  /**
+   * 在中继上开一个 10 分钟的配对槽，返回二维码内容。role 是对方配对成功后的设备角色。
+   * kind = 'exec'（T3）时配对的是用户电脑上的执行节点：name 是它的 exec 名，role 不适用（记为 member）。
+   */
+  async pair(
+    role: DeviceRole = 'member',
+    opts: { kind?: DeviceKind; name?: string; makeDefault?: boolean } = {},
+  ): Promise<{ uri: string; slot: string; expiresAt: number; hub: string; relay: string; role: DeviceRole; kind: DeviceKind; name?: string }> {
+    const kind = opts.kind ?? 'device';
+    if (kind === 'exec') {
+      if (this.#opts.execs === undefined) throw new RpcError(RpcErrorCode.invalidRequest, 'this hub cannot take exec nodes');
+      if (role !== 'member') throw new RpcError(RpcErrorCode.invalidParams, 'an exec node has no device role; omit role');
+      if (opts.name !== undefined && !EXEC_NAME_RE.test(opts.name)) throw new RpcError(RpcErrorCode.invalidParams, 'exec name must be 1–40 letters, digits, . _ -');
+      if (opts.name !== undefined && this.#execNameTaken(opts.name)) throw new RpcError(RpcErrorCode.conflict, `exec ${opts.name} already exists; revoke it first or choose another name`);
+    } else if (opts.name !== undefined || opts.makeDefault !== undefined) {
+      throw new RpcError(RpcErrorCode.invalidParams, 'name and makeDefault only apply to kind "exec"');
+    }
     const conn = this.#requireReady();
     const identity = this.#identity!;
     const now = this.#now();
@@ -665,10 +830,12 @@ export class RelayHub {
     } catch {
       throw new RpcError(RpcErrorCode.timeout, 'the relay did not open a pairing slot in time');
     }
-    this.#slots.set(slot, { secret, expiresAt, role });
+    this.#slots.set(slot, { secret, expiresAt, role, kind, ...(opts.name === undefined ? {} : { execName: opts.name }), ...(opts.makeDefault === undefined ? {} : { makeDefault: opts.makeDefault }) });
     const relay = this.#opts.url!;
-    this.#log(`[relay] pairing slot ${slot.slice(0, 6)} (${role}) open until ${new Date(expiresAt).toISOString()}`);
-    return { uri: inviteUri({ relay, hub: identity.id, hubSignPub: identity.signPub, hubDhPub: identity.dhPub, slot, secret: b64(secret) }), slot, expiresAt, hub: identity.id, relay, role };
+    this.#log(`[relay] pairing slot ${slot.slice(0, 6)} (${kind === 'exec' ? 'exec node' : role}) open until ${new Date(expiresAt).toISOString()}`);
+    let uri = inviteUri({ relay, hub: identity.id, hubSignPub: identity.signPub, hubDhPub: identity.dhPub, slot, secret: b64(secret) });
+    if (kind === 'exec') uri += `&${EXEC_INVITE_PARAM}=${EXEC_INVITE_VALUE}`;
+    return { uri, slot, expiresAt, hub: identity.id, relay, role, kind, ...(opts.name === undefined ? {} : { name: opts.name }) };
   }
 
   #confirmTtl(): number {
@@ -692,9 +859,14 @@ export class RelayHub {
     const conn = this.#requireReady();
     const identity = this.#identity!;
     const { join, session } = pending;
+    if (slot.kind === 'exec' && this.#execNameTaken(join.name, join.deviceId)) {
+      this.#slots.delete(slotId);
+      throw new RpcError(RpcErrorCode.conflict, `exec ${join.name} already exists; revoke it first or pair again with another name`);
+    }
     this.#slots.delete(slotId);
     const record = this.store.add({
       id: join.deviceId,
+      kind: slot.kind,
       name: join.name,
       platform: join.platform,
       role: slot.role,
@@ -714,6 +886,12 @@ export class RelayHub {
       this.store.revoke(record.id, this.#now());
       throw new RpcError(RpcErrorCode.timeout, 'the relay did not confirm the route to the device');
     }
+    if (record.kind === 'exec') {
+      const link = await this.#attachExec(record, false, slot.makeDefault === true);
+      await this.#sealExec(link, { x: 'paired', hub: { id: identity.id, name: this.#opts.hubName }, name: record.name });
+      this.#log(`[relay] exec node "${record.name}" (${record.platform}) ${record.id.slice(0, 8)} paired`);
+      return { ok: true, accepted: true, device: deviceView(record) };
+    }
     const link = await this.#attach(record);
     await this.#sealTo(link, { type: 'paired', hub: { id: identity.id, name: this.#opts.hubName } });
     this.#log(`[relay] device "${record.name}" (${record.platform}) ${record.id.slice(0, 8)} paired as ${record.role}`);
@@ -731,6 +909,12 @@ export class RelayHub {
   async revoke(id: string): Promise<{ ok: boolean; device: DeviceView }> {
     const record = this.store.get(id);
     if (record === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown device ${id}`);
+    const execLink = this.#execLinks.get(id);
+    if (execLink !== undefined) {
+      this.#execLinks.delete(id);
+      execLink.endpoint.close('exec node revoked', false);
+      this.#opts.execs?.onRevoked(record.name);
+    }
     const link = this.#links.get(id);
     if (link !== undefined) {
       this.#links.delete(id);
@@ -747,6 +931,7 @@ export class RelayHub {
     const record = this.store.get(id);
     if (record === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown device ${id}`);
     if (record.revokedAt !== undefined) throw new RpcError(RpcErrorCode.conflict, `device ${id} is revoked`);
+    if (record.kind === 'exec') throw new RpcError(RpcErrorCode.invalidParams, `${record.name} is an exec node; exec nodes have no device role`);
     if (record.role !== role) {
       this.store.setRole(id, role);
       const link = this.#links.get(id);
@@ -777,9 +962,17 @@ export class RelayHub {
       if (!isOwnerLevel(peer)) throw new RpcError(RpcErrorCode.denied, `${what} is owner-only (pi, the desktop client or an owner device)`);
     };
     h.set('setup.devices.pair', (p, { peer }) => {
-      const role = roleParam((p as { role?: unknown } | undefined)?.role, 'member');
-      ownerOnly(peer, 'pairing a device');
-      return this.pair(role);
+      const q = (p ?? {}) as { role?: unknown; kind?: unknown; name?: unknown; makeDefault?: unknown };
+      const role = roleParam(q.role, 'member');
+      if (q.kind !== undefined && q.kind !== 'device' && q.kind !== 'exec') throw new RpcError(RpcErrorCode.invalidParams, 'kind must be "device" or "exec"');
+      if (q.name !== undefined && typeof q.name !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'name must be a string');
+      if (q.makeDefault !== undefined && typeof q.makeDefault !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'makeDefault must be a boolean');
+      ownerOnly(peer, q.kind === 'exec' ? 'pairing an exec node' : 'pairing a device');
+      return this.pair(role, {
+        ...(q.kind === undefined ? {} : { kind: q.kind }),
+        ...(q.name === undefined ? {} : { name: q.name }),
+        ...(q.makeDefault === undefined ? {} : { makeDefault: q.makeDefault }),
+      });
     });
     h.set('setup.devices.wait', (p, { peer }) => {
       ownerOnly(peer, 'waiting for a pairing request');
