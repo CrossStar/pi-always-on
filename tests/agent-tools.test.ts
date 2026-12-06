@@ -654,3 +654,14 @@ test('web_fetch through the hub: allowed with allowPrivate (local test server), 
   assert.equal(refused['ok'], false);
   assert.match(String(refused['message']), /private, loopback/);
 });
+
+test('strict function calling: blank optional arguments ("" / null) count as absent', async () => {
+  const { dropBlankArgs } = await import('../src/agent-host/define-tool.ts');
+  const { parseWatch } = await import('../src/kernel/plugins/manifest.ts');
+  // 实测 gpt-6-astra 的 ws_trigger 参数
+  const args = { op: 'create', every: '1m', glob: '作文/**/*', id: '', tool: '', url: '', say: 'x', title: 't', note: null };
+  assert.deepEqual(dropBlankArgs(args), { op: 'create', every: '1m', glob: '作文/**/*', say: 'x', title: 't' });
+  assert.deepEqual(dropBlankArgs(['', null]), ['', null]);
+  assert.deepEqual(parseWatch({ glob: '作文/*', url: '', tool: null, every: '' }, () => undefined), { glob: '作文/*' });
+  assert.match(String(parseWatch({ glob: '', url: '' }, () => undefined)), /恰好有/);
+});

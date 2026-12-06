@@ -33,9 +33,10 @@ const EVERY = /^\d+(?:\.\d+)?\s*(s|m|h|d)$/;
 export function parseWatch(w: unknown, toolProblem: (tool: string) => string | undefined): TriggerWatch | string {
   if (!isObj(w)) return '必须是 { "glob": "评审意见/*.docx" }、{ "tool": "<工具>", "every": "1h" } 或 { "url": "https://…", "every": "1d" }';
   for (const k of Object.keys(w)) if (!['glob', 'file', 'tool', 'url', 'every'].includes(k)) return `不认识的字段 ${k}`;
-  const kinds = (['glob', 'file', 'tool', 'url'] as const).filter((k) => w[k] !== undefined);
+  // "" / null 视为没填（模型的严格函数调用会把不用的可选参数填成空串）
+  const kinds = (['glob', 'file', 'tool', 'url'] as const).filter((k) => w[k] !== undefined && w[k] !== null && w[k] !== '');
   if (kinds.length !== 1) return '必须恰好有 glob（或 file）、tool、url 之一';
-  const every = w['every'];
+  const every = w['every'] === '' || w['every'] === null ? undefined : w['every'];
   if (every !== undefined && (typeof every !== 'string' || !EVERY.test(every.trim()))) return 'every 必须形如 30m、1h、1d';
   const ev = typeof every === 'string' ? { every: every.trim() } : {};
   const kind = kinds[0]!;

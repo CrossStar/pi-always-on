@@ -81,6 +81,9 @@ export function describeKernelEvent(e: AoEvent): EventLine | undefined {
     }
     case EventTypes.approvalRequest: {
       const id = e.subject.approval ?? '';
+      // 规则提议：对话里已经有带“记住 / 不用”的规则卡（D47），审批卡只在待确认与手机推送里出现
+      const act = p['action'];
+      if (typeof act === 'object' && act !== null && (act as Record<string, unknown>)['type'] === 'rule.accept') return { icon: 'wait', text: `等你决定：${str(p['title'])}`, ref: { type: 'approval', id } };
       return { icon: 'wait', text: `等你决定：${str(p['title'])}`, ref: { type: 'approval', id }, card: { type: 'approval', approval: id, title: str(p['title']), risk: str(p['risk']), kind: str(p['kind']) } };
     }
     case EventTypes.approvalAnswer: {

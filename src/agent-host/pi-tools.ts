@@ -4,7 +4,8 @@
 
 import type { Context } from '@earendil-works/chord/context';
 import type { JsonValue } from '@earendil-works/chord/json';
-import { defineTool, type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from '@earendil-works/pi-durable';
+import { type ToolExecutionApi, type ToolExecutionResult, type ToolPark, type ToolRegistration } from '@earendil-works/pi-durable';
+import { defineTool } from './define-tool.ts';
 import { createEditTool, createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools';
 import { bool, int, num, obj, opt, str } from '@earendil-works/pi-schema';
 import type { AgentHubApi } from './api.ts';

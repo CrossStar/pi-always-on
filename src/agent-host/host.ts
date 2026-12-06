@@ -17,7 +17,6 @@ import {
   defineDoc,
   defineExtension,
   defineSignal,
-  defineTool,
   Harness,
   type HarnessSettings,
   LiveDoc,
@@ -35,6 +34,7 @@ import {
   type ToolPark,
   type ToolRegistration,
 } from '@earendil-works/pi-durable';
+import { defineTool } from './define-tool.ts';
 import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
