@@ -6,7 +6,7 @@ const REASONING: readonly RegExp[] = [
   /deepseek-v3\.[1-9]/,
   /deepseek-v4/,
   /(^|[/-])o[1345](-|$)/,
-  /gpt-5/,
+  /gpt-([5-9]|\d{2,})/,
   /claude-(3-7-sonnet|(sonnet|opus|haiku)-4|4)/,
   /qwen3/,
   /qwq/,

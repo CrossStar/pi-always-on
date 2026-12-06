@@ -326,6 +326,8 @@ test('agent model config: inherit the docs model, choose a preset provider, thin
   assert.ok(isReasoningModelId('deepseek-reasoner'));
   assert.ok(isReasoningModelId('claude-sonnet-4-5'));
   assert.ok(isReasoningModelId('gpt-5-mini'));
+  assert.ok(isReasoningModelId('gpt-6-astra'));
+  assert.ok(!isReasoningModelId('gpt-4.1'));
   assert.ok(isReasoningModelId('o3-mini'));
   assert.ok(isReasoningModelId('qwen3-max'));
   assert.ok(isReasoningModelId('glm-4.6'));
