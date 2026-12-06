@@ -59,7 +59,7 @@ sys.exit(0 if m['status'] == 'complete' else 1)
 before(async () => {
   execFileSync(process.execPath, [join(root, 'scripts/build.mjs'), '--quiet'], { stdio: 'inherit' });
   const home = mkdtempSync(join(tmpdir(), 'ao-ext-'));
-  writeFileSync(join(home, 'config.json'), JSON.stringify({ origin: 'local', roles: ['hub', 'exec'], exec: { tickMs: 100, settleMs: 50 }, hub: { channels: { console: false } } }));
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ origin: 'local', roles: ['hub', 'exec'], exec: { tickMs: 100, settleMs: 50 }, hub: { channels: { console: false } }, extensions: { 'remote-compute': { enabled: true } } }));
   daemon = await startDaemon(home, () => {});
   client = await connectLocal(socketAddress(home, 'hub'));
   await client.call('session.hello', { sessionId: 'x1', user: 'me', cwd: home, presence: 'present' });

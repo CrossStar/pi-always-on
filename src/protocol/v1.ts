@@ -51,7 +51,7 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension'] as const);
 /** 审批超时策略（W2）。 */
 export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
@@ -460,12 +460,14 @@ const WorkspaceInfo = Type.Object({
   duties: Type.Array(Type.Object({ id: Str, title: Str, fields: OpenObject })),
   requestWindowMinutes: Int,
   outputDirs: StrList,
+  /** “远程计算”扩展启用时才有（V4）。 */
+  machines: Opt(StrList),
 });
 const Command = Type.Union([Str, StrList]);
 const WsAction = Type.Union([
   Type.Object({ kind: Type.Literal('batch.create'), name: Str, instruction: Str, schema: OpenObject, dir: Opt(Str), files: Opt(StrList) }),
   Type.Object({ kind: Type.Literal('batch.resume'), batch: Str, onlyFailed: Opt(Bool) }),
-  Type.Object({ kind: Type.Literal('run.submit'), name: Str, category: JobCategory, command: Command, cwd: Opt(Str), launcher: Opt(Str) }),
+  Type.Object({ kind: Type.Literal('run.submit'), name: Str, category: JobCategory, command: Command, cwd: Opt(Str), launcher: Opt(Str), exec: Opt(Str) }),
   Type.Object({ kind: Type.Literal('job.stop'), job: Str }),
   Type.Object({
     kind: Type.Literal('timer.create'),
@@ -499,6 +501,9 @@ const ProxyStatus = Type.Object({
   relayOverride: Nullable(Str),
   effectiveForRelay: Nullable(Str),
 });
+
+/** 扩展（V4）：id、名字、说明、是否启用；restartRequired 为 true 时改动要重启 daemon 才完全生效（目前恒为 false）。 */
+export const Extension = Type.Object({ id: Str, name: Str, description: Str, enabled: Bool, restartRequired: Opt(Bool) });
 
 export interface MethodSchema {
   params: TSchema;
@@ -545,6 +550,9 @@ export const METHODS = {
     Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
     Type.Object({ ok: Bool, saved: Bool, error: Opt(Str), default: Opt(Bool) }),
   ),
+  // 扩展开关（V4）：list 手机也可读；set 只限 local-ui / pi。扩展未启用时，属于它的方法返回 -32004“扩展“…”未启用”
+  'extensions.list': m(Empty, Type.Array(Extension)),
+  'extensions.set': m(Type.Object({ id: Str, enabled: Bool }), Extension, '写进 config.json 并立即生效；关闭只拒绝新的请求，已有作业照常运行与监控'),
   // 网络代理（local-ui / pi）
   'setup.proxy.get': m(Empty, ProxyStatus),
   'setup.proxy.set': m(Type.Object({ proxy: Nullable(Str) }), ProxyStatus, 'proxy: http:// / socks5:// / socks5h:// 地址，"direct" 表示不用代理，null 表示交给环境变量'),
@@ -914,7 +922,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
-  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage,
+  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

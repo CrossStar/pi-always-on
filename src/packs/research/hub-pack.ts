@@ -89,6 +89,9 @@ const RESEARCH_GRANT_ACTIONS: readonly GrantActionDef[] = [
 
 export class ResearchHubPack implements HubPack {
   readonly name = 'research';
+  /** 属于“远程计算”扩展（V4）：关闭时 research.* 返回 -32004；解除自主模式始终可用。 */
+  readonly extension = 'remote-compute';
+  readonly ungatedMethods = ['research.autonomy.off'] as const;
   readonly grantActions = RESEARCH_GRANT_ACTIONS;
   readonly matrices = new MatrixScheduler();
   readonly autonomy = new Autonomy(this.matrices);
@@ -97,6 +100,13 @@ export class ResearchHubPack implements HubPack {
     this.matrices.init(ctx);
     this.autonomy.init(ctx);
     this.matrices.prepareSpec = (spec, brief) => this.#withWatch(spec, brief, ctx);
+  }
+
+  /** 配置里没写扩展开关时：已有矩阵、流水线阶段或自主模式档案，说明用户在用远程计算（V4 迁移）。 */
+  inUse(ctx: PackContext): boolean {
+    const db = ctx.store.db;
+    const any = (table: string): boolean => db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get() !== undefined;
+    return any('research_matrices') || any('research_stages') || any('research_autonomy_profiles');
   }
 
   /** 按交代单的 watchPreset / watch 展开监控规则写进 spec.watch（design.md §10.1）。 */

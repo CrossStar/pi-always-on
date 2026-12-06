@@ -17,6 +17,7 @@ import { AgentDuty } from './agent-duty.ts';
 import { DEFAULT_REQUEST_WINDOW_MS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
 import { AgentWake } from './agent-wake.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
+import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -27,6 +28,13 @@ export interface HubConfig {
   localExec?: string;
   packs?: HubPack[];
   channels?: Channel[];
+  /**
+   * 扩展开关（V4）：扩展 ID → 是否启用；值为 undefined 表示配置里没写，启动时按包的 inUse 推断，推断不出则关闭。
+   * 整个字段省略表示不做扩展门控（测试、内嵌使用）；daemon 总是传入。
+   */
+  extensions?: Record<string, boolean | undefined>;
+  /** extensions.set 时把开关写进配置（daemon 原子写 config.json）；抛错则不改。 */
+  persistExtensions?: (snapshot: Record<string, { enabled: boolean }>) => void;
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
   agentEnabled?: boolean;
   /** agent 宿主离线多久后提醒并改走摘要（毫秒，默认 15 分钟，§16.4）。 */
@@ -101,6 +109,8 @@ export class HubService implements WorkspaceHub {
   readonly workspace: WorkspaceActions;
   /** 后台工作结束时叫醒工作区 agent（V2）。 */
   readonly agentWake: AgentWake;
+  /** 扩展开关（V4）。 */
+  readonly extensions: Extensions;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -109,6 +119,7 @@ export class HubService implements WorkspaceHub {
     this.feed = new ClientFeed(this.store);
     this.signals.on('approval.answered', (a: { id: string }) => this.feed.changed('approval', a.id));
     this.#packs = config.packs ?? [];
+    this.extensions = new Extensions(config.extensions ?? 'all');
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
     this.grants = new Grants(this.store.db);
@@ -156,6 +167,7 @@ export class HubService implements WorkspaceHub {
 
   async start(): Promise<void> {
     for (const pack of this.#packs) pack.init?.(this.#ctx());
+    this.#inferExtensions();
     const reports = this.config.reports ?? {};
     this.timers.ensureReport('daily', reports.daily === null ? undefined : (reports.daily ?? '30 8 * * *'), 'system', 'system');
     this.timers.ensureReport('weekly', reports.weekly === null ? undefined : (reports.weekly ?? '0 17 * * 5'), 'system', 'system');
@@ -192,6 +204,62 @@ export class HubService implements WorkspaceHub {
       this.#log(`[timer] ${t.id} command failed to start: ${msg}`);
       this.emit({ type: EventTypes.timerDue, severity: 'error', dedupeKey: `timer:${t.id}:${now}:error`, subject: { timer: t.id }, payload: { text: t.text, kind: t.kind, cron: t.cron, error: msg }, owner: t.owner, user: t.user });
     }
+  }
+
+  /** 配置里没写的扩展：属于它的包已有状态（例如矩阵、自主模式）就打开，否则关闭（V4 迁移）。下次写配置时一并保存。 */
+  #inferExtensions(): void {
+    for (const id of this.extensions.unresolved()) {
+      const users = this.#packs.filter((p) => p.extension === id).filter((p) => {
+        try {
+          return p.inUse?.(this.#ctx()) === true;
+        } catch (error) {
+          this.#log(`[pack] ${p.name} inUse failed: ${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        }
+      });
+      if (users.length > 0) {
+        this.extensions.set(id, true);
+        this.#log(`[ext] ${id} enabled (existing ${users.map((p) => p.name).join(', ')} state)`);
+      }
+    }
+    this.extensions.resolveRest();
+  }
+
+  /** 扩展是否启用（V4）。 */
+  extensionEnabled(id: string): boolean {
+    return this.extensions.enabled(id);
+  }
+
+  /** 扩展未启用时抛 -32004。 */
+  requireExtension(id: string): void {
+    if (!this.extensions.enabled(id)) throw notEnabledError(id);
+  }
+
+  /** 打开或关闭扩展：先写配置再生效；关闭只拒绝新的请求，已有的作业、矩阵照常运行与监控。 */
+  setExtension(id: string, enabled: boolean): ExtensionView {
+    if (!this.extensions.known(id)) throw new RpcError(RpcErrorCode.invalidParams, `unknown extension ${id}`);
+    const before = this.extensions.enabled(id);
+    if (this.config.persistExtensions !== undefined) {
+      const next = new Extensions(Object.fromEntries(Object.entries(this.extensions.snapshot()).map(([k, v]) => [k, v.enabled])));
+      next.set(id, enabled);
+      this.config.persistExtensions(next.snapshot());
+    }
+    this.extensions.set(id, enabled);
+    if (before !== enabled) {
+      this.#log(`[ext] ${id} ${enabled ? 'enabled' : 'disabled'}`);
+      this.feed.changed('extension', id);
+    }
+    return this.extensions.view(id);
+  }
+
+  /** exec 名是否指本机（hub 同进程的 exec，或别名 "local"）。 */
+  isLocalExec(name: string): boolean {
+    return this.config.localExec !== undefined && (name === 'local' || name === this.config.localExec);
+  }
+
+  /** 除本机外已配置的执行端（远程机器）。 */
+  remoteExecs(): string[] {
+    return [...this.links.keys()].filter((n) => !this.isLocalExec(n));
   }
 
   #makeLink(name: string, open: PeerOpener): PeerLink {
@@ -1321,6 +1389,13 @@ export class HubService implements WorkspaceHub {
       fs: this.store.opened.fs,
       time: Date.now(),
     }));
+    // 扩展开关（V4）：list 只读（手机也可）；set 属于主人级配置，手机不可用（不在 REMOTE_DEVICE_METHODS）
+    h.set('extensions.list', () => this.extensions.list());
+    h.set('extensions.set', (p) => {
+      const q = (p ?? {}) as { id?: unknown; enabled?: unknown };
+      if (typeof q.id !== 'string' || typeof q.enabled !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'extensions.set needs { id: string, enabled: boolean }');
+      return this.setExtension(q.id, q.enabled);
+    });
     h.set('peers.list', () => {
       const known = new Set(this.store.peers().map((p) => p.name));
       const rows: Record<string, unknown>[] = this.store.peers().map((p) => ({ ...p, connected: this.links.get(p.name)?.connected ?? false, lastError: this.links.get(p.name)?.lastError ?? p.lastError }));
@@ -1866,7 +1941,9 @@ export class HubService implements WorkspaceHub {
     for (const pack of this.#packs) {
       for (const [method, handler] of pack.handlers?.(this.#ctx()) ?? []) {
         if (!method.startsWith(`${pack.name}.`)) throw new Error(`pack ${pack.name} method ${method} must be prefixed with ${pack.name}.`);
+        const gated = pack.extension !== undefined && !(pack.ungatedMethods ?? []).includes(method) ? pack.extension : undefined;
         h.set(method, (p, { peer }) => {
+          if (gated !== undefined) this.requireExtension(gated);
           const { id, state } = this.#session(peer);
           return handler(p, { sessionId: id, owner: this.ownerFor(id), user: state.user, cwd: state.cwd });
         });

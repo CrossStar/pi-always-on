@@ -46,6 +46,7 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'grants.actions',
   'grants.revoke',
   'grants.update',
+  'extensions.list',
 ];
 
 export const PHONE_DENIED = 'not allowed from a phone';

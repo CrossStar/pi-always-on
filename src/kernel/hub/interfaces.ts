@@ -93,6 +93,12 @@ export type AdmissionDecision = { decision: 'allow' } | { decision: 'deny'; reas
 
 export interface HubPack {
   readonly name: string;
+  /** 包所属的扩展（V4）：扩展关闭时包的 RPC 方法返回 -32004（除 ungatedMethods）；tick、onEvent 等钩子照常运行，已有的工作不受影响。 */
+  readonly extension?: string;
+  /** 扩展关闭时仍可调用的方法（例如解除自主模式这类安全动作）。 */
+  readonly ungatedMethods?: readonly string[];
+  /** 配置里没写扩展开关时，包自己的状态是否说明用户已在用这个扩展（迁移：是则打开）。在 init 之后调用。 */
+  inUse?(ctx: PackContext): boolean;
   /** 新事件导入后调用（规则处理，例如重跑策略）。 */
   onEvent?(event: AoEvent, ctx: PackContext): Promise<void> | void;
   /** 审批通过后执行动作；不认识的动作返回 undefined。 */
