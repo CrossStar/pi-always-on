@@ -14,7 +14,7 @@
 // 依据写进卡片与审计（via = request:<消息 ID>）。
 // 所有执行都经 hub.executeAction（与审批通过后、授权自动批准时同一条路径），执行后在对话里记一张卡片。
 
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
 import { parseDelay } from './timers.ts';
 import type { AgentMessage, Conversation, MessageRole } from './conversation.ts';
@@ -256,6 +256,51 @@ export class WorkspaceActions {
   }
 
   // -------------------------------------------------------------------------------------------
+  // 批量处理前核对输入：文件不在就直接退回给 agent，并告诉它工作区里实际有什么（而不是建一个注定失败的批次）
+
+  async #list(exec: string, dir: string): Promise<{ name: string; path: string; isDir: boolean; supported: boolean }[] | undefined> {
+    try {
+      const r = await this.#hub.callExec<{ entries: { name: string; path: string; isDir: boolean; supported: boolean }[] }>(exec, 'exec.docs.files.list', { dir });
+      return r.entries;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 工作区里能批量处理的文件（根目录与一级子目录），给 agent 改正路径用。 */
+  async #inventory(exec: string, project: string | undefined): Promise<string> {
+    if (project === undefined) return '';
+    const root = await this.#list(exec, resolve(project));
+    if (root === undefined) return '';
+    const lines: string[] = [];
+    for (const e of root.filter((x) => !x.isDir && x.supported).slice(0, 20)) lines.push(e.path);
+    for (const d of root.filter((x) => x.isDir).slice(0, 10)) {
+      const sub = await this.#list(exec, d.path);
+      const ok = (sub ?? []).filter((x) => !x.isDir && x.supported);
+      if (ok.length > 0) lines.push(`${d.path}/（${ok.length} 个可处理的文件，例如 ${ok.slice(0, 3).map((x) => x.name).join('、')}）`);
+    }
+    return lines.length === 0 ? '工作区里没有找到可以批量处理的文件（支持 .txt、.md、.docx）。' : `工作区里可以处理的文件：\n${lines.join('\n')}`;
+  }
+
+  async #requireFiles(exec: string, paths: string[], project: string | undefined): Promise<void> {
+    const byDir = new Map<string, string[]>();
+    for (const p of paths) byDir.set(dirname(p), [...(byDir.get(dirname(p)) ?? []), p]);
+    const missing: string[] = [];
+    for (const [dir, ps] of byDir) {
+      const entries = await this.#list(exec, dir);
+      const have = new Set((entries ?? []).filter((e) => !e.isDir).map((e) => e.path));
+      for (const p of ps) if (!have.has(p)) missing.push(p);
+    }
+    if (missing.length > 0) {
+      throw bad(`这些文件不存在：${missing.slice(0, 10).join('、')}${missing.length > 10 ? ` 等 ${missing.length} 个` : ''}。请先用 ws_files 列目录确认路径（相对路径从工作区根目录算起）。${await this.#inventory(exec, project)}`);
+    }
+  }
+
+  async #requireSupportedIn(exec: string, dir: string, project: string | undefined): Promise<void> {
+    const entries = await this.#list(exec, dir);
+    if (entries === undefined) throw bad(`文件夹不存在：${dir}。${await this.#inventory(exec, project)}`);
+    if (!entries.some((e) => !e.isDir && e.supported)) throw bad(`${dir} 里没有可以批量处理的文件（支持 .txt、.md、.docx）。${await this.#inventory(exec, project)}`);
+  }
 
   async #plan(t: Task, a: WsAction): Promise<Plan> {
     const ws = t.id;
@@ -270,10 +315,12 @@ export class WorkspaceActions {
         let where: string;
         if (Array.isArray(a.files) && a.files.length > 0) {
           const files = a.files.slice(0, 2_000).map((f) => ({ path: scopedPath(String(f), t.project, userTexts()) }));
+          await this.#requireFiles(exec, files.map((f) => f.path), t.project);
           params['files'] = files;
           where = `${files.length} 个文件`;
         } else {
           const dir = scopedPath(a.dir, t.project, userTexts());
+          await this.#requireSupportedIn(exec, dir, t.project);
           params['dir'] = dir;
           where = dir;
         }

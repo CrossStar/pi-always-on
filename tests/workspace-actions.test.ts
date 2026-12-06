@@ -4,7 +4,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HubService } from '../src/kernel/hub/service.ts';
@@ -60,6 +60,21 @@ async function setup() {
     ['exec.jobs', h(() => [...jobs.values()])],
     ['exec.capabilities', h(() => ({}))],
     ['exec.docs.files.write', h((p) => writeOutput(p))],
+    [
+      'exec.docs.files.list',
+      h((p) => {
+        const d = String(p['dir']);
+        if (!existsSync(d)) throw new Error(`ENOENT: ${d}`);
+        return {
+          dir: d,
+          entries: readdirSync(d).map((name) => {
+            const full = join(d, name);
+            const st = statSync(full);
+            return { name, path: full, isDir: st.isDirectory(), size: st.size, mtime: st.mtimeMs, supported: !st.isDirectory() && /\.(txt|md|docx)$/i.test(name) };
+          }),
+        };
+      }),
+    ],
   ]);
   const hub = new HubService({
     dbPath: join(dir, 'hub.db'),
@@ -308,4 +323,26 @@ test('models: a custom OpenAI-compatible provider; without hub.agent.models the 
   assert.ok(!JSON.stringify(fromDocs).includes('sk-'), 'no key in the host config');
   const explicit = hubAgentHostConfig({ models: { default: { model: 'deepseek/deepseek-v4-pro' } } }, { provider: 'kimi', model: 'k', baseUrl: 'https://k' })!;
   assert.deepEqual(explicit['models'], { default: { model: 'deepseek/deepseek-v4-pro' } }, 'an explicit agent model wins');
+});
+
+test('batch.create checks the inputs first: a wrong relative path is sent back to the agent with what the workspace actually has', async () => {
+  const s = await setup();
+  try {
+    mkdirSync(join(s.dir, '作文'));
+    for (const n of ['王晨', '李思雨']) writeFileSync(join(s.dir, '作文', `${n}.txt`), `${n}的作文`);
+    const schema = { type: 'object', properties: { score: { type: 'number' } }, required: ['score'] };
+    await assert.rejects(
+      s.hub.workspace.act(s.task, { kind: 'batch.create', name: '批改', instruction: '打分', schema, files: ['王晨.txt', '李思雨.txt'] }, undefined),
+      (e: Error) => /这些文件不存在/.test(e.message) && e.message.includes(join(s.dir, '作文')) && /2 个可处理的文件/.test(e.message),
+    );
+    await assert.rejects(s.hub.workspace.act(s.task, { kind: 'batch.create', name: '批改', instruction: '打分', schema, dir: '没有这个目录' }, undefined), /文件夹不存在/);
+    // 正确的路径：通过核对，再按在场 / 授权决定（这里用户不在、没有授权 → 审批）
+    const ok = await s.hub.workspace.act(s.task, { kind: 'batch.create', name: '批改', instruction: '打分', schema, files: ['作文/王晨.txt', '作文/李思雨.txt'] }, undefined);
+    assert.equal(ok.status, 'approval');
+    const okDir = await s.hub.workspace.act(s.task, { kind: 'batch.create', name: '批改', instruction: '打分', schema, dir: '作文' }, undefined);
+    assert.equal(okDir.status, 'approval');
+  } finally {
+    await new Promise((res) => setTimeout(res, 50));
+    await s.hub.close();
+  }
 });

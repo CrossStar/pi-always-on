@@ -176,6 +176,7 @@ export async function processItem(m: BatchManifest, index: number, apiKey: strin
     text = extractText(f.path).text;
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail('missing', `file not found: ${f.path}`);
     return fail('unsupported', error instanceof UnsupportedFormatError ? msg : `cannot read: ${msg}`);
   }
   base.chars = text.length;

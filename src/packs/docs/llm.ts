@@ -1,7 +1,7 @@
 // OpenAI 兼容接口的最小客户端（framework.md §2）：POST {baseUrl}/chat/completions，JSON 输出。
 // 不引入 SDK；key 只在内存里，不写日志、不出现在错误信息里。
 
-export type ErrorKind = 'format' | 'auth' | 'quota' | 'rate' | 'network' | 'model' | 'unsupported';
+export type ErrorKind = 'format' | 'auth' | 'quota' | 'rate' | 'network' | 'model' | 'unsupported' | 'missing';
 
 export class LlmError extends Error {
   readonly kind: ErrorKind;
@@ -78,6 +78,7 @@ const KIND_TEXT: Record<ErrorKind, string> = {
   network: '网络错误',
   model: '模型服务出错',
   unsupported: '格式不支持',
+  missing: '文件不存在',
 };
 
 export function describeKind(kind: ErrorKind): string {

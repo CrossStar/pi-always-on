@@ -330,7 +330,7 @@ export const MatrixSpecParams = Type.Object({ ...RunSpecParams.properties, comma
 
 // docs 包（framework.md §2–§5）：文件、批次、条目结果、审阅、模型设置
 
-export const DocsErrorKind = Lits(['format', 'auth', 'quota', 'rate', 'network', 'model', 'unsupported'] as const);
+export const DocsErrorKind = Lits(['format', 'auth', 'quota', 'rate', 'network', 'model', 'unsupported', 'missing'] as const);
 export const DocsReviewStatus = Lits(['pending', 'accepted', 'edited', 'rejected'] as const);
 export const DocsFileEntry = Type.Object({ name: Str, path: Str, isDir: Bool, size: Int, mtime: Ms, supported: Bool });
 const DocsModelChoice = Type.Object({ provider: Str, model: Str, baseUrl: Str });
