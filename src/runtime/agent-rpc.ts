@@ -90,6 +90,7 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   guarded('agent.wsArtifacts', (p) =>
     ops.wsArtifacts({ task: String(p['task']), ...(typeof p['id'] === 'string' ? { id: p['id'] } : {}), ...(typeof p['version'] === 'number' ? { version: p['version'] } : {}) }),
   );
+  guarded('agent.wsSkill', (p) => ops.wsSkill({ task: String(p['task']), plugin: String(p['plugin'] ?? ''), file: String(p['file'] ?? '') }));
   guarded('agent.wsBatch', (p) => ops.wsBatch({ task: String(p['task']), batch: String(p['batch'] ?? ''), ...(typeof p['maxChars'] === 'number' ? { maxChars: p['maxChars'] } : {}) }));
 
   // 会话侧：迁移宿主（/ao agent move）。宿主连接不能调用。

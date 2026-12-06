@@ -51,7 +51,7 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact', 'plugin'] as const);
 /** 审批超时策略（W2）。 */
 export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
@@ -497,6 +497,21 @@ const WorkspaceInfo = Type.Object({
   outputDirs: StrList,
   /** “远程计算”扩展启用时才有（V4）。 */
   machines: Opt(StrList),
+  /** 本工作区启用的插件（D44）；工具在 agent 里名为 <插件 id 的 - 换成 _>__<工具名>。 */
+  plugins: Opt(
+    Type.Array(
+      Type.Object({
+        id: Str,
+        name: Str,
+        version: Str,
+        description: Opt(Str),
+        tools: Type.Array(Type.Object({ name: Str, tool: Str, title: Str, description: Str, input: OpenObject, risk: Lits(['read', 'compute', 'write'] as const) })),
+        skills: Type.Array(Type.Object({ file: Str, title: Str, always: Bool, when: Opt(Str) })),
+      }),
+    ),
+  ),
+  /** 插件说明与常驻技能文档（进系统提示，总长 ≤ 12000 字符）。 */
+  pluginPrompt: Opt(Str),
 });
 const Command = Type.Union([Str, StrList]);
 const WsAction = Type.Union([
@@ -545,6 +560,7 @@ const WsAction = Type.Union([
     note: Opt(Str),
   }),
   Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
+  Type.Object({ kind: Type.Literal('plugin.tool'), plugin: Str, tool: Str, input: OpenObject }),
 ]);
 const WsActResult = Type.Object({
   status: Lits(['done', 'approval', 'denied', 'failed'] as const),
@@ -564,6 +580,25 @@ const ProxyStatus = Type.Object({
   env: Nullable(Str),
   relayOverride: Nullable(Str),
   effectiveForRelay: Nullable(Str),
+});
+
+// 插件（D44；ao-desk design/plugins.md §3 C1）
+const PluginRisk = Lits(['read', 'compute', 'write'] as const);
+const PluginSetting = Type.Object({ key: Str, title: Str, type: Lits(['string', 'number', 'boolean', 'enum'] as const), options: Opt(StrList), default: Opt(Type.Unknown()) });
+export const Plugin = Type.Object({
+  id: Str,
+  name: Str,
+  version: Str,
+  description: Opt(Str),
+  /** 随引擎发布的内置插件（不能删除）。 */
+  builtin: Bool,
+  tools: Type.Array(Type.Object({ name: Str, title: Str, risk: PluginRisk })),
+  skills: Type.Array(Type.Object({ file: Str, title: Str, always: Bool, when: Opt(Str) })),
+  schemas: Type.Array(Type.Object({ id: Str, title: Str })),
+  templates: Type.Array(Type.Object({ id: Str, title: Str })),
+  settings: Type.Array(PluginSetting),
+  /** 启用了它的工作区（任务 ID）。 */
+  enabledIn: StrList,
 });
 
 /** 扩展（V4）：id、名字、说明、是否启用；restartRequired 为 true 时改动要重启 daemon 才完全生效（目前恒为 false）。 */
@@ -630,6 +665,25 @@ export const METHODS = {
   // 扩展开关（V4）：list 手机也可读；set 只限 local-ui / pi。扩展未启用时，属于它的方法返回 -32004“扩展“…”未启用”
   'extensions.list': m(Empty, Type.Array(Extension)),
   'extensions.set': m(Type.Object({ id: Str, enabled: Bool }), Extension, '写进 config.json 并立即生效；关闭只拒绝新的请求，已有作业照常运行与监控'),
+  // 插件（D44）：list / get 手机也可读；install / remove / enable / disable 只限本人级调用方（pi、本机图形客户端、主设备）
+  'plugins.list': m(Empty, Type.Array(Plugin)),
+  'plugins.get': m(
+    Type.Object({ id: Str }),
+    Type.Object({ ...Plugin.properties, manifest: OpenObject, skillTexts: Type.Array(Type.Object({ file: Str, title: Str, text: Str })) }),
+    '清单原文与全部技能文档',
+  ),
+  'plugins.install': m(
+    Type.Object({ source: Str }),
+    Plugin,
+    'source：hub 机器上的插件目录（绝对路径）、.zip 文件或 git 地址（git clone --depth 1）；校验清单后放进 <home>/plugins/<id>/<version>/，同一 id 的旧版本被替换；与内置插件同 id 时安装的优先',
+  ),
+  'plugins.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Bool, id: Str, builtinRemains: Bool }), '内置插件不能删除；同 id 不再有插件时各工作区的启用记录一并删除'),
+  'plugins.enable': m(
+    Type.Object({ task: Opt(Str), id: Str, settings: Opt(OpenObject) }),
+    Type.Object({ ...Plugin.properties, task: Str, settings: OpenObject }),
+    '按工作区启用；再次调用可改设置（给出的键覆盖，值为 null 删除）；结果里的 settings 是生效的设置（含默认值）',
+  ),
+  'plugins.disable': m(Type.Object({ task: Opt(Str), id: Str }), Type.Object({ ok: Bool, wasEnabled: Bool })),
   // 网络代理（local-ui / pi）
   'setup.proxy.get': m(Empty, ProxyStatus),
   'setup.proxy.set': m(Type.Object({ proxy: Nullable(Str) }), ProxyStatus, 'proxy: http:// / socks5:// / socks5h:// 地址，"direct" 表示不用代理，null 表示交给环境变量'),
@@ -825,6 +879,11 @@ export const METHODS = {
     Type.Object({ token: Opt(Int), task: Str, batch: Str, maxChars: Opt(Int) }),
     OpenObject,
     '读本工作区的批次结果（V2）：{ id, name, dir, counts, job, fields, items: [{ index, file, path, status, output?, error?, errorKind?, review? }], omitted? }；只能读属于本任务的批次，总长度有上限',
+  ),
+  'agent.wsSkill': m(
+    Type.Object({ token: Opt(Int), task: Str, plugin: Str, file: Str }),
+    Type.Object({ plugin: Str, file: Str, title: Str, text: Str, truncated: Bool }),
+    '读本工作区启用的插件里清单声明过的技能文档（D44）',
   ),
   'agent.wsArtifacts': m(
     Type.Object({ token: Opt(Int), task: Str, id: Opt(Str), version: Opt(Int) }),

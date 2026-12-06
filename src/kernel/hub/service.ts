@@ -3,6 +3,7 @@
 
 import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
+import { dirname } from 'node:path';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
@@ -21,6 +22,8 @@ import { ArtifactError, ArtifactStore, MAX_TABLE_ROWS, artifactFile, artifactPay
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts';
 import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.ts';
+import { PluginStore } from '../plugins/store.ts';
+import { PluginError } from '../plugins/manifest.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -40,6 +43,8 @@ export interface HubConfig {
   extensions?: Record<string, boolean | undefined>;
   /** extensions.set 时把开关写进配置（daemon 原子写 config.json）；抛错则不改。 */
   persistExtensions?: (snapshot: Record<string, { enabled: boolean }>) => void;
+  /** 插件（D44）：安装目录在 <home>/plugins（默认 home 为 hub.db 所在目录）；builtinDirs 是内置插件所在的目录。 */
+  plugins?: { home?: string; builtinDirs?: string[] };
   /** 后台 agent 是否启用（未启用时，离线会话的事件进入摘要）。 */
   agentEnabled?: boolean;
   /** agent 宿主离线多久后提醒并改走摘要（毫秒，默认 15 分钟，§16.4）。 */
@@ -123,6 +128,8 @@ export class HubService implements WorkspaceHub {
   readonly agentWake: AgentWake;
   /** 扩展开关（V4）。 */
   readonly extensions: Extensions;
+  /** 插件（D44）：安装、按工作区启用、同步到执行节点并运行工具。 */
+  readonly plugins: PluginStore;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -138,6 +145,13 @@ export class HubService implements WorkspaceHub {
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
     this.artifacts = new ArtifactStore(this.store.db);
+    this.plugins = new PluginStore({
+      home: config.plugins?.home ?? dirname(config.dbPath),
+      builtinDirs: config.plugins?.builtinDirs ?? [],
+      db: this.store.db,
+      callExec: (exec, method, params, timeoutMs) => this.callExec(exec, method, params, timeoutMs),
+      log: (line) => this.#log(line),
+    });
     this.agentDuty = new AgentDuty({
       db: this.store.db,
       signals: this.signals,
@@ -914,6 +928,7 @@ export class HubService implements WorkspaceHub {
   #grantMapping(action: Record<string, unknown>): GrantMapping | undefined {
     // 内核的动作：agent 设定时（提议授权与取消定时器没有对应的授权类别，总是问）
     if (action['type'] === 'timer.create') return { action: 'timer.create' };
+    if (action['type'] === 'plugin.tool') return { action: 'plugin.write', facts: { plugin: action['plugin'], tool: action['tool'] } };
     if (action['type'] === 'grant.create' || action['type'] === 'timer.cancel') return undefined;
     for (const pack of this.#packs) {
       try {
@@ -1137,6 +1152,20 @@ export class HubService implements WorkspaceHub {
   }
 
   /** 参数里的任务（ID、前缀或标题）；省略时为调用方会话绑定的任务。 */
+  /** 插件仓库的错误（清单不合格、没有这个插件……）转成参数错误。 */
+  #plugin<T>(fn: () => T): T {
+    const wrap = (error: unknown): never => {
+      if (error instanceof PluginError) throw new RpcError(RpcErrorCode.invalidParams, error.message);
+      throw error;
+    };
+    try {
+      const r = fn();
+      return (r instanceof Promise ? (r.catch(wrap) as T) : r);
+    } catch (error) {
+      return wrap(error);
+    }
+  }
+
   #taskParam(raw: unknown, peer: RpcPeer): string {
     if (raw === undefined) {
       const sid = peer.state.get('session') as string | undefined;
@@ -1258,6 +1287,18 @@ export class HubService implements WorkspaceHub {
       case 'artifact.create':
       case 'artifact.update':
         return this.#saveArtifact(action);
+      case 'plugin.tool':
+        // 插件工具（D44）：同步到工作区所在的执行节点后运行；工具自己的失败在结果里（ok: false），不抛错
+        return this.#plugin(() =>
+          this.plugins.runTool({
+            exec: String(action['exec']),
+            task: String(action['ws']),
+            plugin: String(action['plugin']),
+            tool: String(action['tool']),
+            input: action['input'],
+            cwd: String(action['cwd']),
+          }),
+        );
       default:
         break;
     }
@@ -1547,7 +1588,7 @@ export class HubService implements WorkspaceHub {
     return exec;
   }
 
-  async callExec<T = unknown>(execIn: string, method: string, params?: unknown): Promise<T> {
+  async callExec<T = unknown>(execIn: string, method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     const exec = this.resolveExec(execIn);
     const link = this.links.get(exec);
     if (link === undefined) {
@@ -1556,7 +1597,7 @@ export class HubService implements WorkspaceHub {
         `unknown exec "${exec}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}${this.config.localExec === undefined ? '' : ` ("local" = ${this.config.localExec})`}. A remote machine is added with \`/ao peers add <name> --ssh <host>\` (or hub.peers in ~/.pi/always-on/config.json, then restart the daemon)`,
       );
     }
-    return link.call<T>(method, params);
+    return link.call<T>(method, params, timeoutMs);
   }
 
   #admit(method: string, params: Record<string, unknown>, owner: string): AdmissionDecision {
@@ -1709,6 +1750,40 @@ export class HubService implements WorkspaceHub {
       const q = (p ?? {}) as { id?: unknown; enabled?: unknown };
       if (typeof q.id !== 'string' || typeof q.enabled !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'extensions.set needs { id: string, enabled: boolean }');
       return this.setExtension(q.id, q.enabled);
+    });
+    // 插件（D44）：列出与查看手机也可；安装、删除、启用、停用只对本人级调用方（pi、本机图形客户端、主设备）
+    const ownerOnly = (peer: RpcPeer, what: string): void => {
+      if (!isOwnerLevel(peer)) throw new RpcError(RpcErrorCode.denied, `${what} is owner-only (pi, the desktop client or an owner device)`);
+    };
+    h.set('plugins.list', () => this.#plugin(() => this.plugins.list()));
+    h.set('plugins.get', (p) => this.#plugin(() => this.plugins.get(String((p as { id?: unknown } | undefined)?.id ?? ''))));
+    h.set('plugins.install', async (p, { peer }) => {
+      ownerOnly(peer, 'installing a plugin');
+      const v = await this.#plugin(() => this.plugins.install((p as { source?: unknown } | undefined)?.source));
+      this.feed.changed('plugin', v.id);
+      return v;
+    });
+    h.set('plugins.remove', (p, { peer }) => {
+      ownerOnly(peer, 'removing a plugin');
+      const r = this.#plugin(() => this.plugins.remove((p as { id?: unknown } | undefined)?.id));
+      this.feed.changed('plugin', r.id);
+      return r;
+    });
+    h.set('plugins.enable', (p, { peer }) => {
+      ownerOnly(peer, 'enabling a plugin');
+      const q = (p ?? {}) as { task?: unknown; id?: unknown; settings?: unknown };
+      const task = this.#taskParam(q.task, peer);
+      const v = this.#plugin(() => this.plugins.enable(task, q.id, q.settings));
+      this.feed.changed('plugin', v.id);
+      return { ...v, task, settings: this.plugins.effectiveSettings(task, v.id) };
+    });
+    h.set('plugins.disable', (p, { peer }) => {
+      ownerOnly(peer, 'disabling a plugin');
+      const q = (p ?? {}) as { task?: unknown; id?: unknown };
+      const task = this.#taskParam(q.task, peer);
+      const r = this.#plugin(() => this.plugins.disable(task, q.id));
+      this.feed.changed('plugin', String(q.id));
+      return r;
     });
     h.set('peers.list', () => {
       const known = new Set(this.store.peers().map((p) => p.name));

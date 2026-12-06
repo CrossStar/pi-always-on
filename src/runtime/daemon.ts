@@ -25,6 +25,7 @@ import type { Channel } from '../kernel/hub/interfaces.ts';
 import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
 import { ResearchHubPack } from '../packs/research/hub-pack.ts';
+import { PluginRuntime } from '../kernel/plugins/runtime.ts';
 import { DocsExec } from '../packs/docs/exec.ts';
 import { DocsHubPack } from '../packs/docs/hub-pack.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
@@ -125,7 +126,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       exec = new ExecService(execConfig);
       // docs 包的 exec 方法（批次目录、文件预览）与科研包的方法合在一张表里
       const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env });
-      execHandlers = new Map([...exec.handlers(), ...docs.handlers()]);
+      // 插件工具运行时（D44）：插件文件按哈希同步到 <home>/plugins/<id>/<hash>/，Python 工具用 uv、Node 工具用 execNode
+      const pluginRuntime = new PluginRuntime({ home, node: config.exec.execNode, log });
+      execHandlers = new Map([...exec.handlers(), ...docs.handlers(), ...pluginRuntime.handlers()]);
       const handlers = new Map([...common('exec'), ...execHandlers]);
       servers.push(await listen(socketAddress(home, 'exec'), handlers));
       exec.start();
@@ -220,6 +223,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         defaultExec: config.hub.defaultExec,
         ...(exec === undefined ? {} : { localExec: config.origin }),
         packs: [new ResearchHubPack(), docsPack],
+        // 插件（D44）：内置插件随 bundle 发布（dist/plugins，开发时为仓库的 plugins/），安装的在 <home>/plugins
+        plugins: { home, builtinDirs: [paths.pluginsDir] },
         // 扩展开关（V4）：config.json 为准；没写时按迁移规则推断（配置里的远程执行端、launcher；hub 启动时再看包的状态）
         extensions: resolveExtensions(config, KNOWN_EXTENSIONS.map((e) => e.id)),
         persistExtensions: (snapshot) =>

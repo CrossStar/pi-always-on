@@ -224,13 +224,17 @@ export class RpcHubApi implements DutyHubApi {
   }
   wsAct(params: { task: string; action: WsAction; cite?: WsCite }): Promise<WsActResult> {
     // 批次准备、提交作业可能要一会儿
-    return this.#guarded('agent.wsAct', params as unknown as Record<string, unknown>, 300_000);
+    // 插件工具（D44）可能跑十几分钟（首次运行还要装依赖）
+    return this.#guarded('agent.wsAct', params as unknown as Record<string, unknown>, 3_900_000);
   }
   wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsBatch', params);
   }
   wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }> {
     return this.#guarded('agent.wsArtifacts', params);
+  }
+  wsSkill(params: { task: string; plugin: string; file: string }): Promise<{ plugin: string; file: string; title: string; text: string; truncated: boolean }> {
+    return this.#guarded('agent.wsSkill', params);
   }
 
   close(): void {

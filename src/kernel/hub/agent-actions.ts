@@ -45,6 +45,8 @@ import {
   type OfficeKind,
 } from './artifacts.ts';
 import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
+import type { AgentPluginView, PluginStore } from '../plugins/store.ts';
+import { schemaErrors, type ToolRunResult } from '../plugins/runtime.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
 export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
@@ -73,6 +75,10 @@ export interface WorkspaceInfo {
   outputDirs: string[];
   /** 可以用 ws_run exec 提交作业的远程机器（只在“远程计算”扩展启用且有远程执行端时给出，V4）。 */
   machines?: string[];
+  /** 本工作区启用的插件（D44）：每个工具在 agent 里名为 <插件>__<工具>。没有启用插件时省略。 */
+  plugins?: AgentPluginView[];
+  /** 插件说明与常驻技能文档（进系统提示，总长有上限）。 */
+  pluginPrompt?: string;
 }
 
 export interface WorkspaceMessage {
@@ -106,10 +112,12 @@ export type WsAction =
       note?: string;
     }
   | { kind: 'artifact.update'; id: string; type?: ArtifactInputType; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; sheets?: unknown; slides?: unknown; path?: string; note?: string }
-  | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string };
+  | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string }
+  /** 运行本工作区启用的插件工具（D44）：read / compute 直接做，write 同 spend（在场、cite、授权 plugin.write、否则审批）。 */
+  | { kind: 'plugin.tool'; plugin: string; tool: string; input: Record<string, unknown> };
 
 export type WsKind = WsAction['kind'];
-export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'artifact.create', 'artifact.update', 'grant.propose'];
+export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'artifact.create', 'artifact.update', 'grant.propose', 'plugin.tool'];
 
 /** 引用的用户消息：ID 与原文片段。 */
 export interface WsCite {
@@ -144,6 +152,8 @@ export interface WorkspaceHub {
   readonly conversation: Conversation;
   /** 产出（V3）。 */
   readonly artifacts: ArtifactStore;
+  /** 插件（D44）。 */
+  readonly plugins: PluginStore;
   workspaceExec(task: string): string;
   /** exec 名是否指本机（V4）。 */
   isLocalExec(name: string): boolean;
@@ -163,7 +173,7 @@ export interface WorkspaceHub {
   prepareFor(method: string, params: Record<string, unknown>): Record<string, unknown>;
   requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> };
   executeAction(action: Record<string, unknown>): Promise<unknown>;
-  callExec<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
+  callExec<T = unknown>(exec: string, method: string, params?: unknown, timeoutMs?: number): Promise<T>;
   locateJob(raw: string): Promise<{ exec: string; id: string }>;
   requestWindowMs(): number;
   /** 读包管理的、属于任务的对象（例如批次结果，V2）。 */
@@ -298,7 +308,21 @@ export class WorkspaceActions {
       const machines = this.#hub.remoteExecs();
       if (machines.length > 0) out.machines = machines;
     }
+    const pv = this.#hub.plugins.agentView(t.id);
+    if (pv.plugins.length > 0) out.plugins = pv.plugins;
+    if (pv.prompt !== undefined) out.pluginPrompt = pv.prompt;
     return out;
+  }
+
+  /** 读本工作区启用的插件里的技能文档（read 级，D44）。 */
+  skill(taskId: string, plugin: string, file: string): { plugin: string; file: string; title: string; text: string; truncated: boolean } {
+    const t = this.#task(taskId);
+    try {
+      return this.#hub.plugins.skill(t.id, str(plugin, 'plugin', 60), str(file, 'file', 300));
+    } catch (error) {
+      if (error instanceof RpcError) throw error;
+      throw bad(error instanceof Error ? error.message : String(error));
+    }
   }
 
   messages(taskId: string, after: number | undefined, limit: number | undefined): WorkspaceMessage[] {
@@ -628,6 +652,30 @@ export class WorkspaceActions {
           evidence: [reason],
         };
       }
+      case 'plugin.tool': {
+        const plugin = str(a.plugin, 'plugin', 60);
+        const name = str(a.tool, 'tool', 60);
+        let found: ReturnType<PluginStore['enabledTool']>;
+        try {
+          found = this.#hub.plugins.enabledTool(t.id, plugin, name);
+        } catch (error) {
+          throw bad(error instanceof Error ? error.message : String(error));
+        }
+        const { manifest, tool } = found;
+        if (t.project === undefined) throw bad('this workspace has no folder; plugin tools run inside the workspace folder');
+        const input = a.input ?? {};
+        if (typeof input !== 'object' || input === null || Array.isArray(input)) throw bad('input must be a JSON object');
+        const problem = schemaErrors(tool.input, input);
+        if (problem !== undefined) throw bad(`插件工具 ${plugin}.${name} 的输入不符合它的 input schema：${problem}`);
+        const write = tool.risk === 'write';
+        return {
+          gate: write ? 'spend' : 'direct',
+          risk: write ? 'reversible' : tool.risk === 'compute' ? 'spend' : 'read',
+          action: { type: 'plugin.tool', ws, exec, plugin, tool: name, title: tool.title, risk: tool.risk, input, cwd: resolve(t.project) },
+          title: `${write ? '用' : '运行'}插件工具「${tool.title}」（${manifest.name}${write ? '，会改写工作区文件' : ''}）`,
+          evidence: [`${plugin}.${name}`, JSON.stringify(input).slice(0, 600)],
+        };
+      }
       default:
         throw bad(`unknown action kind ${String((a as { kind?: unknown }).kind)}`);
     }
@@ -640,6 +688,12 @@ export class WorkspaceActions {
     const run = async (via: string): Promise<WsActResult> => {
       try {
         const result = await this.#hub.executeAction(plan.action);
+        // 插件工具自己失败（退出码、超时、输出不合格、没有 uv）：结果里 ok=false，连同 stderr 末尾交给模型
+        const r = result as Partial<ToolRunResult> | undefined;
+        if (plan.action['type'] === 'plugin.tool' && r !== undefined && r.ok === false) {
+          const tail = (r.stderrTail ?? '').trim();
+          return { status: 'failed', via, result, text: `插件工具失败：${plan.title}：${r.error ?? 'unknown error'}${tail === '' ? '' : `\nstderr 末尾：\n${tail.slice(-1_500)}`}` };
+        }
         return { status: 'done', via, result, text: `已完成：${plan.title}` };
       } catch (error) {
         return { status: 'failed', via, text: `执行失败：${plan.title}：${error instanceof Error ? error.message : String(error)}` };
@@ -713,6 +767,16 @@ export function resultCard(action: Record<string, unknown>, result: unknown): { 
       return { text: `已取消定时器 ${String(action['timer'])}`, card: { type: 'timer', timer: String(action['timer']), state: 'cancelled' } };
     case 'docs.files.write':
       return { text: `已写入 ${String(r['path'] ?? '')}`, card: { type: 'file', path: String(r['path'] ?? '') } };
+    case 'plugin.tool': {
+      // 只读的插件工具不记卡片（同 ws_files）；计算与写文件记一张
+      if (action['risk'] === 'read') return undefined;
+      const ok = r['ok'] === true;
+      const secs = typeof r['durationMs'] === 'number' ? `，${(r['durationMs'] / 1000).toFixed(1)} 秒` : '';
+      return {
+        text: `${ok ? '插件工具完成' : '插件工具失败'}：「${String(action['title'] ?? action['tool'])}」（${String(action['plugin'])}${secs}）`,
+        card: { type: 'plugin-tool', plugin: action['plugin'], tool: action['tool'], ok, ...(typeof r['durationMs'] === 'number' ? { durationMs: r['durationMs'] } : {}), ...(ok ? {} : { error: String(r['error'] ?? '').slice(0, 500) }) },
+      };
+    }
     case 'artifact.create':
     case 'artifact.update': {
       const version = Number(r['version'] ?? 1);

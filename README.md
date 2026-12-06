@@ -268,6 +268,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_write` | reversible | 只写进 `<文件夹>/输出/` 或 `outputs/`（csv、md、txt、tsv、json），不覆盖已有文件（重名加“ (1)”） |
 | `ws_artifact create/update`（产出，V3；文件产出 D43）；`list/get` 为 read | reversible | 直接做：内容存在 hub（每个版本一行），文件副本只写 `<文件夹>/输出/`；更新只替换这个产出自己写过的副本；`type: 'file'` 只读工作区文件夹里的文件（真实路径检查，≤ 8 MB） |
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
+| 插件工具 `<插件>__<工具>`（D44，见 4.14）；`ws_skill read/list` 读插件技能文档 | 按清单的 risk | `read` / `compute` 直接做；`write` 同 spend（授权 `plugin.write`）；`ws_skill` 为 read |
 
 提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
 
@@ -347,6 +348,33 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
   - **查询**（`jobs.get`、`logs.read`、`docs.batch.get`、`docs.files.*`、`ws_files` 等要读电脑上数据的）返回错误 **-32005** `电脑离线：结果在电脑上，电脑开机后可查看`（`data.exec` 为 exec 名）；`jobs.list` 把它放在该 exec 的 `error` 里。
   - **派发类工作排队**（存在 `hub.db` 的 `exec_queue`，hub 重启不丢）：`run.submit`、`docs.batch.create / resume`、工作区 agent 与审批通过的动作（提交作业、开始 / 续跑批次、写文件）、到点的 command 定时器（同一个定时器离线期间到点多次只补跑一次）。调用方得到 `DeferredWork { deferred: true, queued, exec, title, message }`（`run.submit` 是 `{ deferred, exec, hints }`）；工作区对话里记一条“电脑离线：…已排队”。工作区 agent 开批次前的文件核对在离线时跳过（由电脑上的 prepare 再核对）。
   - **重新上线**：hub 按先后派发队列，每一项在任务对话（属于任务时）和通知里说明“因电脑离线，批次「三班作文」推迟到 08:47 执行”（时间按 hub 的时区），失败时说明原因；派发途中又离线的放回队列。已在电脑上运行的作业由电脑上的 exec 继续托管，上线后事件按游标补传。
+
+### 4.14 插件（D44）
+
+插件是一个目录：清单 `plugin.json` + 给 agent 读的技能文档（`skills/*.md`）+ 确定性工具（`tools/*.py` / `*.mjs`，JSON 进、JSON 出）+ 可选的抽取 schema、模板、参考数据。按工作区启用；启用后工作区 agent 多出插件的工具，工具在**工作区所在的机器**（本机、ssh 机器或主动连出的电脑）上、以工作区文件夹为工作目录运行。与 4.12 的“扩展”不同：扩展只是内置功能的开关，插件可以单独安装、升级、删除。设计见 ao-desk `design/plugins.md` §3 C1、C2。
+
+```jsonc
+{ "id": "power-econ", "name": "新能源技经", "version": "0.1.0", "description": "…",
+  "skills": [{ "file": "skills/六个特殊变量.md", "always": true }, { "file": "skills/EPC.md", "when": "项目为 EPC" }],
+  "tools": [{ "name": "fin_model", "title": "财务测算", "description": "…",
+               "run": { "python": "tools/fin_model.py", "deps": ["numpy-financial==1.0.0"], "python_version": "3.12" },  // 或 { "node": "tools/x.mjs" }
+               "input": { "type": "object", … }, "output": { … }, "risk": "compute", "timeoutSec": 120 }],
+  "schemas": [{ "id": "params", "title": "参数表", "file": "schemas/params.json" }],
+  "templates": [{ "id": "estimate", "title": "估算表", "file": "templates/估算表.xlsx", "map": "templates/估算表.map.json" }],
+  "gates": […], "triggers": […],                       // 目前只解析与保存（行为在 P3）
+  "settings": [{ "key": "province", "title": "项目所在省", "type": "string" }] }   // type：string / number / boolean / enum（配 options）
+```
+
+- **校验**（安装、加载与执行节点运行前都做，一次报出全部问题）：id 为 kebab-case（≤ 30）、version 为 semver；所有文件路径是插件目录内的相对路径（不许 `..`、绝对路径、指向目录外的符号链接）且存在；工具名 snake_case（≤ 30）且唯一，`run` 恰好是 python 或 node，`deps` 只能是包名加版本约束（不能伪装成 uv 的选项）；`input` 是 `type: object` 的 JSON Schema；schema 与模板映射是合法 JSON；设置项的默认值符合类型；不认识的字段报错（`$…` 与 `x-…` 除外）。
+- **网关方法**：`plugins.list` / `plugins.get { id }`（清单与技能全文）手机也可用；`plugins.install { source }`、`plugins.remove { id }`、`plugins.enable { task, id, settings? }`、`plugins.disable { task, id }` 只限本人级调用方（pi、本机界面、主设备；手机 -32003）。变化推送 `changed { kind: 'plugin' }`。
+- **安装来源**：hub 机器上的目录（绝对路径）、`.zip`（插件在 zip 根目录或唯一的顶层文件夹里；用引擎自己的 ZIP 读取）、git 地址（`https://` / `ssh://` / `git@` / `file://`，`git clone --depth 1`，需要机器上有 git）。放进 `<home>/plugins/<id>/<version>/`，同一 id 只留最后装的版本；不复制 `.git`、`node_modules`、`__pycache__`。
+- **内置插件**：仓库的 `plugins/<id>/` 由构建复制到 `dist/plugins/`，随 bundle 发布（开发时直接读仓库的 `plugins/`）。内置插件不能删除；安装了同 id 的插件时以安装的为准，删掉后回到内置版本。
+- **启用与设置**：存在 `hub.db` 的 `plugin_tasks`。再次 `plugins.enable` 可以改设置（给出的键覆盖，`null` 删除）；生效设置 = 清单默认值 + 工作区设的值，工具从环境变量 `AO_SETTINGS`（JSON）读。
+- **给 agent**：每个工具是一个独立的工具，名字 `<插件 id 的 - 换成 _>__<工具名>`（例如 `power_econ__fin_model`），参数就是清单里的 `input`；`always` 的技能文档进系统提示（总长 ≤ 12000 字符，超出部分截断并注明），其余只列出标题与“何时读”，用 `ws_skill { op: 'read', plugin, file }` 按需读取。只有启用了插件的工作区看得到这些工具。
+- **风险**：`read` / `compute` 直接运行；`write` 同 spend——用户在场、或引用了用户刚说的话（工具参数 `_cite`）→ 直接做；否则先找授权 `plugin.write`（“插件工具改写工作区文件”），没有就发审批卡。计算与写文件的工具在对话里记一张 `plugin-tool` 卡片。输入先在 hub 按 `input` schema 校验。
+- **同步到执行节点**：第一次在某台机器上用某个版本时，hub 按内容哈希把插件文件经现有 exec RPC 发过去（`exec.plugin.status` / `exec.plugin.put`，每批 ≤ 4 MB，中继链路自动分段），执行节点核对哈希后放在 `<exec home>/plugins/<id>/<hash>/`。
+- **运行**（`exec.tool.run { plugin, hash, tool, input, cwd, timeoutSec, settings }` → `{ ok, output, error?, stderrTail, durationMs, exitCode, timedOut?, log }`）：Python 工具用 **uv**：`uv run --no-project --quiet [--python <ver>] --with <dep>… python <file>`（uv 在 PATH 或 `<home>/bin/uv`；缓存 `<home>/cache/uv`，uv 下载的 Python 在 `<home>/python`）；Node 工具用 exec 的 node。stdin 是输入 JSON，stdout 的整段或最后一行是输出 JSON（上限 8 MB），有 `output` schema 时校验；stderr 进 `<exec home>/plugins/logs/<id>/…log` 并返回末尾；超时杀整个进程树；环境变量只传 PATH、HOME、临时目录、语言、代理与 `UV_*`，另加 `AO_WORKSPACE`、`AO_PLUGIN_DIR`、`AO_SETTINGS`（daemon 的 key 等不传）。执行节点上没有 uv 时工具失败并提示 `执行节点上没有 uv：…`（含安装命令）；目前不自动下载。
+- **写插件**：示例见 `tests/fixtures/plugins/hello-calc/`（Python 复利计算、Node 统计、写文件、超时）。工具从 stdin 读 JSON、把结果 JSON 写到 stdout（日志写 stderr），工作目录就是工作区文件夹。
 
 ## 5. 速查
 

@@ -1,0 +1,1 @@
+{ "type": "object", "properties": { "principal": { "type": "number" }, "rate": { "type": "number" } } }

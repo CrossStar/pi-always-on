@@ -24,6 +24,7 @@ export const GRANT_ACTIONS: readonly GrantActionDef[] = [
   { id: 'docs.redo', label: '重做失败的条目' },
   { id: 'timer.create', label: '无人值守时设定时' },
   { id: 'external.send', label: '对外发送' },
+  { id: 'plugin.write', label: '插件工具改写工作区文件' },
 ];
 
 export type GrantScope = { task: string } | { matrix: string } | { project: string };

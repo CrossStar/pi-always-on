@@ -35,6 +35,8 @@ export interface RuntimePaths {
   aoBatch: string;
   cli: string;
   logLibDir: string;
+  /** 内置插件目录（D44）：bundle 里的 plugins/，开发时为仓库的 plugins/。 */
+  pluginsDir: string;
 }
 
 /**
@@ -46,7 +48,7 @@ export interface RuntimePaths {
 export function runtimePaths(from: string = fileURLToPath(import.meta.url)): RuntimePaths {
   const root = bundleRoot(dirname(from));
   if (root !== undefined) {
-    return { aoExec: join(root, 'runtime', 'ao-exec.mjs'), aoBatch: join(root, 'runtime', 'ao-batch.mjs'), cli: join(root, 'runtime', 'cli.mjs'), logLibDir: join(root, 'lib') };
+    return { aoExec: join(root, 'runtime', 'ao-exec.mjs'), aoBatch: join(root, 'runtime', 'ao-batch.mjs'), cli: join(root, 'runtime', 'cli.mjs'), logLibDir: join(root, 'lib'), pluginsDir: join(root, 'plugins') };
   }
   const pkg = packageRoot();
   return {
@@ -54,6 +56,7 @@ export function runtimePaths(from: string = fileURLToPath(import.meta.url)): Run
     aoBatch: join(pkg, 'dist', 'runtime', 'ao-batch.mjs'),
     cli: join(pkg, 'dist', 'runtime', 'cli.mjs'),
     logLibDir: join(pkg, 'lib'),
+    pluginsDir: join(pkg, 'plugins'),
   };
 }
 

@@ -65,6 +65,8 @@ export interface AgentHubApi {
   wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>>;
   /** 读本工作区的产出（V3）：不给 id 时列出（不带内容），给 id 时取某个版本的完整内容。 */
   wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }>;
+  /** 读本工作区启用的插件里的技能文档（D44）。 */
+  wsSkill(params: { task: string; plugin: string; file: string }): Promise<{ plugin: string; file: string; title: string; text: string; truncated: boolean }>;
 }
 
 /** hub → 宿主请求的处理函数。 */

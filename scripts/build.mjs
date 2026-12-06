@@ -138,6 +138,12 @@ try {
   writeFileSync(join(staging, 'protocol', 'gateway.v1.schema.json'), `${JSON.stringify(doc, null, 2)}\n`);
   log(`protocol/gateway.v1.schema.json (${Object.keys(doc.methods).length} methods, ${Object.keys(doc.notifications).length} notifications, schemaHash ${doc.schemaHash})`);
   cpSync(join(root, 'lib'), join(staging, 'lib'), { recursive: true });
+  // 内置插件（D44）：仓库的 plugins/<id>/ 原样复制到 dist/plugins/（跳过缓存与依赖目录）
+  if (existsSync(join(root, 'plugins'))) {
+    const skip = new Set(['.git', 'node_modules', '__pycache__', '.venv', '.DS_Store']);
+    cpSync(join(root, 'plugins'), join(staging, 'plugins'), { recursive: true, filter: (p) => !skip.has(p.split(/[\\/]/).pop()) && !p.endsWith('.pyc') });
+    log(`plugins/ (${readdirSync(join(root, 'plugins')).filter((n) => !n.startsWith('.')).join(', ') || 'empty'})`);
+  }
   // 逐个文件 rename 到 dist/（同一文件系统内原子）
   const produced = new Set();
   const place = (from, to) => {
@@ -154,6 +160,8 @@ try {
     }
   };
   mkdirSync(dist, { recursive: true });
+  // 内置插件整体替换（仓库里删掉的插件文件不留在 dist/plugins）
+  if (existsSync(join(staging, 'plugins')) || existsSync(join(dist, 'plugins'))) rmSync(join(dist, 'plugins'), { recursive: true, force: true });
   place(staging, dist);
   rmSync(staging, { recursive: true, force: true });
   // 清理本次未产出、且超过一天的旧分块（运行中的进程可能还会懒加载较新的旧分块）

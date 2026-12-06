@@ -1,0 +1,70 @@
+{
+  "$schema": "https://example.invalid/plugin.schema.json",
+  "id": "hello-calc",
+  "name": "示例计算",
+  "version": "0.1.0",
+  "description": "测试用插件：复利计算（Python，只用标准库）、数列统计（Node）、写备注（Node，write）。",
+  "skills": [
+    { "file": "skills/计算口径.md", "always": true },
+    { "file": "skills/进阶.md", "when": "用户问到连续复利时" }
+  ],
+  "tools": [
+    {
+      "name": "compound",
+      "title": "复利计算",
+      "description": "按年复利计算本息合计。输入本金、年利率（小数）与年数。",
+      "run": { "python": "tools/compound.py" },
+      "input": {
+        "type": "object",
+        "required": ["principal", "rate", "years"],
+        "properties": {
+          "principal": { "type": "number", "minimum": 0, "description": "本金（元）" },
+          "rate": { "type": "number", "description": "年利率，例如 0.05" },
+          "years": { "type": "integer", "minimum": 0, "maximum": 100 }
+        },
+        "additionalProperties": false
+      },
+      "output": {
+        "type": "object",
+        "required": ["amount", "interest"],
+        "properties": { "amount": { "type": "number" }, "interest": { "type": "number" }, "digits": { "type": "integer" } }
+      },
+      "risk": "compute",
+      "timeoutSec": 120
+    },
+    {
+      "name": "stats",
+      "title": "数列统计",
+      "description": "求一组数的个数、合计与平均值。",
+      "run": { "node": "tools/stats.mjs" },
+      "input": { "type": "object", "required": ["values"], "properties": { "values": { "type": "array", "items": { "type": "number" } } } },
+      "risk": "read"
+    },
+    {
+      "name": "note",
+      "title": "写备注",
+      "description": "把一段文字写进工作区的 输出/备注.txt。",
+      "run": { "node": "tools/note.mjs" },
+      "input": { "type": "object", "required": ["text"], "properties": { "text": { "type": "string" } } },
+      "risk": "write"
+    },
+    {
+      "name": "sleepy",
+      "title": "睡着不动",
+      "description": "测试超时：启动一个子进程后一直等。",
+      "run": { "node": "tools/sleepy.mjs" },
+      "input": { "type": "object", "properties": { "pidFile": { "type": "string" } } },
+      "risk": "compute",
+      "timeoutSec": 1
+    }
+  ],
+  "schemas": [{ "id": "loan", "title": "贷款参数", "file": "schemas/loan.json" }],
+  "templates": [{ "id": "report", "title": "计算报告", "file": "templates/report.md", "map": "templates/report.map.json" }],
+  "gates": [{ "id": "check", "title": "检查", "on": "deliver:report", "check": { "tool": "stats" }, "block": false }],
+  "triggers": [{ "id": "rates", "watch": { "file": "利率/*.json" }, "say": "利率表变了" }],
+  "settings": [
+    { "key": "digits", "title": "小数位数", "type": "number", "default": 2 },
+    { "key": "currency", "title": "币种", "type": "enum", "options": ["CNY", "USD"], "default": "CNY" },
+    { "key": "owner", "title": "负责人", "type": "string" }
+  ]
+}

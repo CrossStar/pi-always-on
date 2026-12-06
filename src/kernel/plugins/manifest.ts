@@ -1,0 +1,455 @@
+// 插件清单（ao-desk design/plugins.md §3 C1，D44）：plugin.json 的类型与严格校验。hub（安装、列出、启用）与 exec（运行工具前再读一次）共用。
+// 校验规则：
+//   - id 为 kebab-case（≤ 30 字符），version 为 semver，name 非空；
+//   - 所有文件路径都是插件目录内的相对路径（不许绝对路径、..、反斜杠；真实路径也要在目录内，防符号链接），且文件存在；
+//   - 工具名 snake_case（≤ 30 字符）且唯一；run 二选一：python（.py，可带 deps 与 python_version）或 node（.mjs/.js/.cjs）；
+//   - input / output 是 JSON Schema 对象（input 的 type 必须是 object）；risk 为 read / compute / write；
+//   - schemas、templates 的 id 唯一，schema 文件与模板映射是合法 JSON；settings 的 key 唯一、类型与默认值一致；
+//   - gates / triggers 只解析与保存（行为在 P3）。
+// 出错时抛 PluginError，message 列出全部问题（每条带字段路径），便于插件作者一次改完。
+
+import { createHash } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+
+export const MANIFEST_FILE = 'plugin.json';
+export const PLUGIN_ID = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+export const TOOL_NAME = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
+const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const PY_VERSION = /^3\.\d{1,2}(?:\.\d{1,2})?$/;
+/** 依赖写法：包名加可选的版本约束 / extras（不许以 - 开头，避免被当成 uv 的选项）。 */
+const DEP = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?(?:\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+(?:\s*,\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+)*)?$/;
+const SETTING_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,59}$/;
+export const MAX_TIMEOUT_SEC = 3_600;
+export const DEFAULT_TIMEOUT_SEC = 120;
+/** 同步到执行节点的插件总大小上限。 */
+export const MAX_PLUGIN_BYTES = 64 * 1024 * 1024;
+const MAX_PLUGIN_FILES = 2_000;
+/** 不同步、不计入哈希的文件与目录。 */
+const SKIP = new Set(['.git', 'node_modules', '__pycache__', '.DS_Store', '.venv', '.mypy_cache', '.pytest_cache']);
+
+export type ToolRisk = 'read' | 'compute' | 'write';
+export const TOOL_RISKS: readonly ToolRisk[] = ['read', 'compute', 'write'];
+
+export type ToolRun = { python: string; deps?: string[]; python_version?: string } | { node: string };
+
+export interface PluginSkill {
+  file: string;
+  always?: boolean;
+  when?: string;
+}
+
+export interface PluginTool {
+  name: string;
+  title: string;
+  description: string;
+  run: ToolRun;
+  input: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  risk: ToolRisk;
+  timeoutSec?: number;
+}
+
+export interface PluginSchemaRef {
+  id: string;
+  title: string;
+  file: string;
+}
+
+export interface PluginTemplate {
+  id: string;
+  title: string;
+  file: string;
+  map?: string;
+}
+
+export type SettingType = 'string' | 'number' | 'boolean' | 'enum';
+
+export interface PluginSetting {
+  key: string;
+  title: string;
+  type: SettingType;
+  options?: string[];
+  default?: unknown;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description?: string;
+  skills?: PluginSkill[];
+  tools?: PluginTool[];
+  schemas?: PluginSchemaRef[];
+  templates?: PluginTemplate[];
+  /** P3 才有行为；现在只保存。 */
+  gates?: Record<string, unknown>[];
+  triggers?: Record<string, unknown>[];
+  settings?: PluginSetting[];
+}
+
+export class PluginError extends Error {
+  readonly problems: string[];
+  constructor(problems: string[], prefix = '插件清单不合格') {
+    super(`${prefix}：\n- ${problems.join('\n- ')}`);
+    this.problems = problems;
+  }
+}
+
+const TOP_KEYS = new Set(['id', 'name', 'version', 'description', 'skills', 'tools', 'schemas', 'templates', 'gates', 'triggers', 'settings']);
+const TOOL_KEYS = new Set(['name', 'title', 'description', 'run', 'input', 'output', 'risk', 'timeoutSec']);
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** 扩展字段：以 $ 或 x- 开头的键（例如 $schema）允许出现，不解释。 */
+function extKey(k: string): boolean {
+  return k.startsWith('$') || k.startsWith('x-');
+}
+
+function inside(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+/**
+ * 插件目录内的相对路径：只许正斜杠分隔的相对路径，不许 ..、绝对路径、盘符；真实路径（解析符号链接后）也要在目录内。
+ * 返回问题描述；合格时返回 undefined。
+ */
+export function pluginPathProblem(dir: string, rel: unknown, opts: { exts?: RegExp; mustExist?: boolean } = {}): string | undefined {
+  if (typeof rel !== 'string' || rel.trim() === '') return '必须是插件目录内的相对路径';
+  if (rel.includes('\0') || rel.includes('\\')) return `${rel}：路径不能含反斜杠或空字符（用 / 分隔）`;
+  if (isAbsolute(rel) || /^[A-Za-z]:/.test(rel) || rel.startsWith('/') || rel.startsWith('~')) return `${rel}：必须是相对路径`;
+  const parts = rel.split('/');
+  if (parts.some((p) => p === '..' || p === '')) return `${rel}：不能含 .. 或空的路径段`;
+  if (opts.exts !== undefined && !opts.exts.test(rel)) return `${rel}：扩展名不对（需要 ${opts.exts.source}）`;
+  if (opts.mustExist === false) return undefined;
+  const root = resolve(dir);
+  const abs = resolve(root, ...parts);
+  if (!inside(abs, root)) return `${rel}：在插件目录之外`;
+  if (!existsSync(abs)) return `${rel}：文件不存在`;
+  try {
+    const real = realpathSync(abs);
+    if (!inside(real, realpathSync(root))) return `${rel}：经符号链接指向插件目录之外`;
+    if (!statSync(real).isFile()) return `${rel}：不是文件`;
+  } catch (error) {
+    return `${rel}：${error instanceof Error ? error.message : String(error)}`;
+  }
+  return undefined;
+}
+
+function str(v: unknown, max = 200): boolean {
+  return typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+}
+
+function readJson(dir: string, rel: string): { value?: unknown; problem?: string } {
+  try {
+    return { value: JSON.parse(readFileSync(join(dir, ...rel.split('/')), 'utf8')) as unknown };
+  } catch (error) {
+    return { problem: `${rel}：不是合法的 JSON（${error instanceof Error ? error.message : String(error)}）` };
+  }
+}
+
+/** JSON Schema 的粗检：是对象、type（如果有）是合法的类型名、properties 是对象、required 是字符串数组。 */
+function schemaProblem(v: unknown, where: string, needObject: boolean): string | undefined {
+  if (!isObj(v)) return `${where} 必须是 JSON Schema 对象`;
+  const types = ['object', 'array', 'string', 'number', 'integer', 'boolean', 'null'];
+  const t = v['type'];
+  if (needObject && t !== 'object') return `${where}.type 必须是 "object"（工具的输入是一个 JSON 对象）`;
+  if (t !== undefined && !(typeof t === 'string' ? types.includes(t) : Array.isArray(t) && t.every((x) => typeof x === 'string' && types.includes(x)))) return `${where}.type 不是合法的 JSON Schema 类型`;
+  if (v['properties'] !== undefined && !isObj(v['properties'])) return `${where}.properties 必须是对象`;
+  if (v['required'] !== undefined && !(Array.isArray(v['required']) && v['required'].every((x) => typeof x === 'string'))) return `${where}.required 必须是字符串数组`;
+  try {
+    JSON.stringify(v);
+  } catch {
+    return `${where} 不能序列化为 JSON`;
+  }
+  return undefined;
+}
+
+/** 校验已解析的清单（dir 为插件目录，用来检查文件）。不合格时抛 PluginError。 */
+export function validateManifest(raw: unknown, dir: string): PluginManifest {
+  const p: string[] = [];
+  if (!isObj(raw)) throw new PluginError(['plugin.json 必须是一个 JSON 对象']);
+  for (const k of Object.keys(raw)) if (!TOP_KEYS.has(k) && !extKey(k)) p.push(`不认识的字段 ${k}（扩展字段请以 x- 开头）`);
+  const id = raw['id'];
+  if (typeof id !== 'string' || !PLUGIN_ID.test(id) || id.length > 30) p.push('id 必须是 kebab-case（小写字母开头，字母数字与单个 - ，≤ 30 字符），例如 power-econ');
+  if (!str(raw['name'], 80)) p.push('name 必须是非空字符串（≤ 80 字符）');
+  if (typeof raw['version'] !== 'string' || !SEMVER.test(raw['version'])) p.push('version 必须是 semver，例如 0.1.0');
+  if (raw['description'] !== undefined && (typeof raw['description'] !== 'string' || raw['description'].length > 2_000)) p.push('description 必须是字符串（≤ 2000 字符）');
+  const out: PluginManifest = { id: String(id), name: String(raw['name'] ?? ''), version: String(raw['version'] ?? '') };
+  if (typeof raw['description'] === 'string') out.description = raw['description'];
+
+  const list = (key: string): unknown[] | undefined => {
+    const v = raw[key];
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v)) {
+      p.push(`${key} 必须是数组`);
+      return undefined;
+    }
+    return v;
+  };
+
+  const skills = list('skills');
+  if (skills !== undefined) {
+    out.skills = [];
+    const seen = new Set<string>();
+    skills.forEach((s, i) => {
+      const at = `skills[${i}]`;
+      if (!isObj(s)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(s)) if (!['file', 'always', 'when'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      const prob = pluginPathProblem(dir, s['file'], { exts: /\.(md|txt)$/i });
+      if (prob !== undefined) p.push(`${at}.file ${prob}`);
+      else if (seen.has(String(s['file']))) p.push(`${at}.file ${String(s['file'])} 重复`);
+      seen.add(String(s['file']));
+      if (s['always'] !== undefined && typeof s['always'] !== 'boolean') p.push(`${at}.always 必须是布尔值`);
+      if (s['when'] !== undefined && !str(s['when'], 500)) p.push(`${at}.when 必须是非空字符串（≤ 500 字符）`);
+      const skill: PluginSkill = { file: String(s['file']) };
+      if (s['always'] === true) skill.always = true;
+      if (typeof s['when'] === 'string') skill.when = s['when'];
+      out.skills!.push(skill);
+    });
+  }
+
+  const tools = list('tools');
+  if (tools !== undefined) {
+    out.tools = [];
+    const names = new Set<string>();
+    tools.forEach((t, i) => {
+      const at = `tools[${i}]`;
+      if (!isObj(t)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(t)) if (!TOOL_KEYS.has(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      const name = t['name'];
+      if (typeof name !== 'string' || !TOOL_NAME.test(name) || name.length > 30) p.push(`${at}.name 必须是 snake_case（小写字母开头，≤ 30 字符），例如 fin_model`);
+      else if (names.has(name)) p.push(`${at}.name ${name} 重复`);
+      names.add(String(name));
+      const label = typeof name === 'string' ? `${at}（${name}）` : at;
+      if (!str(t['title'], 80)) p.push(`${label}.title 必须是非空字符串（≤ 80 字符）`);
+      if (!str(t['description'], 4_000)) p.push(`${label}.description 必须是非空字符串（≤ 4000 字符）`);
+      let run: ToolRun | undefined;
+      const r = t['run'];
+      if (!isObj(r)) p.push(`${label}.run 必须是 { "python": "tools/x.py" } 或 { "node": "tools/x.mjs" }`);
+      else if (typeof r['python'] === 'string' && r['node'] === undefined) {
+        for (const k of Object.keys(r)) if (!['python', 'deps', 'python_version'].includes(k)) p.push(`${label}.run：不认识的字段 ${k}`);
+        const prob = pluginPathProblem(dir, r['python'], { exts: /\.py$/ });
+        if (prob !== undefined) p.push(`${label}.run.python ${prob}`);
+        const py: ToolRun = { python: r['python'] };
+        if (r['deps'] !== undefined) {
+          if (!Array.isArray(r['deps']) || r['deps'].length > 50) p.push(`${label}.run.deps 必须是字符串数组（≤ 50 项）`);
+          else {
+            r['deps'].forEach((d, j) => {
+              if (typeof d !== 'string' || !DEP.test(d.trim())) p.push(`${label}.run.deps[${j}] 不是合法的依赖写法（例如 "numpy-financial==1.0.0"）`);
+            });
+            py.deps = r['deps'].map((d) => String(d).trim());
+          }
+        }
+        if (r['python_version'] !== undefined) {
+          if (typeof r['python_version'] !== 'string' || !PY_VERSION.test(r['python_version'])) p.push(`${label}.run.python_version 必须形如 "3.12"`);
+          else py.python_version = r['python_version'];
+        }
+        run = py;
+      } else if (typeof r['node'] === 'string' && r['python'] === undefined) {
+        for (const k of Object.keys(r)) if (k !== 'node') p.push(`${label}.run：不认识的字段 ${k}`);
+        const prob = pluginPathProblem(dir, r['node'], { exts: /\.(mjs|js|cjs)$/ });
+        if (prob !== undefined) p.push(`${label}.run.node ${prob}`);
+        run = { node: r['node'] };
+      } else p.push(`${label}.run 必须恰好有 python 或 node 之一`);
+      const inProb = schemaProblem(t['input'], `${label}.input`, true);
+      if (inProb !== undefined) p.push(inProb);
+      if (t['output'] !== undefined) {
+        const outProb = schemaProblem(t['output'], `${label}.output`, false);
+        if (outProb !== undefined) p.push(outProb);
+      }
+      if (!TOOL_RISKS.includes(t['risk'] as ToolRisk)) p.push(`${label}.risk 必须是 read、compute 或 write`);
+      if (t['timeoutSec'] !== undefined && !(Number.isInteger(t['timeoutSec']) && (t['timeoutSec'] as number) >= 1 && (t['timeoutSec'] as number) <= MAX_TIMEOUT_SEC)) {
+        p.push(`${label}.timeoutSec 必须是 1–${MAX_TIMEOUT_SEC} 的整数`);
+      }
+      const tool: PluginTool = {
+        name: String(name),
+        title: String(t['title'] ?? ''),
+        description: String(t['description'] ?? ''),
+        run: run ?? { node: '' },
+        input: isObj(t['input']) ? t['input'] : {},
+        risk: t['risk'] as ToolRisk,
+      };
+      if (isObj(t['output'])) tool.output = t['output'];
+      if (typeof t['timeoutSec'] === 'number') tool.timeoutSec = t['timeoutSec'];
+      out.tools!.push(tool);
+    });
+  }
+
+  const schemas = list('schemas');
+  if (schemas !== undefined) {
+    out.schemas = [];
+    const ids = new Set<string>();
+    schemas.forEach((s, i) => {
+      const at = `schemas[${i}]`;
+      if (!isObj(s)) return void p.push(`${at} 必须是对象`);
+      if (!str(s['id'], 60)) p.push(`${at}.id 必须是非空字符串`);
+      else if (ids.has(String(s['id']))) p.push(`${at}.id ${String(s['id'])} 重复`);
+      ids.add(String(s['id']));
+      if (!str(s['title'], 120)) p.push(`${at}.title 必须是非空字符串`);
+      const prob = pluginPathProblem(dir, s['file'], { exts: /\.json$/ });
+      if (prob !== undefined) p.push(`${at}.file ${prob}`);
+      else {
+        const j = readJson(dir, String(s['file']));
+        if (j.problem !== undefined) p.push(`${at}.file ${j.problem}`);
+        else {
+          const sp = schemaProblem(j.value, `${at}.file（${String(s['file'])}）`, false);
+          if (sp !== undefined) p.push(sp);
+        }
+      }
+      out.schemas!.push({ id: String(s['id']), title: String(s['title'] ?? ''), file: String(s['file']) });
+    });
+  }
+
+  const templates = list('templates');
+  if (templates !== undefined) {
+    out.templates = [];
+    const ids = new Set<string>();
+    templates.forEach((s, i) => {
+      const at = `templates[${i}]`;
+      if (!isObj(s)) return void p.push(`${at} 必须是对象`);
+      if (!str(s['id'], 60)) p.push(`${at}.id 必须是非空字符串`);
+      else if (ids.has(String(s['id']))) p.push(`${at}.id ${String(s['id'])} 重复`);
+      ids.add(String(s['id']));
+      if (!str(s['title'], 120)) p.push(`${at}.title 必须是非空字符串`);
+      const prob = pluginPathProblem(dir, s['file']);
+      if (prob !== undefined) p.push(`${at}.file ${prob}`);
+      const tpl: PluginTemplate = { id: String(s['id']), title: String(s['title'] ?? ''), file: String(s['file']) };
+      if (s['map'] !== undefined) {
+        const mp = pluginPathProblem(dir, s['map'], { exts: /\.json$/ });
+        if (mp !== undefined) p.push(`${at}.map ${mp}`);
+        else {
+          const j = readJson(dir, String(s['map']));
+          if (j.problem !== undefined) p.push(`${at}.map ${j.problem}`);
+        }
+        tpl.map = String(s['map']);
+      }
+      out.templates!.push(tpl);
+    });
+  }
+
+  for (const key of ['gates', 'triggers'] as const) {
+    const v = list(key);
+    if (v === undefined) continue;
+    const ids = new Set<string>();
+    v.forEach((g, i) => {
+      if (!isObj(g)) return void p.push(`${key}[${i}] 必须是对象`);
+      if (g['id'] !== undefined) {
+        if (!str(g['id'], 60)) p.push(`${key}[${i}].id 必须是非空字符串`);
+        else if (ids.has(String(g['id']))) p.push(`${key}[${i}].id ${String(g['id'])} 重复`);
+        ids.add(String(g['id']));
+      }
+    });
+    out[key] = v.filter(isObj);
+  }
+
+  const settings = list('settings');
+  if (settings !== undefined) {
+    out.settings = [];
+    const keys = new Set<string>();
+    settings.forEach((s, i) => {
+      const at = `settings[${i}]`;
+      if (!isObj(s)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(s)) if (!['key', 'title', 'type', 'options', 'default'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      const key = s['key'];
+      if (typeof key !== 'string' || !SETTING_KEY.test(key)) p.push(`${at}.key 必须是字母开头的标识符（≤ 60 字符）`);
+      else if (keys.has(key)) p.push(`${at}.key ${key} 重复`);
+      keys.add(String(key));
+      if (!str(s['title'], 120)) p.push(`${at}.title 必须是非空字符串`);
+      const type = s['type'];
+      if (!['string', 'number', 'boolean', 'enum'].includes(String(type))) p.push(`${at}.type 必须是 string、number、boolean 或 enum`);
+      const setting: PluginSetting = { key: String(key), title: String(s['title'] ?? ''), type: type as SettingType };
+      if (type === 'enum') {
+        const opts = s['options'];
+        if (!Array.isArray(opts) || opts.length === 0 || !opts.every((o) => typeof o === 'string' && o.length > 0)) p.push(`${at}.options：enum 类型需要非空的字符串数组`);
+        else setting.options = opts as string[];
+      } else if (s['options'] !== undefined) p.push(`${at}.options 只用于 enum 类型`);
+      if (s['default'] !== undefined) {
+        const prob = settingValueProblem(setting, s['default']);
+        if (prob !== undefined) p.push(`${at}.default ${prob}`);
+        setting.default = s['default'];
+      }
+      out.settings!.push(setting);
+    });
+  }
+  if (p.length > 0) throw new PluginError(p, `插件清单${typeof id === 'string' && id !== '' ? ` ${id}` : ''}不合格${dir === '' ? '' : `（${dir}）`}`);
+  return out;
+}
+
+/** 一个设置值是否符合它的声明；合格时返回 undefined。 */
+export function settingValueProblem(s: PluginSetting, v: unknown): string | undefined {
+  switch (s.type) {
+    case 'string':
+      return typeof v === 'string' && v.length <= 2_000 ? undefined : '必须是字符串（≤ 2000 字符）';
+    case 'number':
+      return typeof v === 'number' && Number.isFinite(v) ? undefined : '必须是数字';
+    case 'boolean':
+      return typeof v === 'boolean' ? undefined : '必须是布尔值';
+    case 'enum':
+      return typeof v === 'string' && (s.options ?? []).includes(v) ? undefined : `必须是 ${(s.options ?? []).join(' / ')} 之一`;
+  }
+}
+
+/** 读并校验插件目录里的 plugin.json。 */
+export function loadManifest(dir: string): PluginManifest {
+  const file = join(dir, MANIFEST_FILE);
+  if (!existsSync(file)) throw new PluginError([`${dir} 里没有 ${MANIFEST_FILE}`], '不是插件目录');
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(file, 'utf8')) as unknown;
+  } catch (error) {
+    throw new PluginError([`${MANIFEST_FILE} 不是合法的 JSON：${error instanceof Error ? error.message : String(error)}`]);
+  }
+  return validateManifest(raw, dir);
+}
+
+/** 插件在 agent 里的工具名：<插件 id 的 - 换成 _>__<工具名>（字母数字下划线，≤ 62 字符）。 */
+export function agentToolName(plugin: string, tool: string): string {
+  return `${plugin.replace(/-/g, '_')}__${tool}`;
+}
+
+export interface PluginFile {
+  /** 相对路径（/ 分隔）。 */
+  path: string;
+  size: number;
+  sha256: string;
+}
+
+/** 插件目录的文件清单与内容哈希（同步到执行节点时按哈希区分版本；跳过 .git、node_modules、__pycache__ 等）。 */
+export function pluginFiles(dir: string): { hash: string; files: PluginFile[]; bytes: number } {
+  const root = resolve(dir);
+  const files: PluginFile[] = [];
+  let bytes = 0;
+  const walk = (abs: string): void => {
+    for (const d of readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (SKIP.has(d.name) || d.name.endsWith('.pyc')) continue;
+      const p = join(abs, d.name);
+      if (d.isDirectory()) walk(p);
+      else if (d.isFile()) {
+        const data = readFileSync(p);
+        bytes += data.length;
+        if (bytes > MAX_PLUGIN_BYTES) throw new PluginError([`插件目录超过 ${MAX_PLUGIN_BYTES / 1024 / 1024} MB`], '插件太大');
+        files.push({ path: relative(root, p).split(sep).join('/'), size: data.length, sha256: createHash('sha256').update(data).digest('hex') });
+        if (files.length > MAX_PLUGIN_FILES) throw new PluginError([`插件目录超过 ${MAX_PLUGIN_FILES} 个文件`], '插件太大');
+      }
+      // 符号链接与其他类型：不同步
+    }
+  };
+  walk(root);
+  return { hash: filesHash(files), files, bytes };
+}
+
+/** 文件清单的哈希（hub 与 exec 用同一算法核对）。 */
+export function filesHash(files: readonly { path: string; sha256: string }[]): string {
+  const h = createHash('sha256');
+  for (const f of [...files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) h.update(`${f.path}\0${f.sha256}\n`);
+  return h.digest('hex').slice(0, 24);
+}
+
+/** 技能文档的显示名：文件名去掉扩展名。 */
+export function skillTitle(file: string): string {
+  const base = file.split('/').pop() ?? file;
+  return base.replace(/\.(md|txt)$/i, '');
+}

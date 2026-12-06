@@ -591,6 +591,35 @@ test('workspace (W2): grants, tasks.watch, tasks.away, task conversation with ag
   await main.call('events.unsubscribe', { subscription: sub.subscription });
 });
 
+test('plugins (D44): list, install, get, enable, agent.wsInfo / wsSkill / wsAct plugin.tool, disable, remove', async () => {
+  const fixture = join(root, 'tests', 'fixtures', 'plugins', 'hello-calc');
+  await main.call('plugins.list');
+  const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId } });
+  const v = await main.call<{ id: string; builtin: boolean }>('plugins.install', { source: fixture });
+  assert.equal(v.builtin, false);
+  await main.waitNote((n) => n.method === 'changed' && n.params['kind'] === 'plugin' && n.params['id'] === 'hello-calc');
+  await main.call('plugins.get', { id: 'hello-calc' });
+  await main.callError('plugins.get', { id: 'nope' }, /没有插件 nope/);
+  const en = await main.call<{ settings: Record<string, unknown> }>('plugins.enable', { task: taskId, id: 'hello-calc', settings: { digits: 1 } });
+  assert.equal(en.settings['digits'], 1);
+  const host = await uiClient('contract-plugin-host');
+  await host.call('agent.hello', { host: 'contract-plugin-host', protocol: 1, version: 'test' });
+  const { token } = await host.call<{ token: number }>('agent.attach', {});
+  const info = await host.call<{ plugins?: { tools: { name: string }[] }[]; pluginPrompt?: string }>('agent.wsInfo', { token, task: taskId });
+  assert.equal(info.plugins?.[0]?.tools[0]?.name, 'hello_calc__compound');
+  assert.match(info.pluginPrompt ?? '', /HELLO-CALC-ALWAYS-MARKER/);
+  const skill = await host.call<{ text: string }>('agent.wsSkill', { token, task: taskId, plugin: 'hello-calc', file: 'skills/进阶.md' });
+  assert.match(skill.text, /HELLO-CALC-ON-DEMAND-MARKER/);
+  const ran = await host.call<{ status: string; result: { output: { sum: number } } }>('agent.wsAct', { token, task: taskId, action: { kind: 'plugin.tool', plugin: 'hello-calc', tool: 'stats', input: { values: [1, 2] } } });
+  assert.equal(ran.status, 'done');
+  assert.equal(ran.result.output.sum, 3);
+  host.close();
+  const off = await main.call<{ wasEnabled: boolean }>('plugins.disable', { task: taskId, id: 'hello-calc' });
+  assert.equal(off.wasEnabled, true);
+  await main.call('plugins.remove', { id: 'hello-calc' });
+  await main.call('events.unsubscribe', { subscription: sub.subscription });
+});
+
 test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
   // daemon.shutdown 放在最后：成功路径会关闭 daemon
   const last = await uiClient('contract-shutdown');

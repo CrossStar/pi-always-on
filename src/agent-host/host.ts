@@ -740,15 +740,127 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  const SkillParams = obj({
+    op: oneOf(['read', 'list'], { description: 'read：读一份插件技能文档；list：列出本工作区启用的插件与技能文档' }),
+    plugin: opt(str({ maxLength: 60, description: 'read：插件 id，例如 power-econ' })),
+    file: opt(str({ maxLength: 300, description: 'read：技能文档的路径（系统提示里列出的 file）' })),
+  });
+  const wsSkill = defineTool({
+    name: 'ws_skill',
+    description: '只读：读本工作区启用的插件里的技能文档（领域规则、任务模板、检查清单），或列出有哪些。系统提示里“按需读取”的文档在用到时先读。',
+    parameters: SkillParams,
+    replay: 'safe',
+    async execute(args, api) {
+      const task = wsTaskOf(api);
+      if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+      if (args.op === 'list') {
+        const info = await hub.wsInfo(task);
+        if (info.plugins === undefined || info.plugins.length === 0) return text('本工作区没有启用插件。');
+        const lines = info.plugins.flatMap((p) => [
+          `${p.name}（${p.id} ${p.version}）：工具 ${p.tools.map((t) => t.name).join('、') || '无'}`,
+          ...p.skills.map((s) => `  - file=${s.file}「${s.title}」${s.always ? '（常驻）' : ''}${s.when === undefined ? '' : `：${s.when}`}`),
+        ]);
+        return text(lines.join('\n'));
+      }
+      if (args.plugin === undefined || args.file === undefined) return text('read 需要 plugin 与 file。', true);
+      const r = await hub.wsSkill({ task, plugin: args.plugin, file: args.file });
+      return text(`--- ${r.plugin} / ${r.file}「${r.title}」${r.truncated ? '（已截断）' : ''} ---\n${r.text}`);
+    },
+  });
+
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
-  const wsOwnTools: ToolRegistration[] = [wsFiles, wsBatch, wsRun, wsTimer, wsWrite, wsArtifact, wsBrief] as unknown as ToolRegistration[];
+  const wsOwnTools: ToolRegistration[] = [wsFiles, wsBatch, wsRun, wsTimer, wsWrite, wsArtifact, wsBrief, wsSkill] as unknown as ToolRegistration[];
   const wsTools: ToolRegistration[] = [aoInspect as unknown as ToolRegistration, ...wsOwnTools];
 
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
   const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
   const ChatExt = defineExtension({ name: 'ao-chat', sections: [section('ao-chat', () => CHAT_SYSTEM_PROMPT)] });
   const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => WORKSPACE_SYSTEM_PROMPT)] });
+
+  // -------------------------------------------------------------------------------------------
+  // 插件工具（D44）：所有工作区见过的插件工具都登记在同一个扩展 ao-plugins 里（名字全局唯一：<插件>__<工具>），
+  // 每个工作区对话用 tools 过滤只开放自己启用的那些；是否启用、风险判定与运行都在 hub（agent.wsAct plugin.tool）。
+  // 插件说明与常驻技能文档是 ao-plugins 的提示段，按对话所属的工作区渲染。
+  type PluginInfo = NonNullable<Awaited<ReturnType<AgentHubApi['wsInfo']>>['plugins']>[number];
+  const pluginRegs = new Map<string, ToolRegistration>();
+  const pluginSigs = new Map<string, string>();
+  const pluginPrompts = new Map<string, string>();
+  /** 工作区 → 上次配置进对话的插件工具名（本进程内；重启后第一次唤醒会重新配置）。 */
+  const wsConfigured = new Map<string, string>();
+  let registryRef: ReturnType<typeof createRegistry> | undefined;
+  const PluginsSection = section('ao-plugins', (input) => {
+    const task = wsConv.get(Number(input.conversationId));
+    return task === undefined ? undefined : pluginPrompts.get(task);
+  });
+  let pluginsExt = defineExtension({ name: 'ao-plugins', tools: [], sections: [PluginsSection] });
+
+  const CITE_SCHEMA = {
+    type: 'object',
+    description: '只有用户本人刚刚明确要求了正是这件事时才填：引用他的消息',
+    properties: { message: { type: 'integer', description: '用户消息的 id' }, quote: { type: 'string', minLength: 2, maxLength: 400, description: '这条消息里要求这件事的原话' } },
+    required: ['message', 'quote'],
+  };
+
+  function renderPluginResult(r: WsActResult): string {
+    const res = r.result as { output?: unknown; durationMs?: number } | undefined;
+    const head = `${r.text}${r.via === undefined ? '' : `（依据：${r.via}${typeof res?.durationMs === 'number' ? `，用时 ${(res.durationMs / 1000).toFixed(1)} 秒` : ''}）`}`;
+    if (res === undefined || res.output === undefined) return head;
+    let out: string;
+    try {
+      out = JSON.stringify(res.output, null, 1);
+    } catch {
+      out = String(res.output);
+    }
+    return `${head}\n输出：\n${clip(out, 30_000)}`;
+  }
+
+  function pluginToolReg(p: PluginInfo, t: PluginInfo['tools'][number]): ToolRegistration {
+    const write = t.risk === 'write';
+    const props = (t.input['properties'] ?? {}) as Record<string, unknown>;
+    const parameters: Record<string, unknown> = write ? { ...t.input, properties: { ...props, _cite: CITE_SCHEMA } } : t.input;
+    return defineTool({
+      name: t.name,
+      description:
+        `【插件 ${p.name}】${t.title}：${t.description}` +
+        (write ? '（会改写工作区文件：用户不在且没有授权时变成审批；用户刚要求过就在 _cite 里引用他的原话）' : t.risk === 'compute' ? '（确定性计算，直接运行）' : '（只读）'),
+      parameters,
+      async execute(args, api) {
+        const task = wsTaskOf(api);
+        if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+        const { _cite, ...input } = (args ?? {}) as Record<string, unknown>;
+        const c = _cite as { message?: unknown; quote?: unknown } | undefined;
+        const cite: WsCite | undefined = write && c !== undefined && typeof c.message === 'number' && typeof c.quote === 'string' ? { message: c.message, quote: c.quote } : undefined;
+        const r = await hub.wsAct({ task, action: { kind: 'plugin.tool', plugin: p.id, tool: t.tool, input }, ...(cite === undefined ? {} : { cite }) });
+        return text(renderPluginResult(r), r.status === 'denied' || r.status === 'failed');
+      },
+    }) as unknown as ToolRegistration;
+  }
+
+  /** 把工作区启用的插件工具与提示配置进它的对话（每次唤醒时核对，变了才提交）。 */
+  async function syncPlugins(task: string, conv: Conversation, view: Awaited<ReturnType<AgentHubApi['wsInfo']>>): Promise<void> {
+    if (view.pluginPrompt === undefined) pluginPrompts.delete(task);
+    else pluginPrompts.set(task, view.pluginPrompt);
+    let changed = false;
+    for (const p of view.plugins ?? []) {
+      for (const t of p.tools) {
+        const sig = JSON.stringify([p.id, p.name, t.tool, t.title, t.description, t.risk, t.input]);
+        if (pluginSigs.get(t.name) === sig) continue;
+        pluginSigs.set(t.name, sig);
+        pluginRegs.set(t.name, pluginToolReg(p, t));
+        changed = true;
+      }
+    }
+    if (changed) {
+      pluginsExt = defineExtension({ name: 'ao-plugins', tools: [...pluginRegs.values()], sections: [PluginsSection] });
+      registryRef?.install(pluginsExt);
+    }
+    const names = (view.plugins ?? []).flatMap((p) => p.tools.map((t) => t.name));
+    const sig = JSON.stringify(names.map((n) => [n, pluginSigs.get(n)]));
+    if (wsConfigured.get(task) === sig) return;
+    await conv.configure({ extensions: [ToolsExt, WsExt, pluginsExt], tools: [...wsTools, ...names.map((n) => pluginRegs.get(n)!)] }, ctx);
+    wsConfigured.set(task, sig);
+  }
 
   const settings: HarnessSettings = {
     extensions: [ToolsExt],
@@ -879,7 +991,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         agent: {
           model: parseModel(choice.model),
           ...(choice.thinking === undefined ? {} : { thinkingLevel: choice.thinking as ModelThinkingLevel }),
-          extensions: [ToolsExt, WsExt],
+          extensions: [ToolsExt, WsExt, pluginsExt],
           tools: wsTools,
           instructions: `本对话属于工作区：${title}（${task}）。`,
           maxTurns: WS_MAX_TURNS,
@@ -1188,6 +1300,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       throw e;
     }
     const conv = await ensureWsConversation(task, view.title);
+    try {
+      await syncPlugins(task, conv, view);
+    } catch (e) {
+      // 插件工具配置不进去不影响这一轮的其他工具
+      noteError(e);
+    }
     const rec = wsRecs.get(task)!;
     const lines = await hub.wsMessages({ task, after: rec.lastMessage, limit: WS_CONTEXT_MESSAGES });
     const posts: WorkspacePost[] = events.map((e) => {
@@ -1307,10 +1425,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         storage = await openNodeSqliteStorage(join(config.storageDir, 'durable.sqlite'));
       }
       const registry = createRegistry();
+      registryRef = registry;
       registry.install(ToolsExt);
       registry.install(DutyExt);
       registry.install(ChatExt);
       registry.install(WsExt);
+      registry.install(pluginsExt);
       harness = await Harness.open(
         storage,
         {

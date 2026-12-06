@@ -109,6 +109,9 @@ class FakeAgentHubApi implements AgentHubApi {
   async wsArtifacts(): Promise<{ artifacts: never[] }> {
     return { artifacts: [] };
   }
+  async wsSkill(): Promise<never> {
+    throw new Error('not used');
+  }
 }
 
 let seq = 0;

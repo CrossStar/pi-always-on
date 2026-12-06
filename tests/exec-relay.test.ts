@@ -8,7 +8,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +28,7 @@ import { unzip } from '../src/kernel/hub/office/zip.ts';
 import { MAX_FILE_BYTES } from '../src/kernel/hub/artifacts.ts';
 import { readProjectFileBase64 } from '../src/packs/research/exec/files.ts';
 import { ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
+import { findUv } from '../src/kernel/plugins/runtime.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 type Rec = Record<string, unknown>;
@@ -246,6 +247,35 @@ test('file artifacts over the relay: a 5 MB file on the computer (chunked frames
   assert.equal((d.result as Rec)['path'], '输出/电脑上的报告.docx');
   assert.ok(unzip(readFileSync(join(pcDir, '输出', '电脑上的报告.docx'))).has('word/document.xml'));
   assert.ok(!relay.frames.some((f) => f.includes('电脑上的报告')), 'the relay only sees ciphertext');
+});
+
+test('plugins over the relay (D44): the hub syncs the plugin to the computer by hash (chunked frames) and its tools run there, in the workspace folder', async () => {
+  const h = hub.hub!;
+  // 示例插件加一份 300 KB 的数据文件：上传时超过单帧，经分段传输
+  const src = join(mkdtempSync(join(tmpdir(), 'ao-t3-plugin-')), 'hello-calc');
+  cpSync(join(root, 'tests', 'fixtures', 'plugins', 'hello-calc'), src, { recursive: true });
+  mkdirSync(join(src, 'data'));
+  const big = randomBytes(300 * 1024).toString('hex');
+  writeFileSync(join(src, 'data', 'big.txt'), big);
+  await client.call('plugins.install', { source: src });
+  await client.call('plugins.enable', { task, id: 'hello-calc', settings: { digits: 1 } });
+  assert.equal(h.workspaceExec(task), 'pc');
+  const r = await h.workspace.act(task, { kind: 'plugin.tool', plugin: 'hello-calc', tool: 'stats', input: { values: [2, 4] } }, undefined);
+  assert.equal(r.status, 'done', r.text);
+  const out = (r.result as { output: Rec }).output;
+  assert.equal(out['mean'], 3);
+  assert.deepEqual(out['settings'], { digits: 1, currency: 'CNY' });
+  const dir = String(out['pluginDir']);
+  assert.ok(dir.startsWith(join(pcHome, 'plugins', 'hello-calc')), `synced under the computer's home: ${dir}`);
+  assert.equal(readFileSync(join(dir, 'data', 'big.txt'), 'utf8'), big);
+  assert.ok(pcLog.some((l) => l.includes('[plugins] hello-calc') && l.includes('installed under')));
+  if (findUv(pcHome, process.env) !== undefined) {
+    const py = await h.workspace.act(task, { kind: 'plugin.tool', plugin: 'hello-calc', tool: 'compound', input: { principal: 100, rate: 0.1, years: 1 } }, undefined);
+    assert.equal(py.status, 'done', py.text);
+    assert.equal((py.result as { output: Rec }).output['amount'], 110);
+    assert.equal((py.result as { output: Rec }).output['cwd'], pcDir);
+  }
+  await client.call('plugins.disable', { task, id: 'hello-calc' });
 });
 
 test('offline: dispatches queue (run.submit, docs batch, workspace action, command timer), dispatched with a note when the computer is back', async () => {
