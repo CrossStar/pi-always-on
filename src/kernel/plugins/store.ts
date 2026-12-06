@@ -23,8 +23,10 @@ import {
   settingValueProblem,
   skillTitle,
   type PluginFile,
+  type PluginGate,
   type PluginManifest,
   type PluginTool,
+  type PluginTrigger,
   type ToolRisk,
 } from './manifest.ts';
 import type { ToolRunResult } from './runtime.ts';
@@ -461,6 +463,28 @@ export class PluginStore {
     }
     if (onDemand.length > 0) lines.push('', '按需读取的技能文档（需要时用 ws_skill read，给 plugin 与 file）：', ...onDemand);
     return { plugins, prompt: lines.join('\n') };
+  }
+
+  /** 工作区启用的插件声明的交付关卡（C6）。 */
+  gatesFor(task: string): { plugin: string; pluginName: string; gate: PluginGate }[] {
+    this.ensureDefaults(task);
+    return this.enabledFor(task).flatMap(({ id }) => {
+      const m = this.#require(id).manifest;
+      return (m.gates ?? []).map((gate) => ({ plugin: m.id, pluginName: m.name, gate }));
+    });
+  }
+
+  /** 工作区启用的插件声明的触发器（C8）。 */
+  triggersFor(task: string): { plugin: string; trigger: PluginTrigger }[] {
+    return this.enabledFor(task).flatMap(({ id }) => {
+      const m = this.#require(id).manifest;
+      return (m.triggers ?? []).map((trigger) => ({ plugin: m.id, trigger }));
+    });
+  }
+
+  /** 插件里的文字文件（清单里声明过的路径，例如 llm 关卡的检查清单）。 */
+  readText(plugin: string, file: string): string {
+    return this.#readSkill(this.#require(plugin), file);
   }
 
   /** ws_skill read：只读本工作区启用的插件里清单声明过的技能文档。 */

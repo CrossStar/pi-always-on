@@ -4,7 +4,7 @@
 // 预期内的失败（不存在、越界、是目录…）以 { ok: false, code, message } 返回，便于 agent 宿主映射成 FileError。
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
@@ -319,6 +319,57 @@ export function fsFind(p: { path?: unknown; roots?: unknown; pattern?: unknown; 
   });
 }
 
+/** 超过这个大小的文件不算内容哈希，只看大小与修改时间。 */
+const SNAPSHOT_HASH_MAX = 64 * 1024 * 1024;
+
+/**
+ * 文件快照（触发器监测文件夹，P3 C8）：path 下与 pattern 匹配的文件的大小、修改时间与内容哈希（sha256 前 32 位）。
+ * known 是上次的快照：大小与修改时间都没变的文件沿用上次的哈希，不再读内容。
+ */
+export function fsSnapshot(p: { path?: unknown; roots?: unknown; pattern?: unknown; limit?: unknown; known?: unknown }): Record<string, unknown> | FsFail {
+  if (typeof p.pattern !== 'string' || p.pattern.length === 0) return fsFail('invalid', 'pattern is required');
+  const match = globMatcher(p.pattern);
+  const limit = num(p.limit, 500, 1, 5_000);
+  const known = (typeof p.known === 'object' && p.known !== null ? p.known : {}) as Record<string, { size?: number; mtimeMs?: number; hash?: string }>;
+  return guard(p.path, p.roots, (abs) => {
+    if (!statSync(abs).isDirectory()) return fsFail('not_directory', `${abs} is not a directory`);
+    const files: { path: string; size: number; mtimeMs: number; hash?: string }[] = [];
+    const it = walk(abs, { gitignore: false, deadline: Date.now() + WALK_MAX_MS, max: WALK_MAX_ENTRIES });
+    let truncated = false;
+    for (;;) {
+      const n = it.next();
+      if (n.done === true) {
+        truncated = n.value.truncated;
+        break;
+      }
+      if (n.value.isDir || !match(n.value.rel)) continue;
+      let st: Stats;
+      try {
+        st = lstatSync(join(abs, n.value.rel)); // 不跟随符号链接（可能指向文件夹外）
+      } catch {
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const f: { path: string; size: number; mtimeMs: number; hash?: string } = { path: n.value.rel, size: st.size, mtimeMs: Math.trunc(st.mtimeMs) };
+      const prev = known[n.value.rel];
+      if (prev !== undefined && prev.size === f.size && prev.mtimeMs === f.mtimeMs && typeof prev.hash === 'string') f.hash = prev.hash;
+      else if (st.size <= SNAPSHOT_HASH_MAX) {
+        try {
+          f.hash = createHash('sha256').update(readFileSync(join(abs, n.value.rel))).digest('hex').slice(0, 32);
+        } catch {
+          // 读不了（正在写、没有权限）：只看大小与时间
+        }
+      }
+      files.push(f);
+      if (files.length >= limit) {
+        truncated = true;
+        break;
+      }
+    }
+    return { ok: true, path: abs, files, truncated };
+  });
+}
+
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -578,6 +629,7 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
   h.set('exec.agent.fs.mkdir', (p) => fsMkdir((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.list', (p) => fsList((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.find', (p) => fsFind((p ?? {}) as Record<string, unknown>));
+  h.set('exec.agent.fs.snapshot', (p) => fsSnapshot((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.grep', (p) => fsGrep((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.shell.start', (p) => shells.start((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.shell.poll', (p) => shells.poll((p ?? {}) as Record<string, unknown>));

@@ -248,6 +248,12 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     if (host === undefined) throw new Error(`agent host ${api.host} is not running (${state})`);
     return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? '')) };
   });
+  // 交付关卡的清单检查（P3 C6）：用 agent 的模型做一次性补全
+  api.serve('host.complete', async (p) => {
+    const q = (p ?? {}) as { system?: string; user?: string };
+    if (host === undefined) throw new Error(`agent host ${api.host} is not running (${state})`);
+    return { text: await host.complete({ system: String(q.system ?? ''), user: String(q.user ?? '') }) };
+  });
   api.serve('host.doctor', async (p) => {
     const q = (p ?? {}) as { hubTime?: number; probe?: boolean; models?: string[] };
     const models = q.models ?? [o.config?.models.default.model, ...Object.values(o.config?.models.roles ?? {}).map((c) => c?.model)].filter((m): m is string => typeof m === 'string');

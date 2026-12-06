@@ -64,6 +64,10 @@ export const HUB_MIGRATIONS: readonly string[] = [
   `ALTER TABLE tasks ADD COLUMN exec TEXT;`,
   // D43：file 类产出的文件字节（每版不超过 8 MB；列表不读这一列）
   `ALTER TABLE artifacts ADD COLUMN data BLOB;`,
+  // P3 C6：交付状态与关卡报告（每个版本）。旧行 status 为 NULL，视为已交付；新版本写 'draft'
+  `ALTER TABLE artifacts ADD COLUMN status TEXT;
+   ALTER TABLE artifacts ADD COLUMN gates TEXT;
+   ALTER TABLE artifacts ADD COLUMN delivery TEXT;`,
 ];
 
 export interface Task {
@@ -423,6 +427,11 @@ export class HubStore {
 
   pendingCount(consumer: string): number {
     return (this.#st.get("SELECT count(*) AS c FROM deliveries WHERE consumer = ? AND status IN ('pending','claimed')").get(consumer) as { c: number }).c;
+  }
+
+  /** 事件对某个消费者还没处理完（待认领或已认领未确认）。 */
+  deliveryPending(eventId: string, consumer: string): boolean {
+    return this.#st.get("SELECT 1 FROM deliveries WHERE event_id = ? AND consumer = ? AND status IN ('pending','claimed')").get(eventId, consumer) !== undefined;
   }
 
   /** 只转移 owner 为指定值的事件（agent 队列是所有任务共享的）。 */

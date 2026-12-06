@@ -1,0 +1,35 @@
+{
+  "id": "gate-demo",
+  "name": "关卡示例",
+  "version": "0.1.0",
+  "description": "测试用插件（P3）：估算漏项检查（工具关卡）、报告清单检查（模型关卡）、设备价格阈值监测（工具触发器）、评审意见放入（文件触发器）。",
+  "skills": [{ "file": "skills/报告检查清单.md", "when": "交付报告前" }],
+  "tools": [
+    {
+      "name": "check_omissions",
+      "title": "估算漏项检查",
+      "description": "检查估算表是否包含必备的费用项（送出工程、储能、征地）。输入 { artifact }，输出 { passed, items }。",
+      "run": { "node": "tools/check_omissions.mjs" },
+      "input": { "type": "object", "properties": { "artifact": { "type": "object" }, "workspace": { "type": "object" }, "gate": { "type": "object" } } },
+      "risk": "read"
+    },
+    {
+      "name": "price_watch",
+      "title": "设备价格监测",
+      "description": "读 价格库/price.json 的组件单价，与上次相比变化超过 settings.threshold（默认 5%）时报告变化。",
+      "run": { "node": "tools/price_watch.mjs" },
+      "input": { "type": "object", "properties": { "trigger": { "type": "object" }, "previous": {}, "workspace": { "type": "object" } } },
+      "risk": "compute"
+    }
+  ],
+  "gates": [
+    { "id": "omissions", "title": "估算漏项", "on": ["deliver:table", "deliver:estimate"], "check": { "tool": "check_omissions" }, "block": true, "description": "送出、储能、征地三项必须出现在估算表里" },
+    { "id": "report", "title": "报告清单", "on": "deliver:doc", "check": { "llm": "skills/报告检查清单.md" }, "block": true },
+    { "id": "advice", "title": "格式建议", "on": "deliver:estimate", "check": { "tool": "check_omissions" }, "block": false }
+  ],
+  "triggers": [
+    { "id": "price", "title": "设备价格变化", "watch": { "tool": "price_watch", "every": "1h" }, "say": "设备价格库变化超过阈值：按新价格重算估算，并说明影响。" },
+    { "id": "reviews", "title": "评审意见放入", "watch": { "glob": "评审意见/*.docx" }, "say": "逐条按评审意见修改报告，列出修改位置。" }
+  ],
+  "settings": [{ "key": "threshold", "title": "价格变化阈值（比例）", "type": "number", "default": 0.05 }]
+}

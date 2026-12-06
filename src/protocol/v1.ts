@@ -51,7 +51,7 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact', 'plugin'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'extension', 'artifact', 'plugin', 'rule', 'trigger'] as const);
 /** 审批超时策略（W2）。 */
 export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
@@ -499,6 +499,17 @@ export const TableData = Type.Object({
   /** 与 rows 平行的单元格来源：第 i 项为第 i 行 { 列 key: CellSource }，没有来源的行为 null（D45，可选）。 */
   sources: Opt(Type.Array(Nullable(Type.Record(Type.String(), CellSource)))),
 });
+/** 交付关卡的检查结果（P3 C6）：每道关卡一项，items 为逐项结论（passed null = 无法判断）。 */
+export const GateResult = Type.Object({
+  gateId: Str,
+  plugin: Str,
+  title: Str,
+  block: Bool,
+  passed: Bool,
+  items: Type.Array(Type.Object({ id: Str, title: Str, passed: Nullable(Bool), detail: Opt(Str), evidence: Opt(Str) })),
+  error: Opt(Str),
+  at: Ms,
+});
 export const Artifact = Type.Object({
   id: Str,
   type: ArtifactType,
@@ -513,6 +524,68 @@ export const Artifact = Type.Object({
   batch: Opt(Str),
   file: Opt(FileData),
   createdAt: Ms,
+  /** 这个版本的交付状态（P3 C6）：新版本为 draft；关卡之前就有的产出为 delivered。 */
+  status: Lits(['draft', 'delivered'] as const),
+  /** 最近一次关卡检查的完整报告（只在 artifacts.get 里）。 */
+  gates: Opt(Type.Array(GateResult)),
+  /** 关卡摘要（徽标）：全部通过、不通过的关卡数、其中拦截的数。 */
+  gate: Opt(Type.Object({ passed: Bool, failed: Int, blocked: Int, at: Ms })),
+  /** 交付记录：overridden 表示关卡不通过、由用户“仍然交付”。 */
+  delivery: Opt(Type.Object({ at: Ms, by: Str, overridden: Opt(Bool), tags: Opt(StrList) })),
+});
+/** artifacts.deliver 的结果。 */
+export const DeliverResult = Type.Object({
+  id: Str,
+  version: Int,
+  title: Str,
+  delivered: Bool,
+  already: Opt(Bool),
+  overridden: Opt(Bool),
+  passed: Bool,
+  gates: Type.Array(GateResult),
+  blocking: StrList,
+  approval: Opt(Str),
+});
+
+/** 工作规则（P3 C7）。task 为 null 表示所有工作区（带 plugin 时：启用了该插件的工作区）。 */
+export const Rule = Type.Object({
+  id: Str,
+  task: Nullable(Str),
+  plugin: Opt(Str),
+  text: Str,
+  scope: Opt(Str),
+  reason: Opt(Str),
+  source: Type.Object({ kind: Lits(['conversation', 'demonstration', 'manual'] as const), messageId: Opt(Int) }),
+  status: Lits(['proposed', 'active', 'disabled', 'rejected'] as const),
+  createdAt: Ms,
+  updatedAt: Ms,
+  createdBy: Str,
+  approval: Opt(Str),
+});
+
+/** 触发器（P3 C8）：watch 为 { glob } / { tool } / { url }，可带 every。 */
+export const Trigger = Type.Object({
+  id: Str,
+  task: Str,
+  plugin: Opt(Str),
+  declId: Opt(Str),
+  title: Str,
+  kind: Lits(['glob', 'tool', 'url'] as const),
+  watch: Type.Union([
+    Type.Object({ glob: Str, every: Opt(Str) }),
+    Type.Object({ tool: Str, every: Opt(Str) }),
+    Type.Object({ url: Str, every: Opt(Str) }),
+  ]),
+  say: Str,
+  everyMs: Int,
+  status: Lits(['active', 'paused'] as const),
+  createdBy: Str,
+  createdAt: Ms,
+  updatedAt: Ms,
+  lastCheckAt: Opt(Ms),
+  lastFiredAt: Opt(Ms),
+  lastError: Opt(Str),
+  fires: Int,
 });
 
 // 工作区（W3）
@@ -544,6 +617,8 @@ const WorkspaceInfo = Type.Object({
   ),
   /** 插件说明与常驻技能文档（进系统提示，总长 ≤ 12000 字符）。 */
   pluginPrompt: Opt(Str),
+  /** 生效的工作规则（P3 C7，进系统提示，总长 ≤ 4000 字符）。 */
+  rulesPrompt: Opt(Str),
 });
 const Command = Type.Union([Str, StrList]);
 const WsAction = Type.Union([
@@ -576,6 +651,9 @@ const WsAction = Type.Union([
     path: Opt(Str),
     filename: Opt(Str),
     note: Opt(Str),
+    /** 做完直接交付（先过检查关卡，P3 C6）。 */
+    deliver: Opt(Bool),
+    tags: Opt(StrList),
   }),
   Type.Object({
     kind: Type.Literal('artifact.update'),
@@ -590,9 +668,18 @@ const WsAction = Type.Union([
     slides: Opt(Type.Unknown()),
     path: Opt(Str),
     note: Opt(Str),
+    deliver: Opt(Bool),
+    tags: Opt(StrList),
   }),
+  Type.Object({ kind: Type.Literal('artifact.deliver'), id: Str, tags: Opt(StrList) }),
   Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
   Type.Object({ kind: Type.Literal('plugin.tool'), plugin: Str, tool: Str, input: OpenObject }),
+  // 规则记忆与触发器（P3 C7、C8）
+  Type.Object({ kind: Type.Literal('rule.propose'), text: Str, scope: Opt(Str), reason: Str, source: Opt(Lits(['conversation', 'demonstration'] as const)), message: Opt(Int) }),
+  Type.Object({ kind: Type.Literal('rule.list') }),
+  Type.Object({ kind: Type.Literal('trigger.create'), title: Str, watch: OpenObject, say: Str }),
+  Type.Object({ kind: Type.Literal('trigger.list') }),
+  Type.Object({ kind: Type.Literal('trigger.remove'), id: Str }),
 ]);
 /** 工作区 agent 的模型（D46）。 */
 export const ThinkingLevel = Lits(['off', 'minimal', 'low', 'medium', 'high'] as const);
@@ -872,7 +959,28 @@ export const METHODS = {
     Type.Array(Artifact),
     '任务的产出（V3）：每个取最新版本，按最近更新倒序；不带 content / chart / table 与 file.data（用 artifacts.get 取）。产出新建或更新时推送 changed { kind: "artifact", id }',
   ),
-  'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本。file 类带 file.data（文件字节的 base64，每版不超过 8 MB）'),
+  'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本。file 类带 file.data（文件字节的 base64，每版不超过 8 MB）；gates 为这个版本最近一次关卡检查的报告'),
+  'artifacts.deliver': m(
+    Type.Object({ id: Str, override: Opt(Bool), tags: Opt(StrList) }),
+    DeliverResult,
+    '交付最新版本（P3 C6，本人级）：先跑本工作区启用的插件里匹配的关卡（on 为 deliver 或 deliver:<类型 / 扩展名 / 标签>）；拦截的关卡不通过时不交付，override: true 为“仍然交付”（记 overridden）。对话里记一张 gate 卡片，推送 changed { kind: "artifact" }',
+  ),
+  // 规则记忆（P3 C7）：list / answer / update（停用）手机也可；create、改文字、重新启用、remove 只限本人级
+  'rules.list': m(Type.Object({ task: Opt(Str) }), Type.Array(Rule), '给了 task：这个工作区看得到的规则（本工作区的、全局的、启用插件的）；不给：全部'),
+  'rules.answer': m(Type.Object({ id: Str, accept: Bool, text: Opt(Str) }), Rule, '回答 agent 的规则提议（可改写文字后接受）；与对应的审批卡同步'),
+  'rules.update': m(Type.Object({ id: Str, text: Opt(Str), status: Opt(Lits(['active', 'disabled'] as const)), scope: Opt(Nullable(Str)) }), Rule, '停用任何设备都可以；改文字、改范围、重新启用只限本人级'),
+  'rules.create': m(Type.Object({ task: Opt(Nullable(Str)), text: Str, scope: Opt(Str), plugin: Opt(Str) }), Rule, '手动新建一条生效的规则（task 省略或 null 为所有工作区）'),
+  'rules.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Bool, id: Str })),
+  // 监测与触发（P3 C8）：list / pause / resume 手机也可；create / remove 只限本人级（插件声明的只能暂停）
+  'triggers.list': m(Type.Object({ task: Opt(Str) }), Type.Array(Trigger)),
+  'triggers.create': m(
+    Type.Object({ task: Opt(Str), title: Str, watch: OpenObject, say: Str }),
+    Trigger,
+    'watch：{ glob: "评审意见/*.docx" }（文件新增 / 修改 / 删除）、{ url, every? }（网页，至少 1h）、{ tool: "<插件>__<工具>", every? }（插件检查工具返回 { changed, summary, data? }）',
+  ),
+  'triggers.remove': m(Type.Object({ id: Str }), Type.Object({ ok: Bool, id: Str })),
+  'triggers.pause': m(Type.Object({ id: Str }), Trigger),
+  'triggers.resume': m(Type.Object({ id: Str }), Trigger),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
   // 工作区 agent 的模型（D46，本人级：手机不能调用）
   'agent.model.get': m(Empty, AgentModelInfo, '工作区 agent 用的模型：inherited 为 true 时沿用 docs 模型；thinkingAuto 为 true 时 thinking 是默认值（推理模型 medium，其余 off）；legacy 表示 config.json 里有 hub.agent.models，这里改不了'),
@@ -1175,7 +1283,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo, DocsProvider, ModelApi,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
-  ArtifactType, ChartSpec, CellSource, TableData, FileData, Artifact,
+  ArtifactType, ChartSpec, CellSource, TableData, FileData, GateResult, Artifact, DeliverResult, Rule, Trigger,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

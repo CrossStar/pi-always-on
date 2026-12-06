@@ -25,6 +25,10 @@ import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.t
 import { PluginStore } from '../plugins/store.ts';
 import { PluginError } from '../plugins/manifest.ts';
 import { SHELL_ACTION, WorkspaceTools, type AgentToolsConfig } from './agent-tools.ts';
+import { DELIVER_ACTION, DeliveryGates } from './gates.ts';
+import { RuleError, RuleStore, ruleText, type Rule, type RuleStatus } from './rules.ts';
+import { TriggerEngine, TriggerError, type TriggerConfig } from './triggers.ts';
+import { RULE_ACCEPT } from './interfaces.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -65,6 +69,8 @@ export interface HubConfig {
   /** web_search / web_fetch 用的 fetch（走出站代理）与是否经代理；省略时直连。 */
   webFetch?: typeof fetch;
   webProxied?: (url: string) => boolean;
+  /** 监测与触发（P3 C8）：文件轮询间隔、网址与工具的最小 / 默认间隔。 */
+  triggers?: TriggerConfig;
   /** 会话离线多久后，它负责的事件转给 agent（毫秒）。 */
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
@@ -138,6 +144,12 @@ export class HubService implements WorkspaceHub {
   readonly extensions: Extensions;
   /** 插件（D44）：安装、按工作区启用、同步到执行节点并运行工具。 */
   readonly plugins: PluginStore;
+  /** 交付前检查关卡（P3 C6）。 */
+  readonly gates: DeliveryGates;
+  /** 规则记忆（P3 C7）。 */
+  readonly rules: RuleStore;
+  /** 监测与触发（P3 C8）。 */
+  readonly triggers: TriggerEngine;
   #timer: NodeJS.Timeout | undefined;
 
   constructor(config: HubConfig) {
@@ -200,6 +212,51 @@ export class HubService implements WorkspaceHub {
       },
       config.agentAutoWakeCap === undefined ? {} : { cap: config.agentAutoWakeCap },
     );
+    this.gates = new DeliveryGates({
+      store: this.store,
+      artifacts: this.artifacts,
+      plugins: this.plugins,
+      workspaceExec: (task) => this.workspaceExec(task),
+      userPresent: (task) => this.userPresent(task),
+      say: (task, role, text, card) => this.say(task, role, text, card),
+      notify: (m) => this.notify(m),
+      requestOps: (req) => this.requestOps(req),
+      complete: async (req) => {
+        const c = this.agent?.complete;
+        if (c === undefined) throw new Error('没有可用的模型做清单检查（后台 agent 未启用）');
+        return c.call(this.agent, req);
+      },
+      changed: (id) => this.feed.changed('artifact', id),
+    });
+    this.rules = new RuleStore(this.store.db);
+    this.triggers = new TriggerEngine(
+      {
+        store: this.store,
+        plugins: this.plugins,
+        workspaceExec: (task) => this.workspaceExec(task),
+        execOffline: (exec) => this.execOffline(exec),
+        callExec: (exec, method, params, timeoutMs) => this.callExec(exec, method, params, timeoutMs),
+        say: (task, role, text, card) => this.say(task, role, text, card),
+        notify: (m) => this.notify(m),
+        changed: (id) => this.feed.changed('trigger', id),
+        wake: (task, notice, key) => this.agentWake.wakeFor(task, notice, key),
+        wakePending: (event) => this.store.deliveryPending(event, 'agent'),
+        web: () => ({ cfg: this.config.agentTools?.()?.web ?? {}, deps: { fetch: this.config.webFetch ?? fetch, ...(this.config.webProxied === undefined ? {} : { proxied: this.config.webProxied }) } }),
+        log: (line) => this.#log(line),
+      },
+      () => this.config.triggers ?? {},
+    );
+    // 规则提议被拒绝或过期：标记为 rejected（接受由 executeAction rule.accept 处理）
+    this.signals.on('approval.answered', (a: { id: string; status: string }) => {
+      if (a.status === 'approved') return;
+      const ap = this.store.approval(a.id);
+      if (ap?.action['type'] !== RULE_ACCEPT) return;
+      const rule = this.rules.get(String(ap.action['rule']));
+      if (rule === undefined || rule.status !== 'proposed') return;
+      this.rules.update(rule.id, { status: 'rejected', approval: null });
+      if (rule.task !== null) this.say(rule.task, 'system', `没有采用规则：${rule.text}`, { type: 'rule', rule: rule.id, status: 'rejected', text: rule.text });
+      this.feed.changed('rule', rule.id);
+    });
     for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open, config.execKinds?.[name] ?? (name === config.localExec ? 'local' : 'ssh'));
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
@@ -719,6 +776,12 @@ export class HubService implements WorkspaceHub {
         this.#log(`[pack] ${pack.name} tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
+    // 监测与触发（C8）：到点的触发器各检查一次（不等结果）
+    try {
+      this.triggers.tick(now);
+    } catch (error) {
+      this.#log(`[trigger] tick failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
     await this.#dispatch(now);
   }
 
@@ -943,6 +1006,8 @@ export class HubService implements WorkspaceHub {
     if (action['type'] === 'timer.create') return { action: 'timer.create' };
     if (action['type'] === 'plugin.tool') return { action: 'plugin.write', facts: { plugin: action['plugin'], tool: action['tool'] } };
     if (action['type'] === 'grant.create' || action['type'] === 'timer.cancel') return undefined;
+    // 交付放行与规则生效总是问用户，不用授权自动批准
+    if (action['type'] === DELIVER_ACTION || action['type'] === RULE_ACCEPT) return undefined;
     if (action['type'] === SHELL_ACTION) return { action: 'shell.risky' };
     for (const pack of this.#packs) {
       try {
@@ -1313,6 +1378,35 @@ export class HubService implements WorkspaceHub {
             cwd: String(action['cwd']),
           }),
         );
+      case DELIVER_ACTION: {
+        // 交付（C6）：agent 交付时跑关卡，被拦下就发“仍然交付”的审批；审批通过时（override）沿用那份报告、记为放行
+        const override = action['override'] === true;
+        return this.gates.deliver(String(action['ws']), String(action['id']), {
+          by: override ? 'approval' : 'agent',
+          ...(override ? { override: true, reuseReport: true, ...(typeof action['version'] === 'number' ? { version: action['version'] } : {}) } : { askOverride: true }),
+          ...(Array.isArray(action['tags']) ? { tags: action['tags'] as string[] } : {}),
+        });
+      }
+      case 'rule.propose':
+        return this.#proposeRule(action);
+      case RULE_ACCEPT: {
+        const rule = this.rules.get(String(action['rule']));
+        if (rule === undefined) throw new Error(`rule ${String(action['rule'])} no longer exists`);
+        if (rule.status !== 'proposed') return { id: rule.id, status: rule.status };
+        const r = this.rules.update(rule.id, { status: 'active', approval: null });
+        this.#ruleChanged(r, `工作规则已生效：${r.text}`);
+        return { id: r.id, status: r.status, text: r.text };
+      }
+      case 'rule.list': {
+        const task = String(action['ws']);
+        return { rules: this.rules.list({ task, enabledPlugins: this.plugins.enabledFor(task).map((p) => p.id) }).filter((r) => r.status !== 'rejected') };
+      }
+      case 'trigger.create':
+        return this.#trigger(() => this.triggers.create(String(action['ws']), { title: action['title'], watch: action['watch'], say: action['say'] }, 'agent'));
+      case 'trigger.list':
+        return { triggers: this.triggers.list(String(action['ws'])) };
+      case 'trigger.remove':
+        return this.#trigger(() => this.triggers.remove(String(action['id'])));
       default:
         break;
     }
@@ -1335,6 +1429,68 @@ export class HubService implements WorkspaceHub {
   /** 用户此刻在场：任务主驾驶在场，或有图形客户端在前台。 */
   userPresent(task: string): boolean {
     return this.presenceOf(task) === 'present' || this.#uiPresent();
+  }
+
+  /** 工作区的生效规则在系统提示里的一段（C7）。 */
+  rulesPrompt(task: string): string | undefined {
+    return this.rules.prompt(task, this.plugins.enabledFor(task).map((p) => p.id));
+  }
+
+  /** 触发器属于哪个工作区（C8）。 */
+  triggerTask(id: string): string | undefined {
+    return this.triggers.get(id)?.task;
+  }
+
+  /** agent 提议一条规则：存为 proposed，发一张运维审批（手机能批），对话里记一张 rule 卡片。 */
+  #proposeRule(action: Record<string, unknown>): Record<string, unknown> {
+    const task = String(action['ws']);
+    const t = this.store.task(task);
+    if (t === undefined) throw new Error(`unknown task ${task}`);
+    const text = ruleText(action['text']);
+    const same = this.rules.list({ task, enabledPlugins: this.plugins.enabledFor(task).map((p) => p.id) }).find((r) => r.text === text && (r.status === 'active' || r.status === 'proposed'));
+    if (same !== undefined) return { id: same.id, status: same.status, note: same.status === 'active' ? '已有同样的生效规则' : '同样的规则已经在等用户确认' };
+    const scope = typeof action['scope'] === 'string' ? action['scope'] : undefined;
+    const reason = typeof action['reason'] === 'string' ? action['reason'] : undefined;
+    const rule = this.rules.create({
+      task,
+      text,
+      scope,
+      reason,
+      source: { kind: action['source'] === 'demonstration' ? 'demonstration' : 'conversation', ...(typeof action['message'] === 'number' ? { messageId: action['message'] } : {}) },
+      status: 'proposed',
+      createdBy: 'agent',
+    });
+    const r = this.requestOps({
+      kind: 'ops',
+      risk: 'reversible',
+      title: `新的工作规则：${text.length > 80 ? `${text.slice(0, 80)}…` : text}`,
+      action: { type: RULE_ACCEPT, ws: task, rule: rule.id, text },
+      evidence: [text, ...(scope === undefined ? [] : [`适用范围：${scope}`]), ...(reason === undefined ? [] : [`理由：${reason}`])],
+      requestedBy: 'agent',
+      owner: task,
+      user: t.user,
+      ttlMs: 7 * 86_400_000,
+    });
+    const saved = this.rules.update(rule.id, { approval: r.approval.id });
+    this.say(task, 'agent', `提议了一条工作规则（等你确认）：${text}`, { type: 'rule', rule: rule.id, status: 'proposed', text, ...(scope === undefined ? {} : { scope }), ...(reason === undefined ? {} : { reason }), approval: r.approval.id });
+    this.feed.changed('rule', rule.id);
+    return { id: saved.id, status: saved.status, approval: r.approval.id, note: '已发给用户确认；确认后进入你的系统提示（下一轮起生效），不用再提议。' };
+  }
+
+  /** 规则状态变了：对话里记一张 rule 卡片（属于某个工作区时）并推送 changed。 */
+  #ruleChanged(r: Rule, text: string): void {
+    if (r.task !== null) this.say(r.task, 'system', text, { type: 'rule', rule: r.id, status: r.status, text: r.text, ...(r.scope === undefined ? {} : { scope: r.scope }) });
+    this.feed.changed('rule', r.id);
+  }
+
+  /** 触发器与规则的参数错误转成 -32602。 */
+  #trigger<T>(fn: () => T): T {
+    try {
+      return fn();
+    } catch (error) {
+      if (error instanceof TriggerError || error instanceof RuleError || error instanceof PluginError) throw new RpcError(RpcErrorCode.invalidParams, error.message);
+      throw error;
+    }
   }
 
   grantLabel(action: string): string {
@@ -2189,6 +2345,116 @@ export class HubService implements WorkspaceHub {
       if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown artifact ${q.id}${q.version === undefined ? '' : ` v${String(q.version)}`}`);
       return a;
     });
+    // 交付（C6）：客户端的“交付”按钮，跑同样的关卡；override 为本人“仍然交付”。只限本人级调用方
+    h.set('artifacts.deliver', async (p, { peer }) => {
+      ownerOnly(peer, 'delivering an artifact');
+      const q = (p ?? {}) as { id?: unknown; override?: unknown; tags?: unknown };
+      if (typeof q.id !== 'string' || q.id.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
+      const id = this.artifacts.resolve(q.id) ?? q.id;
+      const row = this.artifacts.latest(id);
+      if (row === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown artifact ${q.id}`);
+      if (q.override !== undefined && typeof q.override !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'override must be a boolean');
+      const tags = Array.isArray(q.tags) ? q.tags.filter((x): x is string => typeof x === 'string') : [];
+      return this.gates.deliver(row.task, id, { by: callerLabel(peer), ...(q.override === true ? { override: true } : {}), ...(tags.length > 0 ? { tags } : {}) });
+    });
+
+    // 规则记忆（C7）：列出、接受 / 拒绝提议、停用任何设备都可以；新建、改文字、重新启用、删除只限本人级调用方
+    const ruleId = (raw: unknown): Rule => {
+      if (typeof raw !== 'string' || raw.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
+      const r = this.rules.get(this.rules.resolve(raw) ?? raw);
+      if (r === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown rule ${raw}`);
+      return r;
+    };
+    h.set('rules.list', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown };
+      if (q.task === undefined) return this.rules.list();
+      const task = this.#taskParam(q.task, peer);
+      return this.rules.list({ task, enabledPlugins: this.plugins.enabledFor(task).map((x) => x.id) });
+    });
+    h.set('rules.answer', async (p, { peer }) => {
+      const q = (p ?? {}) as { id?: unknown; accept?: unknown; text?: unknown };
+      const r = ruleId(q.id);
+      if (typeof q.accept !== 'boolean') throw new RpcError(RpcErrorCode.invalidParams, 'accept must be a boolean');
+      if (r.status !== 'proposed') throw new RpcError(RpcErrorCode.conflict, `rule ${r.id} is ${r.status}, not waiting for an answer`);
+      if (q.accept && q.text !== undefined) this.#trigger(() => this.rules.update(r.id, { text: ruleText(q.text) }));
+      const pending = r.approval === undefined ? undefined : this.store.approval(r.approval);
+      if (pending !== undefined && pending.status === 'pending') {
+        // 与审批卡同步：用同一条路径回答（接受时执行 rule.accept，拒绝时由信号标记 rejected）
+        await this.answerApproval(pending.id, q.accept ? 'approved' : 'denied', viaOf(peer), { owner: isOwnerLevel(peer) });
+      } else if (q.accept) {
+        this.#ruleChanged(this.rules.update(r.id, { status: 'active', approval: null }), `工作规则已生效：${this.rules.get(r.id)!.text}`);
+      } else {
+        this.#ruleChanged(this.rules.update(r.id, { status: 'rejected', approval: null }), `没有采用规则：${r.text}`);
+      }
+      return this.rules.get(r.id)!;
+    });
+    h.set('rules.update', (p, { peer }) => {
+      const q = (p ?? {}) as { id?: unknown; text?: unknown; status?: unknown; scope?: unknown };
+      const r = ruleId(q.id);
+      if (q.status !== undefined && q.status !== 'active' && q.status !== 'disabled') throw new RpcError(RpcErrorCode.invalidParams, 'status must be active or disabled (answer a proposal with rules.answer)');
+      if (q.status !== undefined && r.status !== 'active' && r.status !== 'disabled') throw new RpcError(RpcErrorCode.conflict, `rule ${r.id} is ${r.status}; answer it with rules.answer`);
+      const loosens = q.text !== undefined || q.scope !== undefined || (q.status === 'active' && r.status !== 'active');
+      if (loosens) ownerOnly(peer, 'editing or re-enabling a rule');
+      const patch: { text?: string; status?: RuleStatus; scope?: string | null } = {};
+      if (q.text !== undefined) patch.text = this.#trigger(() => ruleText(q.text));
+      if (q.status !== undefined) patch.status = q.status as RuleStatus;
+      if (q.scope !== undefined) patch.scope = typeof q.scope === 'string' && q.scope.trim() !== '' ? q.scope.trim().slice(0, 200) : null;
+      const u = this.rules.update(r.id, patch);
+      const what = q.status === 'disabled' && r.status !== 'disabled' ? `停用了工作规则${viaOf(peer) === 'phone' ? '（手机）' : ''}：${u.text}` : q.status === 'active' && r.status !== 'active' ? `重新启用了工作规则：${u.text}` : `修改了工作规则：${u.text}`;
+      this.#ruleChanged(u, what);
+      return u;
+    });
+    h.set('rules.create', (p, { peer }) => {
+      ownerOnly(peer, 'creating a rule');
+      const q = (p ?? {}) as { task?: unknown; text?: unknown; scope?: unknown; plugin?: unknown };
+      const task = q.task === undefined || q.task === null ? null : this.#taskParam(q.task, peer);
+      if (q.plugin !== undefined && (typeof q.plugin !== 'string' || !this.plugins.has(q.plugin))) throw new RpcError(RpcErrorCode.invalidParams, `unknown plugin ${String(q.plugin)}`);
+      const r = this.#trigger(() =>
+        this.rules.create({
+          task,
+          ...(typeof q.plugin === 'string' ? { plugin: q.plugin } : {}),
+          text: ruleText(q.text),
+          ...(typeof q.scope === 'string' && q.scope.trim() !== '' ? { scope: q.scope.trim() } : {}),
+          source: { kind: 'manual' },
+          status: 'active',
+          createdBy: callerLabel(peer),
+        }),
+      );
+      this.#ruleChanged(r, `新的工作规则：${r.text}`);
+      return r;
+    });
+    h.set('rules.remove', (p, { peer }) => {
+      ownerOnly(peer, 'removing a rule');
+      const r = ruleId((p as { id?: unknown } | undefined)?.id);
+      this.rules.remove(r.id);
+      this.feed.changed('rule', r.id);
+      return { ok: true, id: r.id };
+    });
+
+    // 监测与触发（C8）：列出、暂停、恢复任何设备都可以；新建与删除只限本人级调用方（插件声明的只能暂停）
+    const triggerId = (raw: unknown): string => {
+      if (typeof raw !== 'string' || raw.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
+      const id = this.triggers.resolve(raw);
+      if (id === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown trigger ${raw}`);
+      return id;
+    };
+    h.set('triggers.list', (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown };
+      return this.triggers.list(q.task === undefined ? undefined : this.#taskParam(q.task, peer));
+    });
+    h.set('triggers.create', (p, { peer }) => {
+      ownerOnly(peer, 'creating a trigger');
+      const q = (p ?? {}) as { task?: unknown; title?: unknown; watch?: unknown; say?: unknown };
+      const task = this.#taskParam(q.task, peer);
+      return this.#trigger(() => this.triggers.create(task, { title: q.title, watch: q.watch, say: q.say }, callerLabel(peer)));
+    });
+    h.set('triggers.remove', (p, { peer }) => {
+      ownerOnly(peer, 'removing a trigger');
+      const id = triggerId((p as { id?: unknown } | undefined)?.id);
+      return this.#trigger(() => this.triggers.remove(id));
+    });
+    h.set('triggers.pause', (p) => this.triggers.setStatus(triggerId((p as { id?: unknown } | undefined)?.id), 'paused'));
+    h.set('triggers.resume', (p) => this.triggers.setStatus(triggerId((p as { id?: unknown } | undefined)?.id), 'active'));
     h.set('agent.post', (p, { peer }) => {
       const q = (p ?? {}) as { task?: unknown; text?: unknown };
       const task = this.#taskParam(q.task, peer);

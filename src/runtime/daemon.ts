@@ -275,6 +275,15 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       if (config.hub.agent?.requestWindowMinutes !== undefined) hubConfig.agentRequestWindowMs = config.hub.agent.requestWindowMinutes * 60_000;
       if (config.hub.agent?.maxAutoWakes !== undefined) hubConfig.agentAutoWakeCap = config.hub.agent.maxAutoWakes;
+      {
+        const tc = config.hub.agent?.triggers;
+        if (tc !== undefined) {
+          hubConfig.triggers = {
+            ...(typeof tc.pollSeconds === 'number' && tc.pollSeconds >= 5 ? { pollMs: tc.pollSeconds * 1_000 } : {}),
+            ...(typeof tc.minUrlMinutes === 'number' && tc.minUrlMinutes >= 60 ? { minUrlEveryMs: tc.minUrlMinutes * 60_000 } : {}),
+          };
+        }
+      }
       if (config.hub.agent?.offlineReminderMinutes !== undefined) hubConfig.agentOfflineReminderMs = config.hub.agent.offlineReminderMinutes * 60_000;
       hub = new HubService(hubConfig);
       hubRef = hub;

@@ -321,6 +321,27 @@ test('plugins over the relay (D44): the hub syncs the plugin to the computer by 
   await client.call('plugins.disable', { task, id: 'hello-calc' });
 });
 
+test('triggers over the relay (P3 C8): the hub watches a folder on the computer by snapshot; a new file fires once with what changed', async () => {
+  const h = hub.hub!;
+  assert.equal(h.workspaceExec(task), 'pc');
+  const t = (await client.call('triggers.create', { task, title: '评审意见', watch: { glob: '评审/*.docx' }, say: '逐条修改' })) as { id: string };
+  await h.triggers.check(t.id); // 基线（电脑上的快照）
+  mkdirSync(join(pcDir, '评审'), { recursive: true });
+  writeFileSync(join(pcDir, '评审', '专家.docx'), randomBytes(2_000_000)); // 哈希在电脑上算，内容不过中继
+  const r = await h.triggers.check(t.id);
+  assert.equal(r.status, 'fired', JSON.stringify(r));
+  assert.equal((r as { summary: string }).summary, '新增 评审/专家.docx');
+  const card = h.conversation
+    .history(task, undefined, 200)
+    .messages.map((m) => m.card)
+    .filter((c) => c?.['type'] === 'trigger')
+    .at(-1);
+  assert.equal(card?.['summary'], '新增 评审/专家.docx');
+  const again = await h.triggers.check(t.id);
+  assert.notEqual(again.status, 'fired', 'the same change fires once');
+  await client.call('triggers.remove', { id: t.id });
+});
+
 test('offline: dispatches queue (run.submit, docs batch, workspace action, command timer), dispatched with a note when the computer is back', async () => {
   const h = hub.hub!;
   await pc!.shutdown('lid closed');

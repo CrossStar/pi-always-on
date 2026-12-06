@@ -110,6 +110,39 @@ export interface ArtifactVersion {
   note?: string;
 }
 
+/** 交付状态（P3 C6）：新版本为 draft，交付（过关卡）后为 delivered；关卡之前就有的产出视为已交付。 */
+export type ArtifactStatus = 'draft' | 'delivered';
+
+/** 关卡的一项检查：passed 为 null 表示无法判断（需要人看）。 */
+export interface GateItem {
+  id: string;
+  title: string;
+  passed: boolean | null;
+  detail?: string;
+  evidence?: string;
+}
+
+/** 一道关卡对某个版本的检查结果。 */
+export interface GateResult {
+  gateId: string;
+  plugin: string;
+  title: string;
+  block: boolean;
+  passed: boolean;
+  items: GateItem[];
+  /** 检查没能运行（工具失败、模型不可用、输出不合格）：passed 为 false。 */
+  error?: string;
+  at: number;
+}
+
+/** 交付记录：谁、何时、是否“仍然交付”（关卡不通过时由用户放行）。 */
+export interface DeliveryInfo {
+  at: number;
+  by: string;
+  overridden?: boolean;
+  tags?: string[];
+}
+
 export interface Artifact {
   id: string;
   type: ArtifactType;
@@ -129,6 +162,13 @@ export interface Artifact {
   /** file：文件名、类型、大小；artifacts.get 里另有 data（base64）。 */
   file?: FileData;
   createdAt: number;
+  /** 这个版本的交付状态（P3 C6）。 */
+  status: ArtifactStatus;
+  /** 这个版本最近一次关卡检查的结果（artifacts.get 里有全文；列表里只有 gate 摘要）。 */
+  gates?: GateResult[];
+  /** 关卡摘要（徽标）：是否全部通过、不通过的关卡数、其中拦截的数。 */
+  gate?: { passed: boolean; failed: number; blocked: number; at: number };
+  delivery?: DeliveryInfo;
 }
 
 /** 一个版本的内容（按类型只有其中一项，code 另有 language；file 为文件信息与来源，字节另存）。 */
@@ -502,7 +542,7 @@ export function artifactFile(type: ArtifactType, title: string, p: ArtifactPaylo
 
 type Row = Record<string, string | number | null | Uint8Array>;
 /** 不带文件字节的列（列表与版本核对不读 data）。 */
-const COLS = 'id, version, task, type, title, payload, note, at, path, batch';
+const COLS = 'id, version, task, type, title, payload, note, at, path, batch, status, gates, delivery';
 
 export interface ArtifactRow {
   id: string;
@@ -515,6 +555,9 @@ export interface ArtifactRow {
   at: number;
   path?: string;
   batch?: string;
+  status: ArtifactStatus;
+  gates?: GateResult[];
+  delivery?: DeliveryInfo;
 }
 
 function toRow(r: Row): ArtifactRow {
@@ -526,11 +569,21 @@ function toRow(r: Row): ArtifactRow {
     title: String(r['title']),
     payload: JSON.parse(String(r['payload'])) as ArtifactPayload,
     at: Number(r['at']),
+    // 关卡（P3）之前就有的版本没有状态：视为已交付
+    status: r['status'] === 'draft' ? 'draft' : 'delivered',
   };
   if (typeof r['note'] === 'string') out.note = r['note'];
   if (typeof r['path'] === 'string') out.path = r['path'];
   if (typeof r['batch'] === 'string') out.batch = r['batch'];
+  if (typeof r['gates'] === 'string') out.gates = JSON.parse(r['gates']) as GateResult[];
+  if (typeof r['delivery'] === 'string') out.delivery = JSON.parse(r['delivery']) as DeliveryInfo;
   return out;
+}
+
+/** 关卡报告的摘要（产出列表的徽标）。 */
+export function gateSummary(gates: readonly GateResult[]): { passed: boolean; failed: number; blocked: number; at: number } {
+  const failed = gates.filter((g) => !g.passed);
+  return { passed: failed.length === 0, failed: failed.length, blocked: failed.filter((g) => g.block).length, at: Math.max(0, ...gates.map((g) => g.at)) };
 }
 
 export class ArtifactStore {
@@ -544,8 +597,8 @@ export class ArtifactStore {
 
   #insert(r: ArtifactRow, data: Uint8Array | undefined): void {
     this.#db
-      .prepare('INSERT INTO artifacts(id, version, task, type, title, payload, note, at, path, batch, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(r.id, r.version, r.task, r.type, r.title, JSON.stringify(r.payload), r.note ?? null, r.at, r.path ?? null, r.batch ?? null, data ?? null);
+      .prepare('INSERT INTO artifacts(id, version, task, type, title, payload, note, at, path, batch, data, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(r.id, r.version, r.task, r.type, r.title, JSON.stringify(r.payload), r.note ?? null, r.at, r.path ?? null, r.batch ?? null, data ?? null, r.status);
   }
 
   /** 新产出（版本 1）。file 类产出带 data（文件字节）。 */
@@ -554,7 +607,7 @@ export class ArtifactStore {
     if (a.type === 'file' && (a.data === undefined || a.payload.file === undefined)) fail('a file artifact needs its bytes');
     if (a.data !== undefined) checkFileSize(a.data.length, 'this file');
     const at = this.#now();
-    const row: ArtifactRow = { id: newId('art', at), task: a.task, version: 1, type: a.type, title: a.title, payload: a.payload, at };
+    const row: ArtifactRow = { id: newId('art', at), task: a.task, version: 1, type: a.type, title: a.title, payload: a.payload, at, status: 'draft' };
     if (a.note !== undefined) row.note = a.note;
     if (a.path !== undefined) row.path = a.path;
     if (a.batch !== undefined) row.batch = a.batch;
@@ -568,7 +621,7 @@ export class ArtifactStore {
     if (prev === undefined) fail(`unknown artifact ${id}`);
     if (prev.type === 'file' && (a.data === undefined || a.payload.file === undefined)) fail('a file artifact needs its bytes');
     if (a.data !== undefined) checkFileSize(a.data.length, 'this file');
-    const row: ArtifactRow = { id, task: prev.task, version: prev.version + 1, type: prev.type, title: a.title ?? prev.title, payload: a.payload, at: Math.max(this.#now(), prev.at) };
+    const row: ArtifactRow = { id, task: prev.task, version: prev.version + 1, type: prev.type, title: a.title ?? prev.title, payload: a.payload, at: Math.max(this.#now(), prev.at), status: 'draft' };
     if (a.note !== undefined) row.note = a.note;
     const path = a.path ?? prev.path;
     if (path !== undefined) row.path = path;
@@ -587,6 +640,16 @@ export class ArtifactStore {
   /** 写好文件副本后记下路径。 */
   setPath(id: string, version: number, path: string): void {
     this.#db.prepare('UPDATE artifacts SET path = ? WHERE id = ? AND version = ?').run(path, id, version);
+  }
+
+  /** 记下关卡报告（P3 C6）。 */
+  setGates(id: string, version: number, gates: GateResult[]): void {
+    this.#db.prepare('UPDATE artifacts SET gates = ? WHERE id = ? AND version = ?').run(JSON.stringify(gates), id, version);
+  }
+
+  /** 标记已交付。 */
+  setDelivered(id: string, version: number, d: DeliveryInfo): void {
+    this.#db.prepare("UPDATE artifacts SET status = 'delivered', delivery = ? WHERE id = ? AND version = ?").run(JSON.stringify(d), id, version);
   }
 
   latest(id: string): ArtifactRow | undefined {
@@ -647,13 +710,16 @@ export class ArtifactStore {
 
   #view(r: ArtifactRow, full: boolean): Artifact {
     const versions = this.versions(r.id);
-    const a: Artifact = { id: r.id, type: r.type, title: r.title, version: r.version, versions, createdAt: versions[0]?.at ?? r.at };
+    const a: Artifact = { id: r.id, type: r.type, title: r.title, version: r.version, versions, createdAt: versions[0]?.at ?? r.at, status: r.status };
     if (r.payload.language !== undefined) a.language = r.payload.language;
     if (full) {
       if (r.payload.content !== undefined) a.content = r.payload.content;
       if (r.payload.chart !== undefined) a.chart = r.payload.chart;
       if (r.payload.table !== undefined) a.table = r.payload.table;
+      if (r.gates !== undefined) a.gates = r.gates;
     }
+    if (r.gates !== undefined && r.gates.length > 0) a.gate = gateSummary(r.gates);
+    if (r.delivery !== undefined) a.delivery = r.delivery;
     if (r.path !== undefined) a.path = r.path;
     if (r.batch !== undefined) a.batch = r.batch;
     if (r.payload.file !== undefined) a.file = { name: r.payload.file.name, mime: r.payload.file.mime, size: r.payload.file.size };

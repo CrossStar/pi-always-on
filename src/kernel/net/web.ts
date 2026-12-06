@@ -266,6 +266,62 @@ export async function webFetch(raw: string, opts: { maxChars?: number; signal?: 
 // ---------------------------------------------------------------------------------------------
 // 搜索
 
+/**
+ * 网址监测（触发器，P3 C8）：带 If-None-Match / If-Modified-Since 的 GET，同样的 SSRF 防护（每一跳都核对）与大小、超时上限。
+ * 304 时 notModified；否则返回可读文字（HTML 转文字，忽略脚本与样式带来的噪声）与新的 ETag / Last-Modified。
+ */
+export async function webPoll(
+  raw: string,
+  prev: { etag?: string; lastModified?: string },
+  cfg: WebConfig,
+  deps: WebDeps,
+): Promise<{ url: string; status: number; notModified: boolean; etag?: string; lastModified?: string; title: string; text: string }> {
+  let url = await checkTarget(raw, cfg, deps);
+  const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+  const headers: Record<string, string> = { 'user-agent': UA, accept: 'text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5', 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' };
+  if (prev.etag !== undefined) headers['if-none-match'] = prev.etag;
+  if (prev.lastModified !== undefined) headers['if-modified-since'] = prev.lastModified;
+  let res: Response | undefined;
+  for (let hop = 0; ; hop++) {
+    try {
+      res = await deps.fetch(url.href, { redirect: 'manual', signal, headers });
+    } catch (e) {
+      throw new WebError(`fetch ${url.href} failed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    if (res.status >= 300 && res.status < 400 && res.status !== 304 && res.headers.get('location') !== null) {
+      await res.body?.cancel().catch(() => undefined);
+      if (hop >= MAX_REDIRECTS) throw new WebError(`too many redirects from ${raw}`);
+      url = await checkTarget(new URL(res.headers.get('location')!, url).href, cfg, deps);
+      continue;
+    }
+    break;
+  }
+  const etag = res.headers.get('etag') ?? undefined;
+  const lastModified = res.headers.get('last-modified') ?? undefined;
+  const meta = { url: url.href, status: res.status, ...(etag === undefined ? {} : { etag }), ...(lastModified === undefined ? {} : { lastModified }) };
+  if (res.status === 304) {
+    await res.body?.cancel().catch(() => undefined);
+    return { ...meta, notModified: true, title: '', text: '' };
+  }
+  if (res.status >= 400) {
+    await res.body?.cancel().catch(() => undefined);
+    throw new WebError(`${url.href} returned HTTP ${res.status}`);
+  }
+  const contentType = res.headers.get('content-type') ?? '';
+  const { bytes } = await readCapped(res, FETCH_MAX_BYTES);
+  let decoded: string;
+  try {
+    decoded = new TextDecoder(charsetOf(contentType)).decode(bytes);
+  } catch {
+    decoded = new TextDecoder().decode(bytes);
+  }
+  if (/html|xml/i.test(contentType) || (contentType === '' && /<html|<body|<!doctype/i.test(decoded.slice(0, 2_000)))) {
+    const r = htmlToText(decoded, url.href);
+    return { ...meta, notModified: false, title: r.title, text: r.text };
+  }
+  return { ...meta, notModified: false, title: '', text: decoded };
+}
+
 const DEFAULT_KEY_ENV: Partial<Record<WebProvider, string>> = { tavily: 'TAVILY_API_KEY', brave: 'BRAVE_API_KEY', exa: 'EXA_API_KEY' };
 
 /** DuckDuckGo HTML 端点的结果页：.result__a 是标题链接（跳转链接里 uddg 是真实地址），.result__snippet 是摘要。 */

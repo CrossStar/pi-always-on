@@ -661,6 +661,58 @@ test('plugins (D44): list, install, get, enable, agent.wsInfo / wsSkill / wsAct 
   await main.call('events.unsubscribe', { subscription: sub.subscription });
 });
 
+test('P3 (D47): artifacts.deliver through gates, rules.* (proposal answered, update, create, remove), triggers.* with changed { kind: rule | trigger }', async () => {
+  const fixture = join(root, 'tests', 'fixtures', 'plugins', 'gate-demo');
+  const sub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId } });
+  await main.call('plugins.install', { source: fixture });
+  await main.call('plugins.enable', { task: taskId, id: 'gate-demo' });
+  const host = await uiClient('contract-p3-host');
+  await host.call('agent.hello', { host: 'contract-p3-host', protocol: 1, version: 'test' });
+  const { token } = await host.call<{ token: number }>('agent.attach', {});
+  const table = { columns: [{ key: 'item', label: '项目' }], rows: [{ item: '送出' }] };
+  const made = await host.call<{ status: string; result: { id: string } }>('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.create', type: 'table', title: '契约估算', table } });
+  const refused = await host.call<{ status: string; approval?: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.deliver', id: made.result.id } });
+  assert.equal(refused.status, 'failed');
+  const d = await main.call<{ delivered: boolean; gates: unknown[] }>('artifacts.deliver', { id: made.result.id });
+  assert.equal(d.delivered, false);
+  const o = await main.call<{ delivered: boolean; overridden?: boolean }>('artifacts.deliver', { id: made.result.id, override: true });
+  assert.equal(o.overridden, true);
+  const got = await main.call<{ status: string; gates?: unknown[] }>('artifacts.get', { id: made.result.id });
+  assert.equal(got.status, 'delivered');
+  await main.call('artifacts.list', { task: taskId });
+  // 规则
+  const proposed = await host.call<{ status: string; result: { id: string } }>('agent.wsAct', { token, task: taskId, action: { kind: 'rule.propose', text: '金额保留两位小数', reason: '用户纠正', scope: '表格' } });
+  assert.equal(proposed.status, 'done');
+  await main.call('rules.list', { task: taskId });
+  const accepted = await main.call<{ status: string }>('rules.answer', { id: proposed.result.id, accept: true });
+  assert.equal(accepted.status, 'active');
+  await main.waitNote((n) => n.method === 'changed' && n.params['kind'] === 'rule' && n.params['id'] === proposed.result.id);
+  const info = await host.call<{ rulesPrompt?: string }>('agent.wsInfo', { token, task: taskId });
+  assert.match(info.rulesPrompt ?? '', /金额保留两位小数/);
+  await host.call('agent.wsAct', { token, task: taskId, action: { kind: 'rule.list' } });
+  await main.call('rules.update', { id: proposed.result.id, status: 'disabled' });
+  const manual = await main.call<{ id: string }>('rules.create', { text: '报告用宋体', task: null });
+  await main.call('rules.list', {});
+  await main.call('rules.remove', { id: manual.id });
+  await main.callError('rules.answer', { id: manual.id, accept: true }, /unknown rule/);
+  // 触发器
+  const trg = await main.call<{ id: string; kind: string }>('triggers.create', { task: taskId, title: '契约触发', watch: { glob: '输入/*.txt' }, say: '处理新文件' });
+  assert.equal(trg.kind, 'glob');
+  await main.waitNote((n) => n.method === 'changed' && n.params['kind'] === 'trigger' && n.params['id'] === trg.id);
+  const all = await main.call<{ id: string; plugin?: string }[]>('triggers.list', { task: taskId });
+  assert.ok(all.some((t) => t.plugin === 'gate-demo'), 'plugin-declared triggers are listed');
+  await main.call('triggers.list', {});
+  await main.call('triggers.pause', { id: trg.id });
+  await main.call('triggers.resume', { id: trg.id });
+  await host.call('agent.wsAct', { token, task: taskId, action: { kind: 'trigger.list' } });
+  await main.call('triggers.remove', { id: trg.id });
+  await main.callError('triggers.create', { task: taskId, title: 'x', watch: { url: 'ftp://x' }, say: 'y' }, /http\(s\)/);
+  host.close();
+  await main.call('plugins.disable', { task: taskId, id: 'gate-demo' });
+  await main.call('plugins.remove', { id: 'gate-demo' });
+  await main.call('events.unsubscribe', { subscription: sub.subscription });
+});
+
 test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
   // daemon.shutdown 放在最后：成功路径会关闭 daemon
   const last = await uiClient('contract-shutdown');

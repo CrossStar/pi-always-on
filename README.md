@@ -269,6 +269,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_write` | reversible | 只写进 `<文件夹>/输出/` 或 `outputs/`（csv、md、txt、tsv、json），不覆盖已有文件（重名加“ (1)”） |
 | `ws_artifact create/update`（产出，V3；文件产出 D43）；`list/get` 为 read | reversible | 直接做：内容存在 hub（每个版本一行），文件副本只写 `<文件夹>/输出/`；更新只替换这个产出自己写过的副本；`type: 'file'` 只读工作区文件夹里的文件（真实路径检查，≤ 8 MB） |
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
+| `ws_artifact deliver`（或 create / update 的 `deliver: true`）、`ws_rule propose / list`、`ws_trigger create / list / remove`（P3，见 4.16） | reversible | 直接做；交付先过插件的检查关卡，拦截时不交付并发“仍然交付？”审批；规则提议发审批卡，用户确认后才生效 |
 | 插件工具 `<插件>__<工具>`（D44，见 4.14）；`ws_skill read/list` 读插件技能文档 | 按清单的 risk | `read` / `compute` 直接做；`write` 同 spend（授权 `plugin.write`）；`ws_skill` 为 read |
 
 **pi 工具集**（D46，默认）。工作区 agent 的能力与终端里的 pi 编码助手相同：`read`、`bash`、`edit`、`write`、`grep`、`find`、`ls`、`web_search`、`web_fetch`，再加上面表格里的领域工具（`ws_batch`、`ws_run`、`ws_timer`、`ws_artifact`、`ws_brief`、`ws_skill`、插件工具、`ao_inspect`）；`ws_files` / `ws_write` 由 read / write 取代。文件和命令都在**工作区所在的机器**上（`workspaceExec`：本机 exec、ssh 机器，或经中继连出的电脑），hub 核对策略后经现有的 exec RPC 转过去（`exec.agent.fs.*` / `exec.agent.shell.*`，大结果在中继上自动分段）；web 在 hub 上执行，走出站代理。`"tools": "classic"` 退回原来的工具集。
@@ -376,7 +377,7 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
                "input": { "type": "object", … }, "output": { … }, "risk": "compute", "timeoutSec": 120 }],
   "schemas": [{ "id": "params", "title": "参数表", "file": "schemas/params.json" }],
   "templates": [{ "id": "estimate", "title": "估算表", "file": "templates/估算表.xlsx", "map": "templates/估算表.map.json" }],
-  "gates": […], "triggers": […],                       // 目前只解析与保存（行为在 P3）
+  "gates": […], "triggers": […],                       // 交付关卡与触发器（P3，见 4.16）
   "settings": [{ "key": "province", "title": "项目所在省", "type": "string" }] }   // type：string / number / boolean / enum（配 options）
 ```
 
@@ -429,6 +430,38 @@ pi-always-on devices list | devices revoke <id>   # hub 上列出 / 吐销（手
 - `docs.models.set { provider, model?, apiKey? }`：api / vision / baseUrl 来自厂商；只有旧的 `provider: 'custom'` 还接受 `baseUrl`（兼容：建立或更新 id 为 `custom` 的自定义厂商）；旧配置里的 `docs.model.provider = 'custom'` 读取时迁成这个自定义厂商。`docs.models.get` / `test` 的返回多了 `api`、`vision`。
 
 工作区 agent 没有单独配置模型时借用这个选择：`api` 映射到 pi-ai 的 `openai-completions` / `openai-responses` / `anthropic-messages`，`vision` 时模型的 `input` 含 `image`；`hub.agent.providers[]` 也可以直接写 `api`、`vision`、`headers`（单个模型可写 `{ id, vision }` 覆盖）。
+
+### 4.16 交付关卡、工作规则、监测与触发（D47）
+
+ao-desk `design/plugins.md` §3 C6–C8。三件事都只用已有的审批、通知与“叫醒 agent”路径，手机上照常确认。
+
+**交付前检查关卡**。产出的每个版本有交付状态：agent 新建或更新的版本是 `draft`（草稿），交付后是 `delivered`（关卡之前就有的产出视为已交付）。交付有三个入口：agent 的 `ws_artifact { op: 'deliver', id, tags? }`、create / update 时 `deliver: true`、客户端的“交付”按钮 `artifacts.deliver { id, override?, tags? }`（本人级；手机 -32003）。交付前跑本工作区启用的插件里挂在这次交付上的关卡：
+
+```jsonc
+"gates": [
+  { "id": "omissions", "title": "估算漏项", "on": ["deliver:estimate", "deliver:xlsx"], "check": { "tool": "check_omissions" }, "block": true },
+  { "id": "report", "title": "报告清单", "on": "deliver:doc", "check": { "llm": "skills/报告检查清单.md" }, "block": false, "description": "…" }
+]
+```
+
+- `on`：`deliver`（所有交付）或 `deliver:<键>`，键是产出类型（table / doc / chart / html / code / file）、文件扩展名（xlsx / docx / pdf…）或交付时给的标签（例如插件模板 ID `estimate`）。
+- `check.tool`：同一插件的工具，在工作区所在的机器上运行，输入 `{ artifact: { id, version, type, title, status, path?, file?, source?, content?, table?, chart?, tags? }, workspace: { task, title, folder }, gate }`；`check.llm`：插件里的清单（Markdown），连同产出内容交给 agent 的模型（经宿主 `host.complete`，triage 角色）。两者都输出 `{ passed, items: [{ id, title, passed: true | false | null, detail?, evidence? }] }`（`null` 表示无法判断，不算不通过；任何一项 `false` 即不通过）。检查出错（工具失败、输出形状不对、没有模型）按不通过并带 `error`。
+- 结果（关卡报告）存在这个版本上：`artifacts.get` 的 `gates`，`artifacts.list` 每项的 `status`、`gate { passed, failed, blocked, at }`（徽标）、`delivery { at, by, overridden?, tags? }`；对话里一张 `gate` 卡片。
+- `block: true` 的关卡不通过：不交付。agent 收到逐项原因（改正后再交付）；同时 hub 发一张运维审批“仍然交付「X」？”（同一版本一张，不接受授权自动批准），手机上批准即交付并记 `overridden: true`；批准前已经有新版本时拒绝。客户端的 `artifacts.deliver { override: true }` 直接放行（同样记录）。用户不在、有不通过的关卡又没有发审批时通知一次。
+
+**工作规则（规则记忆）**。用户纠正 agent 或演示了做法之后，agent 用 `ws_rule { op: 'propose', text, scope?, reason, source?: conversation | demonstration }` 提议一条规则：对话里一张 `rule` 卡片（`status: proposed`），同时一张运维审批（7 天有效）推到手机。接受后（审批、或 `rules.answer { id, accept: true, text? }`，可改写文字）规则生效，进这个工作区 agent 的系统提示“工作规则（用户确认过，必须遵守）”（本工作区的 + 全局的 + 启用插件的，≤ 4000 字符），下一轮起遵守；拒绝或过期为 `rejected`。规则存在 `hub.db` 的 `rules` 表：`{ id, task（null = 所有工作区）, plugin?, text, scope?, reason?, source, status: proposed | active | disabled | rejected, createdAt, updatedAt, createdBy, approval? }`。网关：`rules.list { task? }`、`rules.answer`、`rules.update { id, text?, status?: active | disabled, scope? }`、`rules.create { task?, text, scope?, plugin? }`（直接生效）、`rules.remove { id }`；手机可以看、答复、停用，新建、改文字、重新启用、删除只限本人级。变化推送 `changed { kind: 'rule' }`。
+
+**监测与触发**。触发器由插件声明（清单 `triggers`，每个启用它的工作区各一份，只能暂停）或按工作区新建（agent 的 `ws_trigger { op: 'create' | 'list' | 'remove', title, glob | url | tool, every?, say }`，或网关 `triggers.create { task, title, watch, say }`）：
+
+| watch | 检查 | 间隔 |
+|---|---|---|
+| `{ glob: "评审意见/*.docx" }`（清单里也可写 `file`） | 在工作区所在的机器上取快照（大小、时间、sha256；只回传哈希，内容不过中继），比出新增 / 修改 / 删除；只 touch 不算；电脑离线时跳过，上线后与离线前比较 | 默认 60 秒（`hub.agent.triggers.pollSeconds`） |
+| `{ tool: "price_watch", every: "1h" }` | 插件的 read / compute 工具，输入 `{ trigger, previous, workspace }`，输出 `{ changed, summary, data? }`（data 下次作为 previous）；工作区新建时写 `<插件>__<工具>` | 默认 1 小时 |
+| `{ url: "https://…", every: "1d" }` | GET，带 ETag / Last-Modified（304 为没变），按可读文字比较，摘要列出新增的行；走出站代理，SSRF 防护同 `web_fetch`（`hub.agent.web.allowPrivate` 放开） | 不少于 1 小时，默认 6 小时 |
+
+第一次检查只建基线。变化时：对话里一张 `trigger` 卡片（`{ trigger, title, summary, kind, plugin? }`），并以“[触发] 标题：摘要” + `say` 叫醒工作区 agent（计入没有你的消息时的连续自动叫醒上限，每天的唤醒上限与预算照常）；同一变化只触发一次；agent 还没处理上一次触发时这个触发器不再检查，之后的变化合并到下一次。没有启用工作区 agent 时改为通知你。网关：`triggers.list { task? }`、`triggers.pause / resume { id }`（手机也可）、`triggers.create`、`triggers.remove`（本人级；插件声明的不能删）；变化推送 `changed { kind: 'trigger' }`。
+
+**客户端怎么显示**：产出上显示 `status` 与 `gate` 徽标（草稿 / 已交付 / 关卡不通过 / 仍然交付），`gate` 卡片可展开为 `artifacts.get` 的 `gates`（每道关卡、每一项的结论与依据）；“交代”页的“工作规则”一组列 `rules.list`，提议中的显示接受 / 改写 / 拒绝；触发器列表显示上次检查、上次触发与错误。
 
 ## 5. 速查
 
@@ -519,7 +552,8 @@ ao exec status
       "model": { "provider": "deepseek", "model": "deepseek-reasoner", "thinking": "medium" },  // 不写：沿用 docs 模型
       "toolPolicy": { "bashPresent": "allow", "bashAway": "ask-risky", "timeoutSec": 120, "maxTimeoutSec": 3600, "writes": "allow" },
       "extraRoots": ["/data/shared"],                          // 工作区文件夹之外也允许 agent 访问的目录
-      "web": { "provider": "duckduckgo", "allowPrivate": false } // tavily / brave / exa 用 keyEnv，searxng 用 baseUrl
+      "web": { "provider": "duckduckgo", "allowPrivate": false }, // tavily / brave / exa 用 keyEnv，searxng 用 baseUrl
+      "triggers": { "pollSeconds": 60, "minUrlMinutes": 60 }     // 监测与触发（§4.16）：文件轮询间隔、网址的最小间隔（不能小于 60 分钟）
     }
   },
   "gateway": { "enabled": false },
@@ -607,6 +641,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
 | 文件产出（D43）：`ws_artifact` 生成 docx / xlsx / pptx（自写 OOXML + ZIP）、展示文件夹里已有的文件（`exec.fileReadBase64`，≤ 8 MB） | ✅ 生成器结构与 XML 检查、CJK、数字、越界与上限、经中继读 5 MB 文件与写回 docx、契约；装有 LibreOffice 时转 PDF（否则跳过；开发时用 LibreOffice 7 转换并目检过三种样例） |
 | pi 工具集（D46）：工作区 agent 的 read / bash / edit / write / grep / find / ls / web_search / web_fetch（`exec.agent.*` 原语，本机 / ssh / 中继）、bash 分级与审批（授权 `shell.risky`）、SSRF 防护、`agent.model.get/set` 与默认 thinking | ✅ 分级器、原语、web（DuckDuckGo 样例页、本地 HTTP 服务、SSRF）单元测试；faux 模型端到端（读改写、命令、越界、审批批准 / 拒绝、授权、web_fetch、thinking=medium 到 pi-ai）；经中继的电脑上读写、大文件与命令；契约；**未连真实搜索服务与真实厂商的 thinking 参数** |
+| P3 交付关卡、规则记忆、监测与触发（D47，§4.16）：工具 / 模型清单关卡、“仍然交付”审批、规则提议与系统提示、文件 / 插件工具 / 网址触发器（`exec.agent.fs.snapshot`） | ✅ 单元、契约与 faux 模型端到端（关卡拦截与放行、清单检查、规则进提示与停用、触发叫醒一次、阈值、ETag 与 SSRF、连续叫醒上限）；中继电脑上的文件触发；**未连真实厂商** |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |

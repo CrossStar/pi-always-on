@@ -5,7 +5,9 @@
 //   - 工具名 snake_case（≤ 30 字符）且唯一；run 二选一：python（.py，可带 deps 与 python_version）或 node（.mjs/.js/.cjs）；
 //   - input / output 是 JSON Schema 对象（input 的 type 必须是 object）；risk 为 read / compute / write；
 //   - schemas、templates 的 id 唯一，schema 文件与模板映射是合法 JSON；settings 的 key 唯一、类型与默认值一致；
-//   - gates / triggers 只解析与保存（行为在 P3）。
+//   - gates（交付前检查关卡，P3 C6）：id、title、on（'deliver' 或 'deliver:<键>'，键为产出类型、文件扩展名或交付时给的标签）、
+//     check 为 { tool: 同一插件的工具名 } 或 { llm: 'skills/<清单>.md' }、block；
+//   - triggers（监测与触发，P3 C8）：id、title、watch 为 { glob }（别名 file）/ { tool, every? } / { url, every? }、say。
 // 出错时抛 PluginError，message 列出全部问题（每条带字段路径），便于插件作者一次改完。
 
 import { createHash } from 'node:crypto';
@@ -20,6 +22,43 @@ const PY_VERSION = /^3\.\d{1,2}(?:\.\d{1,2})?$/;
 /** 依赖写法：包名加可选的版本约束 / extras（不许以 - 开头，避免被当成 uv 的选项）。 */
 const DEP = /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?(?:\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+(?:\s*,\s*(?:===|==|~=|!=|>=|<=|>|<)\s*[A-Za-z0-9.*+!_-]+)*)?$/;
 const SETTING_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,59}$/;
+const GATE_ID = /^[A-Za-z][A-Za-z0-9_-]{0,59}$/;
+const GATE_ON = /^deliver(?::[^\s:]{1,60})?$/i;
+const EVERY = /^\d+(?:\.\d+)?\s*(s|m|h|d)$/;
+
+/**
+ * 触发器的 watch（插件清单与工作区触发器共用）：{ glob }（别名 file，相对工作区文件夹的通配）、{ tool, every? }、{ url, every? }。
+ * every 写成 30m、1h、1d；toolProblem 核对工具名。返回解析结果，不合格时返回问题描述。
+ */
+export function parseWatch(w: unknown, toolProblem: (tool: string) => string | undefined): TriggerWatch | string {
+  if (!isObj(w)) return '必须是 { "glob": "评审意见/*.docx" }、{ "tool": "<工具>", "every": "1h" } 或 { "url": "https://…", "every": "1d" }';
+  for (const k of Object.keys(w)) if (!['glob', 'file', 'tool', 'url', 'every'].includes(k)) return `不认识的字段 ${k}`;
+  const kinds = (['glob', 'file', 'tool', 'url'] as const).filter((k) => w[k] !== undefined);
+  if (kinds.length !== 1) return '必须恰好有 glob（或 file）、tool、url 之一';
+  const every = w['every'];
+  if (every !== undefined && (typeof every !== 'string' || !EVERY.test(every.trim()))) return 'every 必须形如 30m、1h、1d';
+  const ev = typeof every === 'string' ? { every: every.trim() } : {};
+  const kind = kinds[0]!;
+  const v = w[kind];
+  if (typeof v !== 'string' || v.trim() === '' || v.length > 500) return `${kind} 必须是非空字符串（≤ 500 字符）`;
+  if (kind === 'glob' || kind === 'file') {
+    const g = v.trim();
+    if (g.includes('\0') || g.includes('\\') || g.startsWith('/') || /^[A-Za-z]:/.test(g) || g.split('/').includes('..')) return `${kind} 必须是相对工作区文件夹的通配（用 / 分隔，不能含 ..），例如 评审意见/*.docx`;
+    return { glob: g, ...ev };
+  }
+  if (kind === 'tool') {
+    const prob = toolProblem(v.trim());
+    return prob === undefined ? { tool: v.trim(), ...ev } : `tool ${v} ${prob}`;
+  }
+  let u: URL;
+  try {
+    u = new URL(v.trim());
+  } catch {
+    return `url ${v} 不是合法的网址`;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return 'url 只能是 http(s)';
+  return { url: u.href, ...ev };
+}
 export const MAX_TIMEOUT_SEC = 3_600;
 export const DEFAULT_TIMEOUT_SEC = 120;
 /** 同步到执行节点的插件总大小上限。 */
@@ -73,6 +112,27 @@ export interface PluginSetting {
   default?: unknown;
 }
 
+export interface PluginGate {
+  id: string;
+  title: string;
+  /** 挂在哪些交付上：'deliver'（所有产出）或 'deliver:<键>'（键为产出类型 table/doc/…、文件扩展名 xlsx/docx/…，或交付时给的标签，例如模板 ID）。 */
+  on: string[];
+  check: { tool: string } | { llm: string };
+  /** 不通过时拦下交付（用户可以“仍然交付”，记录在案）。 */
+  block: boolean;
+  description?: string;
+}
+
+export type TriggerWatch = { glob: string; every?: string } | { tool: string; every?: string } | { url: string; every?: string };
+
+export interface PluginTrigger {
+  id: string;
+  title: string;
+  watch: TriggerWatch;
+  /** 触发时交给 agent 的说明。 */
+  say: string;
+}
+
 export interface PluginManifest {
   id: string;
   name: string;
@@ -82,9 +142,8 @@ export interface PluginManifest {
   tools?: PluginTool[];
   schemas?: PluginSchemaRef[];
   templates?: PluginTemplate[];
-  /** P3 才有行为；现在只保存。 */
-  gates?: Record<string, unknown>[];
-  triggers?: Record<string, unknown>[];
+  gates?: PluginGate[];
+  triggers?: PluginTrigger[];
   settings?: PluginSetting[];
 }
 
@@ -330,19 +389,63 @@ export function validateManifest(raw: unknown, dir: string): PluginManifest {
     });
   }
 
-  for (const key of ['gates', 'triggers'] as const) {
-    const v = list(key);
-    if (v === undefined) continue;
+  const gates = list('gates');
+  if (gates !== undefined) {
+    out.gates = [];
     const ids = new Set<string>();
-    v.forEach((g, i) => {
-      if (!isObj(g)) return void p.push(`${key}[${i}] 必须是对象`);
-      if (g['id'] !== undefined) {
-        if (!str(g['id'], 60)) p.push(`${key}[${i}].id 必须是非空字符串`);
-        else if (ids.has(String(g['id']))) p.push(`${key}[${i}].id ${String(g['id'])} 重复`);
-        ids.add(String(g['id']));
-      }
+    const toolNames = new Set((out.tools ?? []).map((t) => t.name));
+    gates.forEach((g, i) => {
+      const at = `gates[${i}]`;
+      if (!isObj(g)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(g)) if (!['id', 'title', 'on', 'check', 'block', 'description'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      if (typeof g['id'] !== 'string' || !GATE_ID.test(g['id'])) p.push(`${at}.id 必须是字母开头的标识符（字母数字、_ 与 -，≤ 60 字符）`);
+      else if (ids.has(g['id'])) p.push(`${at}.id ${g['id']} 重复`);
+      ids.add(String(g['id']));
+      if (!str(g['title'], 120)) p.push(`${at}.title 必须是非空字符串（≤ 120 字符）`);
+      const onRaw = typeof g['on'] === 'string' ? [g['on']] : g['on'];
+      const on: string[] = [];
+      if (!Array.isArray(onRaw) || onRaw.length === 0) p.push(`${at}.on 必须是 "deliver" 或 "deliver:<产出类型 / 扩展名 / 标签>"（或它们的数组）`);
+      else
+        onRaw.forEach((o, j) => {
+          if (typeof o !== 'string' || !GATE_ON.test(o)) p.push(`${at}.on[${j}] 必须是 "deliver" 或 "deliver:<键>"（例如 deliver:xlsx、deliver:estimate）`);
+          else on.push(o.toLowerCase());
+        });
+      const c = g['check'];
+      let check: PluginGate['check'] = { tool: '' };
+      if (isObj(c) && typeof c['tool'] === 'string' && c['llm'] === undefined && Object.keys(c).length === 1) {
+        if (!toolNames.has(c['tool'])) p.push(`${at}.check.tool ${c['tool']} 不是本插件的工具（有：${[...toolNames].join('、') || '无'}）`);
+        check = { tool: c['tool'] };
+      } else if (isObj(c) && typeof c['llm'] === 'string' && c['tool'] === undefined && Object.keys(c).length === 1) {
+        const prob = pluginPathProblem(dir, c['llm'], { exts: /\.(md|txt)$/i });
+        if (prob !== undefined) p.push(`${at}.check.llm ${prob}`);
+        check = { llm: c['llm'] };
+      } else p.push(`${at}.check 必须是 { "tool": "<本插件的工具名>" } 或 { "llm": "skills/<检查清单>.md" }`);
+      if (g['block'] !== undefined && typeof g['block'] !== 'boolean') p.push(`${at}.block 必须是布尔值`);
+      if (g['description'] !== undefined && !str(g['description'], 2_000)) p.push(`${at}.description 必须是非空字符串（≤ 2000 字符）`);
+      const gate: PluginGate = { id: String(g['id']), title: String(g['title'] ?? ''), on, check, block: g['block'] === true };
+      if (typeof g['description'] === 'string') gate.description = g['description'];
+      out.gates!.push(gate);
     });
-    out[key] = v.filter(isObj);
+  }
+
+  const triggers = list('triggers');
+  if (triggers !== undefined) {
+    out.triggers = [];
+    const ids = new Set<string>();
+    const toolNames = new Set((out.tools ?? []).map((t) => t.name));
+    triggers.forEach((g, i) => {
+      const at = `triggers[${i}]`;
+      if (!isObj(g)) return void p.push(`${at} 必须是对象`);
+      for (const k of Object.keys(g)) if (!['id', 'title', 'watch', 'say'].includes(k) && !extKey(k)) p.push(`${at}：不认识的字段 ${k}`);
+      if (typeof g['id'] !== 'string' || !GATE_ID.test(g['id'])) p.push(`${at}.id 必须是字母开头的标识符（字母数字、_ 与 -，≤ 60 字符）`);
+      else if (ids.has(g['id'])) p.push(`${at}.id ${g['id']} 重复`);
+      ids.add(String(g['id']));
+      if (g['title'] !== undefined && !str(g['title'], 120)) p.push(`${at}.title 必须是非空字符串（≤ 120 字符）`);
+      if (!str(g['say'], 2_000)) p.push(`${at}.say 必须是非空字符串（触发时交给 agent 的说明，≤ 2000 字符）`);
+      const parsed = parseWatch(g['watch'], (w) => (toolNames.has(w) ? undefined : `不是本插件的工具（有：${[...toolNames].join('、') || '无'}）`));
+      if (typeof parsed === 'string') p.push(`${at}.watch ${parsed}`);
+      out.triggers!.push({ id: String(g['id']), title: typeof g['title'] === 'string' ? g['title'] : String(g['id']), watch: typeof parsed === 'string' ? { glob: '' } : parsed, say: String(g['say'] ?? '') });
+    });
   }
 
   const settings = list('settings');

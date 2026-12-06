@@ -45,6 +45,7 @@ import {
   type OfficeKind,
 } from './artifacts.ts';
 import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
+import { failureLines, type DeliverResult } from './gates.ts';
 import type { AgentPluginView, PluginStore } from '../plugins/store.ts';
 import { schemaErrors, type ToolRunResult } from '../plugins/runtime.ts';
 
@@ -82,6 +83,8 @@ export interface WorkspaceInfo {
   plugins?: AgentPluginView[];
   /** 插件说明与常驻技能文档（进系统提示，总长有上限）。 */
   pluginPrompt?: string;
+  /** 生效的工作规则（C7，进系统提示，总长有上限）。没有时省略。 */
+  rulesPrompt?: string;
 }
 
 export interface WorkspaceMessage {
@@ -113,14 +116,44 @@ export type WsAction =
       path?: string;
       filename?: string;
       note?: string;
+      /** 做完就交付（先过关卡，C6）。 */
+      deliver?: boolean;
+      tags?: string[];
     }
-  | { kind: 'artifact.update'; id: string; type?: ArtifactInputType; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; sheets?: unknown; slides?: unknown; path?: string; note?: string }
+  | { kind: 'artifact.update'; id: string; type?: ArtifactInputType; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; sheets?: unknown; slides?: unknown; path?: string; note?: string; deliver?: boolean; tags?: string[] }
+  /** 交付产出（C6）：先跑本工作区启用的插件里匹配的关卡；拦截的关卡不通过时不交付。 */
+  | { kind: 'artifact.deliver'; id: string; tags?: string[] }
+  /** 规则记忆（C7）：提议一条规则（用户确认后生效）、列出。 */
+  | { kind: 'rule.propose'; text: string; scope?: string; reason: string; source?: 'conversation' | 'demonstration'; message?: number }
+  | { kind: 'rule.list' }
+  /** 监测与触发（C8）。 */
+  | { kind: 'trigger.create'; title: string; watch: Record<string, unknown>; say: string }
+  | { kind: 'trigger.list' }
+  | { kind: 'trigger.remove'; id: string }
   | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string }
   /** 运行本工作区启用的插件工具（D44）：read / compute 直接做，write 同 spend（在场、cite、授权 plugin.write、否则审批）。 */
   | { kind: 'plugin.tool'; plugin: string; tool: string; input: Record<string, unknown> };
 
 export type WsKind = WsAction['kind'];
-export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'artifact.create', 'artifact.update', 'grant.propose', 'plugin.tool'];
+export const WS_KINDS: readonly WsKind[] = [
+  'batch.create',
+  'batch.resume',
+  'run.submit',
+  'job.stop',
+  'timer.create',
+  'timer.cancel',
+  'file.write',
+  'artifact.create',
+  'artifact.update',
+  'artifact.deliver',
+  'grant.propose',
+  'plugin.tool',
+  'rule.propose',
+  'rule.list',
+  'trigger.create',
+  'trigger.list',
+  'trigger.remove',
+];
 
 /** 引用的用户消息：ID 与原文片段。 */
 export interface WsCite {
@@ -181,6 +214,10 @@ export interface WorkspaceHub {
   requestWindowMs(): number;
   /** 读包管理的、属于任务的对象（例如批次结果，V2）。 */
   workspaceRead(task: string, kind: string, id: string, opts: { maxChars?: number }): Promise<Record<string, unknown>>;
+  /** 工作区的生效规则（C7）在系统提示里的一段。 */
+  rulesPrompt(task: string): string | undefined;
+  /** 触发器（C8）属于哪个工作区。 */
+  triggerTask(id: string): string | undefined;
 }
 
 function bad(message: string): RpcError {
@@ -314,6 +351,8 @@ export class WorkspaceActions {
     const pv = this.#hub.plugins.agentView(t.id);
     if (pv.plugins.length > 0) out.plugins = pv.plugins;
     if (pv.prompt !== undefined) out.pluginPrompt = pv.prompt;
+    const rp = this.#hub.rulesPrompt(t.id);
+    if (rp !== undefined) out.rulesPrompt = rp;
     return out;
   }
 
@@ -679,6 +718,37 @@ export class WorkspaceActions {
           evidence: [`${plugin}.${name}`, JSON.stringify(input).slice(0, 600)],
         };
       }
+      case 'artifact.deliver': {
+        const raw = str(a.id, 'id', 120);
+        const id = this.#hub.artifacts.resolve(raw, t.id);
+        const prev = id === undefined ? undefined : this.#hub.artifacts.latest(id);
+        if (id === undefined || prev === undefined) throw bad(`unknown artifact ${raw} in this workspace; use ws_artifact list to see the ids`);
+        const tags = Array.isArray(a.tags) ? a.tags.filter((x): x is string => typeof x === 'string').slice(0, 10) : [];
+        return { gate: 'direct', risk: 'reversible', action: { type: 'artifact.deliver', ws, id, ...(tags.length > 0 ? { tags } : {}) }, title: `交付产出「${prev.title}」（v${prev.version}）`, evidence: [] };
+      }
+      case 'rule.propose': {
+        const text = str(a.text, 'text', 500);
+        const reason = str(a.reason, 'reason', 600);
+        const action: Record<string, unknown> = { type: 'rule.propose', ws, owner: t.id, user: t.user, text, reason, source: a.source === 'demonstration' ? 'demonstration' : 'conversation' };
+        if (typeof a.scope === 'string' && a.scope.trim() !== '') action['scope'] = a.scope.trim().slice(0, 200);
+        if (typeof a.message === 'number' && Number.isInteger(a.message)) action['message'] = a.message;
+        return { gate: 'direct', risk: 'reversible', action, title: `提议工作规则：${text.slice(0, 80)}`, evidence: [] };
+      }
+      case 'rule.list':
+        return { gate: 'direct', risk: 'read', action: { type: 'rule.list', ws }, title: '列出工作规则', evidence: [] };
+      case 'trigger.create': {
+        const title = str(a.title, 'title', 120);
+        const say = str(a.say, 'say', 2_000);
+        if (typeof a.watch !== 'object' || a.watch === null) throw bad('watch is required: { glob } | { tool, every? } | { url, every? }');
+        return { gate: 'direct', risk: 'reversible', action: { type: 'trigger.create', ws, title, watch: a.watch, say }, title: `新建触发器「${title}」`, evidence: [] };
+      }
+      case 'trigger.list':
+        return { gate: 'direct', risk: 'read', action: { type: 'trigger.list', ws }, title: '列出触发器', evidence: [] };
+      case 'trigger.remove': {
+        const id = str(a.id, 'id', 120);
+        if (this.#hub.triggerTask(id) !== t.id) throw bad(`unknown trigger ${id} in this workspace; use ws_trigger list`);
+        return { gate: 'direct', risk: 'reversible', action: { type: 'trigger.remove', ws, id }, title: `删除触发器 ${id}`, evidence: [] };
+      }
       default:
         throw bad(`unknown action kind ${String((a as { kind?: unknown }).kind)}`);
     }
@@ -693,6 +763,14 @@ export class WorkspaceActions {
         let result = await this.#hub.executeAction(plan.action);
         // 插件工具自己失败（退出码、超时、输出不合格、没有 uv）：结果里 ok=false，连同 stderr 末尾交给模型
         const r = result as Partial<ToolRunResult> | undefined;
+        if (plan.action['type'] === 'artifact.deliver') return deliverText(result as DeliverResult, via);
+        if ((plan.action['type'] === 'artifact.create' || plan.action['type'] === 'artifact.update') && (action as { deliver?: boolean }).deliver === true) {
+          const made = result as { id?: string };
+          const tags = (action as { tags?: unknown }).tags;
+          const d = (await this.#hub.executeAction({ type: 'artifact.deliver', ws: t.id, id: made.id, ...(Array.isArray(tags) ? { tags } : {}) })) as DeliverResult;
+          const dt = deliverText(d, via);
+          return { ...dt, result: { ...(result as Record<string, unknown>), delivery: d }, text: `已完成：${plan.title}。${dt.text}` };
+        }
         if (plan.action['type'] === 'plugin.tool' && r !== undefined && r.ok === false) {
           const tail = (r.stderrTail ?? '').trim();
           return { status: 'failed', via, result, text: `插件工具失败：${plan.title}：${r.error ?? 'unknown error'}${tail === '' ? '' : `\nstderr 末尾：\n${tail.slice(-1_500)}`}` };
@@ -771,6 +849,26 @@ export class WorkspaceActions {
       text: `已请用户决定（审批 ${r.approval.id}）：${title}。批准后由 hub 直接执行，不需要你再做；现在结束这一轮，告诉用户在等他决定。`,
     };
   }
+}
+
+/** 交付结果给 agent 的说明：被拦下时是 failed（列出不通过的项，便于改正后重新交付）。 */
+export function deliverText(d: DeliverResult, via: string): WsActResult {
+  const lines = failureLines(d.gates);
+  if (d.already === true) return { status: 'done', via, result: d, text: `产出「${d.title}」v${d.version} 已经是交付状态` };
+  if (d.delivered) {
+    const head = d.gates.length === 0 ? `已交付「${d.title}」（v${d.version}，没有适用的关卡）` : d.passed ? `已交付「${d.title}」：${d.gates.length} 道关卡全部通过` : `已交付「${d.title}」，但有不拦截的关卡没通过（告诉用户）：\n${lines.join('\n')}`;
+    return { status: 'done', via, result: d, text: head };
+  }
+  return {
+    status: 'failed',
+    via,
+    result: d,
+    ...(d.approval === undefined ? {} : { approval: d.approval }),
+    text:
+      `没有交付「${d.title}」：交付前检查不通过（${d.blocking.join('、')} 拦截）。\n${lines.join('\n')}\n` +
+      `按上面的问题改正产出（ws_artifact update）后再交付；确实无法改正时如实告诉用户。` +
+      (d.approval === undefined ? '' : `用户也可以在审批 ${d.approval} 里选择“仍然交付”（不用你再申请）。`),
+  };
 }
 
 /** 工作区动作执行后在对话里的卡片（undefined：由事件卡片代表，或没有卡片）。 */

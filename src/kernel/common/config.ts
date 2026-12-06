@@ -70,6 +70,8 @@ export interface AoConfig {
       requestWindowMinutes?: number;
       /** 没有用户新消息时，后台工作结束连续自动叫醒工作区 agent 的上限（默认 5，V2）。 */
       maxAutoWakes?: number;
+      /** 监测与触发（P3 C8）：文件监测间隔（秒，默认 60）；网址监测的最小间隔（分钟，默认 60，不能更小）。 */
+      triggers?: { pollSeconds?: number; minUrlMinutes?: number };
       dailyBudgetUsd?: number;
       maxWakesPerTaskPerDay?: number;
       runTimeoutMinutes?: number;

@@ -86,6 +86,12 @@ export class AgentWake {
       case 'docs.files.write':
       case 'artifact.create':
       case 'artifact.update':
+      case 'artifact.deliver':
+      case 'rule.propose':
+      case 'rule.list':
+      case 'trigger.create':
+      case 'trigger.list':
+      case 'trigger.remove':
         return;
       default: {
         // 批次（docs.batch.create / resume 返回批次 ID）、作业（submit 返回作业 ID）
@@ -175,8 +181,8 @@ export class AgentWake {
         const id = event.subject.approval;
         const a = id === undefined ? undefined : this.#hub.store.approval(id);
         if (a === undefined || a.requestedBy !== 'agent' || a.action['ws'] !== task) return undefined;
-        // 命令审批（D46）：agent 的 bash 工具正挂起等这个答复，不另发通知
-        if (a.action['type'] === 'shell.allow') return undefined;
+        // 命令审批（D46）：agent 的 bash 工具正挂起等这个答复，不另发通知；规则提议（C7）的答复反映在下一轮的系统提示里，也不叫醒
+        if (a.action['type'] === 'shell.allow' || a.action['type'] === 'rule.accept') return undefined;
         const status = String(p['status'] ?? a.status);
         const result = p['result'] as { error?: unknown } | undefined;
         let text: string;
@@ -207,6 +213,31 @@ export class AgentWake {
         return this.ownerOf(n.ref) === task ? n : undefined;
       }
     }
+  }
+
+  /**
+   * 触发器（P3 C8）叫醒工作区 agent：与后台工作结束的通知一样计入连续自动叫醒上限；key 用来去重（同一次触发只发一次）。
+   * 返回 posted（带事件 ID）、capped（到上限，改为告诉用户）、disabled（没有工作区 agent）或 duplicate。
+   */
+  wakeFor(task: string, notice: AgentNotice, key: string): { status: 'posted' | 'capped' | 'disabled' | 'duplicate'; event?: string } {
+    if (!this.#hub.workspaceEnabled() || !isTask(task)) return { status: 'disabled' };
+    const user = this.#hub.store.task(task)?.user ?? 'user';
+    const n = this.autoWakes(task);
+    if (n >= this.#cap) {
+      if (n === this.#cap) {
+        this.#hub.store.kvSet(AUTO, task, String(n + 1));
+        this.#hub.say(task, 'system', `已经连续 ${n} 次自动叫醒 agent，期间没有你的新消息；为免空转，之后的结果与触发不再自动交给 agent。回复任意一条消息即可恢复。`, {
+          type: 'agent-paused',
+          reason: 'auto-wake-cap',
+        });
+        this.#hub.notify({ severity: 'warn', title: 'agent 暂停自动继续', body: `没有交给 agent：${clip(notice.text, 200)}。回复任意消息即可恢复。`, dedupeKey: `agent-auto-cap:${task}:${key}`, owner: task });
+      }
+      return { status: 'capped' };
+    }
+    const out = this.#hub.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:${notice.kind}:${key}`, subject: {}, payload: { notice: notice.text, kind: notice.kind, ref: notice.ref }, owner: task, user });
+    if (out === undefined) return { status: 'duplicate' };
+    this.#hub.store.kvSet(AUTO, task, String(n + 1));
+    return { status: 'posted', event: out.id };
   }
 
   /** 自动叫醒：计入连续上限，到上限时改为通知用户。 */

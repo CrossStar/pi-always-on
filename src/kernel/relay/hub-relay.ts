@@ -60,6 +60,14 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   // 插件（D44）：手机只能看；安装、删除、启用、停用只在本人级调用方
   'plugins.list',
   'plugins.get',
+  // 规则记忆（P3 C7）：手机可以看、接受 / 拒绝提议、停用（rules.update 里改文字、重新启用在 hub 侧按本人级拒绝）
+  'rules.list',
+  'rules.answer',
+  'rules.update',
+  // 监测与触发（P3 C8）：手机可以看、暂停、恢复
+  'triggers.list',
+  'triggers.pause',
+  'triggers.resume',
 ];
 
 export const PHONE_DENIED = 'not allowed from a phone';

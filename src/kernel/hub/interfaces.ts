@@ -228,8 +228,13 @@ export interface Channel {
 export interface AgentPort {
   status(): Record<string, unknown>;
   ask(owner: string, question: string): Promise<string>;
+  /** 一次性补全（交付关卡的清单检查，P3 C6）：用 agent 的模型，不进任何对话。 */
+  complete?(req: { system: string; user: string }): Promise<string>;
   /** 支持工作区对话（W3）：agent.post 的消息作为 kernel.agent.post 事件交给 agent 队列。 */
   readonly workspace?: boolean;
   /** 刷新缓存的宿主状态（异机宿主经 RPC 查询）。 */
   refresh?(): Promise<void>;
 }
+
+/** 规则提议（P3 C7）的审批动作：批准即让规则生效。 */
+export const RULE_ACCEPT = 'rule.accept';

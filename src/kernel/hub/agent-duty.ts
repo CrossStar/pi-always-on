@@ -382,6 +382,11 @@ export class AgentDuty {
         if (c === undefined) throw new Error(`background agent host ${this.row().host ?? '(none)'} is offline`);
         return (await c.call<{ answer: string }>('host.ask', { owner, question }, 600_000)).answer;
       },
+      complete: async (req) => {
+        const c = this.#attachedLive();
+        if (c === undefined) throw new Error(`background agent host ${this.row().host ?? '(none)'} is offline`);
+        return (await c.call<{ text: string }>('host.complete', req, 300_000)).text;
+      },
     };
   }
 

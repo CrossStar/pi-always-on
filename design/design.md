@@ -911,6 +911,20 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 
 **模型与 thinking**。`hub.agent.model { provider, model, baseUrl?, thinking }`（`src/runtime/agent-model.ts`）：没有 provider 时沿用 docs 模型（`ao-docs`）；`hub.agent.providers` 的 id 直接用；docs 的厂商（预设与用户自定义的，经 `DocsHubPack.resolveModel`）注册成 `ao-agent`（接口格式、vision、请求头与 key 同 docs；chat-completions 按厂商设 `thinkingFormat`：deepseek、qwen、zai）；docs 不认识的当作 pi-ai 内置 provider。`hub.agent.models`（按角色的完整配置）仍然优先。thinking 不写时宿主按模型目录的 `reasoning`（自己登记的模型按名字认出常见推理模型，或写 `reasoning: true`）默认 medium，否则 off；工作区对话每次唤醒时核对工具集、模型与 thinking，变了就 `configure`。网关 `agent.model.get {}` → `{ provider, model, thinking, thinkingAuto, reasoning, inherited, tools, legacy?, error? }`，`agent.model.set { provider?, model?, baseUrl?, thinking? }`（null 清除）写 config.json，并经 `host.reconfigure` 让在线的宿主用新配置重启（返回 `applied`）；两者是本人级（主设备可以，手机不行）。pi 模式一轮最多 80 个回合；自己登记的模型默认 128k / 16k。
 
+### 12.12 交付关卡、规则记忆、监测与触发（D47；ao-desk design/plugins.md §3 C6–C8）
+
+**交付关卡**（`src/kernel/hub/gates.ts`）。产出的每个版本多三列（迁移）：`status`（新版本写 `draft`；关卡之前的行为 NULL，读出时视为 `delivered`）、`gates`（最近一次关卡报告）、`delivery`（`{ at, by, overridden?, tags? }`）。交付入口三个：`ws_artifact deliver`（WsAction `artifact.deliver`，direct）、create / update 的 `deliver: true`（先存版本再交付）、客户端 `artifacts.deliver { id, override?, tags? }`（本人级）。交付时取本工作区启用的插件里 `on` 匹配的关卡：`deliver` 匹配一切，`deliver:<键>` 的键是产出类型、文件扩展名、Office 来源（docx / xlsx / pptx）或交付时的 tags。工具关卡经 `PluginStore.runTool` 在工作区所在的 exec 上运行，输入 `{ artifact: { id, version, type, title, status, path?, file?, source?, content?, table?, chart?, tags? }, workspace, gate }`；模型关卡把清单 Markdown 与产出文字（表格转 TSV、Office 来源、文字类文件的字节；二进制只给文件名）交给 agent 宿主的 `host.complete`（triage 模型，一次性补全，不进对话，预算用完时拒绝），从回答里取第一个 JSON 对象。输出统一为 `{ passed, items: [{ id, title, passed: true | false | null, detail?, evidence? }] }`；有任何一项 false 即不通过；检查出错（工具失败、形状不对、没有模型）按不通过并带 `error`，不悄悄放行。拦截的关卡不通过时不交付：agent 拿到 failed 与逐项原因（改了再交）；同时 hub 发运维审批“仍然交付「X」？”（动作 `artifact.deliver { id, version, override: true }`，同一版本只发一张，不接受授权自动批准），批准时沿用那份报告、记 `overridden`；审批里的版本已被新版本取代时拒绝执行。对话里每次交付一张 `gate` 卡片；用户不在且有不通过的关卡、又没有发审批时通知一次。
+
+**规则记忆**（`src/kernel/hub/rules.ts`，表 `rules`）。`{ id, task | null, plugin?, text, scope?, reason?, source { kind, messageId? }, status: proposed | active | disabled | rejected, createdBy, approval? }`。agent 用 `ws_rule propose`（WsAction `rule.propose`）→ 存为 proposed，发运维审批（动作 `rule.accept`，7 天，不走授权，答复不叫醒 agent），对话里一张 `rule` 卡片；批准 → active；拒绝或过期（`approval.answered` 信号）→ rejected。`rules.answer { id, accept, text? }` 与审批卡同步（有待批的审批就走审批的回答路径）。系统提示：`WorkspaceInfo.rulesPrompt`（本工作区的 + 全局的 + 启用插件的 active 规则，≤ 4000 字符），宿主把它和插件说明放进同一个 `ao-plugins` 提示段，每次唤醒刷新。权限：规则不放宽风险，手机可以 list / answer / 停用；新建、改文字或范围、重新启用、删除只限本人级（`rules.update` 在 hub 侧判断）。
+
+**监测与触发**（`src/kernel/hub/triggers.ts`，表 `triggers`）。触发器 `{ id, task, plugin?, declId?, title, kind, watch, say, everyMs, status: active | paused, lastCheckAt, lastFiredAt, lastError, fires }`，状态（快照、上次数据、ETag、正文哈希、待处理的唤醒事件）存在 `state` 列。插件清单里的触发器在每个启用它的工作区各物化一行（ID 由任务、插件、声明 ID 哈希得出；清单变了同步；停用插件后删除；只能暂停）。hub 的 tick 里检查到点的触发器（同一个不并发，不阻塞 tick）：
+- glob：新的 exec 原语 `exec.agent.fs.snapshot { path, roots, pattern, known }` 在执行节点上遍历、对与上次大小和时间不同的文件算 sha256（≤ 64 MB；不跟随符号链接），只回传 `{ path, size, mtimeMs, hash }`，内容不过中继；与上次比出新增 / 修改 / 删除，只 touch 不算；电脑离线时跳过，上线后的第一次与离线前比较。
+- tool：插件的 read / compute 工具，输入 `{ trigger, previous, workspace }`，输出 `{ changed, summary, data? }`，data 存起来下次作为 previous。
+- url：`webPoll`（`src/kernel/net/web.ts`）带 If-None-Match / If-Modified-Since，304 为没变；否则按可读文字的哈希比较，摘要列出新增的行；SSRF 规则同 web_fetch，走出站代理；间隔不少于 1 小时（默认 6 小时）。
+第一次检查只建基线。触发时：对话里 `trigger` 卡片；`AgentWake.wakeFor` 以 `kernel.agent.post`（payload.notice = “[触发] 标题：摘要” + say）叫醒工作区 agent，计入没有用户消息时的连续自动叫醒上限（宿主照常计每日唤醒上限与预算）；同一变化（签名相同）只触发一次；事件对 agent 还没处理完（`deliveries` 为 pending / claimed）时不再检查这个触发器，之后的变化在下一次检查里合并成一条。没有工作区 agent 时改为通知用户。
+
+**取舍**。关卡、规则、触发器都只用已有的审批、通知、唤醒路径，没有新的推送通道；模型关卡借用 agent 宿主（宿主离线时模型关卡不通过）而不是在 hub 里另接模型；`host.complete` 的花费不计入宿主的每日花费统计（只在调用前检查预算）。文件监测按轮询而不是文件系统事件：中继电脑、ssh 机器与本机一套做法，代价是最长一个间隔的延迟。
+
 ### 12.7 LLM 参与点与模型可替换（D30）
 
 **系统中只有以下几处调用 LLM，其余全部是确定性代码：**

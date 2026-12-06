@@ -38,7 +38,7 @@ import {
 import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
-import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
+import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
 import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
@@ -259,6 +259,8 @@ export interface AgentHostDeps {
 export interface AgentHost extends BackgroundAgent {
   /** 等待当前所有被跟踪的运行结束（挂起等审批的运行除外，它们要等信号）。 */
   whenSettled(): Promise<void>;
+  /** 一次性补全（交付关卡的清单检查，P3 C6）：triage 角色的模型，不进任何对话；预算用完时抛错。 */
+  complete(req: { system: string; user: string }): Promise<string>;
 }
 
 export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps: AgentHostDeps = {}): AgentHost {
@@ -737,7 +739,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     { open: true, description: '一页幻灯片；表格最多 20 行、10 列（更多就拆页，或另做 xlsx）' },
   );
   const ArtifactParams = obj({
-    op: oneOf(['create', 'update', 'list', 'get'], { description: 'create：新产出；update：给已有产出生成新版本；list：列出本工作区的产出；get：读某个产出的内容' }),
+    op: oneOf(['create', 'update', 'list', 'get', 'deliver'], { description: 'create：新产出；update：给已有产出生成新版本；list：列出本工作区的产出；get：读某个产出的内容；deliver：交付（先过检查关卡）' }),
     type: opt(
       oneOf(['table', 'doc', 'chart', 'html', 'code', 'docx', 'xlsx', 'pptx', 'file'], {
         description: 'create 必填。docx / xlsx / pptx：生成 Word / Excel / PowerPoint 文件；file：把工作区文件夹里已有的文件（path）展示给用户；update 时可不给（类型不变）',
@@ -755,6 +757,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     path: opt(str({ maxLength: 500, description: 'file：工作区文件夹里的文件（相对路径，例如 “输出/分析报告.pdf”）；update 时不给就重新读同一个文件' })),
     note: opt(str({ maxLength: 500, description: '这个版本改了什么（一句话）' })),
     version: opt(int({ minimum: 1, description: 'get：版本（默认最新）' })),
+    deliver: opt(bool({ description: 'create / update：做完直接交付（先过检查关卡）' })),
+    tags: opt(arr(str({ maxLength: 60 }), { maxItems: 10, description: 'deliver：交付标签（例如插件模板的 id），让挂在 deliver:<标签> 上的关卡生效' })),
   });
   const wsArtifact = defineTool({
     name: 'ws_artifact',
@@ -766,6 +770,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     async execute(args, api) {
       const task = wsTaskOf(api);
       if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+      if (args.op === 'deliver') {
+        if (args.id === undefined) return text('deliver 需要 id（用 list 查看）。', true);
+        return act(api, { kind: 'artifact.deliver', id: args.id, ...(args.tags === undefined ? {} : { tags: args.tags }) }, undefined);
+      }
       if (args.op === 'list' || args.op === 'get') {
         if (args.op === 'get' && args.id === undefined) return text('get 需要 id。', true);
         const r = await hub.wsArtifacts({ task, ...(args.op === 'get' && args.id !== undefined ? { id: args.id } : {}), ...(args.version === undefined ? {} : { version: args.version }) });
@@ -780,6 +788,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         ...(args.slides === undefined ? {} : { slides: args.slides }),
         ...(args.path === undefined ? {} : { path: args.path }),
         ...(args.note === undefined ? {} : { note: args.note }),
+        ...(args.deliver === true ? { deliver: true } : {}),
+        ...(args.tags === undefined ? {} : { tags: args.tags }),
       };
       if (args.op === 'create') {
         if (args.type === undefined) return text('create 需要 type。', true);
@@ -847,6 +857,59 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  const RuleParams = obj({
+    op: oneOf(['propose', 'list'], { description: 'propose：提议一条工作规则（用户确认后生效）；list：列出本工作区的规则' }),
+    text: opt(str({ maxLength: 500, description: 'propose：规则本身，一两句话、可执行、以后也适用，例如“估算里送出工程按业主自建计”' })),
+    scope: opt(str({ maxLength: 200, description: 'propose：适用范围，例如“投资估算表”“所有报告”' })),
+    reason: opt(str({ maxLength: 600, description: 'propose：为什么提议（引用用户的纠正或演示）' })),
+    source: opt(oneOf(['conversation', 'demonstration'], { description: 'propose：来自对话里的纠正（默认）或用户的演示' })),
+    message: opt(int({ description: 'propose：用户那条消息的 id' })),
+  });
+  const wsRule = defineTool({
+    name: 'ws_rule',
+    description: '工作规则（规则记忆）：用户纠正你或演示了做法之后，提议一条以后自动遵守的规则（用户确认后进入系统提示）；或列出已有规则。',
+    parameters: RuleParams,
+    async execute(args, api) {
+      if (args.op === 'list') return act(api, { kind: 'rule.list' }, undefined);
+      if (args.text === undefined || args.reason === undefined) return text('propose 需要 text 与 reason。', true);
+      return act(
+        api,
+        { kind: 'rule.propose', text: args.text, reason: args.reason, ...(args.scope === undefined ? {} : { scope: args.scope }), ...(args.source === undefined ? {} : { source: args.source as 'conversation' | 'demonstration' }), ...(args.message === undefined ? {} : { message: args.message }) },
+        undefined,
+      );
+    },
+  });
+
+  const TriggerParams = obj({
+    op: oneOf(['create', 'list', 'remove'], { description: 'create：新建触发器；list：列出本工作区的触发器（含插件声明的）；remove：删除（插件声明的不能删）' }),
+    title: opt(str({ maxLength: 120, description: 'create：简短的名字，例如“评审意见放进来”' })),
+    glob: opt(str({ maxLength: 500, description: 'create（三选一）：工作区文件夹里的文件通配，例如 评审意见/*.docx；新增、修改、删除时触发' })),
+    url: opt(str({ maxLength: 500, description: 'create（三选一）：网页地址，内容变化时触发（至少每小时检查一次）' })),
+    tool: opt(str({ maxLength: 80, description: 'create（三选一）：插件的检查工具 <插件>__<工具>，返回 { changed, summary, data? }' })),
+    every: opt(str({ maxLength: 20, description: 'create：检查间隔，例如 1h、1d（网页默认 6h，工具默认 1h，文件默认 1 分钟）' })),
+    say: opt(str({ maxLength: 2000, description: 'create：触发时你要做什么，例如“逐条按评审意见修改报告并列出修改位置”' })),
+    id: opt(str({ maxLength: 120, description: 'remove：触发器 ID' })),
+  });
+  const wsTrigger = defineTool({
+    name: 'ws_trigger',
+    description: '监测与触发：文件放进来 / 变了、网页更新、插件检查到数据越过阈值时叫醒你，按 say 处理。直接做。',
+    parameters: TriggerParams,
+    async execute(args, api) {
+      if (args.op === 'list') return act(api, { kind: 'trigger.list' }, undefined);
+      if (args.op === 'remove') {
+        if (args.id === undefined) return text('remove 需要 id。', true);
+        return act(api, { kind: 'trigger.remove', id: args.id }, undefined);
+      }
+      if (args.title === undefined || args.say === undefined) return text('create 需要 title 与 say。', true);
+      const watch: Record<string, unknown> = {};
+      if (args.glob !== undefined) watch['glob'] = args.glob;
+      if (args.url !== undefined) watch['url'] = args.url;
+      if (args.tool !== undefined) watch['tool'] = args.tool;
+      if (args.every !== undefined) watch['every'] = args.every;
+      return act(api, { kind: 'trigger.create', title: args.title, say: args.say, watch }, undefined);
+    },
+  });
+
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
   // pi 工具集（D46）：read / bash / edit / write / grep / find / ls / web_search / web_fetch，经 hub 在工作区所在的机器上执行
@@ -865,7 +928,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       }, context);
     },
   });
-  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill] as unknown as ToolRegistration[];
+  const wsDomainTools: ToolRegistration[] = [wsBatch, wsRun, wsTimer, wsArtifact, wsBrief, wsSkill, wsRule, wsTrigger] as unknown as ToolRegistration[];
   const wsClassicTools: ToolRegistration[] = [wsFiles as unknown as ToolRegistration, ...wsDomainTools.slice(0, 3), wsWrite as unknown as ToolRegistration, ...wsDomainTools.slice(3)];
   /** 扩展里登记两种模式的全部工具；每个对话用 tools 过滤出本模式的（classic 去掉 pi 工具，pi 去掉 ws_files / ws_write）。 */
   const wsOwnTools: ToolRegistration[] = [...wsClassicTools, ...piTools];
@@ -940,8 +1003,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
   /** 把工作区启用的插件工具与提示配置进它的对话（每次唤醒时核对，变了才提交）。 */
   async function syncPlugins(task: string, conv: Conversation, view: Awaited<ReturnType<AgentHubApi['wsInfo']>>): Promise<void> {
-    if (view.pluginPrompt === undefined) pluginPrompts.delete(task);
-    else pluginPrompts.set(task, view.pluginPrompt);
+    // 插件说明与常驻技能（D44），加上生效的工作规则（C7）：同一个提示段，按对话所属的工作区渲染
+    const sectionText = [view.pluginPrompt, view.rulesPrompt].filter((x): x is string => x !== undefined && x.length > 0).join('\n\n');
+    if (sectionText === '') pluginPrompts.delete(task);
+    else pluginPrompts.set(task, sectionText);
     let changed = false;
     for (const p of view.plugins ?? []) {
       for (const t of p.tools) {
@@ -1515,7 +1580,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
   // -------------------------------------------------------------------------------------------
 
-  return {
+  const self: AgentHost = {
     async start() {
       if (started) return;
       const m = deps.models ?? (await import('@earendil-works/pi-ai/providers/all')).builtinModels();
@@ -1545,6 +1610,9 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       registry.install(ChatExt);
       registry.install(WsExt);
       registry.install(pluginsExt);
+      // 交付关卡的清单检查（P3 C6）：hub 经 host.complete 借用 agent 的模型做一次性补全
+      const serve = (hub as Partial<DutyHubApi>).serve;
+      if (typeof serve === 'function') serve.call(hub, 'host.complete', async (p: unknown) => ({ text: await self.complete(p as { system: string; user: string }) }));
       harness = await Harness.open(
         storage,
         {
@@ -1616,6 +1684,21 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       return assistantText(entry);
     },
 
+    async complete(req) {
+      if (!started || models === undefined) throw new Error('agent-host: not started');
+      await refreshDaily();
+      if (budgetExhausted()) throw new Error(`后台 agent 今日预算已用完（$${todayCost.toFixed(2)}），没有调用模型`);
+      const ref = parseModel(roleChoice('triage').model);
+      const model = models.getModel(ref.provider, ref.modelId);
+      if (model === undefined) throw new Error(`model ${modelName(ref)} is not in the catalog`);
+      const r = await models.completeSimple(model, { systemPrompt: req.system, messages: [{ role: 'user', content: req.user, timestamp: now() }] }, { maxTokens: 4_096 });
+      if (r.stopReason === 'error' || r.stopReason === 'aborted') throw new Error(r.errorMessage ?? r.stopReason);
+      return r.content
+        .filter((b): b is { type: 'text'; text: string } => (b as { type?: string }).type === 'text')
+        .map((b) => b.text)
+        .join('');
+    },
+
     status() {
       const choice = (role: 'triage' | 'chat'): string => `${roleChoice(role).model}${roleChoice(role).thinking === undefined ? '' : ` (${roleChoice(role).thinking})`}`;
       return {
@@ -1655,4 +1738,5 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       await Promise.allSettled([...supervisors]);
     },
   };
+  return self;
 }
