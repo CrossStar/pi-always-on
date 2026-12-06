@@ -106,6 +106,9 @@ class FakeAgentHubApi implements AgentHubApi {
   async wsBatch(): Promise<Record<string, unknown>> {
     return {};
   }
+  async wsArtifacts(): Promise<{ artifacts: never[] }> {
+    return { artifacts: [] };
+  }
 }
 
 let seq = 0;

@@ -5,9 +5,11 @@
 import type { AoEvent, Severity } from '../kernel/domain/event.ts';
 import type { AttachResult } from '../kernel/hub/agent-duty.ts';
 import type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
+import type { Artifact } from '../kernel/hub/artifacts.ts';
 
 export type { AttachResult } from '../kernel/hub/agent-duty.ts';
 export type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
+export type { Artifact } from '../kernel/hub/artifacts.ts';
 
 export interface AgentClaim {
   batchId: string;
@@ -61,6 +63,8 @@ export interface AgentHubApi {
   wsAct(params: { task: string; action: WsAction; cite?: WsCite }): Promise<WsActResult>;
   /** 读本工作区的批次结果（V2）：计数与每份的输出（截断）；只能读属于本任务的批次。 */
   wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>>;
+  /** 读本工作区的产出（V3）：不给 id 时列出（不带内容），给 id 时取某个版本的完整内容。 */
+  wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }>;
 }
 
 /** hub → 宿主请求的处理函数。 */

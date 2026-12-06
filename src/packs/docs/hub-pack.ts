@@ -8,7 +8,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { newId } from '../../kernel/common/ids.ts';
-import type { AgentNotice, CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { AgentNotice, CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, ResultTable, WatchItem } from '../../kernel/hub/interfaces.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
 import { chatJson, describeKind, keyEnvFor, LlmError, PROVIDERS, type ErrorKind } from './llm.ts';
@@ -387,7 +387,7 @@ export class DocsHubPack implements HubPack {
       case 'docs.batch.resume':
         return this.resumeBatch(String(action['batch']), action['onlyFailed'] === true, ctx);
       case 'docs.files.write':
-        return ctx.call(String(action['exec']), 'exec.docs.files.write', { project: action['project'], sub: action['sub'], path: action['path'], content: action['content'] });
+        return ctx.call(String(action['exec']), 'exec.docs.files.write', { project: action['project'], sub: action['sub'], path: action['path'], content: action['content'], ...(action['replace'] === true ? { replace: true } : {}) });
       default:
         return undefined;
     }
@@ -522,6 +522,40 @@ export class DocsHubPack implements HubPack {
       const r: Record<string, unknown> = { id: b.id, name: b.name, dir: b.dir, counts: d['counts'], job: d['job'], fields, items: out };
       if (omitted > 0) r['omitted'] = omitted;
       return r;
+    })();
+  }
+
+  /** 批次的结果表（V3）：第一列为文件，其余列来自输出 schema（x-column 或 title 作列名，number/integer 为数字列），行为成功的条目（含审阅修改）。 */
+  resultTable(task: string, kind: string, ref: string, ctx: PackContext): Promise<ResultTable | undefined> | undefined {
+    if (kind !== 'batch') return undefined;
+    return (async () => {
+      const b = this.batch(ref);
+      if (b.owner !== task) return undefined;
+      const d = await this.getBatch(b.id, ctx);
+      const props = (((d['schema'] ?? {}) as { properties?: Record<string, Record<string, unknown>> }).properties ?? {}) as Record<string, Record<string, unknown>>;
+      const keys = Object.keys(props);
+      const fileKey = ['file', '_file', '__file'].find((k) => !keys.includes(k))!;
+      const columns: ResultTable['columns'] = [{ key: fileKey, label: '文件', kind: 'text' }];
+      for (const k of keys) {
+        const p = props[k] ?? {};
+        const label = typeof p['x-column'] === 'string' && p['x-column'].length > 0 ? p['x-column'] : typeof p['title'] === 'string' && p['title'].length > 0 ? p['title'] : k;
+        const t = p['type'];
+        columns.push({ key: k, label, kind: t === 'number' || t === 'integer' ? 'number' : 'text' });
+      }
+      const items = (d['items'] ?? []) as (ExecItem & { effective?: Record<string, unknown> })[];
+      const rows: ResultTable['rows'] = [];
+      for (const it of items) {
+        if (it.status !== 'ok' || it.effective === undefined) continue;
+        const row: ResultTable['rows'][number] = { [fileKey]: it.label };
+        for (const k of keys) {
+          const v = it.effective[k];
+          row[k] = v === undefined || v === null ? null : typeof v === 'number' ? v : typeof v === 'string' ? v : typeof v === 'boolean' ? (v ? '是' : '否') : JSON.stringify(v);
+        }
+        rows.push(row);
+      }
+      if (rows.length === 0) return undefined;
+      const counts = (d['counts'] ?? {}) as { total?: number; ok?: number; failed?: number };
+      return { title: `${b.name} 结果表`, columns, rows, note: `批次 ${b.id}：${counts.ok ?? rows.length}/${counts.total ?? b.total} 份成功${(counts.failed ?? 0) > 0 ? `，${counts.failed} 份失败` : ''}` };
     })();
   }
 

@@ -128,6 +128,20 @@ export interface HubPack {
    * 只有这个对象是 agent 用工作区工具发起的，hub 才叫醒 agent。undefined：不认识；null：认识但这次不叫醒。
    */
   agentNotice?(event: AoEvent, ctx: PackContext): AgentNotice | null | undefined;
+  /**
+   * 后台工作的结果表（V3）：叫醒工作区 agent 之前，hub 用它把结果做成一个“表格”产出（例如批次的每份输出）。
+   * kind/ref 与 AgentNotice 相同；不认识返回 undefined，没有可列的行时解析为 undefined。
+   */
+  resultTable?(task: string, kind: string, ref: string, ctx: PackContext): Promise<ResultTable | undefined> | undefined;
+}
+
+/** 包给出的结果表（列与行同产出的 TableData）。 */
+export interface ResultTable {
+  title: string;
+  columns: { key: string; label: string; kind?: 'number' | 'text' }[];
+  rows: Record<string, string | number | null>[];
+  /** 版本说明，例如“3/3 份成功”。 */
+  note?: string;
 }
 
 /** 包给 agent 的结束通知：ref 为 agent 发起的对象 ID（例如批次），text 为系统消息（中文，以“[系统]”开头）。 */

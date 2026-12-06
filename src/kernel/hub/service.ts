@@ -9,13 +9,14 @@ import { resolveId } from '../common/ids.ts';
 import { PeerLink, type PeerOpener } from './peers.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentPort, ApprovalRequest, Card, Channel, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
-import { DEFAULT_REQUEST_WINDOW_MS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
+import { DEFAULT_REQUEST_WINDOW_MS, OUTPUT_DIRS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
 import { AgentWake } from './agent-wake.ts';
+import { ArtifactError, ArtifactStore, MAX_TABLE_ROWS, artifactFile, artifactPayload, type ArtifactPayload, type ArtifactRow, type ArtifactType } from './artifacts.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 
 export interface HubConfig {
@@ -89,6 +90,8 @@ export class HubService implements WorkspaceHub {
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
   readonly conversation: Conversation;
+  /** 工作区 agent 的产出（V3）。 */
+  readonly artifacts: ArtifactStore;
   /** 任务最近记下的在场状态（对话里的“你离开了 / 你回来了”去重）。 */
   readonly #taskPresence = new Map<string, 'present' | 'away'>();
   /** 进程内信号：'agent.available'（有事件交给 agent）、'approval.answered'。 */
@@ -113,6 +116,7 @@ export class HubService implements WorkspaceHub {
     this.timers = new Timers(this.store);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
+    this.artifacts = new ArtifactStore(this.store.db);
     this.agentDuty = new AgentDuty({
       db: this.store.db,
       signals: this.signals,
@@ -144,6 +148,7 @@ export class HubService implements WorkspaceHub {
           return undefined;
         },
         workspaceEnabled: () => this.agent?.workspace === true,
+        beforeNotice: (task, notice) => this.#resultArtifact(task, notice),
       },
       config.agentAutoWakeCap === undefined ? {} : { cap: config.agentAutoWakeCap },
     );
@@ -333,7 +338,7 @@ export class HubService implements WorkspaceHub {
     }
     // 与工作区 agent 有关的结束事件（批次、作业、审批答复、授权结束）与它设的提醒到点：叫醒这个工作区的 agent（W3、V2）
     try {
-      this.agentWake.onEvent(event);
+      await this.agentWake.onEvent(event);
     } catch (error) {
       this.#log(`[agent-wake] ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -1003,6 +1008,9 @@ export class HubService implements WorkspaceHub {
         if (isTaskId(owner)) this.say(owner, 'system', `新的授权 ${created.id}：${grantSummary(created, this.#grantLabel(created.action))}`, { type: 'grant-created', grant: created.id, action: created.action });
         return this.grantView(created);
       }
+      case 'artifact.create':
+      case 'artifact.update':
+        return this.#saveArtifact(action);
       default:
         break;
     }
@@ -1060,6 +1068,116 @@ export class HubService implements WorkspaceHub {
       if (r !== undefined) return r;
     }
     throw new RpcError(RpcErrorCode.invalidParams, `nothing on this hub can read ${kind} ${id}`);
+  }
+
+  // -------------------------------------------------------------------------
+  // 产出（V3）
+
+  /** 存一个产出版本并在 输出/ 下写文件副本；文件写不成时产出照样保留，结果里带 fileError。 */
+  async #saveArtifact(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const task = String(action['ws']);
+    const payload = action['payload'] as ArtifactPayload;
+    const note = typeof action['note'] === 'string' ? action['note'] : undefined;
+    let row: ArtifactRow;
+    let prevPath: string | undefined;
+    try {
+      if (action['type'] === 'artifact.create') {
+        row = this.artifacts.create({
+          task,
+          type: action['artType'] as ArtifactType,
+          title: String(action['title']),
+          payload,
+          note,
+          batch: typeof action['batch'] === 'string' ? action['batch'] : undefined,
+        });
+      } else {
+        const id = String(action['id']);
+        const prev = this.artifacts.latest(id);
+        if (prev === undefined || prev.task !== task) throw new RpcError(RpcErrorCode.invalidParams, `artifact ${id} does not belong to this workspace`);
+        prevPath = prev.path;
+        row = this.artifacts.update(id, { title: typeof action['title'] === 'string' ? action['title'] : undefined, payload, note });
+      }
+    } catch (error) {
+      if (error instanceof ArtifactError) throw new RpcError(RpcErrorCode.invalidParams, error.message);
+      throw error;
+    }
+    const out: Record<string, unknown> = { id: row.id, version: row.version, title: row.title, type: row.type };
+    if (row.batch !== undefined) out['batch'] = row.batch;
+    const project = typeof action['project'] === 'string' ? action['project'] : undefined;
+    if (project === undefined) out['fileError'] = '这个工作区没有文件夹，没有写文件副本';
+    else {
+      try {
+        const file = artifactFile(row.type, row.title, row.payload, typeof action['filename'] === 'string' ? action['filename'] : undefined);
+        let sub: string = OUTPUT_DIRS[0];
+        let rel = file.name;
+        let replace = false;
+        // 更新：替换这个产出自己写过的副本（路径是 hub 记录的，始终在输出目录里）
+        const parts = prevPath?.split('/') ?? [];
+        if (parts.length >= 2 && (OUTPUT_DIRS as readonly string[]).includes(parts[0]!)) {
+          sub = parts[0]!;
+          rel = parts.slice(1).join('/');
+          replace = true;
+        }
+        const w = (await this.#executeAction({ type: 'docs.files.write', exec: action['exec'], project, sub, path: rel, content: file.content, ...(replace ? { replace: true } : {}) })) as { path?: unknown };
+        const abs = String(w.path ?? '');
+        const root = project.endsWith('/') ? project : `${project}/`;
+        const relPath = abs.startsWith(root) ? abs.slice(root.length) : `${sub}/${abs.split('/').pop() ?? rel}`;
+        this.artifacts.setPath(row.id, row.version, relPath);
+        out['path'] = relPath;
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        out['fileError'] = msg;
+        this.#log(`[artifact] ${row.id} v${row.version}: file copy failed: ${msg}`);
+      }
+    }
+    this.feed.changed('artifact', row.id);
+    return out;
+  }
+
+  /**
+   * 叫醒工作区 agent 之前：把后台工作的结果（包给出的结果表，例如批次的每份输出）做成表格产出；
+   * 同一批次已有产出时生成新版本。返回给 agent 的说明（接在通知后面），没有做时 undefined。
+   */
+  async #resultArtifact(task: string, notice: AgentNotice): Promise<string | undefined> {
+    for (const pack of this.#packs) {
+      let table: ResultTable | undefined;
+      try {
+        const p = pack.resultTable?.(task, notice.kind, notice.ref, this.#ctx());
+        if (p === undefined) continue;
+        table = await p;
+      } catch (error) {
+        this.#log(`[artifact] ${pack.name} resultTable failed: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+      if (table === undefined) return undefined;
+      const cut = table.rows.length > MAX_TABLE_ROWS;
+      let payload: ArtifactPayload;
+      try {
+        payload = artifactPayload('table', { table: { columns: table.columns, rows: table.rows.slice(0, MAX_TABLE_ROWS) } });
+      } catch (error) {
+        this.#log(`[artifact] result table of ${notice.ref}: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+      const t = this.store.task(task);
+      const batch = notice.kind === 'batch' ? notice.ref : undefined;
+      const existing = batch === undefined ? undefined : this.artifacts.byBatch(task, batch);
+      const note = `${table.note ?? ''}${cut ? `（只列出前 ${MAX_TABLE_ROWS} 行）` : ''}`.trim();
+      const action: Record<string, unknown> =
+        existing === undefined
+          ? { type: 'artifact.create', ws: task, exec: this.workspaceExec(), artType: 'table', title: table.title, payload, ...(batch === undefined ? {} : { batch }) }
+          : { type: 'artifact.update', ws: task, exec: this.workspaceExec(), id: existing.id, payload };
+      if (note.length > 0) action['note'] = note;
+      if (t?.project !== undefined) action['project'] = t.project;
+      try {
+        const r = (await this.executeAction(action)) as { id: string; version: number; path?: string; fileError?: string };
+        const rows = payload.table?.rows.length ?? 0;
+        return `系统已把结果做成表格产出 ${r.id}（v${r.version}，${rows} 行${r.path === undefined ? '' : `，文件 ${r.path}`}），用户在“产出”里就能看到；不要再做一份同样的表格。要调整列或内容用 ws_artifact update（id=${r.id}）；用户要的是另外的整理（例如只要姓名和分数的成绩表文件、图表、报告）时再做。`;
+      } catch (error) {
+        this.#log(`[artifact] result table of ${notice.ref}: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   /** 作业 ID（可以是短 ID）所在的 exec。 */
@@ -1682,6 +1800,17 @@ export class HubService implements WorkspaceHub {
       const q = (p ?? {}) as { task?: unknown; before?: unknown; limit?: unknown };
       const task = this.#taskParam(q.task, peer);
       return this.conversation.history(task, typeof q.before === 'number' ? q.before : undefined, typeof q.limit === 'number' ? q.limit : 50);
+    });
+    // 产出（V3）：列表不带内容，取某个版本时才带；手机只读
+    h.set('artifacts.list', (p, { peer }) => this.artifacts.list(this.#taskParam((p as { task?: unknown } | undefined)?.task, peer)));
+    h.set('artifacts.get', (p) => {
+      const q = (p ?? {}) as { id?: unknown; version?: unknown };
+      if (typeof q.id !== 'string' || q.id.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'id is required');
+      if (q.version !== undefined && (typeof q.version !== 'number' || !Number.isInteger(q.version) || q.version < 1)) throw new RpcError(RpcErrorCode.invalidParams, 'version must be a positive integer');
+      const id = this.artifacts.resolve(q.id) ?? q.id;
+      const a = this.artifacts.get(id, q.version as number | undefined);
+      if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown artifact ${q.id}${q.version === undefined ? '' : ` v${String(q.version)}`}`);
+      return a;
     });
     h.set('agent.post', (p, { peer }) => {
       const q = (p ?? {}) as { task?: unknown; text?: unknown };

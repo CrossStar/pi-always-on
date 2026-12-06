@@ -55,6 +55,11 @@ export const HUB_MIGRATIONS: readonly string[] = [
    ALTER TABLE approvals ADD COLUMN timeout_ms INTEGER;
    ALTER TABLE approvals ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE approvals ADD COLUMN timed_out_at INTEGER;`,
+  // V3：产出（每个版本一行，内容为 JSON；见 artifacts.ts）
+  `CREATE TABLE artifacts(id TEXT NOT NULL, version INTEGER NOT NULL, task TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL,
+     payload TEXT NOT NULL, note TEXT, at INTEGER NOT NULL, path TEXT, batch TEXT, PRIMARY KEY(id, version));
+   CREATE INDEX artifacts_task ON artifacts(task, at);
+   CREATE INDEX artifacts_batch ON artifacts(batch);`,
 ];
 
 export interface Task {

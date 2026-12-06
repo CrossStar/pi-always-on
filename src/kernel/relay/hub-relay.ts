@@ -46,6 +46,9 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'grants.actions',
   'grants.revoke',
   'grants.update',
+  // 产出（V3）：手机只读查看；创建与更新只有工作区 agent 能做（ws_artifact）
+  'artifacts.list',
+  'artifacts.get',
 ];
 
 export const PHONE_DENIED = 'not allowed from a phone';

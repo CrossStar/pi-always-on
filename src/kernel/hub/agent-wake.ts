@@ -11,6 +11,7 @@
 //     另走 agent.approvalAnswered 信号，不在这里。依据授权自动批准的不发（agent 当场就拿到了结果）。
 //   - 授权用完或到期：只限用过工作区 agent 的任务（用户在工作区对话里给 agent 发过消息）。
 //   - agent 自己设的提醒到点（W3，原来就有）：不计入下面的连续上限（用户要求的定时）。
+// 叫醒之前（V3）：包能给出结果表时（批次的每份输出），hub 先把它做成表格产出，通知里带上产出 ID，agent 不用再做一遍。
 // 防空转：没有用户新消息时，连续自动叫醒最多 N 次（默认 5）；到上限后不再叫醒，在对话里说一句并通知用户一次；
 // 用户发任何一条消息后清零。每天的唤醒上限、每日预算、宿主暂停仍由宿主按原规则处理（这些消息同样计入）。
 
@@ -33,6 +34,8 @@ export interface AgentWakeHub {
   packNotice(event: AoEvent): AgentNotice | null | undefined;
   /** 工作区 agent 是否可用（启用且宿主支持工作区对话）。 */
   workspaceEnabled(): boolean;
+  /** 叫醒之前（V3）：例如把批次结果做成表格产出；返回接在通知后面的说明。 */
+  beforeNotice?(task: string, notice: AgentNotice): Promise<string | undefined>;
 }
 
 const WORK = 'agent-work';
@@ -81,6 +84,8 @@ export class AgentWake {
       case 'grant.create':
       case 'timer.cancel':
       case 'docs.files.write':
+      case 'artifact.create':
+      case 'artifact.update':
         return;
       default: {
         // 批次（docs.batch.create / resume 返回批次 ID）、作业（submit 返回作业 ID）
@@ -127,7 +132,7 @@ export class AgentWake {
   }
 
   /** hub 路由每个事件时调用。 */
-  onEvent(event: AoEvent): void {
+  async onEvent(event: AoEvent): Promise<void> {
     if (!this.#hub.workspaceEnabled() || !isTask(event.owner)) return;
     const task = event.owner;
     // agent 在工作区里设的提醒到点（命令定时器只跑命令）
@@ -137,8 +142,15 @@ export class AgentWake {
       }
       return;
     }
-    const notice = this.#notice(event, task);
+    let notice = this.#notice(event, task);
     if (notice === undefined) return;
+    // 先把结果做成产出（V3），通知里告诉 agent 已经有了，免得它再做一遍；到连续上限不叫醒时产出照样生成
+    try {
+      const extra = await this.#hub.beforeNotice?.(task, notice);
+      if (extra !== undefined && extra.length > 0) notice = { ...notice, text: `${notice.text}\n${extra}` };
+    } catch {
+      // 产出失败不影响叫醒
+    }
     this.#auto(event, task, notice);
   }
 

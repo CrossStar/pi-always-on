@@ -206,7 +206,7 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 - **开启**：`config.json` 写 `"relay": { "url": "wss://<中继>/v1" }`。hub 启动后保持一条到中继的出站连接（断线指数退避重连，日志 `[relay] …`）。首次使用时生成 hub 身份 `<home>/relay/identity.json`（P-256 签名与协商密钥，权限 600）。
 - **配对**（只能在本机：pi 或桌面客户端，手机不能调用 `setup.*`）：`setup.devices.pair` 返回二维码内容 `aodesk://pair?…`（含一次性密钥，10 分钟有效）。手机扫码后桌面收到 `devices.pairing { slot, name, platform, code }`，与手机上显示的 6 位确认码核对一致后调用 `setup.devices.confirm { slot, accept: true }`。`setup.devices.list` 列设备（不含密钥），`setup.devices.revoke { id }` 吊销（清空会话密钥，中继删除路由和离线信箱）。
-- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`，以及工作区的 `tasks.watch`、`tasks.away`、`agent.history`、`agent.post`、`grants.actions/list/revoke`、`grants.update`（只能收紧：减次数、提前到期）。其余方法（包括 `grants.create`）一律返回 -32003 “not allowed from a phone”。
+- **手机能做什么**（`remote-device` 信任等级，与飞书相同）：`hub.info`、`api.describe`、`jobs.list/get`、`logs.read`、`tasks.list`、`approvals.list`、`approvals.answer`（**只限运维类**，研究类拒绝，审批记录 via 为 `phone`）、`docs.batch.list/get`、`docs.files.read`、`docs.review.set`、`digest.get`、`research.autonomy.status/off`（只能收紧）、`agent.ask`，以及工作区的 `tasks.watch`、`tasks.away`、`agent.history`、`agent.post`、`grants.actions/list/revoke`、`grants.update`（只能收紧：减次数、提前到期），产出的 `artifacts.list/get`（只读）。其余方法（包括 `grants.create`）一律返回 -32003 “not allowed from a phone”。
 - **任务对话**：任务对话的新消息（`agent.message`）也以密封通知推给每台设备（不发 wake）。
 - **通知**：`relay` 渠道和飞书、桌面渠道平级（安静时段、在场判断、合并规则相同）：每台设备收到一条密封的 `notification`，推送（APNs/FCM）里只有角标（待处理审批数）和用设备密钥密封的短标题。
 - **存储**：设备登记在 `hub.db` 的 `relay_devices` 表，包括会话密钥原文（hub 重启后手机不用重新配对）和收发序号（拒绝重放）。`hub.db` 和身份文件都在权限 700 的 `<home>` 下，备份或拷贝 `<home>` 时请当作密钥对待。
@@ -255,6 +255,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_batch redo`（只重做失败项） | reversible | 有授权 `docs.redo`，或你刚明确要求；否则审批 |
 | `ws_run stop` | irreversible | 只看授权 `stop`，否则审批 |
 | `ws_write` | reversible | 只写进 `<文件夹>/输出/` 或 `outputs/`（csv、md、txt、tsv、json），不覆盖已有文件（重名加“ (1)”） |
+| `ws_artifact create/update`（产出，V3）；`list/get` 为 read | reversible | 直接做：内容存在 hub（每个版本一行），文件副本只写 `<文件夹>/输出/`；更新只替换这个产出自己写过的副本 |
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
 
 提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
@@ -271,6 +272,20 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 你自己在桌面或 pi 里开始的批次与作业不会叫醒它；这些事件也不再让值班对话另跑一轮。防空转：没有你的新消息时，最多连续自动叫醒 5 次（`hub.agent.maxAutoWakes`），之后在对话里说一句、通知你一次，不再叫醒，你回任意一条消息就恢复；每天的唤醒上限与预算照常计算。
 
 agent 的模型调用同样走出站代理（`config.proxy` / `setup.proxy.set`，没设时看 `HTTPS_PROXY` / `ALL_PROXY`），运行中改设置立即生效；宿主在别的机器上时用那台机器的 `config.proxy`。
+
+**产出**（V3）。agent 交付的成品显示在客户端工作区的“产出”里（手机也能看），有类型、有版本：
+
+| 类型 | 内容 | `输出/` 下的文件 |
+|---|---|---|
+| `table` 表格 | `{ columns: [{ key, label, kind? }], rows }`，最多 5000 行 | `<标题>.csv`（UTF-8 BOM，Excel 直接打开） |
+| `doc` 文档 | Markdown | `<标题>.md` |
+| `chart` 图表 | `{ kind: line/bar/scatter/heatmap, title?, x: { label?, values }, series: [{ name, values }], y? }`，每个 series 与 x 等长；客户端绘制 | `<标题>.chart.json` |
+| `html` 网页 | 完整、自包含的页面（脚本与样式内联、数据嵌在页面里）；客户端在隔离 iframe 里运行，禁止联网 | `<标题>.html` |
+| `code` 代码 | 源代码 + `language`（可给 `filename`） | 按语言推扩展名 |
+
+每个版本序列化后不超过 1 MB；核对不过（例如 series 长度与 x 不一致）时原因直接交回给 agent 改正。`update` 生成新版本（旧版本保留，可切换），同一工作区同类型同名的产出不能重复 `create`。文件写不成（例如工作区没有文件夹）时产出照样保存，结果里说明原因。新建或更新时对话里多一张 `artifact` 卡片，客户端收到 `changed { kind: 'artifact', id }`。
+
+agent 发起的批量处理结束时，hub 在叫醒 agent **之前**把成功的条目做成一个表格产出（第一列为文件，其余列来自输出 schema：列名取 `x-column` 或 `title`，`number` / `integer` 为数字列），同一批次再结束（续跑、重做）时生成新版本；给 agent 的通知里带上产出 ID，它不会再做一份同样的表。客户端经 `artifacts.list { task }`（最新版本、不带内容、最近更新的在前）与 `artifacts.get { id, version? }` 读取；手机只读。
 
 ## 5. 速查
 
@@ -433,6 +448,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 手机中继 G6（design/gateway.md §9）：hub 身份、设备配对与确认码、remote-device 白名单、密封通知与 wake、吊销、重启恢复 | ✅ 进程内假中继测试；**未连真实中继与真机** |
 | 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
+| V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | docs 包 F1（ao-desk framework.md）：`ao-batch` 工具、批次作业与续跑、审阅状态、模型设置 | ✅ 假模型服务测试；**未连真实厂商** |
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |

@@ -6,6 +6,8 @@
 //                                               否则走审批：先找匹配的长期授权（用掉一次、记 kernel.grant.used），没有就发审批卡
 //   reversible（重做失败项）                     cite 有效 → 直接做；否则审批（授权 docs.redo 可自动批准）
 //   reversible（写文件）                         只写进 <文件夹>/输出/ 或 <文件夹>/outputs/，不覆盖已有文件 → 直接做
+//   reversible（产出，V3）                      存进 hub（有版本，旧版保留），副本只写 <文件夹>/输出/ → 直接做；
+//                                               更新只替换这个产出自己写过的副本（路径由 hub 记录，agent 指定不了）
 //   irreversible（停止作业）                     只看授权（stop），没有就发审批卡；在场与 cite 都不算
 //   owner（提议新授权）                          总是发审批卡（研究类：只能在主设备上批，手机不能放宽）
 //   external（对外发送）                         目前没有这类工具；以后加的一律每次问
@@ -21,6 +23,7 @@ import type { AgentMessage, Conversation, MessageRole } from './conversation.ts'
 import type { AdmissionDecision, ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore, Risk, Task } from './store.ts';
+import { ARTIFACT_TYPE_LABEL, ARTIFACT_TYPES, ArtifactError, artifactNote, artifactPayload, artifactTitle, codeFileName, type Artifact, type ArtifactStore, type ArtifactType } from './artifacts.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
 export const OUTPUT_DIRS = ['输出', 'outputs'] as const;
@@ -65,10 +68,12 @@ export type WsAction =
   | { kind: 'timer.create'; text: string; in?: string; at?: number; cron?: string; tz?: string; command?: { command: string | string[]; cwd?: string; category?: string } }
   | { kind: 'timer.cancel'; timer: string }
   | { kind: 'file.write'; path: string; content: string }
+  | { kind: 'artifact.create'; type: ArtifactType; title: string; content?: string; language?: string; chart?: unknown; table?: unknown; filename?: string; note?: string }
+  | { kind: 'artifact.update'; id: string; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; note?: string }
   | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string };
 
 export type WsKind = WsAction['kind'];
-export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'grant.propose'];
+export const WS_KINDS: readonly WsKind[] = ['batch.create', 'batch.resume', 'run.submit', 'job.stop', 'timer.create', 'timer.cancel', 'file.write', 'artifact.create', 'artifact.update', 'grant.propose'];
 
 /** 引用的用户消息：ID 与原文片段。 */
 export interface WsCite {
@@ -101,6 +106,8 @@ interface Plan {
 export interface WorkspaceHub {
   readonly store: HubStore;
   readonly conversation: Conversation;
+  /** 产出（V3）。 */
+  readonly artifacts: ArtifactStore;
   workspaceExec(): string;
   userPresent(task: string): boolean;
   activeGrants(owner: string): Grant[];
@@ -192,6 +199,16 @@ function commandText(c: string | string[]): string {
   return typeof c === 'string' ? c : c.join(' ');
 }
 
+/** 产出的核对错误转成参数错误（原样交给模型改正）。 */
+function artifactArgs<T>(fn: () => T): T {
+  try {
+    return fn();
+  } catch (error) {
+    if (error instanceof ArtifactError) throw bad(error.message);
+    throw error;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 export class WorkspaceActions {
@@ -263,6 +280,16 @@ export class WorkspaceActions {
     const id = str(batch, 'batch', 120);
     const limit = Math.max(2_000, Math.min(maxChars ?? 24_000, 60_000));
     return this.#hub.workspaceRead(t.id, 'batch', id, { maxChars: limit });
+  }
+
+  /** 读本工作区的产出（read 级，V3）：不给 id 时列出（不带内容），给 id 时取某个版本的完整内容。 */
+  artifacts(taskId: string, rawId: string | undefined, version: number | undefined): { artifacts: Artifact[] } | { artifact: Artifact } {
+    const t = this.#task(taskId);
+    if (rawId === undefined || rawId.trim() === '') return { artifacts: this.#hub.artifacts.list(t.id) };
+    const id = this.#hub.artifacts.resolve(rawId.trim(), t.id);
+    const a = id === undefined ? undefined : this.#hub.artifacts.get(id, version);
+    if (a === undefined) throw bad(`unknown artifact ${rawId}${version === undefined ? '' : ` v${version}`} in this workspace`);
+    return { artifact: a };
   }
 
   // -------------------------------------------------------------------------------------------
@@ -425,6 +452,40 @@ export class WorkspaceActions {
           evidence: [],
         };
       }
+      case 'artifact.create': {
+        const type = a.type;
+        if (!ARTIFACT_TYPES.includes(type)) throw bad(`type must be one of ${ARTIFACT_TYPES.join(', ')}`);
+        const { title, payload, note } = artifactArgs(() => ({
+          title: artifactTitle(a.title),
+          payload: artifactPayload(type, a),
+          note: artifactNote(a.note),
+        }));
+        if (type === 'code') artifactArgs(() => codeFileName(title, payload.language, a.filename));
+        const same = this.#hub.artifacts.list(t.id).find((x) => x.title === title && x.type === type);
+        if (same !== undefined) throw bad(`this workspace already has a ${type} artifact titled “${title}” (${same.id}, v${same.version}); use update with id=${same.id} to make a new version instead of a duplicate, or choose a different title`);
+        const action: Record<string, unknown> = { type: 'artifact.create', ws, exec, artType: type, title, payload };
+        if (t.project !== undefined) action['project'] = resolve(t.project);
+        if (note !== undefined) action['note'] = note;
+        if (a.filename !== undefined) action['filename'] = a.filename;
+        return { gate: 'direct', risk: 'reversible', action, title: `新产出「${title}」（${ARTIFACT_TYPE_LABEL[type]}）`, evidence: [] };
+      }
+      case 'artifact.update': {
+        const raw = str(a.id, 'id', 120);
+        const id = this.#hub.artifacts.resolve(raw, t.id);
+        const prev = id === undefined ? undefined : this.#hub.artifacts.latest(id);
+        if (id === undefined || prev === undefined) throw bad(`unknown artifact ${raw} in this workspace; use ws_artifact list to see the ids`);
+        const { title, payload, note } = artifactArgs(() => ({
+          title: a.title === undefined ? undefined : artifactTitle(a.title),
+          payload: artifactPayload(prev.type, a, prev.payload),
+          note: artifactNote(a.note),
+        }));
+        if (title === undefined && a.content === undefined && a.chart === undefined && a.table === undefined && a.language === undefined) throw bad('update needs a new title or new content/chart/table');
+        const action: Record<string, unknown> = { type: 'artifact.update', ws, exec, id, payload };
+        if (t.project !== undefined) action['project'] = resolve(t.project);
+        if (title !== undefined) action['title'] = title;
+        if (note !== undefined) action['note'] = note;
+        return { gate: 'direct', risk: 'reversible', action, title: `更新产出「${title ?? prev.title}」（v${prev.version + 1}）`, evidence: [] };
+      }
       case 'grant.propose': {
         if (!this.#hub.grantActionIds().includes(a.action)) throw bad(`action must be one of ${this.#hub.grantActionIds().join(', ')}`);
         const reason = str(a.reason, 'reason', 600);
@@ -530,6 +591,16 @@ export function resultCard(action: Record<string, unknown>, result: unknown): { 
       return { text: `已取消定时器 ${String(action['timer'])}`, card: { type: 'timer', timer: String(action['timer']), state: 'cancelled' } };
     case 'docs.files.write':
       return { text: `已写入 ${String(r['path'] ?? '')}`, card: { type: 'file', path: String(r['path'] ?? '') } };
+    case 'artifact.create':
+    case 'artifact.update': {
+      const version = Number(r['version'] ?? 1);
+      const title = String(r['title'] ?? '');
+      const t = r['type'] as ArtifactType;
+      return {
+        text: version > 1 ? `更新了产出「${title}」（v${version}）` : `新产出「${title}」（${ARTIFACT_TYPE_LABEL[t] ?? t}）`,
+        card: { type: 'artifact', artifact: String(r['id'] ?? ''), version, title, artifactType: t },
+      };
+    }
     default:
       return undefined;
   }

@@ -96,6 +96,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     wsFiles: (p) => api.wsFiles(p),
     wsAct: (p) => api.wsAct(p),
     wsBatch: (p) => api.wsBatch(p),
+    wsArtifacts: (p) => api.wsArtifacts(p),
   };
 
   function serial(fn: () => Promise<void>): Promise<void> {

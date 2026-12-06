@@ -108,6 +108,7 @@ export function agentOps(hub: HubService): AgentOps {
     wsFiles: async ({ task, op, path, maxChars }) => hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars),
     wsAct: async ({ task, action, cite }) => hub.workspace.act(task, action, cite),
     wsBatch: async ({ task, batch, maxChars }) => hub.workspace.batch(task, batch, maxChars),
+    wsArtifacts: async ({ task, id, version }) => hub.workspace.artifacts(task, id, version),
   };
 }
 
@@ -192,6 +193,7 @@ export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = 
     wsFiles: g(ops.wsFiles),
     wsAct: g(ops.wsAct),
     wsBatch: g(ops.wsBatch),
+    wsArtifacts: g(ops.wsArtifacts),
     onAvailable: (cb) => on('agent.available', () => cb()),
     onApprovalAnswered: (cb) => on('agent.approvalAnswered', (a) => cb(a as ApprovalAnswer)),
     onRevoked: (cb) => on('agent.revoked', (p) => cb(p as { token: number; host: string })),

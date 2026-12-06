@@ -51,7 +51,7 @@ export const Verdict = Lits([
   'stopped',
 ] as const);
 export const FailureClass = Lits(['infra', 'resource', 'numeric', 'code', 'unknown'] as const);
-export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant'] as const);
+export const ChangedKind = Lits(['job', 'task', 'approval', 'matrix', 'agent', 'peer', 'grant', 'artifact'] as const);
 /** 审批超时策略（W2）。 */
 export const OnTimeout = Lits(['deny', 'pause', 'remind'] as const);
 
@@ -441,12 +441,40 @@ export const AgentMessage = Type.Object({
   task: Str,
   role: Lits(['user', 'agent', 'system'] as const),
   text: Str,
-  /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence、job、timer、file 等。 */
+  /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence、job、timer、file、artifact 等。 */
   card: Opt(OpenObject),
   at: Ms,
 });
 
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
+
+// 产出（V3；与 ao-desk packages/artifacts/src/types.ts 字段一致）
+export const ArtifactType = Lits(['table', 'doc', 'chart', 'html', 'code'] as const);
+export const ChartSpec = Type.Object({
+  kind: Lits(['line', 'bar', 'scatter', 'heatmap'] as const),
+  title: Opt(Str),
+  x: Type.Object({ label: Opt(Str), values: Type.Array(Type.Union([Str, Type.Number()])) }),
+  series: Type.Array(Type.Object({ name: Str, values: Type.Array(Type.Number()) })),
+  y: Opt(Type.Object({ label: Opt(Str), min: Opt(Type.Number()), max: Opt(Type.Number()) })),
+});
+export const TableData = Type.Object({
+  columns: Type.Array(Type.Object({ key: Str, label: Str, kind: Opt(Lits(['number', 'text'] as const)) })),
+  rows: Type.Array(Type.Record(Type.String(), Type.Union([Str, Type.Number(), Type.Null()]))),
+});
+export const Artifact = Type.Object({
+  id: Str,
+  type: ArtifactType,
+  title: Str,
+  version: Int,
+  versions: Type.Array(Type.Object({ version: Int, at: Ms, note: Opt(Str) })),
+  content: Opt(Str),
+  language: Opt(Str),
+  chart: Opt(ChartSpec),
+  table: Opt(TableData),
+  path: Opt(Str),
+  batch: Opt(Str),
+  createdAt: Ms,
+});
 
 // 工作区（W3）
 const AgentMessageLine = Type.Object({ id: Int, role: Lits(['user', 'agent', 'system'] as const), text: Str, card: Opt(OpenObject), at: Ms });
@@ -478,6 +506,18 @@ const WsAction = Type.Union([
   }),
   Type.Object({ kind: Type.Literal('timer.cancel'), timer: Str }),
   Type.Object({ kind: Type.Literal('file.write'), path: Str, content: Str }),
+  Type.Object({
+    kind: Type.Literal('artifact.create'),
+    type: ArtifactType,
+    title: Str,
+    content: Opt(Str),
+    language: Opt(Str),
+    chart: Opt(Type.Unknown()),
+    table: Opt(Type.Unknown()),
+    filename: Opt(Str),
+    note: Opt(Str),
+  }),
+  Type.Object({ kind: Type.Literal('artifact.update'), id: Str, title: Opt(Str), content: Opt(Str), language: Opt(Str), chart: Opt(Type.Unknown()), table: Opt(Type.Unknown()), note: Opt(Str) }),
   Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
 ]);
 const WsActResult = Type.Object({
@@ -681,6 +721,12 @@ export const METHODS = {
     Type.Object({ message: AgentMessage, agent: Bool, note: Opt(AgentMessage) }),
     '用户发给任务 agent 的消息；回答经 agent.message 推送。后台 agent 未启用时留言进任务收件箱并返回一条系统说明',
   ),
+  'artifacts.list': m(
+    Type.Object({ task: Opt(Str) }),
+    Type.Array(Artifact),
+    '任务的产出（V3）：每个取最新版本，按最近更新倒序；不带 content / chart / table（用 artifacts.get 取）。产出新建或更新时推送 changed { kind: "artifact", id }',
+  ),
+  'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本'),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
 
   // 后台 agent：宿主侧（§12.4，异机宿主经同一个 hub 端口调用；需要先 agent.hello，其余带值班令牌）
@@ -727,12 +773,17 @@ export const METHODS = {
   'agent.wsAct': m(
     Type.Object({ token: Opt(Int), task: Str, action: WsAction, cite: Opt(Type.Object({ message: Int, quote: Str })) }),
     WsActResult,
-    'spend：在场或 cite 有效→直接做，否则先找授权再发审批；redo：cite 或授权；stop：只看授权；写文件只到 输出/ outputs/；提议授权总是审批',
+    'spend：在场或 cite 有效→直接做，否则先找授权再发审批；redo：cite 或授权；stop：只看授权；写文件只到 输出/ outputs/；产出（artifact.create / update）直接做，副本只写 输出/；提议授权总是审批',
   ),
   'agent.wsBatch': m(
     Type.Object({ token: Opt(Int), task: Str, batch: Str, maxChars: Opt(Int) }),
     OpenObject,
     '读本工作区的批次结果（V2）：{ id, name, dir, counts, job, fields, items: [{ index, file, path, status, output?, error?, errorKind?, review? }], omitted? }；只能读属于本任务的批次，总长度有上限',
+  ),
+  'agent.wsArtifacts': m(
+    Type.Object({ token: Opt(Int), task: Str, id: Opt(Str), version: Opt(Int) }),
+    Type.Union([Type.Object({ artifacts: Type.Array(Artifact) }), Type.Object({ artifact: Artifact })]),
+    '读本工作区的产出（V3）：不给 id 时列出（不带内容），给 id 时取该版本的完整内容',
   ),
 
   // 科研包（research.*）：只对已 session.hello 的连接开放
@@ -915,6 +966,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage,
+  ArtifactType, ChartSpec, TableData, Artifact,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

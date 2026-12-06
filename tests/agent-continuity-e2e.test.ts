@@ -188,6 +188,22 @@ test('作文批改 → 成绩表: the finished batch wakes the agent, it reads t
   assert.match(woken, /批量处理「作文批改」完成：3\/3 份成功/);
   assert.ok(woken.includes(b.id), 'the notice names the batch');
   assert.match(woken, /把作文文件夹里的作文批改一下/, 'the original request is in the context');
+  // V3：叫醒之前，批次结果已经做成表格产出（列来自 schema，第一列为文件），通知里给出它的 ID
+  const arts = hub.artifacts.list(task);
+  assert.equal(arts.length, 1);
+  const art = hub.artifacts.get(arts[0]!.id)!;
+  assert.equal(art.type, 'table');
+  assert.equal(art.batch, b.id);
+  assert.equal(art.title, '作文批改 结果表');
+  assert.deepEqual(art.table!.columns.map((c) => [c.key, c.label, c.kind]), [['file', '文件', 'text'], ['score', 'score', 'number'], ['level', 'level', 'text'], ['comment', 'comment', 'text']]);
+  assert.deepEqual(art.table!.rows.map((r) => r['file']), ['学生01', '学生02', '学生03']);
+  assert.equal(typeof art.table!.rows[0]!['score'], 'number');
+  assert.equal(art.path, '输出/作文批改 结果表.csv');
+  assert.match(readFileSync(join(project, art.path), 'utf8'), /^\uFEFF文件,score,level,comment\r\n学生01,\d+,/);
+  assert.ok(woken.includes(art.id), 'the wake notice names the table artifact');
+  assert.match(woken, /不要再做一份同样的表格/);
+  const artCard = history(task).find((m) => m.card?.['type'] === 'artifact');
+  assert.deepEqual(artCard?.card, { type: 'artifact', artifact: art.id, version: 1, title: '作文批改 结果表', artifactType: 'table' });
   assert.match(got, /学生01/, 'ws_batch get returned per-item outputs');
   assert.match(got, /评语 学生02/);
   const csv = readFileSync(join(project, '输出', '成绩表.csv'), 'utf8');
@@ -231,6 +247,11 @@ test('no wake loop: an agent that redoes on every wake is woken at most CAP time
   const posts = hub.store.eventsSinceTime(0).filter((e) => e.type === EventTypes.agentPost && e.owner === task && typeof e.payload['notice'] === 'string');
   assert.equal(posts.length, CAP);
   assert.equal(hub.agentWake.autoWakes(task), CAP + 1);
+  // 每次结束都更新同一个表格产出（新版本），到上限不叫醒时也照样更新
+  const arts = hub.artifacts.list(task);
+  assert.equal(arts.length, 1);
+  assert.equal(arts[0]!.version, CAP + 1);
+  assert.equal(arts[0]!.batch, batchOf(task).id);
   // 用户发一条消息：清零
   faux.setResponses([fauxAssistantMessage('好的。')]);
   await call(fakePeer({ clientClass: 'local-ui' }), 'agent.post', { task, text: '先这样' });
@@ -273,7 +294,38 @@ test('jobs and batches the user started himself do not wake the agent', async ()
   assert.equal(hub.agentWake.ownerOf(b.id), undefined);
   assert.equal(hub.store.eventsSinceTime(0).filter((e) => e.type === EventTypes.agentPost && e.owner === task).length, 0);
   assert.equal(faux.state.callCount, before, 'no model call');
+  assert.equal(hub.artifacts.list(task).length, 0, 'no automatic artifact for a batch the user started');
   await call(pi, 'tasks.leave', {});
+});
+
+test('ws_artifact through the model: a chart is created directly, a bad one is sent back with the reason, list shows it', async () => {
+  const task = await newTask('图表');
+  let afterBad = '';
+  let listed = '';
+  const chart = { kind: 'line', title: 'loss', x: { label: 'step', values: [1, 2, 3] }, series: [{ name: 'train', values: [1.0, 0.6, 0.4] }] };
+  faux.setResponses([
+    () => fauxAssistantMessage(fauxToolCall('ws_artifact', { op: 'create', type: 'chart', title: 'loss 曲线', chart: { ...chart, series: [{ name: 'train', values: [1.0] }] } }), toolUse),
+    (context) => {
+      afterBad = JSON.stringify(context);
+      return fauxAssistantMessage(fauxToolCall('ws_artifact', { op: 'create', type: 'chart', title: 'loss 曲线', chart, note: '初版' }), toolUse);
+    },
+    () => fauxAssistantMessage(fauxToolCall('ws_artifact', { op: 'list' }), toolUse),
+    (context) => {
+      listed = JSON.stringify(context);
+      return fauxAssistantMessage('曲线做好了，在“产出”里。');
+    },
+  ]);
+  await call(fakePeer({ clientClass: 'local-ui' }), 'agent.post', { task, text: '画一下 loss 曲线' });
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text.startsWith('曲线做好了')), 'final reply');
+  assert.match(afterBad, /has 1 values but chart\.x\.values has 3/);
+  const arts = hub.artifacts.list(task);
+  assert.equal(arts.length, 1);
+  assert.equal(arts[0]!.type, 'chart');
+  assert.equal(arts[0]!.path, '输出/loss 曲线.chart.json');
+  assert.ok(listed.includes(arts[0]!.id));
+  assert.ok(history(task).some((m) => m.card?.['type'] === 'artifact' && m.card['artifact'] === arts[0]!.id));
+  assert.equal(hub.store.pendingApprovalsFor(task).length, 0);
+  await settle();
 });
 
 test('renderBatchResult: counts, fields, one line per item, failures and omitted items', () => {

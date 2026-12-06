@@ -34,11 +34,11 @@ import {
   type ToolExecutionApi,
   type ToolRegistration,
 } from '@earendil-works/pi-durable';
-import { arr, int, obj, oneOf, opt, str, unknown } from '@earendil-works/pi-schema';
+import { arr, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
 import { registerCustomProviders } from './providers.ts';
 import { withFetch } from './net.ts';
@@ -630,6 +630,65 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     },
   });
 
+  const ChartParam = obj(
+    {
+      kind: oneOf(['line', 'bar', 'scatter', 'heatmap'], { description: 'line：趋势（loss 曲线）；bar：分类比较（成绩分布）；scatter：两个数值的关系（x 须为数字）；heatmap：矩阵（series 为行，x 为列）' }),
+      title: opt(str({ maxLength: 200 })),
+      x: obj({ label: opt(str({ maxLength: 200 })), values: arr(union([str({ maxLength: 200 }), num()]), { minItems: 1, description: '类别或横坐标' }) }, { open: true }),
+      series: arr(obj({ name: str({ minLength: 1, maxLength: 120 }), values: arr(num(), { description: '与 x.values 一一对应，长度相同' }) }, { open: true }), { minItems: 1 }),
+      y: opt(obj({ label: opt(str({ maxLength: 200 })), min: opt(num()), max: opt(num()) }, { open: true })),
+    },
+    { open: true, description: 'type=chart 时的图表规格（数据直接写在里面，客户端绘制）' },
+  );
+  const TableParam = obj(
+    {
+      columns: arr(obj({ key: str({ minLength: 1, maxLength: 80 }), label: str({ maxLength: 120 }), kind: opt(oneOf(['number', 'text'])) }, { open: true }), { minItems: 1, maxItems: 100 }),
+      rows: arr(map(unknown()), { description: '每行一个对象，键为列的 key，值为文字、数字或 null；最多 5000 行' }),
+    },
+    { open: true, description: 'type=table 时的表格' },
+  );
+  const ArtifactParams = obj({
+    op: oneOf(['create', 'update', 'list', 'get'], { description: 'create：新产出；update：给已有产出生成新版本；list：列出本工作区的产出；get：读某个产出的内容' }),
+    type: opt(oneOf(['table', 'doc', 'chart', 'html', 'code'], { description: 'create 必填' })),
+    id: opt(str({ maxLength: 120, description: 'update / get：产出 ID（art_…）' })),
+    title: opt(str({ maxLength: 120, description: 'create 必填：简短的名字，例如“成绩分布”' })),
+    content: opt(str({ maxLength: 1_000_000, description: 'doc：Markdown；html：完整的自包含 HTML 页面；code：源代码' })),
+    language: opt(str({ maxLength: 40, description: 'code：语言，例如 python' })),
+    filename: opt(str({ maxLength: 80, description: 'code（可选）：文件名，例如 analyze.py' })),
+    chart: opt(ChartParam),
+    table: opt(TableParam),
+    note: opt(str({ maxLength: 500, description: '这个版本改了什么（一句话）' })),
+    version: opt(int({ minimum: 1, description: 'get：版本（默认最新）' })),
+  });
+  const wsArtifact = defineTool({
+    name: 'ws_artifact',
+    description:
+      '产出：把成品（表格、文档、图表、网页、代码）交给用户，显示在工作区的“产出”里，并在 输出/ 下留一份文件。修改已有产出用 update（生成新版本），不要再 create 一个。直接做，不需要审批。',
+    parameters: ArtifactParams,
+    async execute(args, api) {
+      const task = wsTaskOf(api);
+      if (task === undefined) return text('这个工具只在工作区对话里可用。', true);
+      if (args.op === 'list' || args.op === 'get') {
+        if (args.op === 'get' && args.id === undefined) return text('get 需要 id。', true);
+        const r = await hub.wsArtifacts({ task, ...(args.op === 'get' && args.id !== undefined ? { id: args.id } : {}), ...(args.version === undefined ? {} : { version: args.version }) });
+        return text(renderArtifacts(r));
+      }
+      const body = {
+        ...(args.content === undefined ? {} : { content: args.content }),
+        ...(args.language === undefined ? {} : { language: args.language }),
+        ...(args.chart === undefined ? {} : { chart: args.chart }),
+        ...(args.table === undefined ? {} : { table: args.table }),
+        ...(args.note === undefined ? {} : { note: args.note }),
+      };
+      if (args.op === 'create') {
+        if (args.type === undefined || args.title === undefined) return text('create 需要 type 与 title。', true);
+        return act(api, { kind: 'artifact.create', type: args.type, title: args.title, ...body, ...(args.filename === undefined ? {} : { filename: args.filename }) }, undefined);
+      }
+      if (args.id === undefined) return text('update 需要 id（用 list 查看）。', true);
+      return act(api, { kind: 'artifact.update', id: args.id, ...(args.title === undefined ? {} : { title: args.title }), ...body }, undefined);
+    },
+  });
+
   const BriefParams = obj({
     op: oneOf(['read', 'propose'], { description: 'read：看交代与有效授权；propose：提议一条授权（由用户批准）' }),
     action: opt(str({ description: 'propose：授权类别，例如 docs.redo、retry.format、docs.batch、submit.analysis、timer.create' })),
@@ -660,7 +719,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
   const dutyTools: ToolRegistration[] = [aoInspect, aoRead, aoLedgerAppend, aoNote, aoNotify, aoRequest] as unknown as ToolRegistration[];
   const chatTools: ToolRegistration[] = [aoInspect, aoRead] as unknown as ToolRegistration[];
-  const wsOwnTools: ToolRegistration[] = [wsFiles, wsBatch, wsRun, wsTimer, wsWrite, wsBrief] as unknown as ToolRegistration[];
+  const wsOwnTools: ToolRegistration[] = [wsFiles, wsBatch, wsRun, wsTimer, wsWrite, wsArtifact, wsBrief] as unknown as ToolRegistration[];
   const wsTools: ToolRegistration[] = [aoInspect as unknown as ToolRegistration, ...wsOwnTools];
 
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });

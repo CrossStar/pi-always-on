@@ -271,6 +271,14 @@ test('phone RPC: allowlisted queries work, setup.* and other methods are denied 
     await until(() => phone.inbox.find((m) => (m as RpcReply).method === 'agent.message' && (m as RpcReply).params?.['task'] === task.id), 'agent.message on the phone');
     assert.equal(((await phone.call('agent.history', { task: task.id })).result as { messages: unknown[] }).messages.length >= 2, true);
     assert.equal((await phone.call('tasks.away', { task: task.id })).error, undefined);
+    // 产出（V3）：手机能列出与查看
+    const art = hub.artifacts.create({ task: task.id, type: 'doc', title: '学情分析', payload: { content: '# 学情分析\n' } });
+    const arts = (await phone.call('artifacts.list', { task: task.id })).result as { id: string; content?: string }[];
+    assert.equal(arts[0]?.id, art.id);
+    assert.equal(arts[0]?.content, undefined);
+    const got = await phone.call('artifacts.get', { id: art.id });
+    assert.equal(got.error, undefined, JSON.stringify(got.error));
+    assert.equal((got.result as { content: string }).content, '# 学情分析\n');
     phone.close();
   } finally {
     await shutdown(env);

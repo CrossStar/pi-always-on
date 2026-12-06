@@ -456,6 +456,27 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   const wrote = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: '输出/契约.md', content: '# 契约\n' } });
   assert.equal(wrote.status, 'done');
   await host.callError('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: 'notes.txt', content: 'x' } }, /only allowed under/);
+  // 产出（V3）：工作区工具创建与更新，客户端 artifacts.list / get 读，变化经 changed { kind: 'artifact' } 推送
+  const artSub = await main.call<{ subscription: string }>('events.subscribe', { scope: { task: taskId } });
+  const chart = { kind: 'line', title: 'loss', x: { label: 'step', values: [1, 2, 3] }, series: [{ name: 'train', values: [1.2, 0.8, 0.5] }], y: { label: 'loss', min: 0 } };
+  const made = await host.call<{ status: string; result: { id: string; version: number; path?: string } }>('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.create', type: 'chart', title: '契约曲线', chart, note: '初版' } });
+  assert.equal(made.status, 'done');
+  assert.equal(made.result.path, '输出/契约曲线.chart.json');
+  await main.waitNote((n) => n.method === 'changed' && n.params['kind'] === 'artifact' && n.params['id'] === made.result.id);
+  await host.callError('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.create', type: 'chart', title: '坏图', chart: { ...chart, series: [{ name: 'a', values: [1] }] } } }, /has 1 values but chart\.x\.values has 3/);
+  await host.call('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.update', id: made.result.id, chart: { ...chart, series: [{ name: 'train', values: [1.1, 0.7, 0.4] }] }, note: '重算' } });
+  const listed = await host.call<{ artifacts: { id: string }[] }>('agent.wsArtifacts', { token, task: taskId });
+  assert.equal(listed.artifacts[0]?.id, made.result.id);
+  await host.call('agent.wsArtifacts', { token, task: taskId, id: made.result.id, version: 1 });
+  const arts = await main.call<{ id: string; version: number; chart?: unknown; versions: unknown[] }[]>('artifacts.list', { task: taskId });
+  assert.equal(arts[0]?.version, 2);
+  assert.equal(arts[0]?.chart, undefined, 'list carries no payload');
+  assert.equal(arts[0]?.versions.length, 2);
+  const v1 = await main.call<{ chart: { series: { values: number[] }[] } }>('artifacts.get', { id: made.result.id, version: 1 });
+  assert.deepEqual(v1.chart.series[0]?.values, [1.2, 0.8, 0.5]);
+  await main.call('artifacts.get', { id: made.result.id });
+  await main.callError('artifacts.get', { id: 'art_missing' }, /unknown artifact/);
+  await main.call('events.unsubscribe', { subscription: artSub.subscription });
   const proposed = await host.call<{ status: string; approval?: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'grant.propose', action: 'docs.redo', maxUses: 2, reason: '格式错误时自动重做' } });
   assert.equal(proposed.status, 'approval');
   await main.call('approvals.answer', { id: proposed.approval, decision: 'denied' });

@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import type { Severity } from '../kernel/domain/event.ts';
 import { AGENT_PROTOCOL, type AttachResult } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../kernel/rpc/peer.ts';
-import type { AgentClaim, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from './api.ts';
+import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from './api.ts';
 
 export interface RpcHubApiOptions {
   /** 本宿主在系统中的名字。 */
@@ -228,6 +228,9 @@ export class RpcHubApi implements DutyHubApi {
   }
   wsBatch(params: { task: string; batch: string; maxChars?: number }): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsBatch', params);
+  }
+  wsArtifacts(params: { task: string; id?: string; version?: number }): Promise<{ artifacts: Artifact[] } | { artifact: Artifact }> {
+    return this.#guarded('agent.wsArtifacts', params);
   }
 
   close(): void {

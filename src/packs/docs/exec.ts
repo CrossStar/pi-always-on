@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, sep } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
+import { ARTIFACT_FILE_EXTS } from '../../kernel/hub/artifacts.ts';
 import { RpcError, RpcErrorCode, type Handler } from '../../kernel/rpc/peer.ts';
 import { DEFAULT_MAX_INPUT_CHARS, labelOf, manifestErrors, readItem, readManifest, resetFailed, type BatchFile, type BatchManifest, type BatchModel } from './batch.ts';
 import { extractText, formatOf, isSupported, truncate } from './extract.ts';
@@ -174,19 +175,22 @@ export class DocsExec {
       if (!existsSync(join(dir, 'batch.json'))) throw bad(`unknown batch ${batchId}`);
       return { removed: resetFailed(dir) };
     });
-    h.set('exec.docs.files.write', (p) => writeOutput((p ?? {}) as { project?: unknown; sub?: unknown; path?: unknown; content?: unknown }));
+    h.set('exec.docs.files.write', (p) => writeOutput((p ?? {}) as { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; replace?: unknown }));
     return h;
   }
 }
 
 /** 工作区的出口目录（W3）：只写这两个。 */
 const OUTPUT_DIRS = ['输出', 'outputs'];
+/** 能写的扩展名：文字与表格（ws_write 在 hub 侧只用前五种），以及产出的网页与代码文件（V3）。 */
+const WRITE_EXT = new Set(ARTIFACT_FILE_EXTS);
 
 /**
- * 把文字写进 <project>/<输出|outputs>/<path>（W3：后台 agent 导出表格、生成文档）。
- * 不覆盖已有文件（重名时加序号）；按真实路径核对，符号链接指向出口目录之外时拒绝。
+ * 把文字写进 <project>/<输出|outputs>/<path>（W3：后台 agent 导出表格、生成文档；V3：产出的文件副本）。
+ * 不覆盖已有文件（重名时加序号）；replace 为 true 时原子地替换这个文件（只用于产出更新自己写过的副本，路径由 hub 记录）。
+ * 按真实路径核对，符号链接指向出口目录之外时拒绝。
  */
-export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknown; content?: unknown }): { path: string; bytes: number } {
+export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; replace?: unknown }): { path: string; bytes: number } {
   const { project, sub, path, content } = p;
   if (typeof project !== 'string' || !isAbsolute(project)) throw bad('project must be an absolute path');
   if (typeof sub !== 'string' || !OUTPUT_DIRS.includes(sub)) throw bad(`sub must be one of ${OUTPUT_DIRS.join(', ')}`);
@@ -194,7 +198,9 @@ export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknow
   if (typeof content !== 'string') throw bad('content must be text');
   const parts = path.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
   if (parts.length === 0 || parts.includes('..')) throw bad(`invalid path ${path}`);
-  if (!/\.(txt|md|csv|tsv|json)$/i.test(parts[parts.length - 1]!)) throw bad('only .txt, .md, .csv, .tsv and .json files can be written');
+  const last = parts[parts.length - 1]!;
+  const extOf = last.lastIndexOf('.') > 0 ? last.slice(last.lastIndexOf('.') + 1).toLowerCase() : '';
+  if (!WRITE_EXT.has(extOf)) throw bad(`only .${[...WRITE_EXT].join(', .')} files can be written`);
   if (!existsSync(project) || !statSync(project).isDirectory()) throw bad(`${project} is not a directory`);
   const realProject = realpathSync(project);
   const outDir = join(project, sub);
@@ -206,6 +212,12 @@ export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknow
   const realParent = realpathSync(parent);
   if (realParent !== realOut && !realParent.startsWith(`${realOut}${sep}`)) throw bad(`${parent} resolves outside ${outDir}`);
   const file = parts[parts.length - 1]!;
+  if (p.replace === true) {
+    const target = join(parent, file);
+    if (existsSync(target) && statSync(target).isDirectory()) throw bad(`${target} is a directory`);
+    writeFileAtomic(target, content, { mode: 0o644 });
+    return { path: target, bytes: Buffer.byteLength(content, 'utf8') };
+  }
   const dot = file.lastIndexOf('.');
   const stem = file.slice(0, dot);
   const ext = file.slice(dot);
