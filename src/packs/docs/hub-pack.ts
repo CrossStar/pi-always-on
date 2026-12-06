@@ -387,7 +387,7 @@ export class DocsHubPack implements HubPack {
       case 'docs.batch.resume':
         return this.resumeBatch(String(action['batch']), action['onlyFailed'] === true, ctx);
       case 'docs.files.write':
-        return ctx.call(String(action['exec']), 'exec.docs.files.write', { project: action['project'], sub: action['sub'], path: action['path'], content: action['content'], ...(action['replace'] === true ? { replace: true } : {}) });
+        return ctx.call(String(action['exec']), 'exec.docs.files.write', { project: action['project'], sub: action['sub'], path: action['path'], content: action['content'], ...(action['encoding'] === 'base64' ? { encoding: 'base64' } : {}), ...(action['replace'] === true ? { replace: true } : {}) });
       default:
         return undefined;
     }

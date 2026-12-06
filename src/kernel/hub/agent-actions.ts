@@ -23,7 +23,27 @@ import type { AgentMessage, Conversation, MessageRole } from './conversation.ts'
 import type { AdmissionDecision, ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore, Risk, Task } from './store.ts';
-import { ARTIFACT_TYPE_LABEL, ARTIFACT_TYPES, ArtifactError, artifactNote, artifactPayload, artifactTitle, codeFileName, type Artifact, type ArtifactStore, type ArtifactType } from './artifacts.ts';
+import {
+  ARTIFACT_INPUT_TYPES,
+  ARTIFACT_TYPE_LABEL,
+  ArtifactError,
+  artifactNote,
+  artifactPayload,
+  artifactTitle,
+  codeFileName,
+  fileKindLabel,
+  MAX_FILE_BYTES,
+  OFFICE_KINDS,
+  officeSource,
+  pathPayload,
+  renderOffice,
+  type Artifact,
+  type ArtifactInputType,
+  type ArtifactPayload,
+  type ArtifactStore,
+  type ArtifactType,
+  type OfficeKind,
+} from './artifacts.ts';
 import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
 
 /** 工作区的出口目录名（只往这里写）。 */
@@ -71,8 +91,21 @@ export type WsAction =
   | { kind: 'timer.create'; text: string; in?: string; at?: number; cron?: string; tz?: string; command?: { command: string | string[]; cwd?: string; category?: string } }
   | { kind: 'timer.cancel'; timer: string }
   | { kind: 'file.write'; path: string; content: string }
-  | { kind: 'artifact.create'; type: ArtifactType; title: string; content?: string; language?: string; chart?: unknown; table?: unknown; filename?: string; note?: string }
-  | { kind: 'artifact.update'; id: string; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; note?: string }
+  | {
+      kind: 'artifact.create';
+      type: ArtifactInputType;
+      title?: string;
+      content?: string;
+      language?: string;
+      chart?: unknown;
+      table?: unknown;
+      sheets?: unknown;
+      slides?: unknown;
+      path?: string;
+      filename?: string;
+      note?: string;
+    }
+  | { kind: 'artifact.update'; id: string; type?: ArtifactInputType; title?: string; content?: string; language?: string; chart?: unknown; table?: unknown; sheets?: unknown; slides?: unknown; path?: string; note?: string }
   | { kind: 'grant.propose'; action: string; maxUses?: number; expiresIn?: string; condition?: Record<string, unknown>; reason: string };
 
 export type WsKind = WsAction['kind'];
@@ -299,14 +332,35 @@ export class WorkspaceActions {
     return this.#hub.workspaceRead(t.id, 'batch', id, { maxChars: limit });
   }
 
-  /** 读本工作区的产出（read 级，V3）：不给 id 时列出（不带内容），给 id 时取某个版本的完整内容。 */
+  /** 读本工作区的产出（read 级，V3）：不给 id 时列出（不带内容），给 id 时取某个版本的完整内容。
+   *  file 类不带字节；引擎生成的 Office 文件把它的来源（Markdown、工作表、幻灯片）放在 content 里，便于 agent 改了再 update。 */
   artifacts(taskId: string, rawId: string | undefined, version: number | undefined): { artifacts: Artifact[] } | { artifact: Artifact } {
     const t = this.#task(taskId);
     if (rawId === undefined || rawId.trim() === '') return { artifacts: this.#hub.artifacts.list(t.id) };
     const id = this.#hub.artifacts.resolve(rawId.trim(), t.id);
-    const a = id === undefined ? undefined : this.#hub.artifacts.get(id, version);
+    const a = id === undefined ? undefined : this.#hub.artifacts.get(id, version, false);
     if (a === undefined) throw bad(`unknown artifact ${rawId}${version === undefined ? '' : ` v${version}`} in this workspace`);
+    const src = this.#hub.artifacts.source(a.id, a.version);
+    if (src !== undefined && src.kind !== 'path') a.content = src.kind === 'docx' ? src.content : JSON.stringify(src.kind === 'xlsx' ? { sheets: src.sheets } : { slides: src.slides });
     return { artifact: a };
+  }
+
+  /** 工作区文件夹里的一个文件（file 类产出）：相对路径与字节。路径必须在文件夹里（exec 侧再按真实路径查一次符号链接）。 */
+  async #folderFile(t: Task, raw: unknown): Promise<{ rel: string; payload: ArtifactPayload; data: string }> {
+    if (t.project === undefined) throw bad('this workspace has no folder; a file artifact shows a file from the workspace folder');
+    if (typeof raw !== 'string' || raw.trim() === '' || raw.includes('\0')) throw bad('path is required: the file inside the workspace folder, e.g. “输出/成绩分析.pdf”');
+    const root = resolve(t.project);
+    const abs = resolve(root, raw.trim());
+    if (abs === root || !inside(abs, root)) throw bad(`path ${raw} is outside the workspace folder; only files inside ${root} can be shown`);
+    const rel = relative(root, abs).split(sep).join('/');
+    let r: { data: string; size: number };
+    try {
+      r = await this.#hub.callExec<{ data: string; size: number }>(this.#hub.workspaceExec(t.id), 'exec.fileReadBase64', { project: root, path: rel, maxBytes: MAX_FILE_BYTES });
+    } catch (error) {
+      if (error instanceof RpcError && error.code === RpcErrorCode.execOffline) throw error;
+      throw bad(`cannot read ${rel}: ${error instanceof Error ? error.message : String(error)}${/at most/.test(String(error)) ? ' (a file artifact is limited to 8 MB per version)' : ''}`);
+    }
+    return { rel, payload: artifactArgs(() => pathPayload(rel, r.size)), data: r.data };
   }
 
   // -------------------------------------------------------------------------------------------
@@ -481,33 +535,74 @@ export class WorkspaceActions {
       }
       case 'artifact.create': {
         const type = a.type;
-        if (!ARTIFACT_TYPES.includes(type)) throw bad(`type must be one of ${ARTIFACT_TYPES.join(', ')}`);
-        const { title, payload, note } = artifactArgs(() => ({
-          title: artifactTitle(a.title),
-          payload: artifactPayload(type, a),
-          note: artifactNote(a.note),
-        }));
-        if (type === 'code') artifactArgs(() => codeFileName(title, payload.language, a.filename));
-        const same = this.#hub.artifacts.list(t.id).find((x) => x.title === title && x.type === type);
-        if (same !== undefined) throw bad(`this workspace already has a ${type} artifact titled “${title}” (${same.id}, v${same.version}); use update with id=${same.id} to make a new version instead of a duplicate, or choose a different title`);
-        const action: Record<string, unknown> = { type: 'artifact.create', ws, exec, artType: type, title, payload };
+        if (!ARTIFACT_INPUT_TYPES.includes(type)) throw bad(`type must be one of ${ARTIFACT_INPUT_TYPES.join(', ')}`);
+        const stored: ArtifactType = type === 'docx' || type === 'xlsx' || type === 'pptx' ? 'file' : type;
+        let title: string;
+        let payload: ArtifactPayload;
+        let data: string | undefined;
+        const note = artifactArgs(() => artifactNote(a.note));
+        if (type === 'file') {
+          const strayed = (['content', 'chart', 'table', 'sheets', 'slides'] as const).filter((k) => a[k] !== undefined && a[k] !== null);
+          if (strayed.length > 0) throw bad(`a file artifact shows an existing file given by path; it does not take ${strayed.join('/')} (to generate Word / Excel / PowerPoint use type docx / xlsx / pptx)`);
+          const f = await this.#folderFile(t, a.path);
+          title = artifactArgs(() => artifactTitle(a.title ?? f.rel.split('/').pop()));
+          payload = f.payload;
+          data = f.data;
+        } else if (stored === 'file') {
+          title = artifactArgs(() => artifactTitle(a.title));
+          const r = artifactArgs(() => renderOffice(title, officeSource(type as OfficeKind, title, a)));
+          payload = r.payload;
+          data = r.data.toString('base64');
+        } else {
+          if (a.path !== undefined) throw bad(`path is only for type file (showing an existing file); a ${type} artifact takes its content directly`);
+          if (a.sheets !== undefined || a.slides !== undefined) throw bad(`sheets / slides are for type xlsx / pptx; a ${type} artifact does not take them`);
+          const nonFile = type as Exclude<ArtifactType, 'file'>;
+          title = artifactArgs(() => artifactTitle(a.title));
+          payload = artifactArgs(() => artifactPayload(nonFile, a));
+          if (type === 'code') artifactArgs(() => codeFileName(title, payload.language, a.filename));
+        }
+        const same = this.#hub.artifacts.list(t.id).find((x) => x.title === title && x.type === stored);
+        if (same !== undefined) throw bad(`this workspace already has a ${stored} artifact titled “${title}” (${same.id}, v${same.version}); use update with id=${same.id} to make a new version instead of a duplicate, or choose a different title`);
+        const action: Record<string, unknown> = { type: 'artifact.create', ws, exec, artType: stored, title, payload };
+        if (data !== undefined) action['data'] = data;
         if (t.project !== undefined) action['project'] = resolve(t.project);
         if (note !== undefined) action['note'] = note;
-        if (a.filename !== undefined) action['filename'] = a.filename;
-        return { gate: 'direct', risk: 'reversible', action, title: `新产出「${title}」（${ARTIFACT_TYPE_LABEL[type]}）`, evidence: [] };
+        if (a.filename !== undefined && type === 'code') action['filename'] = a.filename;
+        const label = payload.file === undefined ? ARTIFACT_TYPE_LABEL[stored] : fileKindLabel(payload.file.name);
+        return { gate: 'direct', risk: 'reversible', action, title: `新产出「${title}」（${label}）`, evidence: [] };
       }
       case 'artifact.update': {
         const raw = str(a.id, 'id', 120);
         const id = this.#hub.artifacts.resolve(raw, t.id);
         const prev = id === undefined ? undefined : this.#hub.artifacts.latest(id);
         if (id === undefined || prev === undefined) throw bad(`unknown artifact ${raw} in this workspace; use ws_artifact list to see the ids`);
-        const { title, payload, note } = artifactArgs(() => ({
-          title: a.title === undefined ? undefined : artifactTitle(a.title),
-          payload: artifactPayload(prev.type, a, prev.payload),
-          note: artifactNote(a.note),
-        }));
-        if (title === undefined && a.content === undefined && a.chart === undefined && a.table === undefined && a.language === undefined) throw bad('update needs a new title or new content/chart/table');
+        const src = prev.payload.source;
+        const kind: ArtifactInputType = prev.type === 'file' ? (src === undefined || src.kind === 'path' ? 'file' : src.kind) : prev.type;
+        if (a.type !== undefined && a.type !== kind) throw bad(`artifact ${id} is a ${kind} artifact; update keeps the type (create a new ${a.type} artifact instead)`);
+        const title = a.title === undefined ? undefined : artifactArgs(() => artifactTitle(a.title));
+        const note = artifactArgs(() => artifactNote(a.note));
+        let payload: ArtifactPayload;
+        let data: string | undefined;
+        if (kind === 'file') {
+          // 已有文件：新版本重新读一次（给了 path 就换成那个文件）
+          const strayed = (['content', 'chart', 'table', 'sheets', 'slides'] as const).filter((k) => a[k] !== undefined && a[k] !== null);
+          if (strayed.length > 0) throw bad(`artifact ${id} shows an existing file; update re-reads it (optionally from a new path) and does not take ${strayed.join('/')}`);
+          const f = await this.#folderFile(t, a.path ?? (src?.kind === 'path' ? src.path : prev.path));
+          payload = f.payload;
+          data = f.data;
+        } else if ((OFFICE_KINDS as readonly string[]).includes(kind)) {
+          if (a.path !== undefined) throw bad(`path is only for file artifacts that show an existing file; ${id} is generated (${kind})`);
+          const finalTitle = title ?? prev.title;
+          const r = artifactArgs(() => renderOffice(finalTitle, officeSource(kind as OfficeKind, finalTitle, a, src)));
+          payload = r.payload;
+          data = r.data.toString('base64');
+        } else {
+          if (title === undefined && a.content === undefined && a.chart === undefined && a.table === undefined && a.language === undefined) throw bad('update needs a new title or new content/chart/table');
+          payload = artifactArgs(() => artifactPayload(prev.type, a, prev.payload));
+          if (a.sheets !== undefined || a.slides !== undefined || a.path !== undefined) throw bad(`sheets / slides / path do not apply to a ${prev.type} artifact`);
+        }
         const action: Record<string, unknown> = { type: 'artifact.update', ws, exec, id, payload };
+        if (data !== undefined) action['data'] = data;
         if (t.project !== undefined) action['project'] = resolve(t.project);
         if (title !== undefined) action['title'] = title;
         if (note !== undefined) action['note'] = note;
@@ -623,9 +718,11 @@ export function resultCard(action: Record<string, unknown>, result: unknown): { 
       const version = Number(r['version'] ?? 1);
       const title = String(r['title'] ?? '');
       const t = r['type'] as ArtifactType;
+      const file = r['file'] as { name?: unknown; mime?: unknown; size?: unknown } | undefined;
+      const label = file !== undefined && typeof file.name === 'string' ? fileKindLabel(file.name) : (ARTIFACT_TYPE_LABEL[t] ?? t);
       return {
-        text: version > 1 ? `更新了产出「${title}」（v${version}）` : `新产出「${title}」（${ARTIFACT_TYPE_LABEL[t] ?? t}）`,
-        card: { type: 'artifact', artifact: String(r['id'] ?? ''), version, title, artifactType: t },
+        text: version > 1 ? `更新了产出「${title}」（v${version}）` : `新产出「${title}」（${label}）`,
+        card: { type: 'artifact', artifact: String(r['id'] ?? ''), version, title, artifactType: t, ...(file === undefined ? {} : { fileName: file.name, mime: file.mime, size: file.size }) },
       };
     }
     default:

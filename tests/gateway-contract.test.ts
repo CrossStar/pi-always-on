@@ -485,6 +485,25 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   assert.deepEqual(v1.chart.series[0]?.values, [1.2, 0.8, 0.5]);
   await main.call('artifacts.get', { id: made.result.id });
   await main.callError('artifacts.get', { id: 'art_missing' }, /unknown artifact/);
+  // file 类产出（D43）：生成的 Excel 与文件夹里已有的文件；list 不带 data，get 带
+  const xlsx = await host.call<{ status: string; result: { id: string; path?: string; file?: { name: string } } }>('agent.wsAct', {
+    token,
+    task: taskId,
+    action: { kind: 'artifact.create', type: 'xlsx', title: '契约成绩表', table: { columns: [{ key: 'n', label: '姓名' }, { key: 's', label: '分数', kind: 'number' }], rows: [{ n: '王', s: 90 }] } },
+  });
+  assert.equal(xlsx.status, 'done');
+  assert.equal(xlsx.result.path, '输出/契约成绩表.xlsx');
+  const shown = await host.call<{ status: string; result: { id: string } }>('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.create', type: 'file', path: '输出/契约.md' } });
+  assert.equal(shown.status, 'done');
+  await host.callError('agent.wsAct', { token, task: taskId, action: { kind: 'artifact.create', type: 'file', path: '../外面.txt' } }, /outside the workspace folder/);
+  const withFiles = await main.call<{ id: string; file?: { data?: string } }[]>('artifacts.list', { task: taskId });
+  assert.ok(withFiles.every((a) => a.file === undefined || a.file.data === undefined));
+  const gotFile = await main.call<{ file: { name: string; mime: string; data: string } }>('artifacts.get', { id: xlsx.result.id });
+  assert.equal(gotFile.file.mime, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  assert.ok(gotFile.file.data.length > 100);
+  const gotMd = await main.call<{ file: { mime: string; data: string } }>('artifacts.get', { id: shown.result.id });
+  assert.equal(Buffer.from(gotMd.file.data, 'base64').toString('utf8'), '# 契约\n');
+  await host.call('agent.wsArtifacts', { token, task: taskId, id: xlsx.result.id });
   await main.call('events.unsubscribe', { subscription: artSub.subscription });
   const proposed = await host.call<{ status: string; approval?: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'grant.propose', action: 'docs.redo', maxUses: 2, reason: '格式错误时自动重做' } });
   assert.equal(proposed.status, 'approval');

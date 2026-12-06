@@ -7,11 +7,12 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PassThrough } from 'node:stream';
+import { Duplex, PassThrough } from 'node:stream';
 import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import { connectLocal, RpcError, RpcErrorCode, RpcPeer, socketAddress } from '../src/kernel/rpc/peer.ts';
 import { execNodePath, joinHub, loadExecNodeState } from '../src/kernel/relay/exec-node.ts';
@@ -23,6 +24,9 @@ import { HubService } from '../src/kernel/hub/service.ts';
 import { inProcessOpener } from '../src/kernel/hub/peers.ts';
 import { EXEC_OFFLINE_MESSAGE } from '../src/kernel/hub/exec-queue.ts';
 import { FakeRelay } from './fixtures/fake-relay.ts';
+import { unzip } from '../src/kernel/hub/office/zip.ts';
+import { MAX_FILE_BYTES } from '../src/kernel/hub/artifacts.ts';
+import { readProjectFileBase64 } from '../src/packs/research/exec/files.ts';
 import { ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -221,6 +225,29 @@ test('extension gating: the computer is the user\'s own machine (no remote-compu
   await assert.rejects(h.workspace.act(task, { kind: 'run.submit', name: 'x', category: 'analysis', command: 'ls', exec: 'gpu' }, undefined), /扩展“远程计算”未启用/);
 });
 
+test('file artifacts over the relay: a 5 MB file on the computer (chunked frames) and a generated docx whose copy is written back to the computer', async () => {
+  const h = hub.hub!;
+  const bytes = randomBytes(5 * 1024 * 1024);
+  writeFileSync(join(pcDir, '扫描件.pdf'), bytes);
+  const r = await h.workspace.act(task, { kind: 'artifact.create', type: 'file', path: '扫描件.pdf', title: '扫描件' }, undefined);
+  assert.equal(r.status, 'done', r.text);
+  const made = r.result as Rec;
+  assert.equal(made['path'], '扫描件.pdf');
+  const got = (await client.call('artifacts.get', { id: made['id'] })) as { file: { name: string; mime: string; size: number; data: string } };
+  assert.equal(got.file.mime, 'application/pdf');
+  assert.equal(got.file.size, bytes.length);
+  assert.ok(Buffer.from(got.file.data, 'base64').equals(bytes));
+  const listed = (await client.call('artifacts.list', { task })) as { file?: Rec }[];
+  assert.equal(listed[0]?.file?.['data'], undefined);
+  await assert.rejects(h.workspace.act(task, { kind: 'artifact.create', type: 'file', path: '../外面.pdf' }, undefined), /outside the workspace folder/);
+
+  const d = await h.workspace.act(task, { kind: 'artifact.create', type: 'docx', title: '电脑上的报告', content: '# 电脑上的报告\n\n你好' }, undefined);
+  assert.equal(d.status, 'done', d.text);
+  assert.equal((d.result as Rec)['path'], '输出/电脑上的报告.docx');
+  assert.ok(unzip(readFileSync(join(pcDir, '输出', '电脑上的报告.docx'))).has('word/document.xml'));
+  assert.ok(!relay.frames.some((f) => f.includes('电脑上的报告')), 'the relay only sees ciphertext');
+});
+
 test('offline: dispatches queue (run.submit, docs batch, workspace action, command timer), dispatched with a note when the computer is back', async () => {
   const h = hub.hub!;
   await pc!.shutdown('lid closed');
@@ -329,6 +356,20 @@ test('RPC over a pair of FrameStreams carries multi-megabyte results', async () 
   const caller = new RpcPeer(hubSide, new Map(), 'hub');
   const r = await caller.call<{ payload: string }>('big');
   assert.equal(r.payload.length, payload.length);
+  caller.close();
+});
+
+test('exec.fileReadBase64 over a plain stdio pipe (the ssh bridge framing) carries an 8 MB file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ao-t3-b64-'));
+  const bytes = randomBytes(MAX_FILE_BYTES);
+  writeFileSync(join(dir, 'big.pptx'), bytes);
+  const toExec = new PassThrough();
+  const toHub = new PassThrough();
+  new RpcPeer(Duplex.from({ readable: toExec, writable: toHub }), new Map([['exec.fileReadBase64', (p: unknown) => readProjectFileBase64(dir, String((p as Rec)['path']), MAX_FILE_BYTES)]]), 'exec');
+  const caller = new RpcPeer(Duplex.from({ readable: toHub, writable: toExec }), new Map(), 'hub');
+  const r = await caller.call<{ data: string; size: number }>('exec.fileReadBase64', { path: 'big.pptx' });
+  assert.equal(r.size, bytes.length);
+  assert.ok(Buffer.from(r.data, 'base64').equals(bytes));
   caller.close();
 });
 

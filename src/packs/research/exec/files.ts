@@ -37,6 +37,29 @@ export function readProjectFile(project: string, path: string, maxBytes = 65_536
   }
 }
 
+/** 读整个文件的字节（base64）：给 file 类产出用（D43）。同样限制在项目根内；超过 maxBytes 时不读，直接报错。 */
+export const MAX_BASE64_READ = 16 * 1024 * 1024;
+export function readProjectFileBase64(project: string, path: string, maxBytes = 8 * 1024 * 1024): { data: string; size: number } {
+  const file = resolveInProject(project, path);
+  const limit = Math.max(1, Math.min(maxBytes, MAX_BASE64_READ));
+  const fd = openSync(file, 'r');
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error(`${path} is not a regular file`);
+    if (st.size > limit) throw new Error(`${path} is ${(st.size / 1024 / 1024).toFixed(1)} MB; at most ${(limit / 1024 / 1024).toFixed(1)} MB`);
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    return { data: buf.subarray(0, off).toString('base64'), size: off };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** 向实验记录追加一段，带时间、模型名与 agent 标记；只能追加，不能改写。 */
 export function appendLedger(project: string, text: string, model: string, file = DEFAULT_LEDGER, now = new Date()): { path: string } {
   const rel = file.split(sep).join('/');

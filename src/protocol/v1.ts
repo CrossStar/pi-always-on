@@ -451,7 +451,11 @@ export const AgentMessage = Type.Object({
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
 
 // 产出（V3；与 ao-desk packages/artifacts/src/types.ts 字段一致）
-export const ArtifactType = Lits(['table', 'doc', 'chart', 'html', 'code'] as const);
+export const ArtifactType = Lits(['table', 'doc', 'chart', 'html', 'code', 'file'] as const);
+/** ws_artifact create 的类型：存储类型加上 Office 生成器（docx / xlsx / pptx，存为 file，D43）。 */
+const ArtifactInputType = Lits(['table', 'doc', 'chart', 'html', 'code', 'file', 'docx', 'xlsx', 'pptx'] as const);
+/** file 类产出的文件：data（base64，每版不超过 8 MB）只在 artifacts.get 里有。 */
+export const FileData = Type.Object({ name: Str, mime: Str, size: Int, data: Opt(Str) });
 export const ChartSpec = Type.Object({
   kind: Lits(['line', 'bar', 'scatter', 'heatmap'] as const),
   title: Opt(Str),
@@ -475,6 +479,7 @@ export const Artifact = Type.Object({
   table: Opt(TableData),
   path: Opt(Str),
   batch: Opt(Str),
+  file: Opt(FileData),
   createdAt: Ms,
 });
 
@@ -512,16 +517,33 @@ const WsAction = Type.Union([
   Type.Object({ kind: Type.Literal('file.write'), path: Str, content: Str }),
   Type.Object({
     kind: Type.Literal('artifact.create'),
-    type: ArtifactType,
-    title: Str,
+    type: ArtifactInputType,
+    /** file 可省略（默认文件名）。 */
+    title: Opt(Str),
     content: Opt(Str),
     language: Opt(Str),
     chart: Opt(Type.Unknown()),
     table: Opt(Type.Unknown()),
+    sheets: Opt(Type.Unknown()),
+    slides: Opt(Type.Unknown()),
+    path: Opt(Str),
     filename: Opt(Str),
     note: Opt(Str),
   }),
-  Type.Object({ kind: Type.Literal('artifact.update'), id: Str, title: Opt(Str), content: Opt(Str), language: Opt(Str), chart: Opt(Type.Unknown()), table: Opt(Type.Unknown()), note: Opt(Str) }),
+  Type.Object({
+    kind: Type.Literal('artifact.update'),
+    id: Str,
+    type: Opt(ArtifactInputType),
+    title: Opt(Str),
+    content: Opt(Str),
+    language: Opt(Str),
+    chart: Opt(Type.Unknown()),
+    table: Opt(Type.Unknown()),
+    sheets: Opt(Type.Unknown()),
+    slides: Opt(Type.Unknown()),
+    path: Opt(Str),
+    note: Opt(Str),
+  }),
   Type.Object({ kind: Type.Literal('grant.propose'), action: Str, maxUses: Opt(Int), expiresIn: Opt(Str), condition: Opt(OpenObject), reason: Str }),
 ]);
 const WsActResult = Type.Object({
@@ -748,9 +770,9 @@ export const METHODS = {
   'artifacts.list': m(
     Type.Object({ task: Opt(Str) }),
     Type.Array(Artifact),
-    '任务的产出（V3）：每个取最新版本，按最近更新倒序；不带 content / chart / table（用 artifacts.get 取）。产出新建或更新时推送 changed { kind: "artifact", id }',
+    '任务的产出（V3）：每个取最新版本，按最近更新倒序；不带 content / chart / table 与 file.data（用 artifacts.get 取）。产出新建或更新时推送 changed { kind: "artifact", id }',
   ),
-  'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本'),
+  'artifacts.get': m(Type.Object({ id: Str, version: Opt(Int) }), Artifact, '某个产出的完整内容；version 省略为最新版本。file 类带 file.data（文件字节的 base64，每版不超过 8 MB）'),
   'agent.move': m(Type.Object({ to: Str, fresh: Opt(Bool), probe: Opt(Bool) }), MoveResult),
 
   // 后台 agent：宿主侧（§12.4，异机宿主经同一个 hub 端口调用；需要先 agent.hello，其余带值班令牌）
@@ -1000,7 +1022,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo,
   OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
-  ArtifactType, ChartSpec, TableData, Artifact,
+  ArtifactType, ChartSpec, TableData, FileData, Artifact,
 };
 
 type Json = null | boolean | number | string | Json[] | { [k: string]: Json };

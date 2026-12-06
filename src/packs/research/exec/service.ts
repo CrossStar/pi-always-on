@@ -29,7 +29,7 @@ import { LocalLauncher, SbatchLauncher, TemplateLauncher, type AoExecCommand, ty
 import { Slurm, jobOutcome, validJobId } from './slurm.ts';
 import type { ExecMonitor } from './monitor-api.ts';
 import { checkGate, matrixNameFromCommand, projectCapabilities, retryCellsCommand } from './projects.ts';
-import { appendLedger, readProjectFile } from './files.ts';
+import { appendLedger, readProjectFile, readProjectFileBase64 } from './files.ts';
 import { ExecStore, type StoredJob } from './store.ts';
 
 export interface ExecConfig {
@@ -746,6 +746,15 @@ export class ExecService {
       const { project, path, maxBytes } = p as { project: string; path: string; maxBytes?: number };
       try {
         return readProjectFile(project, path, maxBytes);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
+    });
+    // 整个文件的字节（file 类产出，D43）：与 exec.fileRead 同样的越界检查；经中继时大结果自动分段
+    h.set('exec.fileReadBase64', (p) => {
+      const { project, path, maxBytes } = p as { project: string; path: string; maxBytes?: number };
+      try {
+        return readProjectFileBase64(project, path, maxBytes);
       } catch (error) {
         throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
       }

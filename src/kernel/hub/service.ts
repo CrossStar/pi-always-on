@@ -1326,6 +1326,9 @@ export class HubService implements WorkspaceHub {
     const task = String(action['ws']);
     const payload = action['payload'] as ArtifactPayload;
     const note = typeof action['note'] === 'string' ? action['note'] : undefined;
+    // file 类产出：字节在动作里以 base64 传来；工作区里已有的文件用它自己的相对路径，不另写副本
+    const data = typeof action['data'] === 'string' ? Buffer.from(action['data'], 'base64') : undefined;
+    const ownPath = payload.source?.kind === 'path' ? payload.source.path : undefined;
     let row: ArtifactRow;
     let prevPath: string | undefined;
     try {
@@ -1337,13 +1340,15 @@ export class HubService implements WorkspaceHub {
           payload,
           note,
           batch: typeof action['batch'] === 'string' ? action['batch'] : undefined,
+          data,
+          path: ownPath,
         });
       } else {
         const id = String(action['id']);
         const prev = this.artifacts.latest(id);
         if (prev === undefined || prev.task !== task) throw new RpcError(RpcErrorCode.invalidParams, `artifact ${id} does not belong to this workspace`);
         prevPath = prev.path;
-        row = this.artifacts.update(id, { title: typeof action['title'] === 'string' ? action['title'] : undefined, payload, note });
+        row = this.artifacts.update(id, { title: typeof action['title'] === 'string' ? action['title'] : undefined, payload, note, data, path: ownPath });
       }
     } catch (error) {
       if (error instanceof ArtifactError) throw new RpcError(RpcErrorCode.invalidParams, error.message);
@@ -1351,11 +1356,16 @@ export class HubService implements WorkspaceHub {
     }
     const out: Record<string, unknown> = { id: row.id, version: row.version, title: row.title, type: row.type };
     if (row.batch !== undefined) out['batch'] = row.batch;
+    if (row.payload.file !== undefined) out['file'] = row.payload.file;
     const project = typeof action['project'] === 'string' ? action['project'] : undefined;
-    if (project === undefined) out['fileError'] = '这个工作区没有文件夹，没有写文件副本';
+    if (ownPath !== undefined) out['path'] = ownPath;
+    else if (project === undefined) out['fileError'] = '这个工作区没有文件夹，没有写文件副本';
     else {
       try {
-        const file = artifactFile(row.type, row.title, row.payload, typeof action['filename'] === 'string' ? action['filename'] : undefined);
+        const file =
+          row.type === 'file'
+            ? { name: row.payload.file?.name ?? 'artifact.bin', content: (data ?? Buffer.alloc(0)).toString('base64'), encoding: 'base64' as const }
+            : artifactFile(row.type, row.title, row.payload, typeof action['filename'] === 'string' ? action['filename'] : undefined);
         let sub: string = OUTPUT_DIRS[0];
         let rel = file.name;
         let replace = false;
@@ -1366,7 +1376,7 @@ export class HubService implements WorkspaceHub {
           rel = parts.slice(1).join('/');
           replace = true;
         }
-        const w = (await this.#executeAction({ type: 'docs.files.write', exec: action['exec'], project, sub, path: rel, content: file.content, ...(replace ? { replace: true } : {}) })) as { path?: unknown };
+        const w = (await this.#executeAction({ type: 'docs.files.write', exec: action['exec'], project, sub, path: rel, content: file.content, ...('encoding' in file ? { encoding: file.encoding } : {}), ...(replace ? { replace: true } : {}) })) as { path?: unknown };
         const abs = String(w.path ?? '');
         const root = project.endsWith('/') ? project : `${project}/`;
         const relPath = abs.startsWith(root) ? abs.slice(root.length) : `${sub}/${abs.split('/').pop() ?? rel}`;

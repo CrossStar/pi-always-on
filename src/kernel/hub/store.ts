@@ -62,6 +62,8 @@ export const HUB_MIGRATIONS: readonly string[] = [
    CREATE INDEX artifacts_batch ON artifacts(batch);`,
   // 工作区所在的机器（托管值守：文件在用户电脑的执行节点上，而不是 hub 自己）
   `ALTER TABLE tasks ADD COLUMN exec TEXT;`,
+  // D43：file 类产出的文件字节（每版不超过 8 MB；列表不读这一列）
+  `ALTER TABLE artifacts ADD COLUMN data BLOB;`,
 ];
 
 export interface Task {

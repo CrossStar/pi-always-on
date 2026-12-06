@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, sep } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
-import { ARTIFACT_FILE_EXTS } from '../../kernel/hub/artifacts.ts';
+import { ARTIFACT_BINARY_EXTS, ARTIFACT_FILE_EXTS } from '../../kernel/hub/artifacts.ts';
 import { RpcError, RpcErrorCode, type Handler } from '../../kernel/rpc/peer.ts';
 import { DEFAULT_MAX_INPUT_CHARS, labelOf, manifestErrors, readItem, readManifest, resetFailed, type BatchFile, type BatchManifest, type BatchModel } from './batch.ts';
 import { extractText, formatOf, isSupported, truncate } from './extract.ts';
@@ -175,7 +175,7 @@ export class DocsExec {
       if (!existsSync(join(dir, 'batch.json'))) throw bad(`unknown batch ${batchId}`);
       return { removed: resetFailed(dir) };
     });
-    h.set('exec.docs.files.write', (p) => writeOutput((p ?? {}) as { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; replace?: unknown }));
+    h.set('exec.docs.files.write', (p) => writeOutput((p ?? {}) as { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; encoding?: unknown; replace?: unknown }));
     return h;
   }
 }
@@ -184,23 +184,31 @@ export class DocsExec {
 const OUTPUT_DIRS = ['输出', 'outputs'];
 /** 能写的扩展名：文字与表格（ws_write 在 hub 侧只用前五种），以及产出的网页与代码文件（V3）。 */
 const WRITE_EXT = new Set(ARTIFACT_FILE_EXTS);
+/** 只能以字节（encoding: 'base64'）写的：引擎生成的 Office 文件（D43）。 */
+const BINARY_EXT = new Set(ARTIFACT_BINARY_EXTS);
 
 /**
  * 把文字写进 <project>/<输出|outputs>/<path>（W3：后台 agent 导出表格、生成文档；V3：产出的文件副本）。
+ * encoding 为 'base64' 时 content 是字节的 base64（Office 文件，D43）。
  * 不覆盖已有文件（重名时加序号）；replace 为 true 时原子地替换这个文件（只用于产出更新自己写过的副本，路径由 hub 记录）。
  * 按真实路径核对，符号链接指向出口目录之外时拒绝。
  */
-export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; replace?: unknown }): { path: string; bytes: number } {
+export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknown; content?: unknown; encoding?: unknown; replace?: unknown }): { path: string; bytes: number } {
   const { project, sub, path, content } = p;
   if (typeof project !== 'string' || !isAbsolute(project)) throw bad('project must be an absolute path');
   if (typeof sub !== 'string' || !OUTPUT_DIRS.includes(sub)) throw bad(`sub must be one of ${OUTPUT_DIRS.join(', ')}`);
   if (typeof path !== 'string' || path.length === 0 || path.includes('\0')) throw bad('path is required');
   if (typeof content !== 'string') throw bad('content must be text');
+  const binary = p.encoding === 'base64';
+  if (p.encoding !== undefined && p.encoding !== 'utf8' && !binary) throw bad('encoding must be "utf8" or "base64"');
   const parts = path.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
   if (parts.length === 0 || parts.includes('..')) throw bad(`invalid path ${path}`);
   const last = parts[parts.length - 1]!;
   const extOf = last.lastIndexOf('.') > 0 ? last.slice(last.lastIndexOf('.') + 1).toLowerCase() : '';
-  if (!WRITE_EXT.has(extOf)) throw bad(`only .${[...WRITE_EXT].join(', .')} files can be written`);
+  if (binary ? !BINARY_EXT.has(extOf) && !WRITE_EXT.has(extOf) : !WRITE_EXT.has(extOf)) throw bad(`only .${[...WRITE_EXT, ...(binary ? BINARY_EXT : [])].join(', .')} files can be written`);
+  if (binary && !/^[A-Za-z0-9+/]*={0,2}$/.test(content)) throw bad('content is not valid base64');
+  const body: string | Buffer = binary ? Buffer.from(content, 'base64') : content;
+  const size = binary ? (body as Buffer).length : Buffer.byteLength(content, 'utf8');
   if (!existsSync(project) || !statSync(project).isDirectory()) throw bad(`${project} is not a directory`);
   const realProject = realpathSync(project);
   const outDir = join(project, sub);
@@ -215,8 +223,8 @@ export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknow
   if (p.replace === true) {
     const target = join(parent, file);
     if (existsSync(target) && statSync(target).isDirectory()) throw bad(`${target} is a directory`);
-    writeFileAtomic(target, content, { mode: 0o644 });
-    return { path: target, bytes: Buffer.byteLength(content, 'utf8') };
+    writeFileAtomic(target, body, { mode: 0o644 });
+    return { path: target, bytes: size };
   }
   const dot = file.lastIndexOf('.');
   const stem = file.slice(0, dot);
@@ -225,8 +233,8 @@ export function writeOutput(p: { project?: unknown; sub?: unknown; path?: unknow
     const target = join(parent, i === 0 ? file : `${stem} (${i})${ext}`);
     try {
       // wx：已存在就失败（不覆盖，也不跟随已有的符号链接）
-      writeFileSync(target, content, { encoding: 'utf8', flag: 'wx', mode: 0o644 });
-      return { path: target, bytes: Buffer.byteLength(content, 'utf8') };
+      writeFileSync(target, body, { flag: 'wx', mode: 0o644 });
+      return { path: target, bytes: size };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw bad(error instanceof Error ? error.message : String(error));
     }

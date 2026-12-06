@@ -266,7 +266,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 | `ws_batch redo`（只重做失败项） | reversible | 有授权 `docs.redo`，或你刚明确要求；否则审批 |
 | `ws_run stop` | irreversible | 只看授权 `stop`，否则审批 |
 | `ws_write` | reversible | 只写进 `<文件夹>/输出/` 或 `outputs/`（csv、md、txt、tsv、json），不覆盖已有文件（重名加“ (1)”） |
-| `ws_artifact create/update`（产出，V3）；`list/get` 为 read | reversible | 直接做：内容存在 hub（每个版本一行），文件副本只写 `<文件夹>/输出/`；更新只替换这个产出自己写过的副本 |
+| `ws_artifact create/update`（产出，V3；文件产出 D43）；`list/get` 为 read | reversible | 直接做：内容存在 hub（每个版本一行），文件副本只写 `<文件夹>/输出/`；更新只替换这个产出自己写过的副本；`type: 'file'` 只读工作区文件夹里的文件（真实路径检查，≤ 8 MB） |
 | `ws_brief propose` | 放宽权限 | 总是审批，而且只能在 pi 或桌面上批 |
 
 提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
@@ -293,6 +293,17 @@ agent 的模型调用同样走出站代理（`config.proxy` / `setup.proxy.set`�
 | `chart` 图表 | `{ kind: line/bar/scatter/heatmap, title?, x: { label?, values }, series: [{ name, values }], y? }`，每个 series 与 x 等长；客户端绘制 | `<标题>.chart.json` |
 | `html` 网页 | 完整、自包含的页面（脚本与样式内联、数据嵌在页面里）；客户端在隔离 iframe 里运行，禁止联网 | `<标题>.html` |
 | `code` 代码 | 源代码 + `language`（可给 `filename`） | 按语言推扩展名 |
+| `file` 文件（D43） | 文件本身（`file: { name, mime, size, data? }`，每版 ≤ 8 MB）：见下 | 视来源而定 |
+
+**文件产出**（D43）。两种来源，都存为 `type: 'file'`：
+
+- **Office 文件**：agent 给结构化内容，引擎自己生成 OOXML（不依赖第三方库），副本写到 `输出/<标题>.<扩展名>`：
+  - `ws_artifact create { type: 'docx', title, content }`：content 为 Markdown（`#`–`###` 标题、段落、**粗体** / *斜体* / `代码` / 链接、无序与有序列表、GFM 表格、引用、代码块）→ Word 文档（A4，中文字体等线、语言 zh-CN）。
+  - `create { type: 'xlsx', title, table }` 或 `{ sheets: [{ name, table }] }` → 工作簿：数字存为数字（`kind: 'number'` 的列里像数字的文字也转换），表头加粗、底色、冻结首行、带筛选，列宽按内容（中文算两个字符）。
+  - `create { type: 'pptx', title, slides: [{ title, bullets?, table?, notes? }] }` → 16:9 演示文稿：标题页（标题 + 日期）+ 每个条目一页，要点可缩进（两个空格一级），表格每页最多 20 行 10 列，备注进演讲者备注；中文字体微软雅黑。
+  - `update { id, … }`（同类型的内容，没给就沿用上一版）重新生成新版本并替换这个产出自己的副本。
+- **文件夹里已有的文件**：`create { type: 'file', path, title?, note? }` 把工作区文件夹里的文件（例如脚本生成的 PDF、图片、网页、用户自己的 Word 文件）作为产出给用户看；`path` 是相对文件夹的路径，必须在文件夹里（符号链接按真实路径检查），文件在工作区所在的机器上（`workspaceExec`，可以是经中继连出的电脑或 ssh 机器，经 `exec.fileReadBase64` 读取，中继上自动分段）。不另写副本；`update { id, path? }` 重新读一次（给了 path 就换成那个文件）。
+- MIME 按扩展名：docx / xlsx / pptx / pdf / html / htm / md / csv / txt / png / jpg / jpeg / gif / svg / json，其余为 `application/octet-stream`。超过 8 MB 的文件直接拒绝并告诉 agent。`artifacts.list` 的 `file` 不带 `data`，`artifacts.get` 带（base64）；agent 的 `ws_artifact get` 不带字节，生成的 Office 文件把它的来源（Markdown / 工作表 / 幻灯片）放在 `content` 里便于修改。
 
 每个版本序列化后不超过 1 MB；核对不过（例如 series 长度与 x 不一致）时原因直接交回给 agent 改正。`update` 生成新版本（旧版本保留，可切换），同一工作区同类型同名的产出不能重复 `create`。文件写不成（例如工作区没有文件夹）时产出照样保存，结果里说明原因。新建或更新时对话里多一张 `artifact` 卡片，客户端收到 `changed { kind: 'artifact', id }`。
 
@@ -505,6 +516,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | 工作区 W2（ao-desk workspace.md）：常设授权、审批超时策略、值守、任务对话、离开摘要 | ✅ 单元与契约测试 |
 | 工作区 W3：对话驱动的后台 agent、工作区工具与风险判定（在场 / cite / 授权 / 审批）、国内模型（OpenAI 兼容） | ✅ faux 模型端到端（真实 exec、ao-batch 作业）与契约测试；**未连真实厂商** |
 | V3 产出（引擎）：`artifacts.list/get`、`ws_artifact`（表格、文档、图表、网页、代码，版本，`输出/` 副本）、批次结束自动生成表格产出 | ✅ 单元、契约（含手机只读）与 faux 模型端到端（批改结束 → 表格产出 → 叫醒；模型改正不合法的图表） |
+| 文件产出（D43）：`ws_artifact` 生成 docx / xlsx / pptx（自写 OOXML + ZIP）、展示文件夹里已有的文件（`exec.fileReadBase64`，≤ 8 MB） | ✅ 生成器结构与 XML 检查、CJK、数字、越界与上限、经中继读 5 MB 文件与写回 docx、契约；装有 LibreOffice 时转 PDF（否则跳过；开发时用 LibreOffice 7 转换并目检过三种样例） |
 | V2 agent 连续性：批次 / 作业 / 审批 / 授权结束叫醒工作区 agent（`ws_batch get` 读结果）、连续自动叫醒上限、agent 模型调用走代理 | ✅ faux 模型端到端（批改 → 成绩表、空转上限、审批唤醒、用户自己的批次不叫醒）、经 HTTP CONNECT 代理的流式模型调用；**未连真实厂商** |
 | V4 扩展开关：`extensions.list/set`、“远程计算”扩展（`research.*`、`peers.add`、`ws_run` 远程执行端的门控）、老配置迁移 | ✅ 单元、daemon 与契约测试（含手机不能改开关） |
 | T3 执行节点主动连出（§4.13）：`devices pair --exec` / `exec join`、中继上的 exec 会话（分段、会话号、心跳）、离线 -32005 与离线队列、不需要“远程计算” | ✅ 两个真实 daemon + 进程内假中继（配对、作业、批次、大文件、离线排队与补跑、断网重连、hub 重启、吐销），打包后的命令行实测配对；**未连真实中继与 Windows** |

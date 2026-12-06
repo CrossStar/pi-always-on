@@ -646,25 +646,43 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       columns: arr(obj({ key: str({ minLength: 1, maxLength: 80 }), label: str({ maxLength: 120 }), kind: opt(oneOf(['number', 'text'])) }, { open: true }), { minItems: 1, maxItems: 100 }),
       rows: arr(map(unknown()), { description: '每行一个对象，键为列的 key，值为文字、数字或 null；最多 5000 行' }),
     },
-    { open: true, description: 'type=table 时的表格' },
+    { open: true, description: 'type=table 时的表格；type=xlsx 时为只有一张工作表的工作簿' },
+  );
+  const SlideParam = obj(
+    {
+      title: str({ minLength: 1, maxLength: 200, description: '这一页的标题' }),
+      bullets: opt(arr(str({ maxLength: 1_000 }), { maxItems: 15, description: '要点（每条一句，可用 **粗体**；前面每两个空格缩进一级，最多三级）；一页最多 15 条' })),
+      table: opt(TableParam),
+      notes: opt(str({ maxLength: 5_000, description: '演讲者备注' })),
+    },
+    { open: true, description: '一页幻灯片；表格最多 20 行、10 列（更多就拆页，或另做 xlsx）' },
   );
   const ArtifactParams = obj({
     op: oneOf(['create', 'update', 'list', 'get'], { description: 'create：新产出；update：给已有产出生成新版本；list：列出本工作区的产出；get：读某个产出的内容' }),
-    type: opt(oneOf(['table', 'doc', 'chart', 'html', 'code'], { description: 'create 必填' })),
+    type: opt(
+      oneOf(['table', 'doc', 'chart', 'html', 'code', 'docx', 'xlsx', 'pptx', 'file'], {
+        description: 'create 必填。docx / xlsx / pptx：生成 Word / Excel / PowerPoint 文件；file：把工作区文件夹里已有的文件（path）展示给用户；update 时可不给（类型不变）',
+      }),
+    ),
     id: opt(str({ maxLength: 120, description: 'update / get：产出 ID（art_…）' })),
-    title: opt(str({ maxLength: 120, description: 'create 必填：简短的名字，例如“成绩分布”' })),
-    content: opt(str({ maxLength: 1_000_000, description: 'doc：Markdown；html：完整的自包含 HTML 页面；code：源代码' })),
+    title: opt(str({ maxLength: 120, description: 'create 必填（file 可省略，默认文件名）：简短的名字，例如“成绩分布”；docx / xlsx / pptx 的文件名为 <标题>.<扩展名>' })),
+    content: opt(str({ maxLength: 1_000_000, description: 'doc：Markdown；docx：Word 文档的 Markdown（# 标题、段落、**粗体**、列表、| 表格 |、> 引用）；html：完整的自包含 HTML 页面；code：源代码' })),
     language: opt(str({ maxLength: 40, description: 'code：语言，例如 python' })),
     filename: opt(str({ maxLength: 80, description: 'code（可选）：文件名，例如 analyze.py' })),
     chart: opt(ChartParam),
     table: opt(TableParam),
+    sheets: opt(arr(obj({ name: str({ maxLength: 31, description: '工作表名' }), table: TableParam }, { open: true }), { minItems: 1, maxItems: 20, description: 'xlsx：多张工作表（只有一张时用 table）' })),
+    slides: opt(arr(SlideParam, { minItems: 1, maxItems: 60, description: 'pptx：每页内容（标题页由 title 自动生成，不用写）' })),
+    path: opt(str({ maxLength: 500, description: 'file：工作区文件夹里的文件（相对路径，例如 “输出/分析报告.pdf”）；update 时不给就重新读同一个文件' })),
     note: opt(str({ maxLength: 500, description: '这个版本改了什么（一句话）' })),
     version: opt(int({ minimum: 1, description: 'get：版本（默认最新）' })),
   });
   const wsArtifact = defineTool({
     name: 'ws_artifact',
     description:
-      '产出：把成品（表格、文档、图表、网页、代码）交给用户，显示在工作区的“产出”里，并在 输出/ 下留一份文件。修改已有产出用 update（生成新版本），不要再 create 一个。直接做，不需要审批。',
+      '产出：把成品交给用户，显示在工作区的“产出”里，并在 输出/ 下留一份文件。应用内查看用 table / doc / chart / html / code；' +
+      '用户要 Word / Excel / PPT 文件（报告、成绩表 Excel、汇报 PPT）用 docx / xlsx / pptx（给结构化内容，系统生成文件）；' +
+      '展示用户或脚本已经做好的文件（PDF、图片、网页、Office 文件等）用 file + path。修改已有产出用 update（生成新版本），不要再 create 一个。直接做，不需要审批。',
     parameters: ArtifactParams,
     async execute(args, api) {
       const task = wsTaskOf(api);
@@ -679,14 +697,18 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         ...(args.language === undefined ? {} : { language: args.language }),
         ...(args.chart === undefined ? {} : { chart: args.chart }),
         ...(args.table === undefined ? {} : { table: args.table }),
+        ...(args.sheets === undefined ? {} : { sheets: args.sheets }),
+        ...(args.slides === undefined ? {} : { slides: args.slides }),
+        ...(args.path === undefined ? {} : { path: args.path }),
         ...(args.note === undefined ? {} : { note: args.note }),
       };
       if (args.op === 'create') {
-        if (args.type === undefined || args.title === undefined) return text('create 需要 type 与 title。', true);
-        return act(api, { kind: 'artifact.create', type: args.type, title: args.title, ...body, ...(args.filename === undefined ? {} : { filename: args.filename }) }, undefined);
+        if (args.type === undefined) return text('create 需要 type。', true);
+        if (args.title === undefined && args.type !== 'file') return text('create 需要 title。', true);
+        return act(api, { kind: 'artifact.create', type: args.type, ...(args.title === undefined ? {} : { title: args.title }), ...body, ...(args.filename === undefined ? {} : { filename: args.filename }) }, undefined);
       }
       if (args.id === undefined) return text('update 需要 id（用 list 查看）。', true);
-      return act(api, { kind: 'artifact.update', id: args.id, ...(args.title === undefined ? {} : { title: args.title }), ...body }, undefined);
+      return act(api, { kind: 'artifact.update', id: args.id, ...(args.type === undefined ? {} : { type: args.type }), ...(args.title === undefined ? {} : { title: args.title }), ...body }, undefined);
     },
   });
 
