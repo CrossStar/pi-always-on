@@ -72,6 +72,11 @@ export interface RunToolOptions {
 }
 
 /** 运行插件的一个 Python 工具，返回它输出的 JSON。 */
+/** 去掉模型 key（AO_LLM_API_KEY_*）后的环境。 */
+export function withoutModelKeys(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([k]) => !/^AO_LLM_API_KEY_/i.test(k)));
+}
+
 export function runPluginTool(o: RunToolOptions): Promise<Record<string, unknown>> {
   const manifest = readPluginManifest(o.pluginDir);
   const spec = (manifest.tools ?? []).find((t) => t.name === o.tool);
@@ -91,7 +96,8 @@ export function runPluginTool(o: RunToolOptions): Promise<Record<string, unknown
     const child = spawn(uv, args, {
       cwd: o.workspace,
       env: {
-        ...env,
+        // 读资料的插件不调模型：hub 下发给批次的模型 key（AO_LLM_API_KEY_*）不带进插件进程
+        ...withoutModelKeys(env),
         // 与 exec.tool.run 共用缓存与托管的 Python（uvToolEnv）；没有 home 时只设 UTF-8 输出
         ...(o.aoHome !== undefined ? { ...uvToolEnv(o.aoHome, env), ...(env['UV_CACHE_DIR'] === undefined ? {} : { UV_CACHE_DIR: env['UV_CACHE_DIR'] }) } : uvPythonEnv(env)),
         AO_WORKSPACE: o.workspace,

@@ -26,6 +26,11 @@ export interface LaunchRequest {
   aoExec: AoExecCommand;
   /** 注入 PI_AO_LOG_LIB 的目录。 */
   logLibDir: string;
+  /**
+   * 只在本次启动时注入子进程环境的机密变量（例如 hub 下发的模型 key）。
+   * 只存在于内存：不写 spec.json、作业记录、日志或脚本文件；需要落盘的 launcher（sbatch）拒绝它。
+   */
+  secretEnv?: Record<string, string>;
 }
 
 export type Handle = Record<string, string | number>;
@@ -51,7 +56,7 @@ function aoExecArgs(req: LaunchRequest): string[] {
 }
 
 function childEnv(req: LaunchRequest): NodeJS.ProcessEnv {
-  return { ...process.env, ...(req.spec.env ?? {}), [RUN_ENV.logLib]: join(req.logLibDir) };
+  return { ...process.env, ...(req.spec.env ?? {}), ...(req.secretEnv ?? {}), [RUN_ENV.logLib]: join(req.logLibDir) };
 }
 
 /** sbatch 与模板 launcher 只在 POSIX 执行节点上可用（design.md §17）；Windows 上明确拒绝。 */
@@ -126,6 +131,8 @@ export class SbatchLauncher implements Launcher {
 
   async launch(req: LaunchRequest): Promise<Handle> {
     assertPosixLauncher(this.name);
+    // sbatch 脚本是落盘的文件：机密变量不能写进去，也不经这个 launcher 下发
+    if (req.secretEnv !== undefined && Object.keys(req.secretEnv).length > 0) throw new Error('launcher sbatch cannot carry secret environment variables (they would be written into job.sbatch); use launcher "local"');
     const script = join(req.runDir, 'job.sbatch');
     const vars = { ...(req.spec.env ?? {}), [RUN_ENV.logLib]: req.logLibDir, PI_AO_EXEC_ECHO: '0' };
     for (const k of Object.keys(vars)) {

@@ -72,6 +72,12 @@ export interface SubmitRequest {
   matrix?: { id: string; cell: string };
   attempt?: number;
   runDir?: string;
+  /**
+   * 凭据跟着工作走：hub 在提交时把这个作业需要的机密变量（模型 key）一起送来。
+   * exec 只把它注入这次启动的子进程环境，不写 spec.json、作业库、事件或日志；
+   * exec 重启后已在跑的本地作业（脱离的子进程）照常持有它；重新提交（续跑、重试）要由 hub 再送一次。
+   */
+  secretEnv?: Record<string, string>;
 }
 
 export interface AttachRequest {
@@ -97,6 +103,26 @@ export interface RetryCellsRequest {
   /** hub 矩阵的关联（subject.matrix）。 */
   link?: { id: string; cell: string };
   attempt?: number;
+}
+
+/** 校验 secretEnv：变量名合法、值是字符串；空对象视为没有。报错里只提变量名，不提值。 */
+export function checkSecretEnv(raw: unknown): Record<string, string> | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'object' || Array.isArray(raw)) throw new RpcError(RpcErrorCode.invalidParams, 'secretEnv must be an object of environment variables');
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new RpcError(RpcErrorCode.invalidParams, `secretEnv: invalid variable name ${JSON.stringify(k)}`);
+    if (typeof v !== 'string' || v.length === 0) throw new RpcError(RpcErrorCode.invalidParams, `secretEnv.${k} must be a non-empty string`);
+    out[k] = v;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** 把文字里出现的机密值换成 ***（启动失败的报错会写进作业记录与事件）。 */
+export function redactSecrets(text: string, secrets: Record<string, string> | undefined): string {
+  let out = text;
+  for (const v of Object.values(secrets ?? {})) if (v.length >= 4) out = out.split(v).join('***');
+  return out;
 }
 
 export class ExecService {
@@ -152,6 +178,8 @@ export class ExecService {
       throw new RpcError(RpcErrorCode.invalidParams, 'cannot infer job category; specify one of ' + JOB_CATEGORIES.join(', '));
     }
     if (!JOB_CATEGORIES.includes(category)) throw new RpcError(RpcErrorCode.invalidParams, `invalid category ${category}`);
+    const secretEnv = checkSecretEnv(req.secretEnv);
+    if (secretEnv !== undefined && launcher.name === 'sbatch') throw new RpcError(RpcErrorCode.invalidParams, 'secretEnv needs a launcher that does not write the environment to disk (local or a template), not sbatch');
     if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
     this.#requireDir(req.spec.cwd, 'spec.cwd');
     if (category === 'formal' && onAgentBranch(req.spec.cwd)) {
@@ -236,10 +264,11 @@ export class ExecService {
         spec: req.spec,
         aoExec: this.config.aoExec,
         logLibDir: this.config.logLibDir,
+        ...(secretEnv === undefined ? {} : { secretEnv }),
       });
       this.store.patchJob(jobId, { handle, state: 'running' });
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = redactSecrets(error instanceof Error ? error.message : String(error), secretEnv);
       this.#finish(this.store.getJob(jobId)!, { state: 'failed', verdict: 'launch_failed', reason: message }, undefined);
       throw new RpcError(RpcErrorCode.internal, `launch failed: ${message}`, { jobId });
     }

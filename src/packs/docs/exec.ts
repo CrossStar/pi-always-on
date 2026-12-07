@@ -109,7 +109,7 @@ export class DocsExec {
     return { path, text: cut.text, chars: text.length, truncated: cut.truncated, format, ...(images > 0 ? { images } : {}) };
   }
 
-  prepare(req: PrepareRequest): { batchId: string; dir: string; total: number; command: string[]; keyPresent: boolean } {
+  prepare(req: PrepareRequest): { batchId: string; dir: string; total: number; command: string[]; keyPresent: boolean; acceptsSecretEnv: true } {
     const dir = this.batchDir(req.batchId);
     if (existsSync(join(dir, 'batch.json'))) throw new RpcError(RpcErrorCode.conflict, `batch ${req.batchId} already exists`);
     let files: BatchFile[];
@@ -143,7 +143,22 @@ export class DocsExec {
     mkdirSync(join(dir, 'items'), { recursive: true, mode: 0o700 });
     writeFileAtomic(join(dir, 'batch.json'), `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
     const key = this.#cfg.env[manifest.model.keyEnv];
-    return { batchId: req.batchId, dir, total: files.length, command: this.command(req.batchId), keyPresent: key !== undefined && key.length > 0 };
+    // acceptsSecretEnv：这个 exec 会把 exec.submit 的 secretEnv 注入作业（旧版 exec 没有这个字段，hub 据此提示升级）
+    return { batchId: req.batchId, dir, total: files.length, command: this.command(req.batchId), keyPresent: key !== undefined && key.length > 0, acceptsSecretEnv: true };
+  }
+
+  /** 续跑用：运行命令、批次用的 key 变量名与本机是否有这个 key（不读出值）。 */
+  commandInfo(batchId: string): { command: string[]; keyEnv?: string; keyPresent?: boolean; acceptsSecretEnv: true } {
+    const command = this.command(batchId);
+    let keyEnv: string | undefined;
+    try {
+      keyEnv = readManifest(this.batchDir(batchId)).model.keyEnv;
+    } catch {
+      // 清单坏了：只给命令，由 ao-batch 自己报错
+    }
+    if (keyEnv === undefined) return { command, acceptsSecretEnv: true };
+    const key = this.#cfg.env[keyEnv];
+    return { command, keyEnv, keyPresent: key !== undefined && key.length > 0, acceptsSecretEnv: true };
   }
 
   items(batchId: string): Record<string, unknown> {
@@ -185,7 +200,7 @@ export class DocsExec {
     });
     h.set('exec.docs.batch.prepare', (p) => this.prepare(p as PrepareRequest));
     h.set('exec.docs.batch.items', (p) => this.items((p as { batchId: string }).batchId));
-    h.set('exec.docs.batch.command', (p) => ({ command: this.command((p as { batchId: string }).batchId) }));
+    h.set('exec.docs.batch.command', (p) => this.commandInfo((p as { batchId: string }).batchId));
     h.set('exec.docs.batch.reset', (p) => {
       const { batchId, which } = p as { batchId: string; which: string };
       if (which !== 'failed') throw bad('which must be "failed"');

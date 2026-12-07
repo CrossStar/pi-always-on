@@ -115,6 +115,23 @@ function clipValues(o: Record<string, unknown>, max: number): Record<string, unk
   return out;
 }
 
+/**
+ * 凭据跟着工作走：模型 key 只存在 hub 的 secrets.env（模型页 → docs.models.set），
+ * 批次在哪台 exec 上跑，hub 就在提交这个作业时把 key 经已认证的链路作为 secretEnv 送过去；
+ * exec 只注入这次启动的进程环境，不落盘。用户不必在每台电脑上各配一次 key。
+ * hub 有 key 时用 hub 的；hub 没有而 exec 本机有（旧部署、手工配置）时用 exec 本机的。
+ * 旧版 exec 不认 secretEnv（回应里没有 acceptsSecretEnv）且本机没有 key：提示更新应用。
+ * keyPresent 未知（旧版 exec 的续跑）时不拦，照旧行为提交。报错只提变量名，不提 key。
+ */
+export function batchCredentials(hubEnv: NodeJS.ProcessEnv, exec: string, provider: string, keyEnv: string, info: { keyPresent?: boolean; acceptsSecretEnv?: boolean }): Record<string, string> | undefined {
+  const hubKey = hubEnv[keyEnv];
+  const hasHubKey = hubKey !== undefined && hubKey.length > 0;
+  if (hasHubKey && info.acceptsSecretEnv === true) return { [keyEnv]: hubKey };
+  if (info.keyPresent !== false) return undefined;
+  if (hasHubKey) throw bad(`the computer "${exec}" runs an older AO Desk that cannot receive the model key (${keyEnv}) from the hub; update the AO Desk app on that computer and try again`);
+  throw bad(`no API key for ${provider} (${keyEnv}); set it on the model page (docs.models.set)`);
+}
+
 export class DocsHubPack implements HubPack {
   readonly name = 'docs';
   /** docs 包增加的授权类别（docs.redo 由内核定义）。 */
@@ -122,8 +139,11 @@ export class DocsHubPack implements HubPack {
   #db: DatabaseSync | undefined;
 
   readonly #models: ModelSettings;
+  /** hub 的进程环境（含 secrets.env 里的模型 key）：批次提交时从这里取 key 下发。 */
+  readonly #env: NodeJS.ProcessEnv;
 
   constructor(cfg: DocsHubConfig) {
+    this.#env = cfg.env;
     this.#models = new ModelSettings({
       home: cfg.home,
       env: cfg.env,
@@ -222,12 +242,12 @@ export class DocsHubPack implements HubPack {
     const id = newId('b');
     const req: Record<string, unknown> = { batchId: id, name: name.trim(), instruction: p['instruction'], schema: p['schema'], model };
     for (const k of ['dir', 'files', 'concurrency', 'maxInputChars', 'retryBaseMs', 'template'] as const) if (p[k] !== undefined) req[k] = p[k];
-    const prep = await ctx.call<{ dir: string; total: number; command: string[]; keyPresent: boolean }>(exec, 'exec.docs.batch.prepare', req);
-    if (!prep.keyPresent) throw bad(`no API key for ${choice.provider} on exec ${exec} (${model.keyEnv}); set it with docs.models.set`);
+    const prep = await ctx.call<{ dir: string; total: number; command: string[]; keyPresent: boolean; acceptsSecretEnv?: boolean }>(exec, 'exec.docs.batch.prepare', req);
+    const secretEnv = batchCredentials(this.#env, exec, choice.provider, model.keyEnv, prep);
     this.db
       .prepare('INSERT INTO docs_batches(id, exec, name, template, owner, user, created_at, job_ids, dir, total) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, exec, name.trim(), typeof p['template'] === 'string' ? p['template'] : null, caller.owner, caller.user, Date.now(), '[]', prep.dir, prep.total);
-    const job = await this.#submit(this.batch(id), prep.command, ctx);
+    const job = await this.#submit(this.batch(id), prep.command, ctx, secretEnv);
     ctx.emit({
       type: DocsEvents.batchStarted,
       severity: 'info',
@@ -240,13 +260,14 @@ export class DocsHubPack implements HubPack {
     return { ...this.batch(id), jobId: job.id };
   }
 
-  async #submit(b: DocsBatch, command: string[], ctx: PackContext): Promise<{ id: string }> {
+  async #submit(b: DocsBatch, command: string[], ctx: PackContext, secretEnv?: Record<string, string>): Promise<{ id: string }> {
     const job = await ctx.call<{ id: string }>(b.exec, 'exec.submit', {
       name: b.name,
       category: 'analysis',
       spec: { command, cwd: b.dir, launcher: 'local' },
       owner: b.owner,
       user: b.user,
+      ...(secretEnv === undefined ? {} : { secretEnv }),
     });
     ctx.store.indexJob(job.id, b.exec);
     this.#addJob(b.id, job.id);
@@ -306,8 +327,9 @@ export class DocsHubPack implements HubPack {
     if (job !== undefined && ACTIVE_STATES.has(String(job['state']))) throw new RpcError(RpcErrorCode.conflict, `batch ${b.name} is still running (job ${String(job['id'])})`);
     let reset: number[] = [];
     if (onlyFailed) reset = (await ctx.call<{ removed: number[] }>(b.exec, 'exec.docs.batch.reset', { batchId: b.id, which: 'failed' })).removed;
-    const { command } = await ctx.call<{ command: string[] }>(b.exec, 'exec.docs.batch.command', { batchId: b.id });
-    const next = await this.#submit(b, command, ctx);
+    const info = await ctx.call<{ command: string[]; keyEnv?: string; keyPresent?: boolean; acceptsSecretEnv?: boolean }>(b.exec, 'exec.docs.batch.command', { batchId: b.id });
+    const secretEnv = info.keyEnv === undefined ? undefined : batchCredentials(this.#env, b.exec, info.keyEnv.replace(/^AO_LLM_API_KEY_/, '').toLowerCase(), info.keyEnv, info);
+    const next = await this.#submit(b, info.command, ctx, secretEnv);
     return { id: b.id, jobId: next.id, reset };
   }
 

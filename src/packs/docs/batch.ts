@@ -324,7 +324,7 @@ export async function runBatch(dir: string, hooks: RunHooks): Promise<RunOutcome
   const skipped = total - todo.length;
   hooks.say('batch', `${m.name}: ${total} files, ${skipped} already done, ${todo.length} to run | model=${m.model.provider}/${m.model.model} concurrency=${m.concurrency}`);
   if (apiKey === undefined || apiKey.length === 0) {
-    const fatal = `API key missing: environment variable ${m.model.keyEnv} is not set (set it with docs.models.set or in secrets.env)`;
+    const fatal = `API key missing: environment variable ${m.model.keyEnv} is not set. The hub hands the model key to this job when the batch is started or resumed (docs.batch.create / docs.batch.resume); a job restarted any other way has none — resume the batch, or set the key on the model page (docs.models.set)`;
     return finish(total, 0, skipped, { ...counts(), fatal, exitCode: 1 }, hooks);
   }
   let done = skipped;
