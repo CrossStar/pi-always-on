@@ -58,6 +58,8 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
     if (p['title'] !== undefined) body.push(`    <title>${esc(p['title'], 200)}</title>`);
     if (p['status'] !== undefined && e.type.startsWith('kernel.approval')) body.push(`    <status>${esc(p['status'], 100)}</status>`);
     if (p['msg'] !== undefined) body.push(`    <msg>${esc(p['msg'], 300)}</msg>`);
+    // 你从飞书等渠道发来的留言：正文必须进事件，agent 才读得到
+    if (e.type === 'kernel.user.message' && p['text'] !== undefined) body.push(`    <message via="${esc(p['via'] ?? 'channel', 20)}">${esc(p['text'], 4_000)}</message>`);
     if (p['runDir'] !== undefined) body.push(`    <run-dir>${esc(p['runDir'], 500)}</run-dir>`);
     if (body.length === 0) lines.push(`${head}/>`);
     else lines.push(`${head}>`, ...body, '  </event>');
@@ -76,6 +78,7 @@ export function eventOneLiner(events: readonly AoEvent[]): string {
     if (e.type === 'kernel.approval.request') return `⚠ 待审批：${String(p['title'])}`;
     if (e.type === 'kernel.approval.answer') return `审批 ${String(p['status'])}：${String(p['title'])}`;
     if (e.type === 'research.job.started') return `▶ ${String(p['name'])} 已开始`;
+    if (e.type === 'kernel.user.message') return `💬 飞书留言：${String(p['text'] ?? '').replace(/\s+/g, ' ').slice(0, 60)}`;
     return e.type;
   });
   return `◆ 后台事件 ×${events.length}  ${parts.join('  ')}${events.length > 4 ? ' …' : ''}`;

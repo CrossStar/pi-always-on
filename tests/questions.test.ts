@@ -127,3 +127,27 @@ test('hub: pushed when away, answered from the channel, confirmed by pi; termina
     await hub.close();
   }
 });
+
+test('a message in a task topic goes to the pi session driving the task (when online) and its text is rendered', async () => {
+  const { renderEventBatch, eventOneLiner } = await import('../src/adapter/pi/format.ts');
+  const sent: Card[] = [];
+  let msgCb: ((u: string, t: string, c?: { task?: string }) => Promise<void>) | undefined;
+  const channel: Channel = { name: 'feishu', remote: true, send: async (c) => (sent.push(c), undefined), onMessage: (cb) => void (msgCb = cb) };
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-msg-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null }, notify: { whenPresent: true } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '讨论', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await msgCb!('ou', '训练到哪了？', { task: t.id });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(hub.store.pendingCount(`task:${t.id}`), 1, 'delivered to the task queue of the online driver');
+    const ev = hub.store.eventsForOwner(t.id, 0, 10).find((e) => e.type === 'kernel.user.message')!;
+    assert.match(renderEventBatch('b', [ev]), /<message via="feishu">训练到哪了？<\/message>/);
+    assert.match(eventOneLiner([ev]), /💬 飞书留言：训练到哪了？/);
+    await hub.tick(Date.now());
+    assert.ok(sent.some((c) => c.title.includes('已送到 pi')));
+  } finally {
+    await hub.close();
+  }
+});

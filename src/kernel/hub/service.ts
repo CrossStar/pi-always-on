@@ -2158,6 +2158,15 @@ export class HubService implements WorkspaceHub {
       reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
+    // 任务话题里的消息：驱动这个任务的 pi 会话在线时，直接送进那个会话并叫醒它（你在和它说话，而不是和后台 agent）
+    if (task !== undefined) {
+      const driver = this.store.task(task)?.driver;
+      if (driver !== undefined && this.#sessions.has(driver)) {
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu' }, owner: task, user });
+        reply('info', '已送到 pi', `已送到正在驱动这个任务的 pi 会话「${this.label(driver)}」，agent 会在那里处理；结果在 pi 里看。`, 'status');
+        return;
+      }
+    }
     // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为留言进入收件箱或摘要
     if (task !== undefined) this.say(task, 'user', t);
     if (this.agent !== undefined) {
@@ -2171,7 +2180,7 @@ export class HubService implements WorkspaceHub {
       return;
     }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: task ?? user, user });
-    if (task !== undefined) reply('info', '已留言', '已放进该任务的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
+    if (task !== undefined) reply('info', '已留言', '这个任务的 pi 会话不在线：已放进它的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
   }
 
   #ctx(): PackContext {
