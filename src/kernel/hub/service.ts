@@ -777,9 +777,9 @@ export class HubService implements WorkspaceHub {
   // 事件导入与路由
 
   async ingest(peer: string, events: readonly AoEvent[]): Promise<void> {
-    // 定时命令的结束事件带上定时器 ID：成功时不叫醒 agent（见 wantsWake），失败照常
+    // 定时命令（ao_timer command）的作业事件都带上定时器 ID：开始、成功只记进摘要，失败照常送达并叫醒（见 #consumerFor、wantsWake）
     const tagged = events.map((e) => {
-      if (e.type !== EventTypes.jobTerminal || e.subject.job === undefined) return e;
+      if (e.subject.job === undefined) return e;
       const t = this.timers.timerForJob(e.subject.job);
       return t === undefined ? e : { ...e, payload: { ...e.payload, timer: t.id } };
     });
@@ -878,6 +878,8 @@ export class HubService implements WorkspaceHub {
     // 任务的事件始终进任务队列：换会话、换主驾驶都不用搬动（D35）
     // 例外：发给后台 agent 的工作区消息只交给 agent（宿主离线时留在队列里，上线后认领，W3）
     if (event.type === EventTypes.agentPost) return 'agent';
+    // 定时命令的例行运行（开始、成功结束、日志）不进会话或任务队列，只记进摘要；失败（error）照常送达
+    if (event.payload['timer'] !== undefined && event.severity !== 'error') return `digest:${event.owner}`;
     if (isTaskId(event.owner)) return `task:${event.owner}`;
     // 图形客户端不认领队列：它名下的事件按离线处理（交给 agent 或进摘要）
     if (presence !== 'offline' && this.#sessions.get(event.owner)?.ui !== true) return `session:${event.owner}`;
