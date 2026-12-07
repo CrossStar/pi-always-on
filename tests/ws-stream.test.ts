@@ -77,3 +77,23 @@ test('toolTitle picks the most telling argument and shortens it', () => {
   assert.equal(toolTitle('ws_files', { op: 'list' }), 'ws_files');
   assert.equal(toolTitle('bash', { command: 'x'.repeat(200) }).length, 'bash · '.length + 80);
 });
+
+test('an empty block (e.g. an empty thinking summary) does not keep the finished turn sending forever', async () => {
+  const sent: WsStreamParams[] = [];
+  // 同步完成的 send（像进程内 agent）：旧实现在 done 之后于微任务里无限循环，事件循环卡死
+  const s = new WsStreamer({ task: 't1', send: async (p) => void sent.push(p), intervalMs: 5 });
+  s.feed(view([{ id: 1 }], {}));
+  const run = { inputs: [3] };
+  s.feed(view([{ id: 1 }], { run, generation: { attempt: 1, message: { content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '好' }] } } }));
+  await tick();
+  const final = { role: 'assistant', content: [{ type: 'thinking', thinking: '' }, { type: 'text', text: '好的' }] };
+  s.feed(view([{ id: 1 }, { id: 2, model: [final] }], {}));
+  await tick(50);
+  const n = sent.length;
+  assert.ok(n <= 4, `sent ${n} batches`);
+  assert.equal(sent.at(-1)?.done, true);
+  assert.deepEqual(sent.flatMap((p) => p.parts), [{ i: 1, kind: 'text', delta: '好' }, { i: 1, kind: 'text', delta: '的' }]);
+  await tick(30);
+  assert.equal(sent.length, n, 'nothing more after done');
+  s.close();
+});

@@ -290,9 +290,13 @@ export class WsStreamer {
 
   #pending(): boolean {
     if (this.#resetFrom !== undefined) return true;
+    // 与 #take 的判断保持一致：只有 #take 真会发出东西时才算“还有没发的”。
+    // 否则一个空段（例如模型给了空的思考块，从未发过）会让 done 之后的 #flush → #schedule(true) → #flush
+    // 在微任务里无限循环（进程内 agent 时整个 hub 卡死、100% CPU）。
     return this.#parts.some((p, i) => {
-      const s = this.#sent[i];
-      return s === undefined || s.kind !== p.kind || s.len < p.text.length || (p.title !== undefined && p.title !== s.title);
+      let s = this.#sent[i];
+      if (s !== undefined && s.kind !== p.kind) s = undefined;
+      return (s?.len ?? 0) < p.text.length || (p.title !== undefined && p.title !== s?.title);
     });
   }
 
@@ -311,8 +315,8 @@ export class WsStreamer {
     } finally {
       this.#sending = false;
     }
-    // 这一轮已经告诉界面结束了（且没有余下的字）：之后同一轮不再发
-    if (done && turn === this.#turn && !this.#pending()) this.#sentDone = turn;
+    // 这一轮已经告诉界面结束了（且没有余下的字，或这次已经无字可发）：之后同一轮不再发
+    if (done && turn === this.#turn && (parts.length === 0 || !this.#pending())) this.#sentDone = turn;
     if (this.#sentDone === this.#turn) return;
     if (this.#pending() || this.#done) this.#schedule(this.#done);
   }
