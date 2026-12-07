@@ -71,7 +71,7 @@ const VIA: Record<string, string> = { feishu: '飞书', pi: 'pi', timeout: '超�
 
 /** 审批处理后的状态行（原地更新用）。 */
 export function resolvedLine(approval: NonNullable<Card['approval']>): string | undefined {
-  const via = approval.via === undefined ? undefined : (VIA[approval.via] ?? approval.via);
+  const via = approval.via === undefined ? undefined : approval.via.startsWith('feishu:') ? `由 ${approval.via.slice('feishu:'.length)} 在飞书处理` : (VIA[approval.via] ?? approval.via);
   const parts = (head: string): string => [head, via, approval.answeredAt === undefined ? undefined : formatTime(approval.answeredAt)].filter((x) => x !== undefined).join(' · ');
   switch (approval.status) {
     case 'pending':
@@ -153,7 +153,9 @@ function questionElements(q: NonNullable<Card['question']>, token: string | unde
   if (q.status !== 'open') {
     const line =
       q.status === 'answered'
-        ? `✓ 已在${Q_VIA[q.via ?? ''] ?? q.via ?? '其他地方'}回答`
+        ? q.via?.startsWith('feishu:') === true
+          ? `✓ ${q.via.slice('feishu:'.length)} 已在飞书回答`
+          : `✓ 已在${Q_VIA[q.via ?? ''] ?? q.via ?? '其他地方'}回答`
         : q.status === 'terminal'
           ? '✓ 已在终端处理（回答或取消）'
           : '提问已失效（pi 会话已关闭或提问已结束）';

@@ -46,6 +46,8 @@ export interface MessageEvent {
   text: string | undefined;
   rootId: string | undefined;
   threadId: string | undefined;
+  /** 被 @ 的人（不含机器人）：open_id 与名字，按出现顺序。 */
+  mentions?: { openId: string; name: string }[];
 }
 
 export interface FeishuHandlers {
@@ -165,6 +167,9 @@ export function normalizeMessage(data: Loose): MessageEvent {
     text: parseText(messageType, msg.content),
     rootId: str(msg.root_id),
     threadId: str(msg.thread_id),
+    mentions: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : [])
+      .filter((m) => m?.mentioned_type !== 'bot' && typeof m?.id?.open_id === 'string')
+      .map((m) => ({ openId: String(m.id.open_id), name: String(m.name ?? '') })),
   };
 }
 

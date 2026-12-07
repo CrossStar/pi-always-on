@@ -216,3 +216,67 @@ test('shared group: owner binds a task; members can ask status/logs, their other
     await hub.close();
   }
 });
+
+test('collaborators: the owner grants by @mention; a collaborator can answer the task\'s ops approval (recorded by name); a viewer cannot', async () => {
+  const { FeishuChannel } = await import('../src/kernel/channels/feishu/channel.ts');
+  const calls: { op: string; to?: string; content?: string; id: string }[] = [];
+  let handlers: { onMessage(e: unknown): Promise<void>; onCardAction(e: unknown): Promise<{ toast?: { content: string } }> } | undefined;
+  const api = {
+    sendMessage: async (_type: string, to: string, _t: string, content: string) => {
+      const id = `om_${calls.length + 1}`;
+      calls.push({ op: 'send', to, content, id });
+      return id;
+    },
+    replyMessage: async (_m: string, _t: string, content: string) => {
+      const id = `om_${calls.length + 1}`;
+      calls.push({ op: 'reply', content, id });
+      return id;
+    },
+    patchMessage: async (id: string, content: string) => void calls.push({ op: 'patch', content, id }),
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+  };
+  const ME = 'ou_owner';
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-collab-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [{ name: 't', executeAction: () => Promise.resolve('ok') }], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  const msg = (sender: string, text: string, mentions: { id: { open_id: string }; name: string; mentioned_type?: string }[] = []) =>
+    handlers!.onMessage({ senderOpenId: sender, messageId: `m${Math.random()}`, chatId: 'oc_team', chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, mentions: mentions.map((m) => ({ openId: m.id.open_id, name: m.name })) });
+  const flush = async (): Promise<void> => {
+    await new Promise((r) => setImmediate(r));
+    await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
+  };
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'away' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await msg(ME, '绑定 消融');
+    await msg(ME, '授权 协作 7天', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
+    await flush();
+    assert.deepEqual(ch.members(t.id).map((m) => [m.name, m.role]), [['张三', 'collaborator']]);
+    assert.ok(calls.some((c) => c.content?.includes('已授权协作') && c.content.includes('张三')));
+    // 这个任务的运维审批发到群里
+    const a = hub.requestApproval({ kind: 'ops', risk: 'reversible', title: '重跑 seed2', action: { type: 'noop' }, evidence: [], requestedBy: 'rule', owner: t.id, user: 'u' });
+    await flush();
+    const card = calls.find((c) => c.content?.includes('重跑 seed2') && c.content.includes('"token"'))!;
+    const token = /"token":"([^"]+)"/.exec(card.content!)![1]!;
+    // 只能查看的人点：拒绝
+    const viewer = await handlers!.onCardAction({ operatorOpenId: 'ou_carol', messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
+    assert.match(viewer.toast?.content ?? '', /只有查看权限|只有本人/);
+    // 协作者点：生效，记录是谁处理的
+    const ok = await handlers!.onCardAction({ operatorOpenId: 'ou_bob', messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
+    assert.match(ok.toast?.content ?? '', /已同意/);
+    assert.equal(hub.store.approval(a.id)?.answerVia, 'feishu:张三');
+    // 协作者的留言带名字，仍然不叫醒
+    await msg('ou_bob', '我看了下日志，像是数据问题');
+    const note = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
+    assert.equal(note.payload['from'], '张三（协作者）');
+    // 收回
+    await msg(ME, '取消授权', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
+    assert.deepEqual(ch.members(t.id), []);
+  } finally {
+    await hub.close();
+  }
+});

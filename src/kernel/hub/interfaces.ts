@@ -276,8 +276,25 @@ export interface MessageContext {
   replyTo?: string;
   /** 消息所在的群（渠道自己的 ID）。 */
   chat?: string;
-  /** 发送人不是你，而是绑定群里的成员：只能查看，不能操作。 */
+  /** 发送人不是你，而是绑定群里的成员。 */
   member?: boolean;
+  /** 成员的权限：查看（默认）或协作（可以处理这个任务的运维审批、回答提问）。 */
+  role?: MemberRole;
+  /** 发送人的名字（渠道知道时）。 */
+  senderName?: string;
+  /** 消息里 @ 到的人（不含机器人）。 */
+  mentions?: { id: string; name: string }[];
+}
+
+export type MemberRole = 'viewer' | 'collaborator';
+
+export interface TaskMember {
+  id: string;
+  name: string;
+  role: MemberRole;
+  /** 到期时间（毫秒），省略表示一直有效。 */
+  until?: number;
+  addedAt: number;
 }
 
 export interface Channel {
@@ -297,6 +314,10 @@ export interface Channel {
   unbindChat?(task: string): string | undefined;
   /** 任务绑定的群（没有则 undefined）。绑定了群的任务，通知在你在场时也照常发到群里。 */
   boundChat?(task: string): string | undefined;
+  /** 设置 / 移除（member 为 undefined）任务的协作者；id 为渠道里的用户 ID。 */
+  setMember?(task: string, id: string, member: TaskMember | undefined): void;
+  /** 任务的协作者。 */
+  members?(task: string): TaskMember[];
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

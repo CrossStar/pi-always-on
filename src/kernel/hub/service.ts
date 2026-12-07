@@ -2118,7 +2118,9 @@ export class HubService implements WorkspaceHub {
     const id = value['approval'];
     const decision = value['decision'];
     if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
-    const a = await this.answerApproval(id, decision as 'approved' | 'denied' | `approved:${string}`, 'feishu');
+    // 协作者处理时，渠道带上 via = feishu:<名字>，记录和卡片上显示是谁处理的
+    const via = typeof value['via'] === 'string' && value['via'].startsWith('feishu') ? value['via'] : 'feishu';
+    const a = await this.answerApproval(id, decision as 'approved' | 'denied' | `approved:${string}`, via);
     return a.status;
   }
 
@@ -2137,6 +2139,39 @@ export class HubService implements WorkspaceHub {
       ch.bindChat(tid, context.chat);
       this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员可以 @我 问：状态、日志；其他话会转告任务的主人。审批和提问只有主人能处理。主人发“@我 解绑”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
       return;
+    }
+    // 主人在绑定群里管理协作者：授权 @张三 [协作|查看] [N天]；取消授权 @张三；成员
+    if (context?.task !== undefined && context.chat !== undefined && ch?.boundChat?.(context.task) === context.chat && ch.setMember !== undefined) {
+      const task = context.task;
+      const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:members:${Date.now()}:${Math.random()}`, owner: task });
+      const grant = /^授权\b|^授权/.test(t);
+      const revoke = /^(取消授权|撤销授权|收回授权)/.test(t);
+      if (grant || revoke) {
+        const people = context.mentions ?? [];
+        if (people.length === 0) {
+          say('要授权谁？', '用法：@我 授权 @张三 协作（可加有效期，例如 7天）；@我 取消授权 @张三');
+          return;
+        }
+        if (revoke) {
+          for (const p of people) ch.setMember(task, p.id, undefined);
+          say('已收回协作权限', `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')} 现在只能查看这个任务。`);
+          return;
+        }
+        const days = /(\d+)\s*天/.exec(t);
+        const until = days === null ? undefined : Date.now() + Number(days[1]) * 86_400_000;
+        const role = /查看/.test(t.replace(/^授权/, '')) && !/协作/.test(t) ? 'viewer' : 'collaborator';
+        for (const p of people) ch.setMember(task, p.id, { id: p.id, name: p.name, role, addedAt: Date.now(), ...(until === undefined ? {} : { until }) });
+        say(
+          role === 'collaborator' ? '已授权协作' : '已设为查看',
+          `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')}${role === 'collaborator' ? ' 现在可以处理这个任务的运维审批（重跑、续跑、停止）和回答 agent 的提问' : ' 只能查看这个任务'}${until === undefined ? '' : `，有效期到 ${new Date(until).toLocaleDateString('zh-CN')}`}。研究类决定、其他任务和设置仍然只有你能处理。`,
+        );
+        return;
+      }
+      if (t === '成员' || t === '协作者') {
+        const list = ch.members?.(task) ?? [];
+        say('协作者', list.length === 0 ? '还没有协作者；群里其他人都只能查看。' : list.map((m) => `· ${m.name || m.id.slice(0, 10)}（${m.role === 'collaborator' ? '协作' : '查看'}${m.until === undefined ? '' : `，到 ${new Date(m.until).toLocaleDateString('zh-CN')}`}）`).join('\n'));
+        return;
+      }
     }
     if ((t === '解绑' || t === '取消绑定') && context?.task !== undefined && ch?.unbindChat !== undefined && ch.boundChat?.(context.task) !== undefined) {
       const task = context.task;
@@ -2214,7 +2249,7 @@ export class HubService implements WorkspaceHub {
   async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
     const task = context.task;
     if (task === undefined || this.store.task(task) === undefined) return;
-    const who = `群成员 ${user.slice(0, 10)}…`;
+    const who = `${context.senderName ?? `群成员 ${user.slice(0, 10)}…`}${context.role === 'collaborator' ? '（协作者）' : ''}`;
     const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
     if (t === '帮助' || t === 'help') {
       reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));

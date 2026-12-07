@@ -6,7 +6,7 @@
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { Card, CardKind, Channel, MessageContext } from '../../hub/interfaces.ts';
+import type { Card, CardKind, Channel, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
 import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, wantsButtons } from './cards.ts';
@@ -321,9 +321,17 @@ export class FeishuChannel implements Channel {
 
   /** 卡片按钮回调；必须在 3 秒内返回。 */
   async handleCardAction(evt: CardActionEvent): Promise<CardActionResponse> {
-    if (!this.#allowed.has(evt.operatorOpenId)) {
-      this.#log(`[feishu] rejected card action from non-whitelisted ${evt.operatorOpenId}`);
-      return { toast: { type: 'error', content: '只有本人可以操作' } };
+    const owner = this.#allowed.has(evt.operatorOpenId);
+    let actor: { name: string } | undefined;
+    if (!owner) {
+      // 协作者：只能处理自己被授权的那个任务的运维审批和提问（研究类审批本来就没有按钮）
+      const task = evt.messageId === undefined ? undefined : this.#meta(evt.messageId)?.taskKey;
+      const role = task === undefined ? undefined : this.#role(task, evt.operatorOpenId);
+      if (role !== 'collaborator') {
+        this.#log(`[feishu] rejected card action from ${evt.operatorOpenId} (${role ?? 'not a member'})`);
+        return { toast: { type: 'error', content: role === 'viewer' ? '你只有查看权限，需要任务主人授权协作' : '只有本人可以操作' } };
+      }
+      actor = { name: this.store.get(`name:${evt.operatorOpenId}`) ?? evt.operatorOpenId.slice(0, 10) };
     }
     const { token, ...value } = evt.value;
     const entry = typeof token === 'string' ? this.#token(token) : undefined;
@@ -335,7 +343,7 @@ export class FeishuChannel implements Channel {
     const cb = this.#actionCb;
     if (cb === undefined) return { toast: { type: 'error', content: 'hub 未就绪，请在 pi 中处理' } };
     const messageId = evt.messageId ?? entry.messageId;
-    const pending = cb(value, evt.operatorOpenId);
+    const pending = cb(actor === undefined ? value : { ...value, via: `feishu:${actor.name}` }, evt.operatorOpenId);
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<'timeout'>((r) => {
       timer = setTimeout(() => r('timeout'), this.#actionTimeoutMs);
@@ -395,13 +403,21 @@ export class FeishuChannel implements Channel {
     const task = boundTask ?? (evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`));
     // 每条消息记一行：排查“发了没反应”时能看出卡在哪一步
     this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}${owner ? '' : ` from member ${evt.senderOpenId.slice(0, 12)}`}: ${evt.text === undefined ? 'no text, ignored' : `${evt.text.length} chars`}`);
+    // 记下见过的名字（@ 提及里带名字），以后显示名字而不是 ID
+    for (const m of evt.mentions ?? []) if (m.name.length > 0) this.store.set(`name:${m.openId}`, m.name);
     if (evt.text === undefined || evt.text.trim().length === 0) return;
     const context: MessageContext = {};
+    if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));
+    const name = this.store.get(`name:${evt.senderOpenId}`);
+    if (name !== undefined) context.senderName = name;
     if (task !== undefined) context.task = task;
     // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
     else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
     if (evt.chatType === 'group') context.chat = evt.chatId;
-    if (!owner) context.member = true;
+    if (!owner) {
+      context.member = true;
+      context.role = task === undefined ? 'viewer' : this.#role(task, evt.senderOpenId);
+    }
     await this.#messageCb?.(evt.senderOpenId, evt.text, context);
   }
 
@@ -427,6 +443,31 @@ export class FeishuChannel implements Channel {
 
   boundChat(task: string): string | undefined {
     return this.store.get(`taskchat:${task}`);
+  }
+
+  // 协作者：member:<任务> → JSON（open_id → TaskMember）
+  setMember(task: string, id: string, member: TaskMember | undefined): void {
+    const all = this.#membersMap(task);
+    if (member === undefined) delete all[id];
+    else all[id] = member;
+    this.store.set(`member:${task}`, Object.keys(all).length === 0 ? undefined : JSON.stringify(all));
+    if (member !== undefined && member.name.length > 0) this.store.set(`name:${id}`, member.name);
+  }
+
+  members(task: string): TaskMember[] {
+    const now = this.#now();
+    return Object.values(this.#membersMap(task)).filter((m) => m.until === undefined || m.until > now);
+  }
+
+  #membersMap(task: string): Record<string, TaskMember> {
+    const raw = this.store.get(`member:${task}`);
+    return raw === undefined ? {} : (JSON.parse(raw) as Record<string, TaskMember>);
+  }
+
+  /** 群成员在这个任务里的权限：协作者（未过期）或查看。 */
+  #role(task: string, id: string): MemberRole {
+    const m = this.#membersMap(task)[id];
+    return m !== undefined && m.role === 'collaborator' && (m.until === undefined || m.until > this.#now()) ? 'collaborator' : 'viewer';
   }
 
   // -------------------------------------------------------------------------
