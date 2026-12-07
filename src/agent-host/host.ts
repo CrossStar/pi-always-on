@@ -4,7 +4,8 @@
 
 import { mkdir } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { join } from 'node:path';
+import { insideWith, isAbsAny, pathFor, relSlash } from '../kernel/common/exec-path.ts';
 
 import { BACKGROUND_CONTEXT, type Context, withAbortSignal } from '@earendil-works/chord/context';
 import type { JsonValue } from '@earendil-works/chord/json';
@@ -208,13 +209,14 @@ function isTaskOwner(owner: string): boolean {
 export function projectRelativePath(path: string, root: string | undefined): string {
   if (path.includes('\0')) throw new Error('invalid path');
   let rel = path.trim();
-  const absolute = isAbsolute(rel) || rel.startsWith('/') || rel.startsWith('\\') || /^[A-Za-z]:/.test(rel) || rel.startsWith('~');
+  const absolute = isAbsAny(rel) || rel.startsWith('\\') || /^[A-Za-z]:/.test(rel) || rel.startsWith('~');
   if (absolute) {
-    const base = root?.replace(/[\\/]+$/, '');
-    if (base === undefined || base === '' || !(rel === base || rel.startsWith(`${base}/`) || rel.startsWith(`${base}\\`))) {
+    // 项目根在执行端：按根的写法比较（Windows 根不分大小写、\ 与 / 都算分隔符），与 hub 所在系统无关
+    const pm = root === undefined ? undefined : pathFor(root);
+    if (pm === undefined || root === undefined || root.trim() === '' || rel.startsWith('~') || pathFor(rel) !== pm || !insideWith(pm, pm.resolve(rel), pm.resolve(root))) {
       throw new Error(`path ${path} is outside the project root${root === undefined ? '' : ` ${root}`}`);
     }
-    rel = rel.slice(base.length);
+    rel = relSlash(pm, pm.resolve(root), pm.resolve(rel));
   }
   const parts = rel.split(/[\\/]+/).filter((p) => p !== '' && p !== '.');
   if (parts.includes('..')) throw new Error(`path ${path} must not contain ".."`);

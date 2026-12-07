@@ -17,6 +17,7 @@ import type { PluginStore } from '../plugins/store.ts';
 import type { ToolRunResult } from '../plugins/runtime.ts';
 import { artifactPayload, type ArtifactStore, type CellSource, type ChartSpec, type TableData } from './artifacts.ts';
 import { convertUnit, parseQuantity } from './units.ts';
+import { joinLike } from '../common/exec-path.ts';
 
 export type PlatformOp = 'params_table' | 'compare' | 'benchmark' | 'sensitivity' | 'scenarios';
 export const PLATFORM_OPS: readonly PlatformOp[] = ['params_table', 'compare', 'benchmark', 'sensitivity', 'scenarios'];
@@ -976,8 +977,7 @@ export class PlatformTools {
     const rel = this.#rel(raw, 'save');
     if (!OUT_DIRS.includes(rel.split('/')[0]!) || rel.split('/').length < 2) fail(`save 只能写到 ${OUT_DIRS.map((d) => `${d}/`).join(' 或 ')} 下，例如 输出/参数表.json`);
     if (!/\.json$/i.test(rel)) fail('save 必须是 .json 文件');
-    const sep = /^[A-Za-z]:\\/.test(ctx.project) || (ctx.project.includes('\\') && !ctx.project.includes('/')) ? '\\' : '/';
-    const abs = [ctx.project.replace(/[\\/]+$/, ''), ...rel.split('/')].join(sep);
+    const abs = joinLike(ctx.project, rel);
     const r = await this.#hub.callExec<Rec>(ctx.exec, 'exec.agent.fs.write', { path: abs, roots: [ctx.project], data: `${JSON.stringify(data, null, 1)}\n` });
     if (r['ok'] !== true) fail(`写 ${rel} 失败：${String(r['message'] ?? r['error'] ?? '')}`);
     return rel;

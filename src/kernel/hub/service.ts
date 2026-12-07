@@ -4,6 +4,7 @@
 import { EventEmitter } from 'node:events';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
+import { isAbsAny, joinLike } from '../common/exec-path.ts';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
 import { resolveId } from '../common/ids.ts';
@@ -2404,6 +2405,8 @@ export class HubService implements WorkspaceHub {
       if (exec !== undefined && !this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${execIn}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
       // 没给文件夹：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器上建 <home>/ao-desk/<标题>
       let folder = typeof project === 'string' && project.trim() !== '' ? project.trim() : state.ui ? undefined : state.cwd;
+      // 文件夹在工作区所在的机器上（可能与 hub 不是同一种系统）：只要求是绝对路径（任一写法），是否存在由执行端读写时核对
+      if (folder !== undefined && !isAbsAny(folder)) throw new RpcError(RpcErrorCode.invalidParams, `project must be an absolute folder path on the workspace machine (got ${folder})`);
       if (folder === undefined) folder = await this.#defaultFolder(exec ?? this.workspaceExec(), title.trim());
       const task = this.store.createTask({ title: title.trim(), project: folder, exec, worktree: worktree === true, branch, user: state.user, driver: id });
       const bound = this.#bind(id, task, true);
@@ -2451,19 +2454,20 @@ export class HubService implements WorkspaceHub {
       return t === undefined ? null : { ...this.#taskView(t), observer: state.observer };
     });
     // 工作区文件（图形客户端的“文件”页与拖放添加）：在工作区所在的机器上列出 / 写入，路径限定在工作区文件夹内
-    const wsFolder = (raw: unknown): { task: string; exec: string; project: string; sep: string } => {
+    const wsFolder = (raw: unknown): { task: string; exec: string; project: string } => {
       const tid = typeof raw === 'string' ? (resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw) : '';
       const t = this.store.task(tid);
       if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${String(raw)}`);
       if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, `工作区「${t.title}」没有文件夹，不能列出或添加文件：新建工作区时选一个文件夹（不选会自动在工作区所在的机器上建 ~/ao-desk/<标题>），或在终端里用 pi 进入一个目录后再建`);
-      return { task: t.id, exec: this.workspaceExec(t.id), project: t.project, sep: /^[A-Za-z]:\\|\\/.test(t.project) && !t.project.includes('/') ? '\\' : '/' };
+      return { task: t.id, exec: this.workspaceExec(t.id), project: t.project };
     };
     const relPath = (raw: unknown): string[] => {
       const parts = (typeof raw === 'string' ? raw : '').split(/[\\/]+/).filter((x) => x.length > 0 && x !== '.');
       if (parts.some((x) => x === '..' || x.includes('\0'))) throw new RpcError(RpcErrorCode.invalidParams, 'path must stay inside the workspace folder');
       return parts;
     };
-    const join = (w: { project: string; sep: string }, parts: string[]): string => [w.project.replace(/[\\/]+$/, ''), ...parts].join(w.sep);
+    // 工作区文件夹在执行端：分隔符跟随文件夹的写法（Windows 电脑上是 \），执行端按 roots 再核对
+    const join = (w: { project: string }, parts: string[]): string => joinLike(w.project, parts);
     h.set('files.list', async (p) => {
       const q = (p ?? {}) as { task?: unknown; dir?: unknown };
       const w = wsFolder(q.task);

@@ -7,10 +7,12 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
+import * as nodePath from 'node:path';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { RpcError, RpcErrorCode, type Handler } from '../rpc/peer.ts';
 import { globMatcher, IgnoreRules } from '../common/glob.ts';
+import { resolveUnder, type PathMod, type ResolveResult } from '../common/exec-path.ts';
 import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
@@ -126,6 +128,33 @@ function guard<T>(path: unknown, roots: unknown, fn: (abs: string) => T): T | Fs
     if (e instanceof RpcError) throw e;
     return errnoFail(e, String(path));
   }
+}
+
+/** 一次最多解析这么多条路径。 */
+const RESOLVE_MAX = 2_000;
+
+/**
+ * 按这台机器的路径规则解析工作区里的路径（hub 不替执行端解析路径；见 common/exec-path.ts）：
+ * 相对路径从 folder 算起（不许 ..），绝对路径规范化并判断是否在 folder 里；stat 为真时顺带报告存在与否。
+ * 只是解析与查看是否存在，读写仍各自按 roots 核对真实路径。
+ */
+export function fsResolve(p: { folder?: unknown; paths?: unknown; stat?: unknown }): ResolveResult & { ok: true; sep: string } {
+  const folder = typeof p.folder === 'string' && p.folder.trim() !== '' ? p.folder : undefined;
+  if (!Array.isArray(p.paths)) throw new RpcError(RpcErrorCode.invalidParams, 'paths must be an array of strings');
+  if (p.paths.length > RESOLVE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `at most ${RESOLVE_MAX} paths per call`);
+  const r = resolveUnder(nodePath as unknown as PathMod, folder, p.paths.map((x) => (typeof x === 'string' ? x : '\0')));
+  if (p.stat === true) {
+    for (const it of r.items) {
+      if (it.error !== undefined) continue;
+      try {
+        const st = statSync(it.path);
+        it.kind = st.isFile() ? 'file' : st.isDirectory() ? 'directory' : 'other';
+      } catch {
+        it.kind = 'missing';
+      }
+    }
+  }
+  return { ok: true, sep, ...r };
 }
 
 function kindOf(st: Stats): FsKind {
@@ -643,6 +672,7 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
     const sh = shells.shell();
     return { ok: true, home: homedir(), sep, platform: process.platform, shell: { kind: sh.kind, label: sh.label, file: sh.file } };
   });
+  h.set('exec.agent.fs.resolve', (p) => fsResolve((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.stat', (p) => fsStat((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.read', (p) => fsRead((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.fs.write', (p) => fsWrite((p ?? {}) as Record<string, unknown>));

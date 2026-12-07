@@ -16,7 +16,7 @@
 // 依据写进卡片与审计（via = request:<消息 ID>）。
 // 所有执行都经 hub.executeAction（与审批通过后、授权自动批准时同一条路径），执行后在对话里记一张卡片。
 
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsAny, joinLike, pathFor, resolveUnder, type ResolvedPath, type ResolveResult } from '../common/exec-path.ts';
 import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
 import { parseDelay } from './timers.ts';
 import type { AgentMessage, Conversation, MessageRole } from './conversation.ts';
@@ -255,45 +255,33 @@ function bad(message: string): RpcError {
   return new RpcError(RpcErrorCode.invalidParams, message);
 }
 
-function inside(path: string, root: string): boolean {
-  return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+/** 一条已解析的路径（执行端或本地回退给的）是否可用：在文件夹里，或是用户在对话里给过的路径（或其下）。返回执行端写法的绝对路径。 */
+export function pickScoped(it: ResolvedPath, project: string | undefined, userTexts: readonly string[]): string {
+  if (it.error !== undefined) throw bad(it.error);
+  if (it.inside) return it.path;
+  // 用户给过的路径：它本身或它的某个上级目录（至少两级，避免 "/" 之类；盘符不算一级）出现在用户的消息里
+  if (it.ancestors.some((cur) => userTexts.some((t) => t.includes(cur)))) return it.path;
+  throw bad(`${it.raw.trim()} is outside the workspace folder${project === undefined ? '' : ` ${project}`} and the user has not given this path in the conversation`);
 }
 
 /**
- * 工作区里的路径：相对路径按文件夹解析（不许 ..）；绝对路径要在文件夹里，或是用户在对话里给过的路径（或其下）。
+ * 工作区里的路径（hub 本地按文件夹写法解析；执行端在线时 WorkspaceActions 改由执行端解析，见 #resolve）：
+ * 相对路径按文件夹解析（不许 ..）；绝对路径要在文件夹里，或是用户在对话里给过的路径（或其下）。
  */
 export function scopedPath(raw: string | undefined, project: string | undefined, userTexts: readonly string[]): string {
-  if (raw === undefined || raw.trim() === '') {
-    if (project === undefined) throw bad('this workspace has no folder; give an absolute path the user mentioned');
-    return resolve(project);
-  }
-  const p = raw.trim();
-  if (p.includes('\0')) throw bad('invalid path');
-  if (isAbsolute(p)) {
-    const norm = resolve(p);
-    if (project !== undefined && inside(norm, resolve(project))) return norm;
-    // 用户给过的路径：它本身或它的某个上级目录（至少两级，避免 "/" 之类；盘符不算一级）出现在用户的消息里
-    for (let cur = norm; cur.replace(/^[A-Za-z]:/, '').split(/[\\/]/).filter((x) => x.length > 0).length >= 2; cur = resolve(cur, '..')) {
-      if (userTexts.some((t) => t.includes(cur))) return norm;
-    }
-    throw bad(`${p} is outside the workspace folder${project === undefined ? '' : ` ${project}`} and the user has not given this path in the conversation`);
-  }
-  if (project === undefined) throw bad('this workspace has no folder; relative paths need one');
-  const parts = p.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
-  if (parts.includes('..')) throw bad(`path ${p} must not contain ".."`);
-  return parts.length === 0 ? resolve(project) : join(resolve(project), ...parts);
+  const r = resolveUnder(pathFor(project ?? raw?.trim() ?? ''), project, [raw ?? '']);
+  return pickScoped(r.items[0]!, project, userTexts);
 }
 
-/** 写文件的目标：必须落在 <文件夹>/输出/ 或 <文件夹>/outputs/ 之下，扩展名为 txt/md/csv/tsv/json。 */
+/** 写文件的目标：必须落在 <文件夹>/输出/ 或 <文件夹>/outputs/ 之下，扩展名为 txt/md/csv/tsv/json。绝对路径由调用方先换成相对路径（执行端解析），这里的本地换算只是回退。 */
 export function outputTarget(raw: string, project: string | undefined): { sub: string; rel: string } {
   if (project === undefined) throw bad('this workspace has no folder, so there is no outputs directory to write to');
   if (typeof raw !== 'string' || raw.trim() === '' || raw.includes('\0')) throw bad('path is required');
   let p = raw.trim();
-  if (isAbsolute(p)) {
-    const norm = resolve(p);
-    const root = resolve(project);
-    if (!inside(norm, root)) throw bad(`writes are only allowed under ${join(root, OUTPUT_DIRS[0])} or ${join(root, OUTPUT_DIRS[1])}`);
-    p = relative(root, norm);
+  if (isAbsAny(p)) {
+    const it = resolveUnder(pathFor(project), project, [p]).items[0]!;
+    if (it.error !== undefined || !it.inside) throw bad(`writes are only allowed under ${joinLike(project, OUTPUT_DIRS[0])} or ${joinLike(project, OUTPUT_DIRS[1])}`);
+    p = it.rel ?? '';
   }
   const parts = p.split(/[\\/]+/).filter((x) => x !== '' && x !== '.');
   if (parts.includes('..')) throw bad(`path ${raw} must not contain ".."`);
@@ -407,17 +395,45 @@ export class WorkspaceActions {
     });
   }
 
+  /**
+   * 工作区文件夹里的路径交给工作区所在的执行端解析（它用本机的路径规则：Windows 电脑上是 C:\…）；hub 把文件夹与
+   * 原始路径当不透明字符串。执行端离线或引擎较旧（没有 exec.agent.fs.resolve）时才在 hub 上按文件夹的写法解析。
+   */
+  async #resolve(t: Task, raws: readonly string[], stat = false): Promise<ResolveResult & { local?: true }> {
+    const exec = this.#hub.workspaceExec(t.id);
+    if (!this.#hub.execOffline(exec)) {
+      try {
+        return await this.#hub.callExec<ResolveResult>(exec, 'exec.agent.fs.resolve', { ...(t.project === undefined ? {} : { folder: t.project }), paths: raws, ...(stat ? { stat: true } : {}) });
+      } catch (error) {
+        const old = error instanceof RpcError && (error.code === RpcErrorCode.methodNotFound || /unknown method|method not found/i.test(error.message));
+        const offline = error instanceof RpcError && error.code === RpcErrorCode.execOffline;
+        if (!old && !offline) throw error;
+      }
+    }
+    return { ...resolveUnder(pathFor(t.project ?? raws.find((r) => r.trim() !== '') ?? ''), t.project, raws), local: true };
+  }
+
+  async #scoped(t: Task, raw: string | undefined): Promise<ResolvedPath & { folder?: string }> {
+    const r = await this.#resolve(t, [raw ?? '']);
+    const it = r.items[0]!;
+    pickScoped(it, t.project, this.#hub.conversation.userTexts(t.id));
+    return r.folder === undefined ? it : { ...it, folder: r.folder };
+  }
+
   /** 列目录 / 读文字（read 级，直接做）。 */
   async files(taskId: string, op: 'list' | 'read', rawPath: string | undefined, maxChars: number | undefined): Promise<Record<string, unknown>> {
     const t = this.#task(taskId);
-    const path = scopedPath(rawPath, t.project, this.#hub.conversation.userTexts(t.id));
+    const it = await this.#scoped(t, rawPath);
+    const path = it.path;
     const exec = this.#hub.workspaceExec(t.id);
     if (op === 'list') return this.#hub.callExec(exec, 'exec.docs.files.list', { dir: path });
     const limit = Math.max(200, Math.min(maxChars ?? 8_000, 32_000));
     if (DOCS_FORMATS.test(path)) return this.#hub.callExec(exec, 'exec.docs.files.read', { path, maxChars: limit });
-    // 其他文本文件：按项目根读（exec 侧再做一次越界检查）
-    const root = t.project !== undefined && inside(path, resolve(t.project)) ? resolve(t.project) : resolve(path, '..');
-    const r = await this.#hub.callExec<{ text: string; size: number; truncated: boolean }>(exec, 'exec.fileRead', { project: root, path: relative(root, path).split(sep).join('/'), maxBytes: limit });
+    // 其他文本文件：按项目根读（exec 侧再做一次越界检查）；文件夹外（用户给过的路径）按它所在的目录读
+    const inFolder = it.inside && it.folder !== undefined && it.rel !== undefined && it.rel !== '';
+    const root = inFolder ? it.folder! : it.dir;
+    const rel = inFolder ? it.rel! : it.name;
+    const r = await this.#hub.callExec<{ text: string; size: number; truncated: boolean }>(exec, 'exec.fileRead', { project: root, path: rel, maxBytes: limit });
     return { path, text: r.text, size: r.size, truncated: r.truncated };
   }
 
@@ -446,10 +462,14 @@ export class WorkspaceActions {
   async #folderFile(t: Task, raw: unknown): Promise<{ rel: string; payload: ArtifactPayload; data: string }> {
     if (t.project === undefined) throw bad('this workspace has no folder; a file artifact shows a file from the workspace folder');
     if (typeof raw !== 'string' || raw.trim() === '' || raw.includes('\0')) throw bad('path is required: the file inside the workspace folder, e.g. “输出/成绩分析.pdf”');
-    const root = resolve(t.project);
-    const abs = resolve(root, raw.trim());
-    if (abs === root || !inside(abs, root)) throw bad(`path ${raw} is outside the workspace folder; only files inside ${root} can be shown`);
-    const rel = relative(root, abs).split(sep).join('/');
+    // 由执行端解析（相对路径从文件夹算起；绝对路径要在文件夹里）
+    const res = await this.#resolve(t, [raw.trim()]);
+    const it = res.items[0]!;
+    const root = res.folder ?? t.project;
+    if (it.error !== undefined && /\.\./.test(it.error)) throw bad(`path ${raw} is outside the workspace folder; only files inside ${root} can be shown`);
+    if (it.error !== undefined) throw bad(it.error);
+    if (!it.inside || it.rel === undefined || it.rel === '') throw bad(`path ${raw} is outside the workspace folder; only files inside ${root} can be shown`);
+    const rel = it.rel;
     let r: { data: string; size: number };
     try {
       r = await this.#hub.callExec<{ data: string; size: number }>(this.#hub.workspaceExec(t.id), 'exec.fileReadBase64', { project: root, path: rel, maxBytes: MAX_FILE_BYTES });
@@ -475,7 +495,7 @@ export class WorkspaceActions {
   /** 工作区里能批量处理的文件（根目录与一级子目录），给 agent 改正路径用。 */
   async #inventory(exec: string, project: string | undefined): Promise<string> {
     if (project === undefined) return '';
-    const root = await this.#list(exec, resolve(project));
+    const root = await this.#list(exec, project);
     if (root === undefined) return '';
     const lines: string[] = [];
     for (const e of root.filter((x) => !x.isDir && x.supported).slice(0, 20)) lines.push(e.path);
@@ -487,12 +507,17 @@ export class WorkspaceActions {
     return lines.length === 0 ? '工作区里没有找到可以批量处理的文件（支持 .txt、.md、.docx）。' : `工作区里可以处理的文件：\n${lines.join('\n')}`;
   }
 
-  async #requireFiles(exec: string, paths: string[], project: string | undefined): Promise<void> {
+  /** items 是 #resolve(…, stat=true) 的结果：执行端报告了是否存在；引擎较旧时（本地回退，没有 kind）按目录列出再比对。 */
+  async #requireFiles(exec: string, items: readonly ResolvedPath[], project: string | undefined): Promise<void> {
     // 电脑离线（T3）：核对不了，批次排队后由电脑上的 prepare 再核对
     if (this.#hub.execOffline(exec)) return;
-    const byDir = new Map<string, string[]>();
-    for (const p of paths) byDir.set(dirname(p), [...(byDir.get(dirname(p)) ?? []), p]);
     const missing: string[] = [];
+    const byDir = new Map<string, string[]>();
+    for (const it of items) {
+      if (it.kind !== undefined) {
+        if (it.kind !== 'file') missing.push(it.path);
+      } else byDir.set(it.dir, [...(byDir.get(it.dir) ?? []), it.path]);
+    }
     for (const [dir, ps] of byDir) {
       const entries = await this.#list(exec, dir);
       const have = new Set((entries ?? []).filter((e) => !e.isDir).map((e) => e.path));
@@ -522,12 +547,13 @@ export class WorkspaceActions {
         const params: Record<string, unknown> = { exec, name, instruction, schema: a.schema };
         let where: string;
         if (Array.isArray(a.files) && a.files.length > 0) {
-          const files = a.files.slice(0, 2_000).map((f) => ({ path: scopedPath(String(f), t.project, userTexts()) }));
-          await this.#requireFiles(exec, files.map((f) => f.path), t.project);
+          const res = await this.#resolve(t, a.files.slice(0, 2_000).map((f) => String(f)), true);
+          const files = res.items.map((it) => ({ path: pickScoped(it, t.project, userTexts()) }));
+          await this.#requireFiles(exec, res.items, t.project);
           params['files'] = files;
           where = `${files.length} 个文件`;
         } else {
-          const dir = scopedPath(a.dir, t.project, userTexts());
+          const dir = pickScoped((await this.#resolve(t, [typeof a.dir === 'string' ? a.dir : ''])).items[0]!, t.project, userTexts());
           await this.#requireSupportedIn(exec, dir, t.project);
           params['dir'] = dir;
           where = dir;
@@ -562,7 +588,7 @@ export class WorkspaceActions {
           if (!this.#hub.extensionEnabled(REMOTE_COMPUTE)) throw notEnabledError(REMOTE_COMPUTE);
           if (!this.#hub.isOwnMachine(target) && !this.#hub.remoteExecs().includes(target)) throw bad(`unknown machine ${target}; available: ${this.#hub.remoteExecs().join(', ') || '(none)'}`);
         }
-        const cwd = scopedPath(a.cwd, t.project, userTexts());
+        const cwd = (await this.#scoped(t, a.cwd)).path;
         const request: Record<string, unknown> = {
           name,
           category: a.category,
@@ -603,7 +629,7 @@ export class WorkspaceActions {
           if ((typeof c.command !== 'string' && !Array.isArray(c.command)) || c.command.length === 0) throw bad('command must be a non-empty string or argv array');
           const category = c.category ?? 'check';
           if (!['prep', 'check', 'analysis'].includes(category)) throw bad('scheduled commands can only be prep, check or analysis');
-          timer['command'] = { command: c.command, cwd: scopedPath(c.cwd, t.project, userTexts()), category, exec };
+          timer['command'] = { command: c.command, cwd: (await this.#scoped(t, c.cwd)).path, category, exec };
           what += `运行 ${commandText(c.command).slice(0, 120)}`;
         }
         return {
@@ -619,13 +645,20 @@ export class WorkspaceActions {
         return { gate: 'spend', risk: 'spend', action: { type: 'timer.cancel', ws, owner: t.id, timer: id }, title: `取消定时器 ${id}`, evidence: [`定时器 ${id}`] };
       }
       case 'file.write': {
-        const { sub, rel } = outputTarget(a.path, t.project);
+        // 绝对路径交给执行端换成文件夹里的相对路径（它知道自己的路径规则），再按输出目录核对
+        let target = a.path;
+        if (typeof target === 'string' && t.project !== undefined && isAbsAny(target.trim())) {
+          const it = (await this.#resolve(t, [target.trim()])).items[0]!;
+          if (it.error === undefined && it.inside) target = it.rel ?? '';
+          else throw bad(`writes are only allowed under ${joinLike(t.project, OUTPUT_DIRS[0])} or ${joinLike(t.project, OUTPUT_DIRS[1])}`);
+        }
+        const { sub, rel } = outputTarget(target, t.project);
         if (typeof a.content !== 'string') throw bad('content must be text');
         if (Buffer.byteLength(a.content, 'utf8') > MAX_WRITE_BYTES) throw bad('content is larger than 2 MB');
         return {
           gate: 'direct',
           risk: 'reversible',
-          action: { type: 'docs.files.write', ws, exec, project: resolve(t.project!), sub, path: rel, content: a.content },
+          action: { type: 'docs.files.write', ws, exec, project: t.project!, sub, path: rel, content: a.content },
           title: `写文件 ${sub}/${rel}`,
           evidence: [],
         };
@@ -662,7 +695,7 @@ export class WorkspaceActions {
         if (same !== undefined) throw bad(`this workspace already has a ${stored} artifact titled “${title}” (${same.id}, v${same.version}); use update with id=${same.id} to make a new version instead of a duplicate, or choose a different title`);
         const action: Record<string, unknown> = { type: 'artifact.create', ws, exec, artType: stored, title, payload };
         if (data !== undefined) action['data'] = data;
-        if (t.project !== undefined) action['project'] = resolve(t.project);
+        if (t.project !== undefined) action['project'] = t.project;
         if (note !== undefined) action['note'] = note;
         if (a.filename !== undefined && type === 'code') action['filename'] = a.filename;
         const label = payload.file === undefined ? ARTIFACT_TYPE_LABEL[stored] : fileKindLabel(payload.file.name);
@@ -700,7 +733,7 @@ export class WorkspaceActions {
         }
         const action: Record<string, unknown> = { type: 'artifact.update', ws, exec, id, payload };
         if (data !== undefined) action['data'] = data;
-        if (t.project !== undefined) action['project'] = resolve(t.project);
+        if (t.project !== undefined) action['project'] = t.project;
         if (title !== undefined) action['title'] = title;
         if (note !== undefined) action['note'] = note;
         return { gate: 'direct', risk: 'reversible', action, title: `更新产出「${title ?? prev.title}」（v${prev.version + 1}）`, evidence: [] };
@@ -744,7 +777,7 @@ export class WorkspaceActions {
         return {
           gate: write ? 'spend' : 'direct',
           risk: write ? 'reversible' : tool.risk === 'compute' ? 'spend' : 'read',
-          action: { type: 'plugin.tool', ws, exec, plugin, tool: name, title: tool.title, risk: tool.risk, input, cwd: resolve(t.project) },
+          action: { type: 'plugin.tool', ws, exec, plugin, tool: name, title: tool.title, risk: tool.risk, input, cwd: t.project },
           title: `${write ? '用' : '运行'}插件工具「${tool.title}」（${manifest.name}${write ? '，会改写工作区文件' : ''}）`,
           evidence: [`${plugin}.${name}`, JSON.stringify(input).slice(0, 600)],
         };
@@ -820,7 +853,7 @@ export class WorkspaceActions {
         } else if (op === 'benchmark' && typeof args['dataset'] === 'string') detail = `：${args['dataset']}`;
         else if (op === 'params_table' && typeof args['schema'] === 'string') detail = `：${args['schema']}`;
         const action: Record<string, unknown> = { type: 'platform', ws, exec, op, args };
-        if (t.project !== undefined) action['project'] = resolve(t.project);
+        if (t.project !== undefined) action['project'] = t.project;
         return { gate: 'direct', risk: 'read', action, title: `${PLATFORM_OP_TITLE[op]}${detail}`, evidence: [] };
       }
       default:

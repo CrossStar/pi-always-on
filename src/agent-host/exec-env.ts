@@ -3,7 +3,8 @@
 // 就在这个环境上运行；路径与命令的策略在 hub（kernel/hub/agent-tools.ts）判定，这里只做翻译。
 // 不支持的能力（watch、rename、remove、临时文件）返回 not_supported；pi 的工具用不到它们。
 
-import { posix, win32 } from 'node:path';
+import type { posix } from 'node:path';
+import { pathFor } from '../kernel/common/exec-path.ts';
 import type { Context } from '@earendil-works/chord/context';
 import {
   err,
@@ -69,7 +70,7 @@ export interface WsEnvOptions {
 
 /** 文件夹的写法决定路径规则（Windows 电脑上的工作区用 win32）。 */
 export function pathModFor(folder: string): typeof posix {
-  return /^[A-Za-z]:[\\/]/.test(folder) || folder.startsWith('\\\\') ? (win32 as unknown as typeof posix) : posix;
+  return pathFor(folder);
 }
 
 export interface ShellRun {

@@ -9,6 +9,7 @@
 // 有副作用的调用（写文件、改文件、运行命令）与对外访问在对话里记一张紧凑的卡片；读、列目录、搜索文件不记。
 
 import { posix, win32 } from 'node:path';
+import { insideWith, pathFor } from '../common/exec-path.ts';
 import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
 import { classifyCommand, type ShellMode } from './shell-policy.ts';
 import { checkTarget, webFetch, webSearch, WebError, type WebConfig, type WebDeps } from '../net/web.ts';
@@ -65,15 +66,12 @@ function clip(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max)}…`;
 }
 
-/** 工作区文件夹的写法决定路径规则（Windows 电脑上的工作区用 win32）。 */
-function pathMod(folder: string): typeof posix {
-  return /^[A-Za-z]:[\\/]/.test(folder) || folder.startsWith('\\\\') ? (win32 as unknown as typeof posix) : posix;
-}
+/** 工作区文件夹的写法决定路径规则（Windows 电脑上的工作区用 win32；见 common/exec-path.ts）。
+ *  这里的核对是第一道防线（逐次工具调用，省一次往返），执行端按 roots 与真实路径再核对一次。 */
+const pathMod = pathFor;
 
 function inside(p: typeof posix, path: string, root: string): boolean {
-  if (path === root) return true;
-  const rel = p.relative(root, path);
-  return rel !== '' && !rel.startsWith('..') && !p.isAbsolute(rel);
+  return insideWith(p, path, root);
 }
 
 /** 工作区所在机器的 shell（exec.agent.home 报告的；见 kernel/exec/shell.ts）。 */
