@@ -150,6 +150,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 /ao task list                       本目录的任务（list all 看全部）
 /ao task use <id>                   在另一个会话里接着干（对方在线时会问你是否接管）
 /ao sessions                        所有会话和它们绑定的任务
+/ao task set --exec moon --project <文件夹>   改任务所在的机器和项目文件夹（文件夹必须真实存在）；--title 改名
 /ao task close                      收工
 ```
 

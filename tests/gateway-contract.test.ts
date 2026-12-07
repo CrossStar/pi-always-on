@@ -815,6 +815,23 @@ test('questions: an agent question opened by a session, answered on a channel, d
   ui.close();
 });
 
+test('tasks.update: rename and relocate a task; the folder must exist on that machine', async () => {
+  const ui = await uiClient('task-set');
+  await ui.call('session.hello', { sessionId: 'ui:task-set', kind: 'ui', presence: 'present', name: '改任务' });
+  const dirA = mkdtempSync(join(tmpdir(), 'ao-task-a-'));
+  const dirB = mkdtempSync(join(tmpdir(), 'ao-task-b-'));
+  const t = (await ui.call('tasks.create', { title: '旧名字', project: dirA })) as { id: string };
+  const moved = (await ui.call('tasks.update', { title: '新名字', project: dirB, exec: 'local' })) as { id: string; title: string; project: string };
+  assert.equal(moved.id, t.id);
+  assert.equal(moved.title, '新名字');
+  assert.equal(moved.project, dirB);
+  await ui.callError('tasks.update', { task: t.id, project: join(dirB, 'nope') }, /没有文件夹/);
+  await ui.callError('tasks.update', { task: t.id, exec: 'mars' }, /unknown exec/);
+  await ui.callError('tasks.update', { task: t.id }, /nothing to change/);
+  await ui.call('tasks.close', { task: t.id });
+  ui.close();
+});
+
 test('settings: notify level, when-present and idle minutes round-trip and persist', async () => {
   const ui = await uiClient('settings');
   const before = (await ui.call('settings.get', {})) as { notifyLevel: string; idleAwayMinutes: number };

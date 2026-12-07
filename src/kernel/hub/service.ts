@@ -2771,6 +2771,47 @@ export class HubService implements WorkspaceHub {
       }
       return { path: parts.join('/'), name, size, mime: mimeOf(name), data: Buffer.concat(chunks).toString('base64') };
     });
+    // /ao task set：改任务的标题、项目文件夹、所在机器。只限本人级调用方（pi、本机图形客户端、主设备）；
+    // 文件夹必须在那台机器上真实存在（离线时拒绝，避免记下一个错的位置）
+    h.set('tasks.update', async (p, { peer }) => {
+      const { state } = this.#session(peer);
+      if (!isOwnerLevel(peer)) throw new RpcError(RpcErrorCode.denied, '只能在 pi 或电脑上修改任务');
+      const q = (p ?? {}) as { task?: string; title?: string; project?: string; exec?: string };
+      const raw = q.task ?? state.task;
+      if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'no task given and this session is not bound to one (/ao task use <id>)');
+      const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? this.store.tasks('active').find((t) => t.title === raw)?.id ?? raw;
+      const task = this.store.task(tid);
+      if (task === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${raw}`);
+      const patch: { title?: string; project?: string; exec?: string } = {};
+      if (q.title !== undefined) {
+        if (q.title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'title must not be empty');
+        patch.title = q.title.trim();
+      }
+      if (q.exec !== undefined) {
+        const exec = this.resolveExec(q.exec);
+        if (!this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${q.exec}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
+        patch.exec = exec;
+      }
+      if (q.project !== undefined) {
+        const folder = q.project.trim();
+        if (!isAbsAny(folder)) throw new RpcError(RpcErrorCode.invalidParams, `project must be an absolute folder path (got ${folder})`);
+        const exec = patch.exec ?? task.exec ?? this.workspaceExec();
+        let st: Record<string, unknown>;
+        try {
+          st = await this.callExec<Record<string, unknown>>(exec, 'exec.agent.fs.stat', { path: folder, roots: [folder] });
+        } catch (error) {
+          throw new RpcError(RpcErrorCode.conflict, `无法在 ${exec} 上核对 ${folder}：${error instanceof Error ? error.message : String(error)}`);
+        }
+        if (st['ok'] !== true) throw new RpcError(RpcErrorCode.invalidParams, `${exec} 上没有文件夹 ${folder}`);
+        if (st['kind'] !== 'directory') throw new RpcError(RpcErrorCode.invalidParams, `${folder} 在 ${exec} 上不是文件夹`);
+        patch.project = String(st['path'] ?? folder);
+        patch.exec ??= exec;
+      }
+      if (Object.keys(patch).length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'nothing to change: give title, project or exec');
+      this.store.updateTask(tid, patch);
+      this.feed.changed('task', tid);
+      return this.#taskView(this.store.task(tid)!);
+    });
     h.set('tasks.close', (p, { peer }) => {
       const { state } = this.#session(peer);
       const raw = (p as { task?: string } | undefined)?.task ?? state.task;

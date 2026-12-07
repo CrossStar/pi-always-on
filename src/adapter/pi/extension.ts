@@ -518,7 +518,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -568,6 +568,28 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       case 'list': {
         const list = await c.call<{ id: string; title: string; project?: string; driverLabel?: string; driverOnline: boolean; pending: number }[]>('tasks.list', { scope: words[0] === 'all' ? 'all' : 'project' });
         ctx.ui.notify(list.map((t) => `${t.id}  ${t.title}  ${t.project ?? ''}${t.driverOnline ? `  ● ${t.driverLabel ?? ''}` : ''}${t.pending > 0 ? `  待处理 ${t.pending}` : ''}`).join('\n') || '没有进行中的任务（/ao task list all 查看全部目录）', 'info');
+        return;
+      }
+      case 'set': {
+        // /ao task set [<id>] [--title <标题>] [--exec <机器>] [--project <文件夹>]
+        const params: Record<string, string> = {};
+        let key: string | undefined;
+        const positional: string[] = [];
+        for (const tok of rest) {
+          if (/^--(title|exec|project)$/.test(tok)) {
+            key = tok.slice(2);
+            params[key] = '';
+          } else if (key !== undefined) params[key] = params[key] === '' ? tok : `${params[key]} ${tok}`;
+          else positional.push(tok);
+        }
+        if (positional[0] !== undefined) params['task'] = positional[0];
+        if (params['title'] === undefined && params['exec'] === undefined && params['project'] === undefined) {
+          throw new Error('用法：/ao task set [<id>] [--title <标题>] [--exec <机器>] [--project <文件夹绝对路径>]');
+        }
+        const t = await c.call<{ id: string; title: string; project?: string; exec?: string }>('tasks.update', params);
+        if (task?.id === t.id) task.title = t.title;
+        ctx.ui.notify(`ao: 任务「${t.title}」（${t.id}）已更新${t.exec === undefined ? '' : `\n机器    ${t.exec}`}${t.project === undefined ? '' : `\n文件夹  ${t.project}`}`, 'info');
+        void refreshStatus();
         return;
       }
       case 'close':

@@ -972,6 +972,11 @@ export const METHODS = {
   'tasks.list': m(Type.Object({ scope: Opt(Lits(['project', 'all'] as const)), status: Opt(Lits(['active', 'closed'] as const)) }), Type.Array(TaskView)),
   'tasks.current': m(Empty, Nullable(Type.Object({ ...TaskViewProps, observer: Bool }))),
   'tasks.close': m(Type.Object({ task: Opt(Str) }), Ok),
+  'tasks.update': m(
+    Type.Object({ task: Opt(Str), title: Opt(Str), project: Opt(Str), exec: Opt(Str) }),
+    Type.Record(Str, Type.Unknown()),
+    '只限本人级调用方；project 必须在那台机器上存在（会实际核对）；省略 task 时改当前会话绑定的任务',
+  ),
   'files.list': m(
     Type.Object({ task: Str, dir: Opt(Str) }),
     Type.Object({ dir: Str, entries: Type.Array(Type.Object({ name: Str, kind: Str, size: Int, mtimeMs: Int })) }),

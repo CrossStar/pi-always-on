@@ -534,6 +534,17 @@ export class HubStore {
     return (rows as Row[]).map(rowToTask);
   }
 
+  /** 改任务的标题、项目文件夹、所在机器（/ao task set）。只改给出的字段。 */
+  updateTask(id: string, patch: { title?: string; project?: string; exec?: string }): void {
+    const sets: string[] = [];
+    const args: string[] = [];
+    if (patch.title !== undefined) (sets.push('title = ?'), args.push(patch.title));
+    if (patch.project !== undefined) (sets.push('project = ?'), args.push(patch.project));
+    if (patch.exec !== undefined) (sets.push('exec = ?'), args.push(patch.exec));
+    if (sets.length === 0) return;
+    this.#st.get(`UPDATE tasks SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`).run(...args, Date.now(), id);
+  }
+
   setTaskDriver(id: string, driver: string | undefined): void {
     this.#st.get('UPDATE tasks SET driver = ?, updated_at = ? WHERE id = ?').run(driver ?? null, Date.now(), id);
   }
