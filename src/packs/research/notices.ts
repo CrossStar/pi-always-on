@@ -3,7 +3,7 @@
 
 import type { AoEvent } from '../../kernel/domain/event.ts';
 import { EventTypes } from '../../kernel/domain/event.ts';
-import type { NoticeContent, PackContext, ReportInput } from '../../kernel/hub/interfaces.ts';
+import type { NoticeContent, NoticeTier, PackContext, ReportInput } from '../../kernel/hub/interfaces.ts';
 import { CATEGORY_LABEL, FAILURE_ADVICE, STATE_VIEW, VERDICT_LABEL, formatDuration, formatMetric, jobNote, stateText } from './domain/labels.ts';
 
 export interface TargetSpec {
@@ -92,9 +92,72 @@ export function formatJobNotice(event: AoEvent, opts: { targets?: readonly Targe
   return out;
 }
 
-/** 离开时除失败、审批外也要推送的：正式实验成功结束。 */
-export function notifyWhenAway(event: AoEvent): boolean {
-  return event.type === EventTypes.jobTerminal && event.payload['state'] === 'completed' && event.payload['category'] === 'formal';
+/**
+ * 通知层级（失败与审批由内核固定为 critical）：
+ * - important：正式实验成功结束、矩阵全部结束；
+ * - activity（异动）：其他作业的结束（成功、手动停止）、作业开始、监控告警。
+ */
+export function noticeTier(event: AoEvent): NoticeTier | undefined {
+  const p = event.payload;
+  switch (event.type) {
+    case EventTypes.jobTerminal:
+      if (p['state'] === 'completed' && p['category'] === 'formal') return 'important';
+      return p['state'] === 'failed' || p['state'] === 'lost' ? undefined : 'activity';
+    case EventTypes.matrixDone:
+      return 'important';
+    case EventTypes.jobStarted:
+      return 'activity';
+    case EventTypes.jobAlert:
+      return p['cleared'] === true ? undefined : 'activity';
+    default:
+      return undefined;
+  }
+}
+
+const RULE_LABEL: Record<string, string> = {
+  nonfinite: '出现 NaN/Inf',
+  plateau: '长时间没有进展',
+  spike: '突然飙升',
+  below: '低于阈值',
+  above: '高于阈值',
+  drop: '明显下降',
+  stalled: '停滞（没有新输出）',
+  walltime: '快到时限',
+};
+
+/** 监控告警、作业开始、矩阵结束的通知内容。 */
+export function formatOtherNotice(event: AoEvent): NoticeContent | undefined {
+  const p = event.payload;
+  const name = String(p['name'] ?? event.subject.job ?? '作业');
+  if (event.type === EventTypes.jobAlert) {
+    const rule = String(p['rule'] ?? '');
+    const what = String(p['signal'] ?? p['metric'] ?? '');
+    const fields = [{ label: '机器', value: event.origin }];
+    if (what.length > 0) fields.push({ label: '指标', value: what });
+    if (p['value'] !== undefined) fields.push({ label: '当前值', value: typeof p['value'] === 'number' ? formatMetric(p['value']) : String(p['value']) });
+    if (typeof p['threshold'] === 'number') fields.push({ label: '阈值', value: formatMetric(p['threshold']) });
+    else if (typeof p['baseline'] === 'number') fields.push({ label: '基线', value: formatMetric(p['baseline']) });
+    return { title: `⚠ ${name} 告警：${what.length > 0 ? `${what} ` : ''}${RULE_LABEL[rule] ?? rule}`, body: String(p['msg'] ?? ''), fields };
+  }
+  if (event.type === EventTypes.jobStarted) {
+    const fields = [{ label: '机器', value: event.origin }];
+    const slurm = p['slurm'] as Record<string, unknown> | undefined;
+    if (slurm?.['jobId'] !== undefined) fields.push({ label: 'Slurm', value: String(slurm['jobId']) });
+    if (typeof p['host'] === 'string') fields.push({ label: '节点', value: p['host'] });
+    return { title: `▶ ${name} 开始运行`, body: '', fields };
+  }
+  if (event.type === EventTypes.matrixDone) {
+    const completed = num(p['completed']) ?? 0;
+    const failed = (num(p['failed']) ?? 0) + (num(p['lost']) ?? 0);
+    const total = num(p['total']);
+    const fields = [
+      { label: '完成', value: String(completed) },
+      { label: '失败', value: String(failed) },
+    ];
+    if (total !== undefined) fields.push({ label: '总格数', value: String(total) });
+    return { title: `▦ 矩阵 ${name} ${failed > 0 ? '结束，有失败的格子' : '全部完成'}`, body: failed > 0 ? '失败的格子可以单独补跑（/ao matrix 查看）。' : '', fields };
+  }
+  return undefined;
 }
 
 interface RunningJob {

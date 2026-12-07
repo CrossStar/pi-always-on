@@ -247,7 +247,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           }),
         channels,
         agentEnabled: config.hub.agentEnabled,
-        idleAwayMs: config.hub.idleAwayMinutes * 60_000,
+        ...(config.hub.idleAwayMinutes > 0 ? { idleAwayMs: config.hub.idleAwayMinutes * 60_000 } : {}),
+        ...(config.hub.notify === undefined ? {} : { notify: config.hub.notify }),
         handoffGraceMs: config.hub.handoffGraceMinutes * 60_000,
         tickMs: Math.min(2_000, config.exec.tickMs),
         log,
@@ -480,7 +481,33 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         }
         return { ...(await testProxy(proxy, target)), direct: false, target, proxy: proxy.display };
       };
-      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['setup.proxy.get', proxyGet] as const, ['agent.model.get', agentModelGet] as const, ['agent.model.set', agentModelSet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
+      // 通知层级、在场时是否推送、闲置多久算离开：立即生效并写回 config.json
+      const settingsSet: Handler = (p) => {
+        const q = (p ?? {}) as { notifyLevel?: unknown; notifyWhenPresent?: unknown; idleAwayMinutes?: unknown };
+        const file = join(home, 'config.json');
+        const raw = (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}) as { hub?: { notify?: { level?: string; whenPresent?: boolean }; idleAwayMinutes?: number } };
+        raw.hub ??= {};
+        if (q.notifyLevel !== undefined) {
+          if (q.notifyLevel !== 'critical' && q.notifyLevel !== 'important' && q.notifyLevel !== 'all') throw new RpcError(RpcErrorCode.invalidParams, 'notifyLevel must be critical, important or all');
+          raw.hub.notify = { ...(raw.hub.notify ?? {}), level: q.notifyLevel };
+          hubForPeers.config.notify = { ...(hubForPeers.config.notify ?? {}), level: q.notifyLevel };
+        }
+        if (q.notifyWhenPresent !== undefined) {
+          const v = q.notifyWhenPresent === true;
+          raw.hub.notify = { ...(raw.hub.notify ?? {}), whenPresent: v };
+          hubForPeers.config.notify = { ...(hubForPeers.config.notify ?? {}), whenPresent: v };
+        }
+        if (q.idleAwayMinutes !== undefined) {
+          const m = Number(q.idleAwayMinutes);
+          if (!Number.isFinite(m) || m < 0 || m > 24 * 60) throw new RpcError(RpcErrorCode.invalidParams, 'idleAwayMinutes must be between 0 and 1440 (0 = never)');
+          raw.hub.idleAwayMinutes = m;
+          if (m === 0) delete hubForPeers.config.idleAwayMs;
+          else hubForPeers.config.idleAwayMs = m * 60_000;
+        }
+        writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
+        return hubForPeers.settings();
+      };
+      const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['settings.set', settingsSet] as const, ['setup.proxy.get', proxyGet] as const, ['agent.model.get', agentModelGet] as const, ['agent.model.set', agentModelSet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
       hubHandlersRef = hubHandlers;
       const hubServer = await listen(socketAddress(home, 'hub'), hubHandlers);
       hubServerRef = hubServer;

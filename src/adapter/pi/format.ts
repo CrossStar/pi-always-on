@@ -155,21 +155,21 @@ function clip(text: string, max: number): string {
 
 /**
  * 底栏状态：`ao` 前缀 + 用 · 分隔的若干段，只显示有内容的段。
- *   ao · GRPO 消融 · ▸ 3 运行 · ⚠ 2 待批 · ✗ 1 失败 · moon 离线 · 离开
- * 没有任何事时显示 `ao ✓`。
+ *   ao ● 在线 · GRPO 消融 · ▸ 3 运行 · ⚠ 2 待批 · ✗ 1 失败 · moon 离线
+ * 第一段固定是在场状态（● 在线 / ○ 离开）。
  */
 export function statusLine(s: StatusInput, paint: Paint = plain): string {
   const sep = paint('dim', ' · ');
   const head = paint('dim', 'ao');
   if (!s.connected) return `${head} ${paint('warning', `○ 未连接${s.target === 'local' ? '' : ` ${s.target}`}`)}`;
   const parts: string[] = [];
+  // 在场状态常驻：在线时飞书和手机不推送，离开后才推
+  parts.push(s.presence === 'away' ? paint('muted', '○ 离开') : paint('success', '● 在线'));
   if (s.task !== undefined) parts.push(s.task.observer ? paint('muted', `观察 ${clip(s.task.title, 18)}`) : paint('accent', clip(s.task.title, 18)));
   if (s.running > 0) parts.push(paint('text', `▸ ${s.running} 运行`));
   if (s.approvals > 0) parts.push(paint('warning', `⚠ ${s.approvals} 待批`));
   if (s.failedRecent > 0) parts.push(paint('error', `✗ ${s.failedRecent} 失败`));
   for (const e of s.offlineExecs ?? []) parts.push(paint('warning', `${e} 离线`));
-  if (s.presence === 'away') parts.push(paint('muted', '离开'));
-  if (parts.length === 0 || (parts.length === 1 && s.task !== undefined)) parts.push(paint('success', '✓'));
   return `${head} ${parts.join(sep)}`;
 }
 

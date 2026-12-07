@@ -78,6 +78,8 @@ async function setup(opts: { docs?: boolean } = {}) {
   const research = new ResearchHubPack();
   const packs = opts.docs === true ? [research, new DocsHubPack({ home: dir, env: {}, saveSecret: () => undefined })] : [research];
   const hub = new HubService({
+    // 这些测试检查系统通知的内容；会话在场时默认不推送，这里打开“在场时也推送”
+    notify: { whenPresent: true },
     dbPath: join(dir, 'hub.db'),
     execs: { fake: inProcessOpener(exec, 'fake') },
     defaultExec: 'fake',

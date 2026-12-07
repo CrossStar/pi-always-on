@@ -116,8 +116,8 @@ export interface HubPack {
   inUse?(ctx: PackContext): boolean;
   /** 为事件生成通知内容（标题、正文、字段、日志）；不处理的事件返回 undefined，由内核用通用格式。 */
   formatNotice?(event: AoEvent, ctx: PackContext): NoticeContent | undefined;
-  /** 除失败和审批外，离开时还要推送的事件（例如正式实验成功结束）。 */
-  notifyWhenAway?(event: AoEvent): boolean;
+  /** 事件的通知层级（失败和审批固定为 critical，不必返回）；返回 undefined 表示不推送。 */
+  noticeTier?(event: AoEvent): NoticeTier | undefined;
   /** 早报 / 周报；返回 undefined 时用内核的通用报告。 */
   report?(input: ReportInput, ctx: PackContext): Promise<NoticeContent | undefined>;
   /** 新事件导入后调用（规则处理，例如重跑策略）。 */
@@ -205,6 +205,13 @@ export interface NoticeExtra {
   details?: { title: string; text: string };
 }
 
+/**
+ * 通知层级：critical 必须知道（审批、失败、需要你处理的系统提醒）；important 值得知道（正式实验成功、批处理完成……）；
+ * activity 异动（所有作业的开始与结束、监控告警）。用户按 hub.notify.level 选择推送到哪一级。
+ */
+export type NoticeTier = 'critical' | 'important' | 'activity';
+export type NotifyLevel = 'critical' | 'important' | 'all';
+
 /** 包为某个事件定制的通知内容。 */
 export interface NoticeContent extends NoticeExtra {
   title: string;
@@ -246,6 +253,8 @@ export interface Card {
 
 export interface Channel {
   readonly name: string;
+  /** 远程渠道（飞书、手机推送）。目前仅作标记：在场时所有渠道（控制台日志除外）都不推送。 */
+  readonly remote?: boolean;
   send(card: Card, message: Outgoing): Promise<string | undefined>;
   /** 原地更新已发送的卡片；若渠道改为补发新卡，返回新的 ref。 */
   update?(ref: string, card: Card): Promise<string | void>;

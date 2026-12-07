@@ -78,7 +78,14 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
 
 不绑定任务也能用，事件只是归属于当前会话。
 
-**在场 / 离开**：决定事件发给谁。你在 pi 里（在场）时，事件直接进对话；离开或会话已关闭时，失败和审批发到通知渠道，其余进摘要。`/ao away`、`/ao back` 手动切换。
+**在场 / 离开与通知层级**：决定事件发给谁。底栏常驻显示 `● 在线` / `○ 离开`。
+- 在场（在 pi 里、或桌面客户端在前台）时，事件直接进对话，不推送飞书和手机；`/ao idle <分钟>` 设置多久没输入算离开（默认 30，0 表示只有 `/ao away` 才算），`/ao away`、`/ao back` 手动切换。
+- 离开时按通知层级推送，`/ao notify <层级>` 选择：
+  - `critical`：只推审批、失败和需要你处理的提醒；
+  - `important`（默认）：再加正式实验成功、矩阵结束、批处理完成、触发器、agent 发给你的消息；
+  - `all`：再加所有作业的开始和结束、监控告警（异动）。
+- 例外：早报、周报、你在飞书里主动要的回复总是推送；审批超时提醒在场也推。`/ao notify --present on` 让在场时也推送。
+- 安静时段内只有失败和审批立即推送，其余早上合并成一条。
 
 **审批**：有些动作需要你点头。分两类：
 - **运维类**（重跑基础设施故障的作业、停止 Slurm 作业、从 checkpoint 续跑）：可以在 pi 面板里按 `y`/`n`，也可以在飞书卡片上点按钮；
@@ -555,6 +562,7 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 /ao matrix [<id> [pause|resume]]
 /ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]
 /ao sessions · timers [all] · briefs · peers · status
+/ao notify [critical|important|all] [--present on|off] · idle <分钟>
 /ao away [--autonomy] · back
 /ao agent [status | ask <问题> | move <机器> [--fresh]]
 /ao autonomy [status | confirm | off]
@@ -625,7 +633,8 @@ ao exec status
     "peers": { "moon": { "ssh": "moon", "home": "~/.pi/always-on" } },
     "quietHours": { "start": "23:30", "end": "08:00" },        // 期间只发失败和审批，其余早上合并成一条
     "reports": { "daily": "30 8 * * *", "weekly": "0 17 * * 5" }, // 早报、周报（cron），null 关闭
-    "idleAwayMinutes": 30,                                     // 多久没输入视为离开
+    "idleAwayMinutes": 30,                                     // 多久没输入视为离开（0 = 不自动离开）
+    "notify": { "level": "important", "whenPresent": false }, // 通知层级 critical / important / all；在场时是否也推送
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
     "agent": {
       "enabled": false,

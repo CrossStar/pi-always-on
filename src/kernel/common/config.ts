@@ -46,7 +46,10 @@ export interface AoConfig {
     peers: Record<string, PeerConfig>;
     agentEnabled: boolean;
     quietHours?: { start: string; end: string };
+    /** 多少分钟没有输入视为离开；0 表示不自动离开。 */
     idleAwayMinutes: number;
+    /** 通知层级（critical / important / all）与在场时是否也推送飞书和手机。 */
+    notify?: { level?: 'critical' | 'important' | 'all'; whenPresent?: boolean };
     handoffGraceMinutes: number;
     channels: { console?: boolean; feishu?: Record<string, unknown> };
     /** 后台 agent（D21、D30）。host 为 "self" 表示在本 daemon 内运行。 */
@@ -178,6 +181,7 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   }
   if (execRaw.maxActiveSchedulerJobs !== undefined) cfg.exec.maxActiveSchedulerJobs = execRaw.maxActiveSchedulerJobs;
   if (hubRaw.quietHours !== undefined) cfg.hub.quietHours = hubRaw.quietHours;
+  if (hubRaw.notify !== undefined) cfg.hub.notify = hubRaw.notify;
   if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;
   if (hubRaw.reports !== undefined) cfg.hub.reports = hubRaw.reports;
   if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;

@@ -871,6 +871,13 @@ export const METHODS = {
     Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
     Type.Object({ ok: Bool, saved: Bool, error: Opt(Str), default: Opt(Bool) }),
   ),
+  // 通知层级、在场时是否推送、闲置多久算离开（/ao notify、/ao idle）；set 写回 config.json 并立即生效
+  'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
+  'settings.set': m(
+    Type.Object({ notifyLevel: Opt(Str), notifyWhenPresent: Opt(Bool), idleAwayMinutes: Opt(Int) }),
+    Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int }),
+    'notifyLevel: critical | important | all；idleAwayMinutes 0 表示不自动离开',
+  ),
   // 扩展开关（V4）：list 手机也可读；set 只限 local-ui / pi。扩展未启用时，属于它的方法返回 -32004“扩展“…”未启用”
   'extensions.list': m(Empty, Type.Array(Extension)),
   'extensions.set': m(Type.Object({ id: Str, enabled: Bool }), Extension, '写进 config.json 并立即生效；关闭只拒绝新的请求，已有作业照常运行与监控'),

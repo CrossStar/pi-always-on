@@ -85,6 +85,7 @@ const URGENT_INTERVAL_MS = 3_600_000;
 const hash = (s: string): string => createHash('sha1').update(s).digest('hex');
 
 export class FeishuChannel implements Channel {
+  readonly remote = true;
   readonly name: string;
   readonly config: FeishuConfig;
   readonly api: FeishuApi;

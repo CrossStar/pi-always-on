@@ -73,6 +73,8 @@ async function makeHub(opts: { offlineReminderMs?: number } = {}): Promise<{ hub
   cleanups.push(() => exec.close());
   const channel = new CaptureChannel();
   const hub = new HubService({
+    // 这些测试检查系统通知的内容；会话在场时默认不推送，这里打开“在场时也推送”
+    notify: { whenPresent: true },
     dbPath: join(home, 'hub.db'),
     execs: { local: inProcessOpener(exec.handlers(), 'local') },
     defaultExec: 'local',

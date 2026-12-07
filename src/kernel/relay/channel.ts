@@ -11,6 +11,7 @@ export interface DeviceNotifier {
 
 export class RelayChannel implements Channel {
   readonly name = 'relay';
+  readonly remote = true;
   readonly #relay: DeviceNotifier;
   readonly #badge: (() => number) | undefined;
 

@@ -12,7 +12,7 @@ import { callerLabel, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -80,6 +80,8 @@ export interface HubConfig {
   handoffGraceMs?: number;
   /** 闲置多久视为离开（毫秒）。 */
   idleAwayMs?: number;
+  /** 通知层级与在场时是否也推送远程渠道（hub.notify）。 */
+  notify?: { level?: NotifyLevel; whenPresent?: boolean };
   quietHours?: { start: string; end: string } | undefined;
   /** 规则版报告的 cron（本地时区）；省略则用默认，设为 null 关闭。 */
   reports?: { daily?: string | null; weekly?: string | null };
@@ -480,6 +482,17 @@ export class HubService implements WorkspaceHub {
     await this.#sendReport('daily', now - 86_400_000, now, `channels.test:report:${now}`);
   }
 
+  /** 设置概览（settings.get / settings.set 的返回）。 */
+  settings(): { notifyLevel: NotifyLevel; notifyWhenPresent: boolean; idleAwayMinutes: number } {
+    const n = this.notifySettings();
+    return { notifyLevel: n.level, notifyWhenPresent: n.whenPresent, idleAwayMinutes: this.config.idleAwayMs === undefined ? 0 : Math.round(this.config.idleAwayMs / 60_000) };
+  }
+
+  /** 当前的通知设置（可在运行时由 settings.set 修改）。 */
+  notifySettings(): { level: NotifyLevel; whenPresent: boolean } {
+    return { level: this.config.notify?.level ?? 'important', whenPresent: this.config.notify?.whenPresent ?? false };
+  }
+
   /** 早报 / 周报：优先用领域包的版本（按任务分组、作业明细），没有时用通用统计。 */
   async #sendReport(kind: 'daily' | 'weekly', since: number, now: number, dedupeKey: string): Promise<void> {
     const events = this.store.eventsSinceTime(since);
@@ -824,10 +837,9 @@ export class HubService implements WorkspaceHub {
     this.store.addDelivery(event.id, consumer);
     if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
     if (consumer === 'agent') this.signals.emit('agent.available');
-    const important = event.severity === 'error' || event.severity === 'approval' || this.#packs.some((pk) => pk.notifyWhenAway?.(event) === true);
-    if (important && presence !== 'present' && !this.#uiPresent()) {
-      this.#notifyChannels(event);
-    }
+    // 推不推、推到哪些渠道，由 notify() 按通知层级与在场状态统一决定
+    const tier = this.#eventTier(event);
+    if (tier !== undefined) this.#notifyChannels(event, tier);
     // agent 做了事（审批、依据授权的自动处理、批次开始与结束）：作为卡片记进任务对话
     if (isTaskId(event.owner)) {
       try {
@@ -869,12 +881,33 @@ export class HubService implements WorkspaceHub {
     return `digest:${event.owner}`;
   }
 
-  #notifyChannels(event: AoEvent): void {
+  /** 事件的通知层级：审批与失败固定 critical；其余由领域包决定；undefined 表示不推送。 */
+  #eventTier(event: AoEvent): NoticeTier | undefined {
+    if (event.severity === 'approval' || event.type === EventTypes.approvalRequest) return 'critical';
+    if (event.severity === 'error') return 'critical';
+    for (const pack of this.#packs) {
+      const t = pack.noticeTier?.(event);
+      if (t !== undefined) return t;
+    }
+    return undefined;
+  }
+
+  /** 某个 owner 现在是否在场（会话在场，或桌面客户端在前台）；system 看你是否在任何会话里在场。 */
+  #ownerPresent(owner: string): boolean {
+    if (this.#uiPresent()) return true;
+    if (owner === 'system' || !(isTaskId(owner) || this.#sessions.has(owner))) {
+      for (const s of this.#sessions.values()) if (s.presence === 'present' && !s.observer) return true;
+      return false;
+    }
+    return this.presenceOf(owner) === 'present';
+  }
+
+  #notifyChannels(event: AoEvent, tier: NoticeTier = 'critical'): void {
     const p = event.payload;
     // 审批请求：一件事一张卡，dedupeKey 带审批 ID，便于发送时加按钮、处理后原地更新（§14.2）
     if (event.type === EventTypes.approvalRequest && event.subject.approval !== undefined) {
       const evidence = Array.isArray(p['evidence']) ? p['evidence'].map((x) => `· ${String(x)}`) : [];
-      this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body: evidence.join('\n'), dedupeKey: `approval:${event.subject.approval}`, owner: event.owner });
+      this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body: evidence.join('\n'), dedupeKey: `approval:${event.subject.approval}`, owner: event.owner, tier });
       return;
     }
     // 领域包可以为自己的事件写更完整的通知（中文状态、字段、日志末尾、建议）
@@ -886,7 +919,7 @@ export class HubService implements WorkspaceHub {
         this.#log(`[pack] ${pack.name} formatNotice failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       if (n !== undefined) {
-        const m: Parameters<HubService['notify']>[0] = { severity: event.severity, title: n.title, body: n.body, dedupeKey: `event:${event.id}`, owner: event.owner };
+        const m: Parameters<HubService['notify']>[0] = { severity: event.severity, title: n.title, body: n.body, dedupeKey: `event:${event.id}`, owner: event.owner, tier };
         if (n.fields !== undefined) m.fields = n.fields;
         if (n.details !== undefined) m.details = n.details;
         this.notify(m);
@@ -897,15 +930,29 @@ export class HubService implements WorkspaceHub {
     const body = [p['failure'] === undefined ? undefined : `类别 ${String(p['failure'])}`, p['evidence'] === undefined ? undefined : `证据 ${String(p['evidence'])}`, p['summary'] === undefined ? undefined : String(p['summary'])]
       .filter((x) => x !== undefined)
       .join('\n');
-    this.notify({ severity: event.severity, title, body, dedupeKey: `event:${event.id}`, owner: event.owner });
+    this.notify({ severity: event.severity, title, body, dedupeKey: `event:${event.id}`, owner: event.owner, tier });
   }
 
-  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string } & NoticeExtra): void {
+  /**
+   * 所有通知的唯一出口。规则（hub.notify）：
+   * - 层级：tier 高于用户选择的 level 的不推（控制台日志除外）。未指定 tier 时，error / approval 视为 critical，其余 important；
+   * - 在场：你在场（任务的会话在场，或桌面客户端在前台）时不推（控制台日志除外），除非 whenPresent 打开；
+   * - 例外：早报 / 周报、你主动要的回复（状态、提问、测试）总是推送；审批超时提醒在场也推。
+   */
+  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier } & NoticeExtra): void {
     const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
     const extra: NoticeExtra = {};
     if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
     if (m.details !== undefined) extra.details = m.details;
+    const always = userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
+    const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
+    const settings = this.notifySettings();
+    const levelOk = always || TIER_RANK[tier] <= LEVEL_RANK[settings.level];
+    const bypassPresence = always || m.dedupeKey.startsWith('approval-remind:') || settings.whenPresent;
+    const present = !bypassPresence && this.#ownerPresent(m.owner);
     for (const ch of this.#channels) {
+      if (ch.name !== 'console' && !levelOk) continue;
+      if (ch.name !== 'console' && present) continue;
       this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner, ...(Object.keys(extra).length > 0 ? { extra } : {}) });
     }
   }
@@ -2207,6 +2254,7 @@ export class HubService implements WorkspaceHub {
       if (topic) this.notify({ severity: 'warn', title: `${text}（话题内第二条）`, body: '这条应出现在上一条的话题里', dedupeKey: `channels.test:${now}:2`, owner });
       return { channels: this.#channels.map((c) => c.name) };
     });
+    h.set('settings.get', () => this.settings());
     h.set('hub.info', () => ({
       host: hostname(),
       pid: process.pid,
@@ -3098,6 +3146,9 @@ function approvalChoices(action: Record<string, unknown>): { value: string; labe
   if (!Array.isArray(raw)) return [];
   return raw.filter((c): c is { value: string; label: string } => typeof c === 'object' && c !== null && typeof (c as { value?: unknown }).value === 'string' && typeof (c as { label?: unknown }).label === 'string');
 }
+
+const TIER_RANK: Record<NoticeTier, number> = { critical: 0, important: 1, activity: 2 };
+const LEVEL_RANK: Record<NotifyLevel, number> = { critical: 0, important: 1, all: 2 };
 
 /** 用户主动触发的消息（渠道测试、对“状态”或提问的回答）不受安静时段限制。 */
 const USER_INITIATED = ['channels.test:', 'status:', 'answer:', 'answer-err:', 'agent-pause:'];

@@ -803,6 +803,17 @@ test('P4 (D48): datasets.* (plugin-declared with seed, list / get / create / imp
   await main.call('events.unsubscribe', { subscription: sub.subscription });
 });
 
+test('settings: notify level, when-present and idle minutes round-trip and persist', async () => {
+  const ui = await uiClient('settings');
+  const before = (await ui.call('settings.get', {})) as { notifyLevel: string; idleAwayMinutes: number };
+  assert.equal(before.notifyLevel, 'important');
+  const after = (await ui.call('settings.set', { notifyLevel: 'all', notifyWhenPresent: true, idleAwayMinutes: 45 })) as { notifyLevel: string; notifyWhenPresent: boolean; idleAwayMinutes: number };
+  assert.deepEqual(after, { notifyLevel: 'all', notifyWhenPresent: true, idleAwayMinutes: 45 });
+  await ui.callError('settings.set', { notifyLevel: 'loud' }, /notifyLevel must be/);
+  await ui.call('settings.set', { notifyLevel: 'important', notifyWhenPresent: false, idleAwayMinutes: before.idleAwayMinutes });
+  ui.close();
+});
+
 test('coverage: every gateway method is exercised, and every pushed notification kind (except agent.available / agent.revoked) was validated', async () => {
   // daemon.shutdown 放在最后：成功路径会关闭 daemon
   const last = await uiClient('contract-shutdown');

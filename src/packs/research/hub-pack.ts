@@ -1,7 +1,7 @@
 // 科研包在 hub 上的钩子（design.md §8.2、§13.1）：准入、infra 失败重跑策略、审批后动作。
 
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
-import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, NoticeContent, PackContext, PackHandler, ReportInput, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, NoticeContent, NoticeTier, PackContext, PackHandler, ReportInput, WatchItem } from '../../kernel/hub/interfaces.ts';
 import type { Approval } from '../../kernel/hub/store.ts';
 import type { GrantActionDef } from '../../kernel/hub/grants.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
@@ -10,7 +10,7 @@ import { Autonomy, type AutonomyProfile } from './autonomy.ts';
 import { expandWatch, type WatchRule } from './domain/watch.ts';
 import { autoRetryAllowed, type FailureClass, type JobCategory, type RunSpec } from './domain/job.ts';
 import { inferCategory } from './exec/adapters.ts';
-import { formatJobNotice, notifyWhenAway, researchReport, type NextStep } from './notices.ts';
+import { formatJobNotice, formatOtherNotice, noticeTier, researchReport, type NextStep } from './notices.ts';
 
 export interface ResearchBriefFields {
   goal?: string;
@@ -292,14 +292,14 @@ export class ResearchHubPack implements HubPack {
   // 通知内容（飞书等渠道）：中文状态、字段、证据、指标对照目标、下一步、日志末尾
 
   formatNotice(event: AoEvent, ctx: PackContext): NoticeContent | undefined {
-    if (event.type !== EventTypes.jobTerminal) return undefined;
+    if (event.type !== EventTypes.jobTerminal) return formatOtherNotice(event);
     const brief = event.subject.brief === undefined ? undefined : ctx.store.duty(event.subject.brief);
     const fields = (brief?.fields ?? {}) as ResearchBriefFields;
     return formatJobNotice(event, { targets: fields.targets ?? [], next: this.#nextStep(event, ctx, fields) });
   }
 
-  notifyWhenAway(event: AoEvent): boolean {
-    return notifyWhenAway(event);
+  noticeTier(event: AoEvent): NoticeTier | undefined {
+    return noticeTier(event);
   }
 
   report(input: ReportInput, ctx: PackContext): Promise<NoticeContent | undefined> {

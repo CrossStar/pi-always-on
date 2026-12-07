@@ -408,13 +408,14 @@ test('format: eventOneLiner, statusLine, duration', () => {
   assert.ok(!one.includes('kernel.timer.due'));
 
   assert.equal(statusLine({ connected: false, target: 'lab', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ○ 未连接 lab');
-  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ✓');
-  assert.equal(statusLine({ connected: true, target: 'local', running: 2, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ▸ 2 运行');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ● 在线');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'away' }), 'ao ○ 离开');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 2, failedRecent: 0, approvals: 0, presence: 'present' }), 'ao ● 在线 · ▸ 2 运行');
   assert.equal(
     statusLine({ connected: true, target: 'local', running: 1, failedRecent: 3, approvals: 2, presence: 'away', task: { title: 'GRPO 消融', observer: false }, offlineExecs: ['moon'] }),
-    'ao GRPO 消融 · ▸ 1 运行 · ⚠ 2 待批 · ✗ 3 失败 · moon 离线 · 离开',
+    'ao ○ 离开 · GRPO 消融 · ▸ 1 运行 · ⚠ 2 待批 · ✗ 3 失败 · moon 离线',
   );
-  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present', task: { title: '一个很长很长很长很长很长很长的任务名字', observer: true } }), 'ao 观察 一个很长很长很长很长很长很长的任务… · ✓');
+  assert.equal(statusLine({ connected: true, target: 'local', running: 0, failedRecent: 0, approvals: 0, presence: 'present', task: { title: '一个很长很长很长很长很长很长的任务名字', observer: true } }), 'ao ● 在线 · 观察 一个很长很长很长很长很长很长的任务…');
   const marks: string[] = [];
   statusLine({ connected: true, target: 'local', running: 1, failedRecent: 1, approvals: 1, presence: 'present' }, (c, t) => (marks.push(c), t));
   assert.ok(marks.includes('warning') && marks.includes('error'));

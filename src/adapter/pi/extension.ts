@@ -488,7 +488,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -721,6 +721,31 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             void refreshStatus();
             return;
           }
+          case 'notify': {
+            // /ao notify [critical|important|all] [--present on|off]
+            const levels: Record<string, string> = { critical: 'critical', 紧急: 'critical', important: 'important', 重要: 'important', all: 'all', 全部: 'all', 异动: 'all' };
+            const params: Record<string, unknown> = {};
+            const lv = rest.find((x) => !x.startsWith('--') && x !== 'on' && x !== 'off');
+            if (lv !== undefined) {
+              if (levels[lv] === undefined) throw new Error('用法：/ao notify [critical|important|all] [--present on|off]');
+              params['notifyLevel'] = levels[lv];
+            }
+            const presentAt = rest.indexOf('--present');
+            if (presentAt >= 0) params['notifyWhenPresent'] = rest[presentAt + 1] === 'on';
+            const st = Object.keys(params).length > 0 ? await c.call<Record<string, unknown>>('settings.set', params) : await c.call<Record<string, unknown>>('settings.get', {});
+            ctx.ui.notify(formatSettings(st), 'info');
+            return;
+          }
+          case 'idle': {
+            const m = rest[0];
+            if (m === undefined) {
+              ctx.ui.notify(formatSettings(await c.call<Record<string, unknown>>('settings.get', {})), 'info');
+              return;
+            }
+            if (!/^\d+$/.test(m)) throw new Error('用法：/ao idle <分钟>（0 表示不自动离开）');
+            ctx.ui.notify(formatSettings(await c.call<Record<string, unknown>>('settings.set', { idleAwayMinutes: Number(m) })), 'info');
+            return;
+          }
           case 'peers': {
             if (rest[0] === 'add') {
               const name = rest[1];
@@ -769,4 +794,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       },
     });
   }
+}
+
+/** /ao notify、/ao idle 的显示。 */
+export function formatSettings(st: Record<string, unknown>): string {
+  const level = String(st['notifyLevel'] ?? 'important');
+  const desc: Record<string, string> = {
+    critical: 'critical · 只推审批、失败和需要你处理的提醒',
+    important: 'important · 再加正式实验成功、批处理完成、触发器、agent 的消息（默认）',
+    all: 'all · 再加所有作业的开始和结束、监控告警（异动）',
+  };
+  const idle = Number(st['idleAwayMinutes'] ?? 30);
+  return [
+    `通知层级  ${desc[level] ?? level}`,
+    `在场时    ${st['notifyWhenPresent'] === true ? '也推送飞书和手机' : '不推送飞书和手机（离开后才推）'}`,
+    `自动离开  ${idle === 0 ? '关闭（只有 /ao away 才算离开）' : `${idle} 分钟没有输入`}`,
+    '修改：/ao notify critical|important|all · /ao notify --present on|off · /ao idle <分钟>',
+  ].join('\n');
 }

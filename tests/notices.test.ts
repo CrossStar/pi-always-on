@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { formatJobNotice, notifyWhenAway, researchReport } from '../src/packs/research/notices.ts';
+import { formatJobNotice, formatOtherNotice, noticeTier, researchReport } from '../src/packs/research/notices.ts';
 import { buildCard } from '../src/kernel/channels/feishu/cards.ts';
 import { HubService } from '../src/kernel/hub/service.ts';
 import { EventTypes, type AoEvent } from '../src/kernel/domain/event.ts';
 import type { Channel, Card, HubPack } from '../src/kernel/hub/interfaces.ts';
+import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 
 const ev = (payload: Record<string, unknown>, over: Partial<AoEvent> = {}): AoEvent => ({
   seq: 1,
@@ -51,8 +52,14 @@ test('success notice: metrics with targets; formal success is pushed when away',
   assert.equal(n.title, '✓ seed1 完成');
   assert.match(n.body, /\*\*指标\*\* {2}eval_acc 0\.634/);
   assert.match(n.body, /eval_acc 0\.634（目标 0\.62 ± 0\.02）✓ 达到/);
-  assert.equal(notifyWhenAway(e), true);
-  assert.equal(notifyWhenAway(ev({ state: 'completed', category: 'smoke' })), false);
+  assert.equal(noticeTier(e), 'important');
+  assert.equal(noticeTier(ev({ state: 'completed', category: 'smoke' })), 'activity');
+  assert.equal(noticeTier(ev({ state: 'failed', category: 'smoke' })), undefined, 'failures are critical by the kernel');
+  assert.equal(noticeTier(ev({ rule: 'spike', cleared: true }, { type: EventTypes.jobAlert })), undefined);
+  assert.equal(noticeTier(ev({ name: 'm' }, { type: EventTypes.matrixDone })), 'important');
+  const alert = formatOtherNotice(ev({ name: 'seed1', rule: 'spike', signal: 'kl', value: 4.8, baseline: 0.5, msg: 'seed1: kl 4.8 > 5x' }, { type: EventTypes.jobAlert }))!;
+  assert.equal(alert.title, '⚠ seed1 告警：kl 突然飙升');
+  assert.deepEqual(alert.fields!.map((f) => f.label), ['机器', '指标', '当前值', '基线']);
   assert.equal(formatJobNotice(ev({ state: 'killed', verdict: 'stopped', name: 'x' }))!.title, '■ x 已停止 · 手动停止');
 });
 
@@ -96,24 +103,59 @@ test('feishu card: fields become column rows, details a collapsed panel', () => 
   assert.ok(!code.slice(4, -4).includes('```'), 'inner fences neutralised');
 });
 
-test('hub: pack-formatted notices carry fields/details through the outbox; formal success reaches channels when away', async () => {
-  const sent: Card[] = [];
-  const channel: Channel = { name: 'cap', send: async (c) => (sent.push(c), undefined) };
+test('hub: one gate for every notice — tier vs level, presence for remote channels, exceptions', async () => {
+  const sent: { ch: string; title: string; fields?: unknown; details?: unknown }[] = [];
+  const mk = (name: string, remote: boolean): Channel => ({ name, remote, send: async (c) => (sent.push({ ch: name, title: c.title, fields: c.fields, details: c.details }), undefined) });
   const pack: HubPack = {
     name: 'research',
     formatNotice: (e) => (e.type === EventTypes.jobTerminal ? { title: `T ${String(e.payload['name'])}`, body: 'B', fields: [{ label: '机器', value: e.origin }], details: { title: 'log', text: 'tail' } } : undefined),
-    notifyWhenAway: (e) => e.payload['category'] === 'formal' && e.payload['state'] === 'completed',
+    noticeTier: (e) => (e.payload['state'] === 'completed' ? (e.payload['category'] === 'formal' ? 'important' : 'activity') : undefined),
   };
-  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-notice-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [pack], reports: { daily: null, weekly: null } });
-  try {
-    hub.emit({ type: EventTypes.jobTerminal, severity: 'info', dedupeKey: 'd1', subject: { job: 'j1' }, payload: { name: 'seed1', state: 'completed', category: 'formal' }, owner: 'sess', user: 'u' });
-    hub.emit({ type: EventTypes.jobTerminal, severity: 'info', dedupeKey: 'd2', subject: { job: 'j2' }, payload: { name: 'smoke', state: 'completed', category: 'smoke' }, owner: 'sess', user: 'u' });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-notice-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [mk('feishu', true), mk('desktop', false)], packs: [pack], reports: { daily: null, weekly: null } });
+  const noon = new Date(2026, 0, 1, 12, 0).getTime();
+  const flush = async (): Promise<string[]> => {
     await new Promise((r) => setImmediate(r));
-    await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
-    assert.equal(sent.length, 1, 'only the formal success is pushed');
-    assert.match(sent[0]!.title, /T seed1/);
-    assert.equal(sent[0]!.fields?.[0]?.label, '机器');
+    await hub.tick(noon);
+    const out = sent.map((x) => `${x.ch}:${x.title.replace(/^\[[^\]]*\] /, '')}`);
+    sent.length = 0;
+    return out;
+  };
+  const done = (name: string, category: string): void =>
+    void hub.emit({ type: EventTypes.jobTerminal, severity: 'info', dedupeKey: `d-${name}-${Math.random()}`, subject: { job: name }, payload: { name, state: 'completed', category }, owner: 'sess', user: 'u' });
+  try {
+    // 默认 important：正式实验成功推送，冒烟成功（异动）不推；离开（会话不在线）时远程渠道也推
+    done('formal1', 'formal');
+    done('smoke1', 'smoke');
+    assert.deepEqual((await flush()).sort(), ['desktop:T formal1', 'feishu:T formal1']);
+    // 字段和日志经发件箱送到渠道
+    done('formal2', 'formal');
+    await new Promise((r) => setImmediate(r));
+    await hub.tick(noon);
+    assert.equal((sent[0]!.fields as { label: string }[])[0]!.label, '机器');
     assert.deepEqual(sent[0]!.details, { title: 'log', text: 'tail' });
+    sent.length = 0;
+    // all：异动也推
+    hub.config.notify = { level: 'all' };
+    done('smoke2', 'smoke');
+    assert.deepEqual((await flush()).sort(), ['desktop:T smoke2', 'feishu:T smoke2']);
+    // critical：只有失败和审批；早报和主动要的回复不受层级限制
+    hub.config.notify = { level: 'critical' };
+    done('formal3', 'formal');
+    hub.notify({ severity: 'error', title: '炸了', body: '', dedupeKey: 'x1', owner: 'system' });
+    hub.notify({ severity: 'info', title: '早报', body: '', dedupeKey: 'report:t:1', owner: 'system' });
+    hub.notify({ severity: 'info', title: '回答', body: '', dedupeKey: 'answer:1', owner: 'system' });
+    assert.deepEqual((await flush()).sort(), ['desktop:回答', 'desktop:早报', 'desktop:炸了', 'feishu:回答', 'feishu:早报', 'feishu:炸了']);
+    // 在场：会话在线且在场时任何渠道都不推（控制台日志除外）；whenPresent 打开后照推；审批超时提醒在场也推
+    hub.config.notify = { level: 'important' };
+    const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+    await hub.handlers().get('session.hello')!({ sessionId: 'sess', user: 'u', presence: 'present' }, { peer });
+    done('formal4', 'formal');
+    assert.deepEqual(await flush(), []);
+    hub.notify({ severity: 'approval', title: '仍在等你：重跑', body: '', dedupeKey: 'approval-remind:a1', owner: 'sess' });
+    assert.deepEqual((await flush()).sort(), ['desktop:仍在等你：重跑', 'feishu:仍在等你：重跑']);
+    hub.config.notify = { level: 'important', whenPresent: true };
+    done('formal5', 'formal');
+    assert.deepEqual((await flush()).sort(), ['desktop:T formal5', 'feishu:T formal5']);
   } finally {
     await hub.close();
   }
