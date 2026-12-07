@@ -280,3 +280,27 @@ test('collaborators: the owner grants by @mention; a collaborator can answer the
     await hub.close();
   }
 });
+
+test('session.reply: the agent\'s answer to a Feishu message is posted back to the task\'s place, even while the owner is present', async () => {
+  const sent: Card[] = [];
+  const channel: Channel = { name: 'feishu', remote: true, send: async (c) => (sent.push(c), undefined) };
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-reply-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '讨论', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await h.get('session.reply')!({ text: '训练在第 812 步，loss 0.41。' }, { peer: pi.peer });
+    const long = Array.from({ length: 50 }, (_, i) => `第 ${i} 行`).join('\n');
+    await h.get('session.reply')!({ text: long }, { peer: pi.peer });
+    await hub.tick(Date.now());
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0]!.taskKey, t.id, 'goes to the task topic / bound group');
+    assert.match(sent[0]!.title, /pi 的回复/);
+    assert.equal(sent[0]!.body, '训练在第 812 步，loss 0.41。');
+    assert.match(sent[1]!.body, /完整回复在 pi 里看/);
+    assert.doesNotMatch(sent[1]!.body, /<font/);
+  } finally {
+    await hub.close();
+  }
+});

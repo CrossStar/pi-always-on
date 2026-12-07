@@ -84,7 +84,7 @@ export function formatJobNotice(event: AoEvent, opts: { targets?: readonly Targe
     body.push(`**说明**  ${verdict === 'stopped' ? '作业是被手动停止的。' : String(p['reason'] ?? '作业被终止。')}`);
   }
   const runDir = typeof p['runDir'] === 'string' ? p['runDir'] : undefined;
-  if (runDir !== undefined) body.push(`<font color='grey'>运行目录 ${runDir}</font>`);
+  if (runDir !== undefined) body.push(`运行目录 ${runDir}`);
 
   const tail = Array.isArray(p['logTail']) ? (p['logTail'] as unknown[]).map(String) : [];
   const out: NoticeContent = { title, body: body.join('\n'), fields };
@@ -236,7 +236,7 @@ export async function researchReport(input: ReportInput, ctx: Pick<PackContext, 
     for (const j of running.slice(0, 12)) lines.push(`· [${input.label(j.owner)}] ${j.name} · 已运行 ${formatDuration(input.now - (j.startedAt ?? j.createdAt))} · ${j.exec}`);
     if (running.length > 12) lines.push(`…另有 ${running.length - 12} 个`);
   }
-  if (offline.length > 0) lines.push(`\n<font color='grey'>未能连上：${offline.join('、')}（这些机器上的作业未统计）</font>`);
+  if (offline.length > 0) lines.push(`\n未能连上：${offline.join('、')}（这些机器上的作业未统计）`);
   const alerts = input.events.filter((e) => e.type === EventTypes.jobAlert && e.payload['cleared'] !== true);
   if (alerts.length > 0) lines.push(`\n**监控告警** ${alerts.length} 条：${[...new Set(alerts.map((e) => String(e.payload['rule'] ?? e.payload['msg'] ?? '')))].slice(0, 5).join('、')}`);
   return { title, body: lines.join('\n'), fields };

@@ -2517,6 +2517,19 @@ export class HubService implements WorkspaceHub {
       return { channels: this.#channels.map((c) => c.name) };
     });
     h.set('settings.get', () => this.settings());
+    // pi 会话处理完你从飞书发来的消息后，把 agent 的回复发回飞书（发到这个会话的任务话题或绑定群）
+    h.set('session.reply', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const q = (p ?? {}) as { text?: unknown; aborted?: unknown };
+      const text = String(q.text ?? '').trim();
+      if (text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
+      const owner = this.ownerFor(id);
+      const lines = text.split('\n');
+      const short = lines.length > 30 || text.length > 2_500;
+      const body = short ? `${lines.slice(0, 30).join('\n').slice(0, 2_500)}\n\n……（完整回复在 pi 里看）` : text;
+      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', body, dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner });
+      return { ok: true };
+    });
     // agent 的提问：pi 扩展在 rpiv 发出提问事件时调用；关闭（终端里回答或取消）；外部回答的结论
     h.set('questions.open', (p, { peer }) => {
       const { id, state } = this.#session(peer);

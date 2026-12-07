@@ -883,6 +883,7 @@ export const METHODS = {
     Type.Object({ ok: Bool }),
   ),
   // 通知层级、在场时是否推送、闲置多久算离开（/ao notify、/ao idle）；set 写回 config.json 并立即生效
+  'session.reply': m(Type.Object({ text: Str, aborted: Opt(Bool) }), Type.Object({ ok: Bool }), '把 agent 对飞书消息的回复发回飞书（这个会话的任务话题或绑定群）'),
   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
   'settings.set': m(
     Type.Object({ notifyLevel: Opt(Str), notifyWhenPresent: Opt(Bool), idleAwayMinutes: Opt(Int) }),

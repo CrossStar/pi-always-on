@@ -49,6 +49,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let client: HubClient | undefined;
   let current: ExtensionContext | undefined;
   let presence: 'present' | 'away' = 'present';
+  /** 当前这一轮由你从飞书发来的消息触发：结束后把回复发回飞书。 */
+  let feishuReply: { since: number } | undefined;
+  let lastAssistantText = '';
   let task: { id: string; title: string; observer: boolean } | undefined;
   let lastAutonomyDraft: Record<string, unknown> | undefined;
   let pumpTimer: NodeJS.Timeout | undefined;
@@ -98,6 +101,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const { batchId, events } = await c.call<{ batchId: string; events: AoEvent[] }>('events.claim', { limit: 20 });
       if (events.length === 0) return;
       const wake = events.some((e) => wantsWake(e));
+      // 你从飞书发来的话（不是群成员的留言）：这一轮结束后把 agent 的回复发回飞书
+      if (events.some((e) => e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true)) {
+        feishuReply = { since: Date.now() };
+        lastAssistantText = '';
+      }
       awaitingReceipt.set(batchId, { ids: events.map((e) => e.id), sentAt: Date.now() });
       pi.sendMessage(
         { customType: MESSAGE_TYPE, content: renderEventBatch(batchId, events), display: true, details: { batchId, events } },
@@ -235,8 +243,33 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     if (name !== undefined && client?.state === 'connected') void client.call('session.update', { name }).catch(() => undefined);
   });
 
-  pi.on('agent_settled', async (_event, ctx) => {
+  // 记下这一轮 agent 的最后一段回复文字（发回飞书用）
+  pi.on('message_end', async (event) => {
+    if (feishuReply === undefined) return;
+    const m = (event as { message?: { role?: string; content?: unknown } }).message;
+    if (m?.role !== 'assistant') return;
+    const text = Array.isArray(m.content)
+      ? (m.content as { type?: string; text?: string }[])
+          .filter((c) => c.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text)
+          .join('')
+          .trim()
+      : typeof m.content === 'string'
+        ? m.content.trim()
+        : '';
+    if (text.length > 0) lastAssistantText = text;
+  });
+
+  pi.on('agent_settled', async (event, ctx) => {
     current = ctx;
+    // 由飞书消息触发的这一轮结束了：把最后的回复发回飞书（任务话题或绑定的项目群）
+    const pending = feishuReply;
+    if (pending !== undefined && client?.state === 'connected') {
+      feishuReply = undefined;
+      const aborted = (event as { aborted?: boolean }).aborted === true;
+      const text = aborted ? '这一轮在 pi 里被中断了。' : lastAssistantText || '（agent 没有给出文字回复）';
+      void client.call('session.reply', { text, aborted }).catch(() => undefined);
+    }
     void pump();
   });
 

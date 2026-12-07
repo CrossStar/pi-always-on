@@ -812,6 +812,7 @@ test('questions: an agent question opened by a session, answered on a channel, d
   assert.equal(note.params['toolCallId'], 'call_x');
   assert.deepEqual(await ui.call('questions.result', { toolCallId: 'call_x', requestId: note.params['requestId'], ok: true }), { ok: true });
   assert.deepEqual(await ui.call('questions.closed', { toolCallId: 'call_x' }), { ok: false });
+  assert.deepEqual(await ui.call('session.reply', { text: '回复' }), { ok: true });
   ui.close();
 });
 
