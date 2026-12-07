@@ -162,15 +162,20 @@ function questionElements(q: NonNullable<Card['question']>, token: string | unde
     if (q.answerText !== undefined) out.push(md(`<font color='grey'>你的回答</font>\n${escapeMd(q.answerText)}`));
     return out;
   }
+  if (q.pending === true) {
+    // 已提交、等 pi 确认：只显示问题（飞书要求表单里至少有一个提交按钮，所以这时不放表单）
+    out.push(md(`<font color='grey'>已提交，等待 pi 确认…</font>`));
+    for (const item of q.items) out.push(md(`${item.header.length > 0 ? `**${escapeMd(item.header)}**  ` : ''}${escapeMd(item.question)}`));
+    return out;
+  }
   if (q.error !== undefined) out.push(md(`<font color='red'>上次提交没有被接受：${escapeMd(q.error)}。请重新选择。</font>`));
-  if (q.pending === true) out.push(md(`<font color='grey'>已提交，等待 pi 确认…</font>`));
   const single = q.items.length === 1 && q.items[0]!.multiSelect !== true && q.items[0]!.options.length > 0 && q.items[0]!.options.length <= 6;
   if (single) {
     const item = q.items[0]!;
     out.push(md(`${item.header.length > 0 ? `**${escapeMd(item.header)}**  ` : ''}${escapeMd(item.question)}`));
     const desc = item.options.filter((o) => o.description.length > 0).map((o) => `· **${escapeMd(o.label)}**：${escapeMd(o.description)}`);
     if (desc.length > 0) out.push(md(desc.join('\n')));
-    if (q.pending !== true) {
+    {
       out.push({
         tag: 'column_set',
         flex_mode: 'flow',
@@ -201,7 +206,7 @@ function questionElements(q: NonNullable<Card['question']>, token: string | unde
     }
     form.push({ tag: 'input', name: `t${i}`, placeholder: { tag: 'plain_text', content: item.options.length > 0 ? '或者写自己的答案（可选）' : '写下你的答案' }, width: 'fill' });
   });
-  if (q.pending !== true) {
+  {
     form.push({
       tag: 'button',
       name: 'submit',

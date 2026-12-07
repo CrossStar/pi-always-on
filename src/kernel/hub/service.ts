@@ -891,6 +891,8 @@ export class HubService implements WorkspaceHub {
   #eventTier(event: AoEvent): NoticeTier | undefined {
     if (event.severity === 'approval' || event.type === EventTypes.approvalRequest) return 'critical';
     if (event.severity === 'error') return 'critical';
+    // 定时命令的例行运行（开始、成功）不算异动，任何层级都不推送；失败上面已按 critical 处理
+    if (event.payload['timer'] !== undefined) return undefined;
     for (const pack of this.#packs) {
       const t = pack.noticeTier?.(event);
       if (t !== undefined) return t;

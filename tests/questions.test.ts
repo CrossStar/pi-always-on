@@ -41,6 +41,10 @@ test('feishu card: one single-choice question → buttons; otherwise a form; ans
   assert.match(j2, /"tag":"multi_select_static","name":"q1"/);
   assert.match(j2, /"tag":"input","name":"t1"/);
   assert.match(j2, /"form_action_type":"submit".*"question":"q_2","form":true,"token":"TOK"/);
+  // 等 pi 确认时：不放表单（飞书要求表单里至少有一个提交按钮），也不放按钮
+  const waiting = JSON.stringify(buildCard({ ...many, question: { id: 'q_2', status: 'open', items: qs, pending: true } }, { token: 'TOK' }));
+  assert.match(waiting, /等待 pi 确认/);
+  assert.doesNotMatch(waiting, /"tag":"form"|"tag":"button"/);
   const done: Card = { ...many, question: { id: 'q_2', status: 'answered', via: 'feishu', items: qs, answerText: '学习率：3e-5' } };
   const j3 = JSON.stringify(buildCard(done));
   assert.match(j3, /已在飞书回答/);

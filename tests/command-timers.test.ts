@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { HubService } from '../src/kernel/hub/service.ts';
 import { inProcessOpener } from '../src/kernel/hub/peers.ts';
 import { ExecService } from '../src/packs/research/exec/service.ts';
+import { ResearchHubPack } from '../src/packs/research/hub-pack.ts';
 import { EventTypes, wantsWake } from '../src/kernel/domain/event.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 
@@ -42,7 +43,16 @@ test('command timers run as jobs, skip overlaps, stay silent on success and wake
     tickMs: 50,
     probeIntervalMs: 0,
   });
-  const hub = new HubService({ dbPath: join(dir, 'hub.db'), execs: { local: inProcessOpener(exec.handlers(), 'local') }, defaultExec: 'local', channels: [], packs: [], reports: { daily: null, weekly: null } });
+  const pushed: string[] = [];
+  const hub = new HubService({
+    dbPath: join(dir, 'hub.db'),
+    execs: { local: inProcessOpener(exec.handlers(), 'local') },
+    defaultExec: 'local',
+    channels: [{ name: 'feishu', remote: true, send: async (c) => void pushed.push(c.title) }],
+    packs: [new ResearchHubPack()],
+    reports: { daily: null, weekly: null },
+    notify: { level: 'all', whenPresent: true },
+  });
   try {
     exec.start();
     await hub.start();
@@ -67,6 +77,8 @@ test('command timers run as jobs, skip overlaps, stay silent on success and wake
     assert.equal(done.payload['state'], 'completed');
     assert.equal(wantsWake(done), false);
     assert.equal(hub.store.pendingCount('session:s1'), 0, 'routine runs stay out of the session');
+    // 也不推送到渠道，哪怕通知层级是 all、在场也推
+    assert.equal(pushed.filter((t) => t.includes('slow ping')).length, 0);
 
     // 失败：叫醒
     const bad = hub.timers.create({ owner: 's1', user: 'u', kind: 'command', in: '1s', text: 'bad', command: { command: [process.execPath, '-e', 'process.exit(3)'], cwd: dir } }, t0);
@@ -76,6 +88,10 @@ test('command timers run as jobs, skip overlaps, stay silent on success and wake
     assert.equal(failed.payload['state'], 'failed');
     assert.equal(wantsWake(failed), true);
     await until(() => (hub.store.pendingCount('session:s1') > 0 ? true : undefined));
+    // 失败照常推送（对照：例行成功一条都没推）
+    await hub.tick(Date.now());
+    assert.ok(pushed.some((t) => t.includes('bad')), `failure pushed: ${pushed.join(' | ')}`);
+    assert.equal(pushed.filter((t) => t.includes('slow ping')).length, 0);
 
     // 提交失败（exec 不存在）：发出错误事件
     const lost = hub.timers.create({ owner: 's1', user: 'u', kind: 'command', in: '1s', text: 'nowhere', command: { exec: 'mars', command: 'true', cwd: dir } }, t0);
