@@ -268,6 +268,8 @@ export function silenceSqliteWarning(): void {
 
 const invokedDirectly = process.argv[1] !== undefined && /cli\.(mjs|ts)$/.test(process.argv[1]);
 if (invokedDirectly) silenceSqliteWarning();
+// 输出被管道截断（例如 `ao status | head -1`）时安静退出，而不是抛 EPIPE
+if (invokedDirectly) process.stdout.on('error', (error: NodeJS.ErrnoException) => process.exit(error.code === 'EPIPE' ? 0 : 1));
 if (invokedDirectly) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
