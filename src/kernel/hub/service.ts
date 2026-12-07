@@ -14,12 +14,12 @@ import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } fro
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
-import { Conversation, type AgentMessage, type MessageRole } from './conversation.ts';
+import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
 import { DEFAULT_REQUEST_WINDOW_MS, OUTPUT_DIRS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
 import { AgentWake } from './agent-wake.ts';
-import { ArtifactError, ArtifactStore, MAX_TABLE_ROWS, artifactFile, artifactPayload, type ArtifactPayload, type ArtifactRow, type ArtifactType } from './artifacts.ts';
+import { ArtifactError, ArtifactStore, MAX_TABLE_ROWS, artifactFile, artifactPayload, mimeOf, type ArtifactPayload, type ArtifactRow, type ArtifactType } from './artifacts.ts';
 import { ClientFeed, LogFollower, parseScope } from './client-feed.ts';
 import { Extensions, notEnabledError, type ExtensionView } from './extensions.ts';
 import { EXEC_OFFLINE_MESSAGE, ExecQueue, type QueuedWork } from './exec-queue.ts';
@@ -107,6 +107,10 @@ interface SessionState {
 export type Scope = 'task' | 'session' | 'project' | 'all';
 
 const CLAIM_RECLAIM_MS = 120_000;
+/** 一条消息最多带几个附件；files.read 读一个文件的上限与每段大小（与 file 类产出的 8 MB 一致）。 */
+const MAX_ATTACHMENTS = 20;
+const FILES_READ_MAX = 8 * 1024 * 1024;
+const FILES_READ_CHUNK = 4 * 1024 * 1024;
 
 export class HubService implements WorkspaceHub {
   readonly store: HubStore;
@@ -1309,8 +1313,8 @@ export class HubService implements WorkspaceHub {
   // 对话、值守、离开摘要（W2）
 
   /** 记一条对话消息并推给图形客户端（agent.message）与手机（signals → 中继）。 */
-  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>): AgentMessage {
-    const message = this.conversation.append({ task, role, text, card });
+  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>, attachments?: MessageAttachment[]): AgentMessage {
+    const message = this.conversation.append({ task, role, text, card, attachments });
     this.feed.message(task, message);
     this.signals.emit('agent.message', { task, message });
     return message;
@@ -1492,6 +1496,38 @@ export class HubService implements WorkspaceHub {
       return String(r['path'] ?? path);
     }
     throw new RpcError(RpcErrorCode.conflict, `${base} 里已有太多叫“${name}”的文件夹`);
+  }
+
+  /**
+   * agent.post 的附件：工作区文件夹里的文件（path 相对文件夹、/ 分隔）。路径交给工作区所在的执行端解析并 stat
+   * （它用本机的路径规则），必须在文件夹里且是已存在的文件；返回规范化后的相对路径。
+   */
+  async #attachments(task: string, raw: unknown): Promise<MessageAttachment[]> {
+    if (raw === undefined || raw === null) return [];
+    const bad = (msg: string): RpcError => new RpcError(RpcErrorCode.invalidParams, `attachments: ${msg}`);
+    if (!Array.isArray(raw)) throw bad('must be an array');
+    if (raw.length > MAX_ATTACHMENTS) throw bad(`at most ${MAX_ATTACHMENTS} files per message`);
+    if (raw.length === 0) return [];
+    if (this.store.task(task)?.project === undefined) throw bad('this workspace has no folder');
+    const items = raw.map((x: unknown, i): { path: string; name?: string; size?: number; mime?: string } => {
+      const a = (x ?? {}) as Record<string, unknown>;
+      if (typeof a['path'] !== 'string' || a['path'].trim() === '' || a['path'].length > 1_000) throw bad(`[${i}].path must be a non-empty string (≤ 1000 chars)`);
+      if (isAbsAny(a['path'].trim()) || a['path'].trim().startsWith('~')) throw bad(`[${i}].path must be relative to the workspace folder`);
+      if (a['name'] !== undefined && (typeof a['name'] !== 'string' || a['name'].length > 255)) throw bad(`[${i}].name must be a string (≤ 255 chars)`);
+      if (a['size'] !== undefined && (typeof a['size'] !== 'number' || !Number.isInteger(a['size']) || a['size'] < 0)) throw bad(`[${i}].size must be a non-negative integer`);
+      if (a['mime'] !== undefined && (typeof a['mime'] !== 'string' || a['mime'].length > 120)) throw bad(`[${i}].mime must be a string (≤ 120 chars)`);
+      return { path: a['path'].trim(), ...(typeof a['name'] === 'string' && a['name'].trim() !== '' ? { name: a['name'].trim() } : {}), ...(typeof a['size'] === 'number' ? { size: a['size'] } : {}), ...(typeof a['mime'] === 'string' && a['mime'] !== '' ? { mime: a['mime'] } : {}) };
+    });
+    const r = await this.workspace.resolvePaths(task, items.map((x) => x.path), true);
+    return items.map((x, i) => {
+      const it = r.items[i];
+      if (it === undefined || it.error !== undefined) throw bad(`${x.path}: ${it?.error ?? 'cannot resolve'}`);
+      if (!it.inside || it.rel === undefined || it.rel === '') throw bad(`${x.path} is not inside the workspace folder`);
+      if (it.kind === 'missing') throw bad(`${x.path} does not exist in the workspace folder`);
+      if (it.kind !== undefined && it.kind !== 'file') throw bad(`${x.path} is not a file`);
+      const name = x.name ?? it.name;
+      return { path: it.rel, name, ...(x.size === undefined ? {} : { size: x.size }), mime: x.mime ?? mimeOf(name) };
+    });
   }
 
   #taskParam(raw: unknown, peer: RpcPeer): string {
@@ -2479,7 +2515,7 @@ export class HubService implements WorkspaceHub {
     });
     h.set('files.upload', async (p, { peer }) => {
       ownerOnly(peer, 'files.upload');
-      const q = (p ?? {}) as { task?: unknown; dir?: unknown; name?: unknown; data?: unknown; overwrite?: unknown; part?: unknown; parts?: unknown };
+      const q = (p ?? {}) as { task?: unknown; dir?: unknown; name?: unknown; data?: unknown; overwrite?: unknown; part?: unknown; parts?: unknown; silent?: unknown };
       // 大文件分段：第 1 段（part 0）按名字落地（重名改名），之后的段用第 1 段返回的名字追加；最后一段才记进对话
       const part = typeof q.part === 'number' && Number.isInteger(q.part) && q.part >= 0 ? q.part : 0;
       const parts = typeof q.parts === 'number' && Number.isInteger(q.parts) && q.parts >= 1 ? q.parts : 1;
@@ -2508,8 +2544,31 @@ export class HubService implements WorkspaceHub {
         const st = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.stat', { path: join(w, [...dir, finalName]), roots: [w.project] });
         size = Number(st['size'] ?? size);
       }
-      if (part === parts - 1) this.say(w.task, 'system', `添加了文件：${rel}（${size >= 1_048_576 ? `${(size / 1_048_576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`}）`, { type: 'upload', path: rel, size });
+      if (part === parts - 1 && q.silent !== true) this.say(w.task, 'system', `添加了文件：${rel}（${size >= 1_048_576 ? `${(size / 1_048_576).toFixed(1)} MB` : `${Math.max(1, Math.round(size / 1024))} KB`}）`, { type: 'upload', path: rel, size });
       return { path: rel, size, renamed: finalName !== name };
+    });
+    // 读一个文件的全部字节（查看消息附件）：在执行端分段读，路径限定在工作区文件夹内
+    h.set('files.read', async (p) => {
+      const q = (p ?? {}) as { task?: unknown; path?: unknown; maxBytes?: unknown };
+      const w = wsFolder(q.task);
+      const parts = relPath(q.path);
+      if (parts.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'path is required');
+      const limit = typeof q.maxBytes === 'number' && Number.isInteger(q.maxBytes) && q.maxBytes > 0 ? Math.min(q.maxBytes, FILES_READ_MAX) : FILES_READ_MAX;
+      const abs = join(w, parts);
+      const name = parts[parts.length - 1]!;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for (let offset = 0; ; ) {
+        const r = await this.callExec<Record<string, unknown>>(w.exec, 'exec.agent.fs.read', { path: abs, roots: [w.project], offset, length: FILES_READ_CHUNK });
+        if (r['ok'] !== true) throw new RpcError(RpcErrorCode.invalidParams, String(r['message'] ?? r['error'] ?? 'cannot read'));
+        size = Number(r['size'] ?? 0);
+        if (size > limit) throw new RpcError(RpcErrorCode.invalidParams, `${name} 有 ${(size / 1_048_576).toFixed(1)} MB，超过查看上限 ${(limit / 1_048_576).toFixed(1)} MB`);
+        const buf = Buffer.from(String(r['data'] ?? ''), 'base64');
+        chunks.push(buf);
+        offset += buf.length;
+        if (r['eof'] === true || buf.length === 0 || offset >= size) break;
+      }
+      return { path: parts.join('/'), name, size, mime: mimeOf(name), data: Buffer.concat(chunks).toString('base64') };
     });
     h.set('tasks.close', (p, { peer }) => {
       const { state } = this.#session(peer);
@@ -2834,20 +2893,24 @@ export class HubService implements WorkspaceHub {
     });
     h.set('triggers.pause', (p) => this.triggers.setStatus(triggerId((p as { id?: unknown } | undefined)?.id), 'paused'));
     h.set('triggers.resume', (p) => this.triggers.setStatus(triggerId((p as { id?: unknown } | undefined)?.id), 'active'));
-    h.set('agent.post', (p, { peer }) => {
-      const q = (p ?? {}) as { task?: unknown; text?: unknown };
+    h.set('agent.post', async (p, { peer }) => {
+      const q = (p ?? {}) as { task?: unknown; text?: unknown; attachments?: unknown };
       const task = this.#taskParam(q.task, peer);
-      if (typeof q.text !== 'string' || q.text.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
-      const text = q.text.trim().slice(0, 8_000);
+      if (q.text !== undefined && typeof q.text !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'text must be a string');
+      const text = (q.text ?? '').trim().slice(0, 8_000);
+      const attachments = await this.#attachments(task, q.attachments);
+      if (text.length === 0 && attachments.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required (or attach files)');
       const via = viaOf(peer);
-      const message = this.say(task, 'user', text);
+      const message = this.say(task, 'user', text, undefined, attachments);
+      // 没有工作区 agent 的路径（agent.ask、收件箱）只认文字：附件写成一行
+      const plain = attachments.length === 0 ? text : `${text}${text.length > 0 ? '\n\n' : ''}附件（在工作区文件夹里）：${attachments.map((a) => a.path).join('、')}`;
       const agent = this.agent;
       if (agent !== undefined && agent.workspace === true) {
         // 工作区 agent（W3）：消息作为事件交给 agent 队列，宿主认领后在这个工作区的对话里处理；
         // 回答与卡片经 agent.message 推送。用户可以发完就走，宿主暂时离线时上线后再处理。
         const t = this.store.task(task)!;
         this.agentWake.userSpoke(task);
-        this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:msg:${message.id}`, subject: {}, payload: { message: message.id, text, via }, owner: task, user: t.user });
+        this.emit({ type: EventTypes.agentPost, severity: 'info', dedupeKey: `agent-post:msg:${message.id}`, subject: {}, payload: { message: message.id, text, via, ...(attachments.length === 0 ? {} : { attachments }) }, owner: task, user: t.user });
         if (!this.agentDuty.online) {
           const note = this.say(task, 'system', '后台 agent 暂时不在线：消息已保存，它上线后会接着处理。');
           return { message, agent: true, note };
@@ -2856,7 +2919,7 @@ export class HubService implements WorkspaceHub {
       }
       if (agent !== undefined) {
         // 回答经 agent.message 推送；这里不等
-        void agent.ask(task, text).then(
+        void agent.ask(task, plain).then(
           (answer) => this.say(task, 'agent', answer),
           (error: unknown) => this.say(task, 'system', `后台 agent 无法回答：${error instanceof Error ? error.message : String(error)}`),
         );
@@ -2864,7 +2927,7 @@ export class HubService implements WorkspaceHub {
       }
       // 没有后台 agent：留言进任务收件箱，在 pi 里打开任务时看到
       const t = this.store.task(task)!;
-      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${message.id}`, subject: {}, payload: { text, via }, owner: task, user: t.user });
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${message.id}`, subject: {}, payload: { text: plain, via }, owner: task, user: t.user });
       const note = this.say(task, 'system', '后台 agent 没有启用：留言已保存，在 pi 里打开这个任务时会看到。');
       return { message, agent: false, note };
     });

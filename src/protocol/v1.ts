@@ -476,11 +476,16 @@ export const WatchItem = Type.Object({
   ref: Ref,
 });
 export const AwayEntry = Type.Object({ icon: Lits(['done', 'redo', 'wait', 'timer', 'fail'] as const), text: Str, ref: Opt(Ref), at: Ms });
+/** 消息附件：工作区文件夹里的文件（path 相对文件夹、/ 分隔）。 */
+export const MessageAttachment = Type.Object({ path: Str, name: Str, size: Opt(Int), mime: Opt(Str) });
 export const AgentMessage = Type.Object({
   id: Int,
   task: Str,
   role: Lits(['user', 'agent', 'system'] as const),
+  /** 用户只发了附件时为空串。 */
   text: Str,
+  /** 用户消息附带的文件（agent.post 的 attachments，已核对在工作区文件夹里）。 */
+  attachments: Opt(Type.Array(MessageAttachment)),
   /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence、job、timer、file、artifact 等。 */
   card: Opt(OpenObject),
   at: Ms,
@@ -939,9 +944,14 @@ export const METHODS = {
     '工作区文件夹（或其子目录 dir，相对路径）的内容，在工作区所在的机器上读取；不列出以 . 开头的文件',
   ),
   'files.upload': m(
-    Type.Object({ task: Str, dir: Opt(Str), name: Str, data: Str, overwrite: Opt(Bool), part: Opt(Int), parts: Opt(Int) }),
+    Type.Object({ task: Str, dir: Opt(Str), name: Str, data: Str, overwrite: Opt(Bool), part: Opt(Int), parts: Opt(Int), silent: Opt(Bool) }),
     Type.Object({ path: Str, size: Int, renamed: Bool }),
-    '把文件（base64）放进工作区文件夹（dir 为相对子目录）；重名时自动改名，除非 overwrite；大文件分段：part 0..parts-1，后续段用第 1 段返回的文件名追加（经中继时每段建议 ≤ 4 MB）；最后一段完成后对话里记一行“添加了文件”。只对本人级调用方',
+    '把文件（base64）放进工作区文件夹（dir 为相对子目录）；重名时自动改名，除非 overwrite；大文件分段：part 0..parts-1，后续段用第 1 段返回的文件名追加（经中继时每段建议 ≤ 4 MB）；最后一段完成后对话里记一行“添加了文件”（silent 时不记：作为消息附件上传，附件随消息显示）。只对本人级调用方',
+  ),
+  'files.read': m(
+    Type.Object({ task: Str, path: Str, maxBytes: Opt(Int) }),
+    Type.Object({ path: Str, name: Str, size: Int, mime: Str, data: Str }),
+    '读工作区文件夹里一个文件的全部字节（base64；path 相对文件夹，/ 分隔），在工作区所在的机器上读取；超过 maxBytes（默认与上限 8 MB）时报错。用于查看消息附件',
   ),
   'tasks.watch': m(Type.Object({ task: Opt(Str) }), Type.Array(WatchItem), '值守项：等你的审批、批次、矩阵、其余进行中的作业与监控、定时器；task 省略时为本连接绑定的任务'),
   'tasks.away': m(
@@ -1023,9 +1033,9 @@ export const METHODS = {
   'agent.ask': m(Type.Object({ question: Str }), Type.Object({ answer: Str })),
   'agent.history': m(Type.Object({ task: Opt(Str), before: Opt(Int), limit: Opt(Int) }), Type.Object({ messages: Type.Array(AgentMessage), more: Bool })),
   'agent.post': m(
-    Type.Object({ task: Opt(Str), text: Str }),
+    Type.Object({ task: Opt(Str), text: Opt(Str), attachments: Opt(Type.Array(MessageAttachment)) }),
     Type.Object({ message: AgentMessage, agent: Bool, note: Opt(AgentMessage) }),
-    '用户发给任务 agent 的消息；回答经 agent.message 推送。后台 agent 未启用时留言进任务收件箱并返回一条系统说明',
+    '用户发给任务 agent 的消息；回答经 agent.message 推送。后台 agent 未启用时留言进任务收件箱并返回一条系统说明。attachments：工作区文件夹里的文件（path 相对文件夹，/ 分隔；最多 20 个），由工作区所在的机器核对在文件夹里且存在；有附件时 text 可以为空',
   ),
   'artifacts.list': m(
     Type.Object({ task: Opt(Str) }),
@@ -1376,7 +1386,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo, DocsProvider, ModelApi,
-  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, AgentMessage, Extension,
+  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, MessageAttachment, AgentMessage, Extension,
   ArtifactType, ChartSpec, CellSource, TableData, FileData, GateResult, Artifact, DeliverResult, Rule, Trigger, DatasetColumn, DatasetSchema, Dataset,
 };
 

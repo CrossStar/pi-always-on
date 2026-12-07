@@ -138,11 +138,20 @@ export function shellHint(shell: { kind: string; label: string } | undefined): s
   return undefined;
 }
 
+/** 消息附件（工作区文件夹里的文件，path 相对文件夹、/ 分隔）。 */
+export interface PostAttachment {
+  path: string;
+  name: string;
+  size?: number;
+  mime?: string;
+}
+
 export interface WorkspaceLine {
   id: number;
   role: 'user' | 'agent' | 'system';
   text: string;
   card?: Record<string, unknown>;
+  attachments?: PostAttachment[];
   at: number;
 }
 
@@ -152,6 +161,28 @@ export interface WorkspacePost {
   timer?: string;
   notice?: string;
   text: string;
+  /** 用户消息附带的文件。 */
+  attachments?: PostAttachment[];
+}
+
+function sizeText(n: number): string {
+  return n >= 1_048_576 ? `${(n / 1_048_576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
+}
+
+/**
+ * 用户消息的附件给模型看的块：每个文件的相对路径、名字、大小、类型，加一句怎么读。images 为已作为图片内容附上的路径。
+ * 只给模型，界面上不显示（界面按 message.attachments 画附件卡片）。
+ */
+export function renderAttachments(files: readonly PostAttachment[], images: ReadonlySet<string> = new Set()): string {
+  if (files.length === 0) return '';
+  const out = ['<attachments hint="用户随这条消息附上的文件，已在工作区文件夹里（path 相对文件夹）。需要内容时用读文件的工具读取；Word、PDF、Excel、PPT 用读资料的工具（doc_read 或 ws_files read）。标了 inline 的图片已随消息给你看。">'];
+  for (const f of files.slice(0, 20)) {
+    out.push(
+      `  <file path="${esc(f.path.replace(/"/g, "'"), 400)}" name="${esc(f.name.replace(/"/g, "'"), 200)}"${f.size === undefined ? '' : ` size="${sizeText(f.size)}"`}${f.mime === undefined ? '' : ` type="${esc(f.mime, 120)}"`}${images.has(f.path) ? ' inline="image"' : ''}/>`,
+    );
+  }
+  out.push('</attachments>');
+  return out.join('\n');
 }
 
 function hm(ms: number): string {
@@ -163,7 +194,7 @@ function hm(ms: number): string {
  * 一次唤醒的输入：工作区概况、上次以来的对话（含卡片与系统行）、这次要处理的新消息（或到点的提醒）。
  * 用户消息原样给出（模型据此判断“用户是否明确要求了这件事”）；卡片与系统行只给摘要。
  */
-export function renderWorkspaceInput(params: { view: WorkspaceView; lines: readonly WorkspaceLine[]; posts: readonly WorkspacePost[] }): string {
+export function renderWorkspaceInput(params: { view: WorkspaceView; lines: readonly WorkspaceLine[]; posts: readonly WorkspacePost[]; images?: ReadonlySet<string> }): string {
   const v = params.view;
   const out = [
     `<ao-workspace task="${esc(v.task, 80)}" title="${esc(v.title.replace(/"/g, "'"), 200)}"${v.project === undefined ? '' : ` folder="${esc(v.project, 400)}"`} user="${v.present ? 'present' : 'away'}" request-window-minutes="${v.requestWindowMinutes}" outputs="${esc(v.outputDirs.join('|'), 80)}">`,
@@ -181,14 +212,18 @@ export function renderWorkspaceInput(params: { view: WorkspaceView; lines: reado
     out.push('<ao-conversation>');
     for (const m of params.lines) {
       const card = m.card === undefined ? '' : ` card="${esc(String(m.card['type'] ?? ''), 40)}"`;
-      out.push(`  <m id="${m.id}" role="${m.role}" at="${hm(m.at)}"${card}>${esc(m.text, m.role === 'user' ? 4000 : 600)}</m>`);
+      const files = m.attachments === undefined || m.attachments.length === 0 ? '' : ` attachments="${esc(m.attachments.map((a) => a.path).join(' | ').replace(/"/g, "'"), 800)}"`;
+      out.push(`  <m id="${m.id}" role="${m.role}" at="${hm(m.at)}"${card}${files}>${esc(m.text, m.role === 'user' ? 4000 : 600)}</m>`);
     }
     out.push('</ao-conversation>');
   }
   for (const p of params.posts) {
     if (p.timer !== undefined) out.push(`<ao-reminder timer="${esc(p.timer, 80)}">${esc(p.text, 2000)}</ao-reminder>`);
     else if (p.notice !== undefined) out.push(`<ao-system-notice kind="${esc(p.notice, 40)}">${esc(p.text, 4000)}</ao-system-notice>`);
-    else out.push(`<ao-new-message id="${p.message ?? ''}">${esc(p.text, 8000)}</ao-new-message>`);
+    else {
+      out.push(`<ao-new-message id="${p.message ?? ''}">${esc(p.text, 8000)}</ao-new-message>`);
+      if (p.attachments !== undefined && p.attachments.length > 0) out.push(renderAttachments(p.attachments, params.images));
+    }
   }
   let ask: string;
   if (params.posts.some((p) => p.timer === undefined && p.notice === undefined)) ask = '回应用户的新消息：需要时先用工具查看，再做事；做完用一两句话告诉用户结果。';

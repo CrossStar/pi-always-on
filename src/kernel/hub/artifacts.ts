@@ -59,7 +59,16 @@ const MIME: Record<string, string> = {
   jpeg: 'image/jpeg',
   gif: 'image/gif',
   svg: 'image/svg+xml',
+  webp: 'image/webp',
   json: 'application/json',
+  yaml: 'text/yaml',
+  yml: 'text/yaml',
+  xml: 'text/xml',
+  log: 'text/plain',
+  py: 'text/x-python',
+  sh: 'text/x-shellscript',
+  ts: 'text/plain',
+  js: 'text/javascript',
 };
 
 /** 按扩展名猜 MIME 类型；不认识的为 application/octet-stream。 */

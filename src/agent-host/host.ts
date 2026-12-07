@@ -40,7 +40,7 @@ import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type PostAttachment, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
@@ -68,6 +68,29 @@ const LOG_BYTES_DEFAULT = 6000;
 const LOG_BYTES_MAX = 20000;
 const FILE_BYTES_DEFAULT = 8000;
 const FILE_BYTES_MAX = 32000;
+/** 附件图片直接给能看图的模型：每张上限与每次唤醒最多几张。 */
+const IMAGE_INLINE_MAX = 5 * 1024 * 1024;
+const IMAGE_INLINE_COUNT = 4;
+const IMAGE_MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif' };
+
+/** 附件的图片类型（按扩展名，其次 mime）；不是模型能看的图片时 undefined。 */
+function imageMime(a: { name: string; path: string; mime?: string }): string | undefined {
+  const ext = (a.name.split('.').pop() ?? '').toLowerCase();
+  return IMAGE_MIME[ext] ?? (a.mime !== undefined && Object.values(IMAGE_MIME).includes(a.mime) ? a.mime : undefined);
+}
+
+/** 事件载荷里的附件（hub 已核对过路径）。 */
+function attachmentsOf(raw: unknown): PostAttachment[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((x): x is Record<string, unknown> => typeof x === 'object' && x !== null && typeof (x as Record<string, unknown>)['path'] === 'string')
+    .map((x) => ({
+      path: String(x['path']),
+      name: typeof x['name'] === 'string' ? x['name'] : String(x['path']).split('/').pop()!,
+      ...(typeof x['size'] === 'number' ? { size: x['size'] } : {}),
+      ...(typeof x['mime'] === 'string' ? { mime: x['mime'] } : {}),
+    }));
+}
 
 // ---------------------------------------------------------------------------------------------
 // 宿主自己的持久状态（与 pi-durable 对话同库、同提交）
@@ -1625,6 +1648,43 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   }
 
   /** 工作区消息（W3）：唤醒这个任务的工作区对话，带上上次以来的对话；回答在这一轮结束时记进 hub。 */
+  /** 工作区对话的模型能否看图（pi-ai 目录里的 input 含 image）。 */
+  function wsSeesImages(): boolean {
+    try {
+      const ref = parseModel(roleChoice('chat').model);
+      return models?.getModel(ref.provider, ref.modelId)?.input.includes('image') === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** 新消息附件里的图片（png / jpg / webp / gif，每张不超过 5 MB，最多 4 张）：经 hub 在工作区所在的机器上读出字节。 */
+  async function attachedImages(task: string, posts: readonly WorkspacePost[]): Promise<{ path: string; data: string; mimeType: string }[]> {
+    const want = posts.flatMap((p) => p.attachments ?? []).filter((a) => imageMime(a) !== undefined && (a.size === undefined || a.size <= IMAGE_INLINE_MAX));
+    if (want.length === 0 || !wsSeesImages()) return [];
+    const out: { path: string; data: string; mimeType: string }[] = [];
+    for (const a of want.slice(0, IMAGE_INLINE_COUNT)) {
+      try {
+        const chunks: Buffer[] = [];
+        for (let offset = 0; ; ) {
+          const r = await hub.wsFs({ task, op: 'read', path: a.path, offset, length: IMAGE_INLINE_MAX });
+          if (r['ok'] !== true || Number(r['size'] ?? 0) > IMAGE_INLINE_MAX) break;
+          const buf = Buffer.from(String(r['data'] ?? ''), 'base64');
+          chunks.push(buf);
+          offset += buf.length;
+          if (r['eof'] === true || buf.length === 0) {
+            out.push({ path: a.path, data: Buffer.concat(chunks).toString('base64'), mimeType: imageMime(a)! });
+            break;
+          }
+        }
+      } catch (e) {
+        // 读不到就只给路径，模型可以自己用工具读
+        noteError(e);
+      }
+    }
+    return out;
+  }
+
   async function handleWorkspace(task: string, events: AoEvent[]): Promise<void> {
     const ids = events.map((e) => e.id);
     await refreshDaily();
@@ -1673,8 +1733,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       if (typeof p['timer'] === 'string') return { timer: p['timer'], text: String(p['text'] ?? '') };
       // 后台工作的结果（批次、作业、审批答复、授权结束，V2）
       if (typeof p['notice'] === 'string') return { notice: String(p['kind'] ?? 'notice'), text: p['notice'] };
-      return { message: Number(p['message']), text: String(p['text'] ?? '') };
+      const files = attachmentsOf(p['attachments']);
+      return { message: Number(p['message']), text: String(p['text'] ?? ''), ...(files.length === 0 ? {} : { attachments: files }) };
     });
+    // 能看图的模型：附件里的图片直接作为图片内容给它（在事务外读，读不到就只给路径）
+    const images = await attachedImages(task, posts);
     // 新消息本身单独给出，不在对话记录里重复
     const fresh = new Set(posts.map((p) => p.message).filter((m): m is number => m !== undefined));
     const context = lines.filter((m) => !fresh.has(m.id));
@@ -1683,7 +1746,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       const seen = await tx.doc(SeenDoc, conv.id);
       const freshEvents = events.filter((e) => !seen.ids.includes(e.id));
       if (freshEvents.length === 0) return undefined;
-      const content = renderWorkspaceInput({ view, lines: context, posts });
+      const body = renderWorkspaceInput({ view, lines: context, posts, images: new Set(images.map((i) => i.path)) });
+      const content = images.length === 0 ? body : [{ type: 'text' as const, text: body }, ...images.map((i) => ({ type: 'image' as const, data: i.data, mimeType: i.mimeType }))];
       const id = await conv.admit(tx, { type: 'input', content, requestId: `ao:${freshEvents[0]!.id}` });
       seen.ids.push(...freshEvents.map((e) => e.id));
       if (seen.ids.length > SEEN_KEEP) seen.ids.splice(0, seen.ids.length - SEEN_KEEP);

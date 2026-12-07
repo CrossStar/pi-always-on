@@ -71,6 +71,8 @@ export const HUB_MIGRATIONS: readonly string[] = [
    ALTER TABLE artifacts ADD COLUMN delivery TEXT;`,
   // 通知的结构化附加内容（字段、可折叠详情），JSON
   `ALTER TABLE outbox ADD COLUMN extra TEXT;`,
+  // 消息附件（工作区文件夹里的文件，JSON 数组；旧消息为 NULL）
+  `ALTER TABLE agent_messages ADD COLUMN attachments TEXT;`,
 ];
 
 export interface Task {

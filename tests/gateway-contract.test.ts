@@ -291,6 +291,13 @@ test('sessions and tasks: hello, presence, takeover (task.observer), duplicate s
   const ft = await other.call<{ id: string }>('tasks.create', { title: '文件', project: filesDir });
   await other.call('files.upload', { task: ft.id, dir: '资料', name: 'a.txt', data: Buffer.from('x').toString('base64') });
   await other.call('files.list', { task: ft.id, dir: '资料' });
+  // 消息附件：静默上传、读回、随消息发出（不带文字），agent.history 带回附件
+  const up = await other.call<{ path: string; size: number }>('files.upload', { task: ft.id, dir: '资料', name: 'b.yaml', data: Buffer.from('k: 1\n').toString('base64'), silent: true });
+  await other.call('files.read', { task: ft.id, path: up.path });
+  const sent = await other.call<{ message: { attachments?: { path: string }[] } }>('agent.post', { task: ft.id, attachments: [{ path: up.path, name: 'b.yaml', size: up.size }] });
+  assert.equal(sent.message.attachments?.[0]?.path, '资料/b.yaml');
+  const fh = await other.call<{ messages: { attachments?: unknown[] }[] }>('agent.history', { task: ft.id });
+  assert.ok(fh.messages.some((m) => m.attachments !== undefined));
   other.close();
 });
 

@@ -781,3 +781,55 @@ test('files.upload in parts: later parts append to the name the first part got; 
   assert.equal(c.size, 8);
   assert.equal(history(task).slice(before).filter((m) => m.text.startsWith('添加了文件')).length, 1);
 });
+
+test('message attachments: silent upload, agent.post with files and no text, stored on the message, given to the model as an <attachments> block plus inline images; files.read; paths confined to the folder', async () => {
+  const task = (await call<{ id: string }>('tasks.create', { title: '附件', project })).id;
+  const before = history(task).length;
+  // 1×1 PNG
+  const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const img = await call<{ path: string; size: number }>('files.upload', { task, dir: '附件', name: '图.png', data: png, silent: true });
+  const cfg = await call<{ path: string; size: number }>('files.upload', { task, dir: '附件', name: 'config.yaml', data: Buffer.from('lr: 0.1\n').toString('base64'), silent: true });
+  assert.equal(history(task).length, before, 'silent uploads leave no 添加了文件 line');
+  let ctx = '';
+  faux.setResponses([
+    step((c) => {
+      ctx = c;
+      return fauxAssistantMessage('看到了：一张图和 lr: 0.1 的配置。');
+    }),
+  ]);
+  const r = await call<{ message: { id: number; text: string; attachments?: { path: string; name: string; size?: number; mime?: string }[] } }>('agent.post', {
+    task,
+    attachments: [
+      { path: img.path, name: '图.png', size: img.size },
+      { path: `./${cfg.path}`, name: 'config.yaml', size: cfg.size },
+    ],
+  });
+  assert.equal(r.message.text, '');
+  assert.deepEqual(r.message.attachments, [
+    { path: '附件/图.png', name: '图.png', size: img.size, mime: 'image/png' },
+    { path: '附件/config.yaml', name: 'config.yaml', size: cfg.size, mime: 'text/yaml' },
+  ]);
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text.includes('看到了')), 'agent reply');
+  await settle();
+  const stored = hub.conversation.get(r.message.id)!;
+  assert.deepEqual(stored.attachments?.map((a) => a.path), ['附件/图.png', '附件/config.yaml']);
+  assert.ok(!stored.text.includes('附件'), 'the user text stays what was typed');
+  // 只看最后一条用户输入（系统提示很长）
+  ctx = JSON.stringify((JSON.parse(ctx) as { messages: { role: string }[] }).messages.filter((m) => m.role === 'user').pop());
+  assert.match(ctx, /<attachments hint=/);
+  assert.match(ctx, /path=\\"附件\/config.yaml\\" name=\\"config.yaml\\" size=\\"8 B\\" type=\\"text\/yaml\\"/);
+  assert.match(ctx, /path=\\"附件\/图.png\\"[^>]*inline=\\"image\\"/);
+  assert.match(ctx, /"type":"image","data":"iVBOR[^"]*","mimeType":"image\/png"/);
+  // files.read：整个文件的字节
+  const read = await call<{ path: string; name: string; size: number; mime: string; data: string }>('files.read', { task, path: '附件/config.yaml' });
+  assert.deepEqual([read.path, read.name, read.size, read.mime, Buffer.from(read.data, 'base64').toString()], ['附件/config.yaml', 'config.yaml', 8, 'text/yaml', 'lr: 0.1\n']);
+  await assert.rejects(call('files.read', { task, path: '附件/config.yaml', maxBytes: 4 }), /超过查看上限/);
+  await assert.rejects(call('files.read', { task, path: '../x' }), /inside the workspace/);
+  // 附件必须在文件夹里、存在、是文件
+  await assert.rejects(call('agent.post', { task, text: 'x', attachments: [{ path: '../secret.txt', name: 's' }] }), /must not contain|not inside/);
+  await assert.rejects(call('agent.post', { task, text: 'x', attachments: [{ path: '/etc/passwd', name: 'p' }] }), /relative to the workspace folder/);
+  await assert.rejects(call('agent.post', { task, text: 'x', attachments: [{ path: '附件/没有.txt', name: 'n' }] }), /does not exist/);
+  await assert.rejects(call('agent.post', { task, text: 'x', attachments: [{ path: '附件', name: 'd' }] }), /not a file/);
+  await assert.rejects(call('agent.post', { task, text: 'x', attachments: Array.from({ length: 21 }, () => ({ path: img.path, name: 'x' })) }), /at most 20/);
+  await assert.rejects(call('agent.post', { task, text: '  ' }), /text is required/);
+});

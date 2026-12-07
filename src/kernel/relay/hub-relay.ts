@@ -40,6 +40,8 @@ export const REMOTE_DEVICE_METHODS: readonly string[] = [
   'docs.batch.list',
   'docs.batch.get',
   'docs.files.read',
+  // 消息附件：手机上点开查看（只读，限工作区文件夹）
+  'files.read',
   'docs.review.set',
   'digest.get',
   'research.autonomy.status',

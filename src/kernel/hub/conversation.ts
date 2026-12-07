@@ -6,6 +6,14 @@ import type { DatabaseSync } from 'node:sqlite';
 
 export type MessageRole = 'user' | 'agent' | 'system';
 
+/** 消息附件：工作区文件夹里的文件（path 相对文件夹、/ 分隔）。 */
+export interface MessageAttachment {
+  path: string;
+  name: string;
+  size?: number;
+  mime?: string;
+}
+
 export interface AgentMessage {
   id: number;
   task: string;
@@ -13,6 +21,8 @@ export interface AgentMessage {
   text: string;
   /** 结构化卡片（type 字段区分：approval、grant、batch、presence 等）。 */
   card?: Record<string, unknown>;
+  /** 用户消息附带的文件。 */
+  attachments?: MessageAttachment[];
   at: number;
 }
 
@@ -21,6 +31,7 @@ type Row = Record<string, string | number | null>;
 function toMessage(r: Row): AgentMessage {
   const m: AgentMessage = { id: Number(r['id']), task: String(r['task']), role: String(r['role']) as MessageRole, text: String(r['text']), at: Number(r['at']) };
   if (typeof r['card'] === 'string') m.card = JSON.parse(r['card']) as Record<string, unknown>;
+  if (typeof r['attachments'] === 'string') m.attachments = JSON.parse(r['attachments']) as MessageAttachment[];
   return m;
 }
 
@@ -31,10 +42,13 @@ export class Conversation {
     this.#db = db;
   }
 
-  append(m: { task: string; role: MessageRole; text: string; card?: Record<string, unknown> | undefined; at?: number }): AgentMessage {
+  append(m: { task: string; role: MessageRole; text: string; card?: Record<string, unknown> | undefined; attachments?: MessageAttachment[] | undefined; at?: number }): AgentMessage {
     const at = m.at ?? Date.now();
-    const r = this.#db.prepare('INSERT INTO agent_messages(task, role, text, card, at) VALUES(?,?,?,?,?)').run(m.task, m.role, m.text, m.card === undefined ? null : JSON.stringify(m.card), at);
-    return { id: Number(r.lastInsertRowid), task: m.task, role: m.role, text: m.text, ...(m.card === undefined ? {} : { card: m.card }), at };
+    const files = m.attachments !== undefined && m.attachments.length > 0 ? m.attachments : undefined;
+    const r = this.#db
+      .prepare('INSERT INTO agent_messages(task, role, text, card, attachments, at) VALUES(?,?,?,?,?,?)')
+      .run(m.task, m.role, m.text, m.card === undefined ? null : JSON.stringify(m.card), files === undefined ? null : JSON.stringify(files), at);
+    return { id: Number(r.lastInsertRowid), task: m.task, role: m.role, text: m.text, ...(m.card === undefined ? {} : { card: m.card }), ...(files === undefined ? {} : { attachments: files }), at };
   }
 
   /** 最近的 limit 条（before 为消息 ID 时取它之前的），按时间正序返回；more 表示更早还有。 */

@@ -19,7 +19,7 @@
 import { isAbsAny, joinLike, pathFor, resolveUnder, type ResolvedPath, type ResolveResult } from '../common/exec-path.ts';
 import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
 import { parseDelay } from './timers.ts';
-import type { AgentMessage, Conversation, MessageRole } from './conversation.ts';
+import type { AgentMessage, Conversation, MessageAttachment, MessageRole } from './conversation.ts';
 import type { AdmissionDecision, ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore, Risk, Task } from './store.ts';
@@ -96,6 +96,8 @@ export interface WorkspaceMessage {
   role: MessageRole;
   text: string;
   card?: Record<string, unknown>;
+  /** 用户消息附带的文件（工作区文件夹里的相对路径）。 */
+  attachments?: MessageAttachment[];
   at: number;
 }
 
@@ -391,8 +393,14 @@ export class WorkspaceActions {
     return this.#hub.conversation.after(taskId, after ?? 0, limit ?? 30).map((m) => {
       const r: WorkspaceMessage = { id: m.id, role: m.role, text: m.text, at: m.at };
       if (m.card !== undefined) r.card = m.card;
+      if (m.attachments !== undefined) r.attachments = m.attachments;
       return r;
     });
+  }
+
+  /** 工作区文件夹里的路径交给执行端解析（stat 时带上是否存在、是不是文件）；见 #resolve。 */
+  async resolvePaths(taskId: string, raws: readonly string[], stat = false): Promise<ResolveResult> {
+    return this.#resolve(this.#task(taskId), raws, stat);
   }
 
   /**
