@@ -14,6 +14,7 @@ import { RpcError, RpcErrorCode, type Handler } from '../rpc/peer.ts';
 import { globMatcher, IgnoreRules } from '../common/glob.ts';
 import { resolveUnder, type PathMod, type ResolveResult } from '../common/exec-path.ts';
 import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts';
+import { bwrapArgs, checkSandboxRoot, commitMemberWorktree, defaultSandboxProbe, prepareMemberWorktree, sandboxEnv, sandboxShell, SandboxError, SANDBOX_HOME_DIR, type SandboxProbe, type SandboxProbeResult } from './sandbox.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
 export const AGENT_READ_CHUNK_MAX = 4 * 1024 * 1024;
@@ -33,7 +34,7 @@ const GREP_FILE_MAX = 4 * 1024 * 1024;
 const GREP_LINE_MAX = 500;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.hg', '.svn', '__pycache__', '.venv']);
 
-export type FsErrorCode = 'not_found' | 'permission_denied' | 'not_directory' | 'is_directory' | 'invalid' | 'too_large' | 'unknown';
+export type FsErrorCode = 'not_found' | 'permission_denied' | 'not_directory' | 'is_directory' | 'invalid' | 'too_large' | 'sandbox_unavailable' | 'unknown';
 export type FsFail = { ok: false; code: FsErrorCode; message: string };
 export type FsKind = 'file' | 'directory' | 'symlink' | 'other';
 
@@ -527,6 +528,22 @@ const WINDOWS_UTF8_ENV: Record<string, string> = Object.fromEntries(
 export class AgentShells {
   readonly #sessions = new Map<string, ShellSession>();
   #shell: ShellProgram | undefined;
+  readonly #probe: SandboxProbe;
+  #probed: { at: number; result: SandboxProbeResult } | undefined;
+
+  /** sandboxProbe：沙箱能否使用的探测（默认真的跑一次 bwrap；测试注入假的）。 */
+  constructor(opts: { sandboxProbe?: SandboxProbe } = {}) {
+    this.#probe = opts.sandboxProbe ?? defaultSandboxProbe;
+  }
+
+  /** 沙箱探测结果（成功的缓存 10 分钟；失败的每次重探，装上 bwrap 后不用重启）。 */
+  sandbox(): SandboxProbeResult {
+    const c = this.#probed;
+    if (c !== undefined && c.result.ok && Date.now() - c.at < 10 * 60_000) return c.result;
+    const result = this.#probe();
+    this.#probed = { at: Date.now(), result };
+    return result;
+  }
 
   /** 这台机器上用的 shell（第一次用到时探测，之后不变；改 AO_SHELL 要重启 daemon）。 */
   shell(): ShellProgram {
@@ -534,13 +551,28 @@ export class AgentShells {
     return this.#shell;
   }
 
-  start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown }): Record<string, unknown> | FsFail {
+  start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown; sandbox?: unknown }): Record<string, unknown> | FsFail {
     if (typeof p.command !== 'string' || p.command.trim().length === 0) return fsFail('invalid', 'command is required');
+    // 沙箱（群成员的开发权限）：只有 bwrap 可用时才运行，绝不退回到不加沙箱的 shell
+    let box: { root: string; readOnlyPaths: string[]; bwrap: string } | undefined;
+    let roots = p.roots;
+    if (p.sandbox !== undefined) {
+      const s = p.sandbox as { root?: unknown; readOnlyPaths?: unknown } | null;
+      if (typeof s !== 'object' || s === null || typeof s.root !== 'string') return fsFail('invalid', 'sandbox.root is required');
+      const bad = checkSandboxRoot(s.root);
+      if (bad !== undefined) return fsFail('permission_denied', bad);
+      const probe = this.sandbox();
+      if (!probe.ok) return fsFail('sandbox_unavailable', probe.reason);
+      const ro = Array.isArray(s.readOnlyPaths) ? s.readOnlyPaths.filter((x): x is string => typeof x === 'string' && isAbsolute(x)) : [];
+      box = { root: s.root, readOnlyPaths: ro, bwrap: probe.bwrap };
+      // 命令的工作目录必须在沙箱里
+      roots = [s.root];
+    }
     this.#gc();
     const running = [...this.#sessions.values()].filter((s) => !s.done).length;
     if (running >= SHELL_MAX_RUNNING) return fsFail('invalid', `too many commands running (${running}); wait for one to finish`);
     const command = p.command;
-    return guard(p.cwd, p.roots, (cwd) => {
+    return guard(p.cwd, roots, (cwd) => {
       if (!statSync(cwd).isDirectory()) return fsFail('not_directory', `${cwd} is not a directory`);
       const extra: Record<string, string> = {};
       if (typeof p.env === 'object' && p.env !== null) for (const [k, v] of Object.entries(p.env)) if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) extra[k] = v;
@@ -548,17 +580,29 @@ export class AgentShells {
       const id = `sh_${randomBytes(6).toString('hex')}`;
       // 很长的 PowerShell 命令放不进命令行：写成 .ps1（UTF-8 带 BOM，5.1 才按 UTF-8 读），结束后删掉
       let script: string | undefined;
-      if (prog.kind === 'powershell' && !fitsEncoded(command)) {
+      if (box === undefined && prog.kind === 'powershell' && !fitsEncoded(command)) {
         script = join(tmpdir(), `ao-agent-${id}.ps1`);
         writeFileSync(script, `\uFEFF${command}`, 'utf8');
       }
-      const child = spawn(prog.file, shellArgs(prog, command, script), {
-        cwd,
-        env: { ...process.env, PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...(process.platform === 'win32' ? WINDOWS_UTF8_ENV : {}), ...extra },
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: process.platform !== 'win32',
-        windowsHide: true,
-      });
+      let child: ChildProcess;
+      if (box !== undefined) {
+        const home = join(box.root, SANDBOX_HOME_DIR);
+        mkdirSync(home, { recursive: true });
+        child = spawn(box.bwrap, [...bwrapArgs({ root: box.root, cwd, home, readOnlyPaths: box.readOnlyPaths }), '--', sandboxShell(), '-c', command], {
+          cwd,
+          env: sandboxEnv(home, extra),
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: true,
+        });
+      } else {
+        child = spawn(prog.file, shellArgs(prog, command, script), {
+          cwd,
+          env: { ...process.env, PAGER: 'cat', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', ...(process.platform === 'win32' ? WINDOWS_UTF8_ENV : {}), ...extra },
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+          windowsHide: true,
+        });
+      }
       const s: ShellSession = { id, child, pending: '', skippedChars: 0, skippedNewlines: 0, done: false, exitCode: undefined, error: undefined, startedAt: Date.now(), endedAt: undefined, waiters: [], timer: undefined };
       this.#sessions.set(id, s);
       const wake = (): void => {
@@ -606,7 +650,7 @@ export class AgentShells {
         }, timeoutMs);
         s.timer.unref?.();
       }
-      return { ok: true, id, cwd, shell: basename(prog.file), shellKind: prog.kind };
+      return { ok: true, id, cwd, shell: box === undefined ? basename(prog.file) : `bwrap ${basename(sandboxShell())}`, shellKind: box === undefined ? prog.kind : 'bash', ...(box === undefined ? {} : { sandbox: true }) };
     });
   }
 
@@ -684,5 +728,17 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
   h.set('exec.agent.shell.start', (p) => shells.start((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.shell.poll', (p) => shells.poll((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.shell.kill', (p) => shells.kill((p ?? {}) as Record<string, unknown>));
+  // 群成员的开发权限：成员的 git 工作树（建 / 复用、提交改动）与沙箱是否可用
+  const sandboxCall = <T>(fn: () => T): T => {
+    try {
+      return fn();
+    } catch (e) {
+      if (e instanceof SandboxError) throw new RpcError(RpcErrorCode.invalidParams, e.message);
+      throw e;
+    }
+  };
+  h.set('exec.sandbox.probe', () => shells.sandbox());
+  h.set('exec.sandbox.prepare', (p) => sandboxCall(() => prepareMemberWorktree((p ?? {}) as Record<string, unknown>)));
+  h.set('exec.sandbox.commit', (p) => sandboxCall(() => commitMemberWorktree((p ?? {}) as Record<string, unknown>)));
   return h;
 }

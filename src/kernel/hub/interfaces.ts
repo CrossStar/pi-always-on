@@ -288,8 +288,8 @@ export interface MessageContext {
   mentionAll?: boolean;
 }
 
-/** 查看 < 协作 < 问答 < 完全（每一档包含上一档）。 */
-export type MemberRole = 'viewer' | 'collaborator' | 'qa' | 'full';
+/** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */
+export type MemberRole = 'viewer' | 'collaborator' | 'qa' | 'dev' | 'full';
 
 export interface TaskMember {
   id: string;
@@ -328,11 +328,21 @@ export interface Channel {
   close?(): Promise<void>;
 }
 
+/**
+ * 共享群里“开发”成员的提问（ask 的 member）：在他自己的 git 工作树里（分支 member/<slug>）改文件、在沙箱里运行命令。
+ * workspace.id 是成员工作区 ID（mw_…）：宿主的工具都带这个 ID 调 hub，hub 按 member_workspaces 表只放行这个文件夹。
+ */
+export interface MemberAsk {
+  id: string;
+  name: string;
+  workspace: { id: string; folder: string; branch: string; exec: string };
+}
+
 /** hub 看到的后台 agent（由组装层注入；内核不依赖 agent-host）。 */
 export interface AgentPort {
   status(): Record<string, unknown>;
   /** guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答（不和主人的对话混用）。 */
-  ask(owner: string, question: string, opts?: { guest?: string }): Promise<string>;
+  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk }): Promise<string>;
   /** 一次性补全（交付关卡的清单检查，P3 C6）：用 agent 的模型，不进任何对话。 */
   complete?(req: { system: string; user: string }): Promise<string>;
   /** 支持工作区对话（W3）：agent.post 的消息作为 kernel.agent.post 事件交给 agent 队列。 */

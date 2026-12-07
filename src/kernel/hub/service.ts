@@ -33,6 +33,8 @@ import { RuleError, RuleStore, ruleText, type Rule, type RuleStatus } from './ru
 import { TriggerEngine, TriggerError, type TriggerConfig } from './triggers.ts';
 import { RULE_ACCEPT } from './interfaces.ts';
 import { PlatformTools, type PlatformConfig } from './platform.ts';
+import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
+import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -134,6 +136,8 @@ export class HubService implements WorkspaceHub {
   readonly timers: Timers;
   /** agent 的提问（rpiv ask_user_question），离开时推到渠道、在那里回答。 */
   readonly questions: Questions;
+  /** 群成员“开发”权限的工作区（每个任务、每个成员一个 git 工作树）。 */
+  readonly memberWorkspaces: MemberWorkspaces;
   /** 常设授权（W2）。 */
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
@@ -180,6 +184,7 @@ export class HubService implements WorkspaceHub {
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
     this.questions = new Questions(this.store);
+    this.memberWorkspaces = new MemberWorkspaces(this.store);
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -2158,9 +2163,9 @@ export class HubService implements WorkspaceHub {
           }
           const d = /(\d+)\s*天/.exec(t);
           const until = d === null ? undefined : Date.now() + Number(d[1]) * 86_400_000;
-          const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /问答|提问/.test(t) ? 'qa' : /协作/.test(t) ? 'collaborator' : 'viewer';
+          const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /开发/.test(t) ? 'dev' : /问答|提问/.test(t) ? 'qa' : /协作/.test(t) ? 'collaborator' : 'viewer';
           ch.setDefaultRole(task, role, until);
-          const LBL: Record<MemberRole, string> = { viewer: '查看', collaborator: '协作', qa: '问答', full: '完全' };
+          const LBL: Record<MemberRole, string> = { viewer: '查看', collaborator: '协作', qa: '问答', dev: '开发', full: '完全' };
           say(
             `所有人：${LBL[role]}`,
             `群里每个人现在至少有“${LBL[role]}”权限${until === undefined ? '' : `，到 ${new Date(until).toLocaleDateString('zh-CN')}`}${role === 'full' ? '。注意：这意味着群里任何人的话都会送进你的 pi 会话并叫醒 agent' : ''}。单独授权更高权限的人不受影响；“@我 取消授权 @所有人”恢复为查看。`,
@@ -2178,15 +2183,16 @@ export class HubService implements WorkspaceHub {
         }
         const days = /(\d+)\s*天/.exec(t);
         const until = days === null ? undefined : Date.now() + Number(days[1]) * 86_400_000;
-        const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /问答|提问/.test(t) ? 'qa' : /查看/.test(t) && !/协作/.test(t) ? 'viewer' : 'collaborator';
+        const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /开发/.test(t) ? 'dev' : /问答|提问/.test(t) ? 'qa' : /查看/.test(t) && !/协作/.test(t) ? 'viewer' : 'collaborator';
         for (const p of people) ch.setMember(task, p.id, { id: p.id, name: p.name, role, addedAt: Date.now(), ...(until === undefined ? {} : { until }) });
         say(
-          { viewer: '已设为查看', collaborator: '已授权协作', qa: '已授权问答', full: '已授权完全权限' }[role],
+          { viewer: '已设为查看', collaborator: '已授权协作', qa: '已授权问答', dev: '已授权开发', full: '已授权完全权限' }[role],
           `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')}${
             {
               viewer: ' 只能查看这个任务',
               collaborator: ' 现在可以处理这个任务的运维审批（重跑、续跑、停止）和回答 agent 的提问',
               qa: ' 现在可以协作，并且可以自由提问：由只读的后台 agent 回答（只能查这个任务，不能执行操作）',
+              dev: ` 现在可以让后台 agent 在他自己的 git 工作树里改代码、运行命令：分支 member/<名字>，文件夹在项目旁边；命令在沙箱里运行（没有网络，看不到你的其他文件，不能提交作业）。改动提交到这个分支，由你审阅后合并${this.isLocalExec(this.workspaceExec(task)) ? '' : `。注意：${MEMBER_WS_LOCAL_ONLY}，这个任务现在用不了`}`,
               full: ' 现在在这个任务上和你一样：他的话会送进你的 pi 会话并叫醒 agent，回复发回群里',
             }[role]
           }${until === undefined ? '' : `，有效期到 ${new Date(until).toLocaleDateString('zh-CN')}`}。绑定、授权${role === 'full' ? '' : '、研究类决定、其他任务和设置'}仍然只有你能处理。`,
@@ -2195,10 +2201,12 @@ export class HubService implements WorkspaceHub {
       }
       if (t === '成员' || t === '协作者') {
         const list = ch.members?.(task) ?? [];
-        const RL: Record<string, string> = { viewer: '查看', collaborator: '协作', qa: '问答', full: '完全' };
+        const RL: Record<string, string> = { viewer: '查看', collaborator: '协作', qa: '问答', dev: '开发', full: '完全' };
         const all = ch.defaultRole?.(task);
         if (all !== undefined) say('所有人', `群里所有人：${RL[all.role] ?? all.role}${all.until === undefined ? '' : `，到 ${new Date(all.until).toLocaleDateString('zh-CN')}`}`);
         say('成员权限', list.length === 0 ? '还没有授权任何人；群里其他人都只能查看。' : list.map((m) => `· ${m.name || m.id.slice(0, 10)}（${RL[m.role] ?? m.role}${m.until === undefined ? '' : `，到 ${new Date(m.until).toLocaleDateString('zh-CN')}`}）`).join('\n'));
+        const trees = this.memberWorkspaces.list(task);
+        if (trees.length > 0) say('成员的工作树', trees.map((w) => `· ${w.name}：分支 ${w.branch}，文件夹 ${w.folder}`).join('\n') + '\n在项目里用 git diff ...<分支> 审阅，git merge <分支> 合并。');
         return;
       }
     }
@@ -2285,7 +2293,7 @@ export class HubService implements WorkspaceHub {
   async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
     const task = context.task;
     if (task === undefined || this.store.task(task) === undefined) return;
-    const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', full: '（完全权限）' };
+    const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', dev: '（开发）', full: '（完全权限）' };
     const name = context.senderName ?? `群成员 ${user.slice(0, 10)}…`;
     const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
     const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
@@ -2321,8 +2329,66 @@ export class HubService implements WorkspaceHub {
       }
       return;
     }
+    // 开发：在他自己的 git 工作树里改文件、在沙箱里运行命令（只在主人电脑上的任务）；同时转告主人，不叫醒
+    if (context.role === 'dev' && this.agent !== undefined) {
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      let mw: MemberWorkspace;
+      try {
+        mw = await this.#memberWorkspaceFor(task, user, name);
+      } catch (error) {
+        reply('暂时不能开发', error instanceof Error ? error.message : String(error), 'answer-err');
+        return;
+      }
+      try {
+        const answer = await this.agent.ask(task, t, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
+        const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
+        reply('回答', `${answer.slice(0, 3_000)}${committed === '' ? '' : `\n\n${committed}`}`, 'answer');
+      } catch (error) {
+        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
+      }
+      return;
+    }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
     reply('已转告', '已经转告任务的主人；我不会按群成员的话去执行操作。', 'status');
+  }
+
+  /** 群成员的开发工作区（ID 以 mw_ 开头；宿主的工具带着它调 hub）。 */
+  memberWorkspace(id: string): MemberWorkspace | undefined {
+    return this.memberWorkspaces.get(id);
+  }
+
+  /**
+   * 成员的工作区：第一次用时在主人电脑上建 git 工作树（<项目>-member-<slug>，分支 member/<slug>），之后复用（每次核对一遍还在）。
+   * 只支持项目在 hub 所在电脑上的任务。
+   */
+  async #memberWorkspaceFor(task: string, member: string, name: string): Promise<MemberWorkspace> {
+    const tk = this.store.task(task);
+    if (tk === undefined) throw new Error(`unknown task ${task}`);
+    const exec = this.workspaceExec(task);
+    if (!this.isLocalExec(exec)) throw new Error(MEMBER_WS_LOCAL_ONLY);
+    if (tk.project === undefined) throw new Error('这个任务没有项目文件夹，不能开发；请任务主人先设置项目文件夹');
+    const existing = this.memberWorkspaces.find(task, member);
+    let slug = existing?.branch.slice('member/'.length) ?? memberSlug(name, member);
+    if (existing === undefined && this.memberWorkspaces.slugTaken(task, member, `member/${slug}`)) slug = `${slug}-${memberSlug('', member).replace(/^m-/, '').slice(-6)}`;
+    let r: { folder: string; branch: string; gitDir: string };
+    try {
+      r = await this.callExec<{ folder: string; branch: string; gitDir: string }>(exec, 'exec.sandbox.prepare', { project: tk.project, slug });
+    } catch (error) {
+      throw new Error(`没能准备你的工作树：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (existing !== undefined) return existing;
+    return this.memberWorkspaces.create({ task, member, name, folder: r.folder, branch: r.branch, exec, gitDir: r.gitDir });
+  }
+
+  /** 每次回答之后把成员工作树里的改动提交到他的分支；返回给群里的一句说明（没有改动时为空）。 */
+  async #commitMemberWork(mw: MemberWorkspace, message: string): Promise<string> {
+    if (mw.gitDir === undefined) return '';
+    try {
+      const c = await this.callExec<{ committed: boolean; sha?: string; files?: number }>(mw.exec, 'exec.sandbox.commit', { gitDir: mw.gitDir, folder: mw.folder, branch: mw.branch, message, author: mw.name });
+      return c.committed ? `改动已提交到分支 ${mw.branch}（${c.sha ?? '?'}，${c.files ?? 0} 个文件），等任务主人审阅合并。` : '';
+    } catch (error) {
+      return `（改动没能自动提交：${error instanceof Error ? error.message : String(error)}）`;
+    }
   }
 
   /** 任务的作业（所有 exec 上 owner 是这个任务的）。 */

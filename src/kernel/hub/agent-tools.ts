@@ -17,6 +17,7 @@ import type { ApprovalRequest } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore } from './store.ts';
 import type { MessageRole } from './conversation.ts';
+import { isMemberWorkspaceId, type MemberWorkspace } from './member-workspaces.ts';
 
 export type BashMode = 'allow' | 'ask-risky' | 'ask-all' | 'deny';
 export const BASH_MODES: readonly BashMode[] = ['allow', 'ask-risky', 'ask-all', 'deny'];
@@ -38,7 +39,14 @@ export interface AgentToolsConfig {
   /** 工作区文件夹之外也允许访问的目录（绝对路径，本人在 config.json 里配置）。 */
   extraRoots?: string[];
   web?: WebConfig;
+  /** 群成员“开发”权限的沙箱：额外只读挂进去的目录（工具链、venv、uv 缓存……；绝对路径，默认没有）。 */
+  sandbox?: { readOnlyPaths?: string[] };
 }
+
+/** 成员工作区不能做的事（提交作业、批处理、交付……）的统一说明。 */
+export const MEMBER_WS_DENIED = '群成员的开发对话不能提交作业、运行批处理或交付产出；请找任务主人提交';
+/** 任务不在主人电脑上时，开发权限的说明。 */
+export const MEMBER_WS_LOCAL_ONLY = '开发权限目前只支持项目在主人电脑上的任务';
 
 export interface ToolsHub {
   readonly store: HubStore;
@@ -47,6 +55,10 @@ export interface ToolsHub {
   userPresent(task: string): boolean;
   requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> };
   say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>): unknown;
+  /** 群成员的开发工作区（member_workspaces 表；ID 以 mw_ 开头）。 */
+  memberWorkspace?(id: string): MemberWorkspace | undefined;
+  /** exec 名是否指 hub 所在的电脑（成员的沙箱只能在这里运行）。 */
+  isLocalExec?(name: string): boolean;
 }
 
 export type FsOp = 'stat' | 'read' | 'write' | 'mkdir' | 'list' | 'find' | 'grep';
@@ -124,8 +136,26 @@ export class WorkspaceTools {
     };
   }
 
-  /** 工作区文件夹与额外目录。 */
+  /** 成员工作区（task 是 mw_… 时）；不在表里、或所属任务已不在时拒绝。 */
+  member(task: string): MemberWorkspace | undefined {
+    if (!isMemberWorkspaceId(task)) return undefined;
+    const w = this.#hub.memberWorkspace?.(task);
+    if (w === undefined || this.#hub.store.task(w.task) === undefined) throw bad(`unknown member workspace ${task}`);
+    return w;
+  }
+
+  /** 工作区文件与命令所在的 exec（成员工作区记在表里）。 */
+  #execOf(task: string): string {
+    return this.member(task)?.exec ?? this.#hub.workspaceExec(task);
+  }
+
+  /** 工作区文件夹与额外目录（成员工作区只有它的工作树，没有 extraRoots）。 */
   roots(task: string): { folder: string; roots: string[]; p: typeof posix } {
+    const mw = this.member(task);
+    if (mw !== undefined) {
+      const folder = posix.resolve(mw.folder);
+      return { folder, roots: [folder], p: posix };
+    }
     const t = this.#hub.store.task(task);
     if (t === undefined) throw bad(`unknown task ${task}`);
     if (t.project === undefined) throw bad('this workspace has no folder; set one (tasks.create { project }) so the agent can work with files and commands');
@@ -151,7 +181,7 @@ export class WorkspaceTools {
   }
 
   async #exec<T>(task: string, method: string, params: Record<string, unknown>): Promise<T> {
-    const exec = this.#hub.workspaceExec(task);
+    const exec = this.#execOf(task);
     try {
       return await this.#hub.callExec<T>(exec, method, params);
     } catch (e) {
@@ -165,6 +195,7 @@ export class WorkspaceTools {
    * （更严：Windows 自带命令与 PowerShell 的规则都看），其余按 bash。
    */
   async shellOf(task: string): Promise<WorkspaceShell> {
+    if (this.member(task) !== undefined) return { kind: 'bash', label: 'bash（沙箱，无网络）' };
     const exec = this.#hub.workspaceExec(task);
     const known = this.#shells.get(exec);
     if (known !== undefined && Date.now() - known.at < SHELL_CACHE_MS) return known.shell;
@@ -200,11 +231,13 @@ export class WorkspaceTools {
     const r = this.resolve(task, typeof req['path'] === 'string' ? req['path'] : undefined);
     if (!r.ok) return r;
     const pol = this.policy();
-    if ((op === 'write' || op === 'mkdir') && pol.writes === 'deny') return { ok: false, code: 'permission_denied', message: 'writing files is turned off for the workspace agent (hub.agent.toolPolicy.writes = deny)' };
+    const mw = this.member(task);
+    if (mw !== undefined && !(this.#hub.isLocalExec?.(mw.exec) ?? false)) return { ok: false, code: 'permission_denied', message: MEMBER_WS_LOCAL_ONLY };
+    if (mw === undefined && (op === 'write' || op === 'mkdir') && pol.writes === 'deny') return { ok: false, code: 'permission_denied', message: 'writing files is turned off for the workspace agent (hub.agent.toolPolicy.writes = deny)' };
     const params: Record<string, unknown> = { path: r.path, roots: r.roots };
     for (const k of ['offset', 'length', 'data', 'encoding', 'append', 'limit', 'pattern', 'glob', 'ignoreCase', 'literal', 'context'] as const) if (req[k] !== undefined) params[k] = req[k];
     const out = await this.#exec<Record<string, unknown>>(task, `exec.agent.fs.${op}`, params);
-    if (op === 'write' && out['ok'] === true) {
+    if (op === 'write' && out['ok'] === true && mw === undefined) {
       const tool = req['tool'] === 'edit' ? 'edit' : 'write';
       // 卡片里的相对路径一律用 /（与其他卡片、产出路径一致；Windows 工作区的 win32.relative 给的是 \）
       const rel = r.path === r.folder ? '.' : inside(pathMod(r.folder), r.path, r.folder) ? pathMod(r.folder).relative(r.folder, r.path).replace(/\\/g, '/') : r.path;
@@ -224,6 +257,7 @@ export class WorkspaceTools {
       const out = await this.#hub.callExec<Record<string, unknown>>(s.exec, 'exec.agent.shell.poll', { id, waitMs: typeof req['waitMs'] === 'number' ? req['waitMs'] : 1_000 });
       if (out['done'] === true) {
         this.#sessions.delete(id);
+        if (isMemberWorkspaceId(task)) return out;
         const err = out['error'] as { code?: string } | undefined;
         const exitCode = typeof out['exitCode'] === 'number' ? out['exitCode'] : undefined;
         const state = err?.code === 'timeout' ? '超时' : err?.code === 'aborted' ? '已中止' : err !== undefined ? '没能启动' : exitCode === 0 ? '完成' : `退出码 ${exitCode ?? '?'}`;
@@ -243,6 +277,8 @@ export class WorkspaceTools {
     const command = typeof req['command'] === 'string' ? req['command'] : '';
     if (command.trim() === '') throw bad('command is required');
     if (command.length > 20_000) throw bad('command is longer than 20000 characters; put it in a script file and run that');
+    const mw = this.member(task);
+    if (mw !== undefined) return this.#memberShell(task, mw, command, req);
     const { folder, roots } = this.roots(task);
     const pol = this.policy();
     const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
@@ -292,8 +328,27 @@ export class WorkspaceTools {
     return { status: 'started', id, via, risky: verdict.risky, reasons: verdict.reasons, cwd: folder, timeoutSec, shell: shell.kind };
   }
 
+  /**
+   * 成员工作区的命令：只在 hub 所在的电脑上、在 bwrap 沙箱里（只看得见工作树，没有网络）；不走审批（破坏范围限在工作树）。
+   * exec 那边 bwrap 不可用时拒绝，不会退回到不加沙箱的 shell。
+   */
+  async #memberShell(task: string, mw: MemberWorkspace, command: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!(this.#hub.isLocalExec?.(mw.exec) ?? false)) return { status: 'denied', text: MEMBER_WS_LOCAL_ONLY };
+    const folder = posix.resolve(mw.folder);
+    const pol = this.policy();
+    const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
+    const extra = (this.#cfg().sandbox?.readOnlyPaths ?? []).filter((r) => typeof r === 'string' && posix.isAbsolute(r));
+    const readOnlyPaths = [...(mw.gitDir === undefined ? [] : [mw.gitDir]), ...extra];
+    const out = await this.#exec<Record<string, unknown>>(task, 'exec.agent.shell.start', { cwd: folder, roots: [folder], command, timeoutMs: Math.round(timeoutSec * 1000), sandbox: { root: folder, readOnlyPaths } });
+    if (out['ok'] !== true) return { status: 'failed', text: String(out['message'] ?? 'command could not start'), code: out['code'] };
+    const id = String(out['id']);
+    this.#sessions.set(id, { task, exec: mw.exec, command, via: 'sandbox', risky: false, startedAt: Date.now() });
+    return { status: 'started', id, via: 'sandbox', risky: false, reasons: [], cwd: folder, timeoutSec, shell: 'bash' };
+  }
+
   /** web_search / web_fetch（在 hub 上执行）。 */
   async web(task: string, req: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (this.member(task) !== undefined) return { ok: false, message: '群成员的开发对话不能联网（web_search / web_fetch 不可用）' };
     if (this.#hub.store.task(task) === undefined) throw bad(`unknown task ${task}`);
     const cfg = this.#cfg().web ?? {};
     try {

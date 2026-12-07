@@ -327,7 +327,7 @@ export class FeishuChannel implements Channel {
       // 协作者：只能处理自己被授权的那个任务的运维审批和提问（研究类审批本来就没有按钮）
       const task = evt.messageId === undefined ? undefined : this.#meta(evt.messageId)?.taskKey;
       const role = task === undefined ? undefined : this.#role(task, evt.operatorOpenId);
-      if (role !== 'collaborator' && role !== 'qa' && role !== 'full') {
+      if (role === undefined || RANK[role] < RANK.collaborator) {
         this.#log(`[feishu] rejected card action from ${evt.operatorOpenId} (${role ?? 'not a member'})`);
         return { toast: { type: 'error', content: role === 'viewer' ? '你只有查看权限，需要任务主人授权协作' : '只有本人可以操作' } };
       }
@@ -560,4 +560,4 @@ function tokenRef(card: Card): string {
   return card.approval?.id ?? card.question?.id ?? String(card.actions?.[0]?.value['approval'] ?? '');
 }
 
-const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, full: 3 };
+const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };

@@ -2,7 +2,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 
 export type Role = 'hub' | 'exec' | 'agent';
 
@@ -52,6 +52,8 @@ export interface AoConfig {
     notify?: { level?: 'critical' | 'important' | 'all'; whenPresent?: boolean };
     handoffGraceMinutes: number;
     channels: { console?: boolean; feishu?: Record<string, unknown> };
+    /** 群成员“开发”权限的沙箱（bwrap）：额外只读挂进去的目录（工具链、venv、uv 缓存；绝对路径，默认没有）。 */
+    sandbox?: { readOnlyPaths?: string[] };
     /** 后台 agent（D21、D30）。host 为 "self" 表示在本 daemon 内运行。 */
     agent?: {
       enabled?: boolean;
@@ -184,6 +186,11 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   if (hubRaw.notify !== undefined) cfg.hub.notify = hubRaw.notify;
   if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;
   if (hubRaw.reports !== undefined) cfg.hub.reports = hubRaw.reports;
+  if (hubRaw.sandbox !== undefined) {
+    const ro = (hubRaw.sandbox as { readOnlyPaths?: unknown }).readOnlyPaths;
+    if (ro !== undefined && (!Array.isArray(ro) || ro.some((x) => typeof x !== 'string' || !isAbsolute(expandHome(x))))) throw new Error('config.json: hub.sandbox.readOnlyPaths must be a list of absolute paths');
+    cfg.hub.sandbox = ro === undefined ? {} : { readOnlyPaths: (ro as string[]).map((x) => expandHome(x)) };
+  }
   if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;
   const agentRaw = (raw as { agent?: AoConfig['agent'] }).agent;
   if (agentRaw !== undefined) cfg.agent = agentRaw;

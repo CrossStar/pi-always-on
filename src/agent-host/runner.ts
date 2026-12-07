@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { readChunk } from '../kernel/hub/agent-duty.ts';
 import { RpcErrorCode } from '../kernel/rpc/peer.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, AttachResult, DutyHubApi } from './api.ts';
+import type { MemberAsk } from '../kernel/hub/interfaces.ts';
 import { createAgentHost, type AgentHost, type AgentHostDeps } from './host.ts';
 import { installedDurableVersion, runDoctor, type DoctorProbes } from './doctor.ts';
 import { installSnapshot, moveDatabaseAside, snapshotStorage } from './snapshot.ts';
@@ -245,9 +246,15 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     ...(host?.status() ?? {}),
   }));
   api.serve('host.ask', async (p) => {
-    const q = (p ?? {}) as { owner?: string; question?: string; guest?: string };
+    const q = (p ?? {}) as { owner?: string; question?: string; guest?: string; member?: MemberAsk };
     if (host === undefined) throw new Error(`agent host ${api.host} is not running (${state})`);
-    return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? ''), typeof q.guest === 'string' ? { guest: q.guest } : undefined) };
+    const m = q.member;
+    const member =
+      typeof m === 'object' && m !== null && typeof m.id === 'string' && typeof m.name === 'string' && typeof m.workspace?.id === 'string' && typeof m.workspace.folder === 'string' && typeof m.workspace.branch === 'string' && typeof m.workspace.exec === 'string'
+        ? m
+        : undefined;
+    const opts = member !== undefined ? { member } : typeof q.guest === 'string' ? { guest: q.guest } : undefined;
+    return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? ''), opts) };
   });
   // 交付关卡的清单检查（P3 C6）：用 agent 的模型做一次性补全
   api.serve('host.complete', async (p) => {

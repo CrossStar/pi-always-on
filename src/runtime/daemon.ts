@@ -259,7 +259,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       // 工作区 agent 的 pi 工具集（D46）：路径范围、bash 策略与 web 每次调用时读（agent.model.set 等改了 config.hub.agent 也生效）
       hubConfig.agentTools = () => {
         const a = config.hub.agent;
-        return a === undefined ? undefined : { ...(a.toolPolicy === undefined ? {} : { toolPolicy: a.toolPolicy }), ...(a.extraRoots === undefined ? {} : { extraRoots: a.extraRoots }), ...(a.web === undefined ? {} : { web: a.web }) };
+        const sandbox = config.hub.sandbox === undefined ? {} : { sandbox: config.hub.sandbox };
+        return a === undefined ? sandbox : { ...(a.toolPolicy === undefined ? {} : { toolPolicy: a.toolPolicy }), ...(a.extraRoots === undefined ? {} : { extraRoots: a.extraRoots }), ...(a.web === undefined ? {} : { web: a.web }), ...sandbox };
       };
       hubConfig.webFetch = fetchVia(() => proxySetting);
       hubConfig.webProxied = (url) => resolveProxy(url, proxySetting) !== undefined;

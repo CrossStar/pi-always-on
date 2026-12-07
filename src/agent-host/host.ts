@@ -40,7 +40,7 @@ import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '
 
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
-import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type PostAttachment, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
+import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, MEMBER_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type PostAttachment, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
 import { entryThinking, type StreamView, WsStreamer } from './stream.ts';
@@ -106,7 +106,9 @@ type OwnerRec = {
 };
 /** 工作区对话（W3）：每个任务一条持久对话；lastMessage 为已经给模型看过的最后一条 hub 对话消息 ID。 */
 type WsRec = { conversationId: number; title: string; lastMessage: number; createdAt: number };
-type OwnersState = { owners: Record<string, OwnerRec>; chat?: number; ws?: Record<string, WsRec>; guests?: Record<string, number> };
+/** 群成员“开发”对话：成员工作区 ID（mw_…）→ 对话与工作树。 */
+type MemberRec = { conversationId: number; task: string; name: string; folder: string; branch: string; exec: string };
+type OwnersState = { owners: Record<string, OwnerRec>; chat?: number; ws?: Record<string, WsRec>; guests?: Record<string, number>; members?: Record<string, MemberRec> };
 type ApprovalRec = { taskId: number; owner: string; title: string; at: number };
 type ApprovalsState = { approvals: Record<string, ApprovalRec> };
 type DailyState = { day: string; baseCost: number; wakes: Record<string, number>; runs: number; notified: string[] };
@@ -315,6 +317,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
    */
   const guestConv = new Map<number, string>();
   const guestInfo = new Map<string, { project?: string; exec: string; title: string }>();
+  /**
+   * 群成员“开发”对话：每个成员工作区一条，只有 pi 的文件与命令工具（没有 web、没有领域工具），
+   * 工具带着成员工作区 ID 调 hub（hub 只放行他的工作树，命令在沙箱里）。对话 ID → 成员工作区 ID。
+   */
+  const memberConv = new Map<number, string>();
+  const memberRecs = new Map<string, MemberRec>();
   /** 已经转达过的回答条目（同一条回答不重复说）。 */
   const repliedEntries = new Set<string>();
   const approvals = new Map<string, ApprovalRec>();
@@ -572,6 +580,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
   function wsTaskOf(api: ToolExecutionApi): string | undefined {
     return wsConv.get(Number(api.conversationId));
+  }
+
+  /** pi 文件与命令工具用：工作区对话的任务，或成员开发对话的成员工作区 ID。 */
+  function piTaskOf(api: ToolExecutionApi): string | undefined {
+    return wsConv.get(Number(api.conversationId)) ?? memberConv.get(Number(api.conversationId));
   }
 
   const CiteParam = opt(
@@ -1134,7 +1147,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   // pi 工具集（D46）：read / bash / edit / write / grep / find / ls / web_search / web_fetch，经 hub 在工作区所在的机器上执行
   const piTools = createPiTools({
     hub,
-    taskOf: wsTaskOf,
+    taskOf: piTaskOf,
     park: (api, owner, title, approvalId, context) => parkForApproval(api, owner, title, approvalId, context),
     readApproval: async (api, id, context) => {
       const state = await api.readSignal(ApprovalSignal, id, context);
@@ -1156,6 +1169,9 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
   const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
   const ChatExt = defineExtension({ name: 'ao-chat', sections: [section('ao-chat', () => CHAT_SYSTEM_PROMPT)] });
+  /** 成员开发对话的工具：pi 工具集去掉 web_search / web_fetch。 */
+  const memberTools: ToolRegistration[] = piTools.filter((t) => t.name !== 'web_search' && t.name !== 'web_fetch');
+  const MemberExt = defineExtension({ name: 'ao-member', tools: memberTools, sections: [section('ao-member', () => MEMBER_SYSTEM_PROMPT)] });
   const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => (piMode ? WORKSPACE_PI_SYSTEM_PROMPT : WORKSPACE_SYSTEM_PROMPT))] });
 
   // -------------------------------------------------------------------------------------------
@@ -1437,6 +1453,45 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       ctx,
     );
     guestConv.set(Number(conv.id), task);
+    return conv;
+  }
+
+  /** 共享群“开发”成员用的对话：每个成员工作区一条，工具锁定在他的工作树。 */
+  async function ensureMemberConversation(id: string, info: Omit<MemberRec, 'conversationId'>): Promise<Conversation> {
+    const known = memberRecs.get(id);
+    if (known !== undefined) {
+      const c = await h().conversation(known.conversationId as unknown as ConversationId, ctx);
+      if (c !== undefined) {
+        const rec = { ...info, conversationId: known.conversationId };
+        memberRecs.set(id, rec);
+        memberConv.set(rec.conversationId, id);
+        return c;
+      }
+    }
+    const choice = roleChoice('chat');
+    const rec: MemberRec = { ...info, conversationId: 0 };
+    const conv = await h().createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: parseModel(choice.model),
+          ...(thinkingOf(choice) === undefined ? {} : { thinkingLevel: thinkingOf(choice)! }),
+          extensions: [MemberExt],
+          tools: memberTools,
+          instructions: `本对话属于群成员「${info.name}」的工作树：分支 ${info.branch}，文件夹 ${info.folder}。`,
+          maxTurns: wsMaxTurns,
+        },
+        init: async (tx, cid) => {
+          rec.conversationId = Number(cid);
+          const d = await tx.doc(OwnersDoc);
+          d.members = { ...(d.members ?? {}), [id]: { ...rec } };
+        },
+      },
+      ctx,
+    );
+    rec.conversationId = Number(conv.id);
+    memberRecs.set(id, rec);
+    memberConv.set(rec.conversationId, id);
     return conv;
   }
 
@@ -1964,6 +2019,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       registry.install(ToolsExt);
       registry.install(DutyExt);
       registry.install(ChatExt);
+      registry.install(MemberExt);
       registry.install(WsExt);
       registry.install(pluginsExt);
       // 交付关卡的清单检查（P3 C6）：hub 经 host.complete 借用 agent 的模型做一次性补全
@@ -1977,6 +2033,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
           settings,
           // 工作区对话的执行环境（D46）：文件与命令经 hub 到工作区所在的机器；值班与问答对话没有
           env: async (target) => {
+            // 成员的开发对话：文件与命令经 hub 到他的工作树（hub 按成员工作区核对路径，命令在沙箱里）
+            const mid = memberConv.get(Number(target.conversationId));
+            const mrec = mid === undefined ? undefined : memberRecs.get(mid);
+            if (mid !== undefined && mrec !== undefined) return new WsExecEnv({ hub, task: mid, folder: mrec.folder, exec: mrec.exec });
             const task = wsConv.get(Number(target.conversationId));
             if (!piMode || task === undefined) return undefined;
             let place = wsPlaces.get(task);
@@ -2006,6 +2066,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         wsConv.set(rec.conversationId, task);
       }
       for (const [task, id] of Object.entries(o?.guests ?? {})) guestConv.set(id, task);
+      for (const [id, rec] of Object.entries(o?.members ?? {})) {
+        memberRecs.set(id, { ...rec });
+        memberConv.set(rec.conversationId, id);
+      }
       const a = await harness.snapshot(ApprovalsDoc, ctx);
       for (const [id, rec] of Object.entries(a?.approvals ?? {})) approvals.set(id, { ...rec });
       const d = await harness.snapshot(DailyDoc, ctx);
@@ -2030,6 +2094,17 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       if (!started) throw new Error('agent-host: not started');
       await refreshDaily();
       if (budgetExhausted()) return `（后台 agent 今日预算已用完：$${todayCost.toFixed(2)}，未调用模型）`;
+      if (opts?.member !== undefined) {
+        // 共享群里“开发”成员：在他自己的工作树里改文件、在沙箱里运行命令；独立对话
+        const m = opts.member;
+        const mconv = await ensureMemberConversation(m.workspace.id, { task: owner, name: m.name, folder: m.workspace.folder, branch: m.workspace.branch, exec: m.workspace.exec });
+        const head = `[共享群成员「${m.name}」的请求。你只代表他在工作树 ${m.workspace.folder}（分支 ${m.workspace.branch}）里工作：文件工具只能用这个文件夹里的路径，bash 在沙箱里运行（没有网络），不能提交作业；不要 git commit（系统会在回答后提交）。用中文，第一行先给一句结论。]`;
+        const msub = await mconv.submit({ type: 'input', content: `${head}\n${question}` }, ctx);
+        const mset = await msub.wait(ctx);
+        if (mset.status !== 'done' || mset.type !== 'input') return `（未回答：${mset.reason ?? mset.status}）`;
+        const mentry = await mconv.commit((tx) => tx.entry(mset.answer), ctx);
+        return assistantText(mentry);
+      }
       if (opts?.guest !== undefined) {
         // 共享群里“问答”成员的提问：只读、只限这个任务、独立对话
         const info = await hub.wsInfo(owner);

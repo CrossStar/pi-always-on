@@ -8,6 +8,8 @@ import type { AgentConn } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode } from '../kernel/rpc/peer.ts';
 import { resolveId } from '../kernel/common/ids.ts';
 import { EventTypes } from '../kernel/domain/event.ts';
+import { isMemberWorkspaceId } from '../kernel/hub/member-workspaces.ts';
+import { MEMBER_WS_DENIED } from '../kernel/hub/agent-tools.ts';
 
 const AGENT = 'agent';
 
@@ -15,6 +17,10 @@ const AGENT = 'agent';
 export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'> & Required<Pick<AgentHubApi, 'wsStream'>>;
 
 export function agentOps(hub: HubService): AgentOps {
+  // 群成员的开发工作区（mw_…）只能用 pi 的文件与命令工具（agent.wsFs / wsShell，策略在 hub.tools）；其余工作区操作一律拒绝
+  const noMember = (task: string): void => {
+    if (isMemberWorkspaceId(task)) throw new RpcError(RpcErrorCode.invalidParams, MEMBER_WS_DENIED);
+  };
   const execOf = async (jobId: string): Promise<{ exec: string; id: string }> => {
     const known = hub.store.execForJob(jobId);
     if (known !== undefined) return { exec: known, id: jobId };
@@ -99,13 +105,15 @@ export function agentOps(hub: HubService): AgentOps {
     // 工作区（W3）：风险判定在 hub.workspace
     // shell：bash 工具在工作区所在机器上实际用的 shell（Windows 上可能是 PowerShell），写进 agent 的输入
     wsInfo: async (task) => {
+      noMember(task);
       const info = hub.workspace.info(task);
       if (info.project === undefined) return info;
       const shell = await hub.tools.shellOf(task).catch(() => undefined);
       return shell === undefined || shell.guessed === true ? info : { ...info, shell: { kind: shell.kind, label: shell.label } };
     },
-    wsMessages: async ({ task, after, limit }) => hub.workspace.messages(task, after, limit),
+    wsMessages: async ({ task, after, limit }) => (noMember(task), hub.workspace.messages(task, after, limit)),
     wsSay: async ({ task, text, role, card, thinking }) => {
+      noMember(task);
       if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);
       const t = String(text ?? '').trim();
       if (t.length === 0) return;
@@ -116,6 +124,7 @@ export function agentOps(hub: HubService): AgentOps {
       hub.say(task, role === 'system' ? 'system' : 'agent', t.slice(0, 20_000), card, undefined, kept.length === 0 ? undefined : { text: kept, ...(ms === undefined ? {} : { ms }) });
     },
     wsStream: async ({ task, turn, parts, done }) => {
+      noMember(task);
       if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);
       const clean = (Array.isArray(parts) ? parts : []).slice(0, 64).flatMap((p) => {
         if (typeof p !== 'object' || p === null || !Number.isInteger(p.i) || p.i < 0 || p.i > 10_000) return [];
@@ -132,11 +141,11 @@ export function agentOps(hub: HubService): AgentOps {
       });
       hub.streamAgent({ task, turn: String(turn).slice(0, 80), parts: clean, ...(done === true ? { done: true } : {}) });
     },
-    wsFiles: async ({ task, op, path, maxChars }) => hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars),
-    wsAct: async ({ task, action, cite }) => hub.workspace.act(task, action, cite),
-    wsBatch: async ({ task, batch, maxChars }) => hub.workspace.batch(task, batch, maxChars),
-    wsArtifacts: async ({ task, id, version }) => hub.workspace.artifacts(task, id, version),
-    wsSkill: async ({ task, plugin, file }) => hub.workspace.skill(task, plugin, file),
+    wsFiles: async ({ task, op, path, maxChars }) => (noMember(task), hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars)),
+    wsAct: async ({ task, action, cite }) => (noMember(task), hub.workspace.act(task, action, cite)),
+    wsBatch: async ({ task, batch, maxChars }) => (noMember(task), hub.workspace.batch(task, batch, maxChars)),
+    wsArtifacts: async ({ task, id, version }) => (noMember(task), hub.workspace.artifacts(task, id, version)),
+    wsSkill: async ({ task, plugin, file }) => (noMember(task), hub.workspace.skill(task, plugin, file)),
     // pi 工具集（D46）：策略在 hub.tools
     wsFs: async ({ task, ...req }) => hub.tools.fs(task, req),
     wsShell: async ({ task, ...req }) => hub.tools.shell(task, req as Record<string, unknown>),

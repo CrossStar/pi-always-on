@@ -6,6 +6,7 @@ import type { AoEvent, Severity } from '../kernel/domain/event.ts';
 import type { AttachResult } from '../kernel/hub/agent-duty.ts';
 import type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
 import type { Artifact } from '../kernel/hub/artifacts.ts';
+import type { MemberAsk } from '../kernel/hub/interfaces.ts';
 
 export type { AttachResult } from '../kernel/hub/agent-duty.ts';
 export type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
@@ -190,8 +191,11 @@ export interface BackgroundAgent {
   start(): Promise<void>;
   /** 主动拉取一次（通常由 onAvailable 触发）。 */
   pump(): Promise<void>;
-  /** guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答。 */
-  ask(owner: string, question: string, opts?: { guest?: string }): Promise<string>;
+  /**
+   * guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答。
+   * member：“开发”成员；给出时用这个成员工作区独立的对话（pi 文件与命令工具，锁定在他的工作树，命令在沙箱里，没有 web）。
+   */
+  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk }): Promise<string>;
   status(): Record<string, unknown>;
   close(): Promise<void>;
 }
