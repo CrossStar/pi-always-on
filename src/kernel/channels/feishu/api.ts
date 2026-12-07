@@ -48,6 +48,8 @@ export interface MessageEvent {
   threadId: string | undefined;
   /** 被 @ 的人（不含机器人）：open_id 与名字，按出现顺序。 */
   mentions?: { openId: string; name: string }[];
+  /** 消息里 @所有人（正文里的 @_all；飞书有时不放进 mentions）。 */
+  mentionAll?: boolean;
 }
 
 export interface FeishuHandlers {
@@ -111,7 +113,7 @@ export function parseText(messageType: string, content: unknown): string | undef
     if (messageType === 'text') {
       const t = c['text'];
       // 群里 @机器人 时正文带 @_user_N 占位符，去掉
-      return typeof t === 'string' ? t.replace(/@_user_\d+/g, '').trim() : undefined;
+      return typeof t === 'string' ? t.replace(/@_user_\d+|@_all/g, '').trim() : undefined;
     }
     if (messageType === 'post') {
       // 富文本（话题里回复、带格式的消息）：{ title, content: [[{tag:'text',text}, {tag:'at'}, {tag:'a',text}], …] }，
@@ -129,7 +131,7 @@ export function parseText(messageType: string, content: unknown): string | undef
         });
         lines.push(parts.join(''));
       }
-      const text = lines.join('\n').replace(/@_user_\d+/g, '').trim();
+      const text = lines.join('\n').replace(/@_user_\d+|@_all/g, '').trim();
       return text.length > 0 ? text : undefined;
     }
     return undefined;
@@ -170,6 +172,7 @@ export function normalizeMessage(data: Loose): MessageEvent {
     mentions: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : [])
       .filter((m) => m?.mentioned_type !== 'bot' && typeof m?.id?.open_id === 'string')
       .map((m) => ({ openId: String(m.id.open_id), name: String(m.name ?? '') })),
+    mentionAll: typeof msg.content === 'string' && msg.content.includes('@_all'),
   };
 }
 

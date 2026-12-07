@@ -13,7 +13,7 @@ import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Questions, answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type AnswerEntry, type QuestionItem, type QuestionRow } from './questions.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, MemberRole, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -2148,6 +2148,25 @@ export class HubService implements WorkspaceHub {
       const revoke = /^(取消授权|撤销授权|收回授权)/.test(t);
       if (grant || revoke) {
         const people = context.mentions ?? [];
+        // @所有人（或写“所有人 / 全体成员”）：设置群里每个人的默认权限
+        const everyone = context.mentionAll === true || /所有人|全体成员|全体/.test(t);
+        if (everyone && ch.setDefaultRole !== undefined) {
+          if (revoke) {
+            ch.setDefaultRole(task, undefined);
+            say('已恢复默认', '群里所有人恢复为只能查看（单独授权过的人不受影响）。');
+            return;
+          }
+          const d = /(\d+)\s*天/.exec(t);
+          const until = d === null ? undefined : Date.now() + Number(d[1]) * 86_400_000;
+          const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /问答|提问/.test(t) ? 'qa' : /协作/.test(t) ? 'collaborator' : 'viewer';
+          ch.setDefaultRole(task, role, until);
+          const LBL: Record<MemberRole, string> = { viewer: '查看', collaborator: '协作', qa: '问答', full: '完全' };
+          say(
+            `所有人：${LBL[role]}`,
+            `群里每个人现在至少有“${LBL[role]}”权限${until === undefined ? '' : `，到 ${new Date(until).toLocaleDateString('zh-CN')}`}${role === 'full' ? '。注意：这意味着群里任何人的话都会送进你的 pi 会话并叫醒 agent' : ''}。单独授权更高权限的人不受影响；“@我 取消授权 @所有人”恢复为查看。`,
+          );
+          return;
+        }
         if (people.length === 0) {
           say('要授权谁？', '用法：@我 授权 @张三 协作（可加有效期，例如 7天）；@我 取消授权 @张三');
           return;
@@ -2159,17 +2178,27 @@ export class HubService implements WorkspaceHub {
         }
         const days = /(\d+)\s*天/.exec(t);
         const until = days === null ? undefined : Date.now() + Number(days[1]) * 86_400_000;
-        const role = /查看/.test(t.replace(/^授权/, '')) && !/协作/.test(t) ? 'viewer' : 'collaborator';
+        const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /问答|提问/.test(t) ? 'qa' : /查看/.test(t) && !/协作/.test(t) ? 'viewer' : 'collaborator';
         for (const p of people) ch.setMember(task, p.id, { id: p.id, name: p.name, role, addedAt: Date.now(), ...(until === undefined ? {} : { until }) });
         say(
-          role === 'collaborator' ? '已授权协作' : '已设为查看',
-          `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')}${role === 'collaborator' ? ' 现在可以处理这个任务的运维审批（重跑、续跑、停止）和回答 agent 的提问' : ' 只能查看这个任务'}${until === undefined ? '' : `，有效期到 ${new Date(until).toLocaleDateString('zh-CN')}`}。研究类决定、其他任务和设置仍然只有你能处理。`,
+          { viewer: '已设为查看', collaborator: '已授权协作', qa: '已授权问答', full: '已授权完全权限' }[role],
+          `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')}${
+            {
+              viewer: ' 只能查看这个任务',
+              collaborator: ' 现在可以处理这个任务的运维审批（重跑、续跑、停止）和回答 agent 的提问',
+              qa: ' 现在可以协作，并且可以自由提问：由只读的后台 agent 回答（只能查这个任务，不能执行操作）',
+              full: ' 现在在这个任务上和你一样：他的话会送进你的 pi 会话并叫醒 agent，回复发回群里',
+            }[role]
+          }${until === undefined ? '' : `，有效期到 ${new Date(until).toLocaleDateString('zh-CN')}`}。绑定、授权${role === 'full' ? '' : '、研究类决定、其他任务和设置'}仍然只有你能处理。`,
         );
         return;
       }
       if (t === '成员' || t === '协作者') {
         const list = ch.members?.(task) ?? [];
-        say('协作者', list.length === 0 ? '还没有协作者；群里其他人都只能查看。' : list.map((m) => `· ${m.name || m.id.slice(0, 10)}（${m.role === 'collaborator' ? '协作' : '查看'}${m.until === undefined ? '' : `，到 ${new Date(m.until).toLocaleDateString('zh-CN')}`}）`).join('\n'));
+        const RL: Record<string, string> = { viewer: '查看', collaborator: '协作', qa: '问答', full: '完全' };
+        const all = ch.defaultRole?.(task);
+        if (all !== undefined) say('所有人', `群里所有人：${RL[all.role] ?? all.role}${all.until === undefined ? '' : `，到 ${new Date(all.until).toLocaleDateString('zh-CN')}`}`);
+        say('成员权限', list.length === 0 ? '还没有授权任何人；群里其他人都只能查看。' : list.map((m) => `· ${m.name || m.id.slice(0, 10)}（${RL[m.role] ?? m.role}${m.until === undefined ? '' : `，到 ${new Date(m.until).toLocaleDateString('zh-CN')}`}）`).join('\n'));
         return;
       }
     }
@@ -2216,11 +2245,18 @@ export class HubService implements WorkspaceHub {
       reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
-    // 任务话题里的消息：驱动这个任务的 pi 会话在线时，直接送进那个会话并叫醒它（你在和它说话，而不是和后台 agent）
+    return this.#ownerLikeMessage(user, t, task, reply);
+  }
+
+  /**
+   * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
+   * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
+   */
+  async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string) => void, from?: string): Promise<void> {
     if (task !== undefined) {
       const driver = this.store.task(task)?.driver;
       if (driver !== undefined && this.#sessions.has(driver)) {
-        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu' }, owner: task, user });
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }) }, owner: task, user });
         reply('info', '已送到 pi', `已送到正在驱动这个任务的 pi 会话「${this.label(driver)}」，agent 会在那里处理；结果在 pi 里看。`, 'status');
         return;
       }
@@ -2229,7 +2265,7 @@ export class HubService implements WorkspaceHub {
     if (task !== undefined) this.say(task, 'user', t);
     if (this.agent !== undefined) {
       try {
-        const answer = await this.agent.ask(task ?? `channel:${user}`, t);
+        const answer = await this.agent.ask(task ?? `channel:${user}`, from === undefined ? t : `（${from} 说）${t}`);
         if (task !== undefined) this.say(task, 'agent', answer);
         reply('info', '回答', answer.slice(0, 3_000), 'answer');
       } catch (error) {
@@ -2237,7 +2273,7 @@ export class HubService implements WorkspaceHub {
       }
       return;
     }
-    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: task ?? user, user });
+    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel', ...(from === undefined ? {} : { from }) }, owner: task ?? user, user });
     if (task !== undefined) reply('info', '已留言', '这个任务的 pi 会话不在线：已放进它的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
   }
 
@@ -2249,7 +2285,9 @@ export class HubService implements WorkspaceHub {
   async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
     const task = context.task;
     if (task === undefined || this.store.task(task) === undefined) return;
-    const who = `${context.senderName ?? `群成员 ${user.slice(0, 10)}…`}${context.role === 'collaborator' ? '（协作者）' : ''}`;
+    const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', full: '（完全权限）' };
+    const name = context.senderName ?? `群成员 ${user.slice(0, 10)}…`;
+    const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
     const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
     if (t === '帮助' || t === 'help') {
       reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
@@ -2261,6 +2299,26 @@ export class HubService implements WorkspaceHub {
     }
     if (/^(日志|最近日志|log)$/i.test(t)) {
       reply('最近日志', await this.#taskLogTail(task));
+      return;
+    }
+    // 管理这个群（绑定、授权……）只属于主人
+    if (/^(绑定|解绑|取消绑定|授权|取消授权|撤销授权|收回授权|成员|协作者)/.test(t)) {
+      reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
+      return;
+    }
+    // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
+    if (context.role === 'full') {
+      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who);
+    }
+    // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
+    if (context.role === 'qa' && this.agent !== undefined) {
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      try {
+        const answer = await this.agent.ask(task, t, { guest: name });
+        reply('回答', answer.slice(0, 3_000), 'answer');
+      } catch (error) {
+        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
+      }
       return;
     }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });

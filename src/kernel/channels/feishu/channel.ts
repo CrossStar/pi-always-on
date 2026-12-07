@@ -327,7 +327,7 @@ export class FeishuChannel implements Channel {
       // 协作者：只能处理自己被授权的那个任务的运维审批和提问（研究类审批本来就没有按钮）
       const task = evt.messageId === undefined ? undefined : this.#meta(evt.messageId)?.taskKey;
       const role = task === undefined ? undefined : this.#role(task, evt.operatorOpenId);
-      if (role !== 'collaborator') {
+      if (role !== 'collaborator' && role !== 'qa' && role !== 'full') {
         this.#log(`[feishu] rejected card action from ${evt.operatorOpenId} (${role ?? 'not a member'})`);
         return { toast: { type: 'error', content: role === 'viewer' ? '你只有查看权限，需要任务主人授权协作' : '只有本人可以操作' } };
       }
@@ -408,6 +408,7 @@ export class FeishuChannel implements Channel {
     if (evt.text === undefined || evt.text.trim().length === 0) return;
     const context: MessageContext = {};
     if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));
+    if (evt.mentionAll === true) context.mentionAll = true;
     const name = this.store.get(`name:${evt.senderOpenId}`);
     if (name !== undefined) context.senderName = name;
     if (task !== undefined) context.task = task;
@@ -459,6 +460,15 @@ export class FeishuChannel implements Channel {
     return Object.values(this.#membersMap(task)).filter((m) => m.until === undefined || m.until > now);
   }
 
+  setDefaultRole(task: string, role: MemberRole | undefined, until?: number): void {
+    this.store.set(`defaultrole:${task}`, role === undefined || role === 'viewer' ? undefined : JSON.stringify({ role, ...(until === undefined ? {} : { until }) }));
+  }
+
+  defaultRole(task: string): { role: MemberRole; until?: number } | undefined {
+    const raw = this.store.get(`defaultrole:${task}`);
+    return raw === undefined ? undefined : (JSON.parse(raw) as { role: MemberRole; until?: number });
+  }
+
   #membersMap(task: string): Record<string, TaskMember> {
     const raw = this.store.get(`member:${task}`);
     return raw === undefined ? {} : (JSON.parse(raw) as Record<string, TaskMember>);
@@ -466,8 +476,13 @@ export class FeishuChannel implements Channel {
 
   /** 群成员在这个任务里的权限：协作者（未过期）或查看。 */
   #role(task: string, id: string): MemberRole {
+    const now = this.#now();
     const m = this.#membersMap(task)[id];
-    return m !== undefined && m.role === 'collaborator' && (m.until === undefined || m.until > this.#now()) ? 'collaborator' : 'viewer';
+    const own: MemberRole = m !== undefined && (m.until === undefined || m.until > now) ? m.role : 'viewer';
+    const all = this.defaultRole(task);
+    const base: MemberRole = all !== undefined && (all.until === undefined || all.until > now) ? all.role : 'viewer';
+    // 单独授权与“所有人”的默认权限取较高的一档
+    return RANK[own] >= RANK[base] ? own : base;
   }
 
   // -------------------------------------------------------------------------
@@ -544,3 +559,5 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
 function tokenRef(card: Card): string {
   return card.approval?.id ?? card.question?.id ?? String(card.actions?.[0]?.value['approval'] ?? '');
 }
+
+const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, full: 3 };

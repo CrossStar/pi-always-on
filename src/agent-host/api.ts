@@ -190,7 +190,8 @@ export interface BackgroundAgent {
   start(): Promise<void>;
   /** 主动拉取一次（通常由 onAvailable 触发）。 */
   pump(): Promise<void>;
-  ask(owner: string, question: string): Promise<string>;
+  /** guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答。 */
+  ask(owner: string, question: string, opts?: { guest?: string }): Promise<string>;
   status(): Record<string, unknown>;
   close(): Promise<void>;
 }

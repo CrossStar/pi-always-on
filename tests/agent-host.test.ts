@@ -434,3 +434,38 @@ test('project paths: relative only, no .., absolute only inside the root', () =>
   assert.throws(() => projectRelativePath('core/../../x', '/work/grpo'), /\.\./);
   assert.throws(() => projectRelativePath('~/.ssh/id_rsa', '/work/grpo'), /outside/);
 });
+
+test('guest ask (shared-group Q&A member): own conversation per task, tools locked to that task', async () => {
+  const { faux, hub, host } = setup();
+  await host.start();
+  const listedOwners: unknown[] = [];
+  const origList = hub.jobsList.bind(hub);
+  (hub as unknown as { jobsList: (p: unknown) => Promise<unknown> }).jobsList = async (p: unknown) => {
+    listedOwners.push((p as { owner?: unknown }).owner);
+    return origList();
+  };
+  let inspectById = '';
+  let guestContext = '';
+  faux.setResponses([
+    // 模型试图借 owner 参数看别的任务
+    fauxAssistantMessage(fauxToolCall('ao_inspect', { owner: 't_secret' }), toolUse),
+    // 按作业 ID 看一个不属于本任务的作业（假 hub 返回的作业没有 owner）
+    fauxAssistantMessage(fauxToolCall('ao_inspect', { id: 'j1' }), toolUse),
+    (context) => {
+      inspectById = JSON.stringify(context.messages.at(-1));
+      return fauxAssistantMessage('训练失败过一次。');
+    },
+    // 之后主人自己的提问：不应看到来宾对话的内容
+    (context) => {
+      guestContext = JSON.stringify(context);
+      return fauxAssistantMessage('好的。');
+    },
+  ]);
+  const answer = await host.ask('t_grpo', '训练怎么样了？', { guest: '张三' });
+  assert.equal(answer, '训练失败过一次。');
+  assert.deepEqual(listedOwners, ['t_grpo'], 'owner forced to the task, the model-supplied owner is ignored');
+  assert.match(inspectById, /只能查看本任务的作业/);
+  await host.ask('t_grpo', '我自己问一句');
+  assert.doesNotMatch(guestContext, /训练怎么样了|张三/, "the owner's chat does not see the guest conversation");
+  await host.close();
+});

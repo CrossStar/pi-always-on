@@ -304,3 +304,72 @@ test('session.reply: the agent\'s answer to a Feishu message is posted back to t
     await hub.close();
   }
 });
+
+test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wakes pi like the owner, @所有人 sets everyone\'s default, management stays owner-only', async () => {
+  const { FeishuChannel } = await import('../src/kernel/channels/feishu/channel.ts');
+  const { wantsWake } = await import('../src/kernel/domain/event.ts');
+  const out: string[] = [];
+  let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
+  const api = {
+    sendMessage: async (_t: string, _to: string, _m: string, content: string) => (out.push(content), `om_${out.length}`),
+    replyMessage: async (_m: string, _t: string, content: string) => (out.push(content), `om_${out.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+  };
+  const ME = 'ou_owner';
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-roles-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const asked: { owner: string; q: string; guest?: string }[] = [];
+  hub.agent = { status: () => ({}), ask: async (owner, q, opts) => (asked.push({ owner, q, ...(opts?.guest === undefined ? {} : { guest: opts.guest }) }), '只读回答') };
+  const h = hub.handlers();
+  const pi = fakePeer();
+  const msg = (sender: string, text: string, extra: Record<string, unknown> = {}) =>
+    handlers!.onMessage({ senderOpenId: sender, messageId: `m${Math.random()}`, chatId: 'oc_team', chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, ...extra });
+  const flush = async (): Promise<void> => {
+    await new Promise((r) => setImmediate(r));
+    await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
+  };
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await msg(ME, '绑定 消融');
+    await msg(ME, '授权 问答', { mentions: [{ openId: 'ou_qa', name: '李四' }] });
+    await msg(ME, '授权 完全', { mentions: [{ openId: 'ou_full', name: '王五' }] });
+    // 问答：交给后台 agent 的来宾对话
+    await msg('ou_qa', 'loss 为什么不降？');
+    await flush();
+    assert.deepEqual(asked.at(-1), { owner: t.id, q: 'loss 为什么不降？', guest: '李四' });
+    assert.ok(out.some((c) => c.includes('只读回答')));
+    // 完全：送进 pi 会话并叫醒（不是 member），带上是谁说的
+    await msg('ou_full', '把 seed3 重跑一下');
+    const ev = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
+    assert.equal(ev.payload['member'], undefined);
+    assert.equal(ev.payload['from'], '王五（完全权限）');
+    assert.equal(wantsWake(ev), true);
+    // 管理仍只属于主人
+    out.length = 0;
+    await msg('ou_full', '授权 完全', { mentions: [{ openId: 'ou_x', name: '赵六' }] });
+    await flush();
+    assert.ok(out.some((c) => c.includes('只有主人可以管理')));
+    // @所有人 问答：没单独授权的人也能提问
+    await msg(ME, '授权 问答', { mentionAll: true });
+    asked.length = 0;
+    await msg('ou_someone', '现在第几步了？');
+    await flush();
+    assert.equal(asked.at(-1)?.guest !== undefined, true);
+    // 单独授权更高的人不受影响
+    await msg('ou_full', '看一下 GPU');
+    assert.equal(hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!.payload['from'], '王五（完全权限）');
+    // 取消 @所有人：回到查看
+    await msg(ME, '取消授权', { mentionAll: true });
+    asked.length = 0;
+    await msg('ou_someone', '还在跑吗？');
+    await flush();
+    assert.equal(asked.length, 0);
+  } finally {
+    await hub.close();
+  }
+});

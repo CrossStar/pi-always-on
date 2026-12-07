@@ -377,10 +377,10 @@ export class AgentDuty {
           this.#hostStatus = { statusError: error instanceof Error ? error.message : String(error) };
         }
       },
-      ask: async (owner, question) => {
+      ask: async (owner, question, opts) => {
         const c = this.#attachedLive();
         if (c === undefined) throw new Error(`background agent host ${this.row().host ?? '(none)'} is offline`);
-        return (await c.call<{ answer: string }>('host.ask', { owner, question }, 600_000)).answer;
+        return (await c.call<{ answer: string }>('host.ask', { owner, question, ...(opts?.guest === undefined ? {} : { guest: opts.guest }) }, 600_000)).answer;
       },
       complete: async (req) => {
         const c = this.#attachedLive();

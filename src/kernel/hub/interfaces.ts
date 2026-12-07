@@ -284,9 +284,12 @@ export interface MessageContext {
   senderName?: string;
   /** 消息里 @ 到的人（不含机器人）。 */
   mentions?: { id: string; name: string }[];
+  /** 消息里 @所有人。 */
+  mentionAll?: boolean;
 }
 
-export type MemberRole = 'viewer' | 'collaborator';
+/** 查看 < 协作 < 问答 < 完全（每一档包含上一档）。 */
+export type MemberRole = 'viewer' | 'collaborator' | 'qa' | 'full';
 
 export interface TaskMember {
   id: string;
@@ -318,6 +321,9 @@ export interface Channel {
   setMember?(task: string, id: string, member: TaskMember | undefined): void;
   /** 任务的协作者。 */
   members?(task: string): TaskMember[];
+  /** 群里所有人的默认权限（“授权 @所有人 …”）；undefined 表示查看。 */
+  setDefaultRole?(task: string, role: MemberRole | undefined, until?: number): void;
+  defaultRole?(task: string): { role: MemberRole; until?: number } | undefined;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }
@@ -325,7 +331,8 @@ export interface Channel {
 /** hub 看到的后台 agent（由组装层注入；内核不依赖 agent-host）。 */
 export interface AgentPort {
   status(): Record<string, unknown>;
-  ask(owner: string, question: string): Promise<string>;
+  /** guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答（不和主人的对话混用）。 */
+  ask(owner: string, question: string, opts?: { guest?: string }): Promise<string>;
   /** 一次性补全（交付关卡的清单检查，P3 C6）：用 agent 的模型，不进任何对话。 */
   complete?(req: { system: string; user: string }): Promise<string>;
   /** 支持工作区对话（W3）：agent.post 的消息作为 kernel.agent.post 事件交给 agent 队列。 */

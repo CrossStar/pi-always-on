@@ -245,9 +245,9 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     ...(host?.status() ?? {}),
   }));
   api.serve('host.ask', async (p) => {
-    const q = (p ?? {}) as { owner?: string; question?: string };
+    const q = (p ?? {}) as { owner?: string; question?: string; guest?: string };
     if (host === undefined) throw new Error(`agent host ${api.host} is not running (${state})`);
-    return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? '')) };
+    return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? ''), typeof q.guest === 'string' ? { guest: q.guest } : undefined) };
   });
   // 交付关卡的清单检查（P3 C6）：用 agent 的模型做一次性补全
   api.serve('host.complete', async (p) => {

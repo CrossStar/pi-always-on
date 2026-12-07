@@ -106,7 +106,7 @@ type OwnerRec = {
 };
 /** 工作区对话（W3）：每个任务一条持久对话；lastMessage 为已经给模型看过的最后一条 hub 对话消息 ID。 */
 type WsRec = { conversationId: number; title: string; lastMessage: number; createdAt: number };
-type OwnersState = { owners: Record<string, OwnerRec>; chat?: number; ws?: Record<string, WsRec> };
+type OwnersState = { owners: Record<string, OwnerRec>; chat?: number; ws?: Record<string, WsRec>; guests?: Record<string, number> };
 type ApprovalRec = { taskId: number; owner: string; title: string; at: number };
 type ApprovalsState = { approvals: Record<string, ApprovalRec> };
 type DailyState = { day: string; baseCost: number; wakes: Record<string, number>; runs: number; notified: string[] };
@@ -309,6 +309,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   /** 工作区对话（W3）：任务 → 记录；对话 ID → 任务。 */
   const wsRecs = new Map<string, WsRec>();
   const wsConv = new Map<number, string>();
+  /**
+   * 来宾对话：共享群里“问答”成员的提问，每个任务一条独立对话（不和你的对话混用），
+   * 工具锁死在这个任务上（不能借 owner 参数看别的任务，按作业 ID 查看时核对归属）。对话 ID → 任务。
+   */
+  const guestConv = new Map<number, string>();
+  const guestInfo = new Map<string, { project?: string; exec: string; title: string }>();
   /** 已经转达过的回答条目（同一条回答不重复说）。 */
   const repliedEntries = new Set<string>();
   const approvals = new Map<string, ApprovalRec>();
@@ -370,6 +376,9 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   }
 
   function ownerFor(api: ToolExecutionApi, explicit: string | undefined): string | undefined {
+    // 来宾对话：只能是它的任务，忽略模型给出的 owner
+    const locked = guestConv.get(Number(api.conversationId));
+    if (locked !== undefined) return locked;
     return explicit ?? convOwner.get(Number(api.conversationId)) ?? wsConv.get(Number(api.conversationId));
   }
 
@@ -398,6 +407,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         return text(lines.length === 0 ? 'No jobs.' : lines.join('\n'));
       }
       const job = await hub.jobGet(args.id);
+      const locked = guestConv.get(Number(api.conversationId));
+      if (locked !== undefined && (job as { owner?: unknown } | undefined)?.owner !== locked) return text('只能查看本任务的作业。', true);
       const parts = [compactJson(job, 4000)];
       if (args.log === 'tail') {
         const maxBytes = Math.min(args.maxBytes ?? LOG_BYTES_DEFAULT, LOG_BYTES_MAX);
@@ -421,9 +432,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     replay: 'safe',
     async execute(args, api) {
       const owner = ownerFor(api, args.owner);
-      const rec = owner === undefined ? undefined : owners.get(owner);
+      const locked = guestConv.get(Number(api.conversationId));
+      const rec = owner === undefined ? undefined : locked !== undefined ? guestInfo.get(locked) : owners.get(owner);
       const project = rec?.project;
-      const exec = args.exec ?? rec?.exec;
+      // 来宾对话不能指定别的 exec
+      const exec = locked !== undefined ? rec?.exec : (args.exec ?? rec?.exec);
       if (project === undefined || exec === undefined) return text('本任务没有已知的项目根或执行端（exec），无法读文件。', true);
       const path = projectRelativePath(args.path, project);
       const maxBytes = Math.min(args.maxBytes ?? FILE_BYTES_DEFAULT, FILE_BYTES_MAX);
@@ -1394,6 +1407,39 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     return conv;
   }
 
+  /** 共享群“问答”成员用的只读对话：每个任务一条，只有 ao_inspect / ao_read，锁定在这个任务。 */
+  async function ensureGuestConversation(task: string): Promise<Conversation> {
+    const snap = await h().snapshot(OwnersDoc, ctx);
+    const existing = snap?.guests?.[task];
+    if (existing !== undefined) {
+      const c = await h().conversation(existing as unknown as ConversationId, ctx);
+      if (c !== undefined) {
+        guestConv.set(existing, task);
+        return c;
+      }
+    }
+    const choice = roleChoice('chat');
+    const conv = await h().createConversation(
+      {
+        ownership: { kind: 'ownerless' },
+        agent: {
+          model: parseModel(choice.model),
+          ...(thinkingOf(choice) === undefined ? {} : { thinkingLevel: thinkingOf(choice)! }),
+          extensions: [ToolsExt, ChatExt],
+          tools: chatTools,
+          maxTurns: CHAT_MAX_TURNS,
+        },
+        init: async (tx, id) => {
+          const d = await tx.doc(OwnersDoc);
+          d.guests = { ...(d.guests ?? {}), [task]: Number(id) };
+        },
+      },
+      ctx,
+    );
+    guestConv.set(Number(conv.id), task);
+    return conv;
+  }
+
   async function ensureChatConversation(): Promise<Conversation> {
     const snap = await h().snapshot(OwnersDoc, ctx);
     if (snap?.chat !== undefined) {
@@ -1959,6 +2005,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         wsRecs.set(task, { ...rec });
         wsConv.set(rec.conversationId, task);
       }
+      for (const [task, id] of Object.entries(o?.guests ?? {})) guestConv.set(id, task);
       const a = await harness.snapshot(ApprovalsDoc, ctx);
       for (const [id, rec] of Object.entries(a?.approvals ?? {})) approvals.set(id, { ...rec });
       const d = await harness.snapshot(DailyDoc, ctx);
@@ -1979,10 +2026,22 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
 
     pump,
 
-    async ask(owner, question) {
+    async ask(owner, question, opts) {
       if (!started) throw new Error('agent-host: not started');
       await refreshDaily();
       if (budgetExhausted()) return `（后台 agent 今日预算已用完：$${todayCost.toFixed(2)}，未调用模型）`;
+      if (opts?.guest !== undefined) {
+        // 共享群里“问答”成员的提问：只读、只限这个任务、独立对话
+        const info = await hub.wsInfo(owner);
+        guestInfo.set(owner, { exec: info.exec, title: info.title, ...(info.project === undefined ? {} : { project: info.project }) });
+        const gconv = await ensureGuestConversation(owner);
+        const head = `[共享群成员「${opts.guest}」的提问。你只能回答关于任务「${info.title}」的问题，只能用只读工具查看这个任务的作业、日志和项目文件；不要提及或推测其他任务、其他人的信息；不能执行任何操作，需要操作时请对方找任务主人。用中文，先给一句结论，少用内部 ID 和工具名。]`;
+        const gsub = await gconv.submit({ type: 'input', content: `${head}\n${question}` }, ctx);
+        const gset = await gsub.wait(ctx);
+        if (gset.status !== 'done' || gset.type !== 'input') return `（未回答：${gset.reason ?? gset.status}）`;
+        const gentry = await gconv.commit((tx) => tx.entry(gset.answer), ctx);
+        return assistantText(gentry);
+      }
       const conv = await ensureChatConversation();
       const rec = owners.get(owner);
       const head = `[提问来自 ${isTaskOwner(owner) ? '任务' : '会话'} ${owner}${rec === undefined ? '' : `「${rec.title}」`}]`;
