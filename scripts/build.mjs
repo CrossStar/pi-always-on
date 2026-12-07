@@ -111,6 +111,9 @@ const common = {
   logLevel: 'warning',
   banner: { js: "import { createRequire as __aoCreateRequire } from 'node:module'; const require = __aoCreateRequire(import.meta.url);" },
   define: { 'process.env.PI_AO_VERSION': JSON.stringify(pkg.version) },
+  // typebox 由 pi 宿主提供（peerDependency "*"），pi 安装插件时不会装它；daemon 的 bundle 要自带一份：
+  // 用 npm 别名 ao-typebox（同一个包）构建，子路径（typebox/schema）同样映射
+  alias: { typebox: 'ao-typebox' },
 };
 
 try {
