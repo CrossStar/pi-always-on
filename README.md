@@ -562,7 +562,7 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 /ao matrix [<id> [pause|resume]]
 /ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]
 /ao sessions · timers [all] · briefs · peers · status
-/ao notify [critical|important|all] [--present on|off] · idle <分钟>
+/ao notify [critical|important|all] [--present on|off] · idle <分钟> · restart（换成当前安装的 daemon 版本）
 /ao away [--autonomy] · back
 /ao agent [status | ask <问题> | move <机器> [--fresh]]
 /ao autonomy [status | confirm | off]
