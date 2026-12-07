@@ -37,6 +37,11 @@ test('runtimePaths finds the bundle root from runtime/ and from runtime/chunks/'
   assert.equal(p.logLibDir, join(b, 'lib'));
 });
 
+test('currentBundleSha: from src (how pi loads the extension) it reads the package dist fingerprint', async () => {
+  const { currentBundleSha } = await import('../src/runtime/paths.ts');
+  assert.equal(currentBundleSha(join(ROOT, 'src', 'runtime', 'paths.ts')), readFileSync(join(ROOT, 'dist', 'BUNDLE_SHA256'), 'utf8').trim());
+});
+
 test('a copied bundle without package.json starts as exec and runs a job (remote deploy layout)', { timeout: 60_000 }, async () => {
   // 与远端相同：<home>/runtime/<sha>/{runtime,lib,BUNDLE_SHA256}，上层目录里没有 pi-always-on 的 package.json
   const dest = join(tmp('ao-remote-'), 'runtime', 'sha');

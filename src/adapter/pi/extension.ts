@@ -488,7 +488,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
+    '/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | leave | list [all] | close [id]]\n/ao sessions';
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -721,6 +721,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             void refreshStatus();
             return;
           }
+          case 'restart': {
+            // 让 daemon 退出；客户端会自动重连并用当前安装的版本重新拉起（作业由 ao-exec 托管，不受影响）
+            const before = await c.call<{ pid?: number }>('daemon.info', {}).catch(() => ({}) as { pid?: number });
+            await c.call('daemon.shutdown', {}).catch(() => undefined);
+            ctx.ui.notify(`ao: 正在重启后台 daemon${before.pid === undefined ? '' : `（pid ${before.pid}）`}，几秒后自动重连…`, 'info');
+            return;
+          }
           case 'notify': {
             // /ao notify [critical|important|all] [--present on|off]
             const levels: Record<string, string> = { critical: 'critical', 紧急: 'critical', important: 'important', 重要: 'important', all: 'all', 全部: 'all', 异动: 'all' };
@@ -779,7 +786,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             ctx.ui.notify(commandHelp, 'info');
         }
       } catch (error) {
-        ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error');
+        const msg = error instanceof Error ? error.message : String(error);
+        // 扩展比正在运行的 daemon 新：新命令在旧 daemon 上不存在
+        ctx.ui.notify(/unknown method/i.test(msg) ? `${msg}\n后台 daemon 还是旧版本。执行 /ao restart 换成当前安装的版本（正在运行的作业不受影响）。` : msg, 'error');
       }
     },
   });

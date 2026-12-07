@@ -62,8 +62,15 @@ export function runtimePaths(from: string = fileURLToPath(import.meta.url)): Run
 
 /** 当前运行代码所属 bundle 的指纹（dist/BUNDLE_SHA256）；开发模式（tsx）下为 undefined。 */
 export function currentBundleSha(from: string = fileURLToPath(import.meta.url)): string | undefined {
-  const root = bundleRoot(dirname(from));
-  if (root === undefined) return undefined;
+  // 打包后的代码在 bundle 里；pi 加载的扩展是 src/ 下的源码，此时看同一个包里构建出的 dist/
+  let root = bundleRoot(dirname(from));
+  if (root === undefined) {
+    try {
+      root = join(packageRoot(), 'dist');
+    } catch {
+      return undefined;
+    }
+  }
   try {
     return readFileSync(join(root, 'BUNDLE_SHA256'), 'utf8').trim();
   } catch {
