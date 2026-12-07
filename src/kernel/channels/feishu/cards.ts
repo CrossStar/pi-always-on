@@ -9,7 +9,7 @@ export const MAX_BODY_LINES = 40;
 /** 正文字符上限（远低于 30KB 的请求体限制）。 */
 export const MAX_BODY_CHARS = 12_000;
 
-export type FeishuTemplate = 'orange' | 'red' | 'yellow' | 'purple' | 'green' | 'blue' | 'grey';
+export type FeishuTemplate = 'orange' | 'red' | 'yellow' | 'purple' | 'green' | 'blue' | 'grey' | 'indigo';
 
 export interface FeishuCardJson {
   schema: '2.0';
@@ -20,6 +20,7 @@ export interface FeishuCardJson {
 
 export function cardKind(card: Card): CardKind {
   if (card.kind !== undefined) return card.kind;
+  if (card.question !== undefined) return 'question';
   if (card.approval !== undefined) return card.approval.kind === 'ops' ? 'ops-approval' : 'research-approval';
   switch (card.severity) {
     case 'approval':
@@ -42,6 +43,7 @@ const TEMPLATES: Record<CardKind, FeishuTemplate> = {
   progress: 'blue',
   info: 'blue',
   status: 'grey',
+  question: 'indigo',
 };
 
 export function templateFor(card: Card): FeishuTemplate {
@@ -137,6 +139,82 @@ function detailsPanel(title: string, text: string): Record<string, unknown> {
   };
 }
 
+const Q_VIA: Record<string, string> = { feishu: '飞书', relay: '手机', terminal: '终端', 'session-closed': 'pi 会话已关闭' };
+
+/**
+ * agent 的提问：
+ * - 只有一道单选题：每个选项一个按钮，点一下就提交；
+ * - 否则：表单（单选下拉 / 多选下拉 + 可选的文字回答），一次提交全部；
+ * - 已回答 / 已失效：只显示问题和结果，不再有按钮。
+ */
+function questionElements(q: NonNullable<Card['question']>, token: string | undefined): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const withToken = (v: Record<string, unknown>): Record<string, unknown> => (token === undefined ? v : { ...v, token });
+  if (q.status !== 'open') {
+    const line =
+      q.status === 'answered'
+        ? `✓ 已在${Q_VIA[q.via ?? ''] ?? q.via ?? '其他地方'}回答`
+        : q.status === 'terminal'
+          ? '✓ 已在终端处理（回答或取消）'
+          : '提问已失效（pi 会话已关闭或提问已结束）';
+    out.push(md(`**${escapeMd(line)}**`));
+    for (const item of q.items) out.push(md(`${item.header.length > 0 ? `**${escapeMd(item.header)}**  ` : ''}${escapeMd(item.question)}`));
+    if (q.answerText !== undefined) out.push(md(`<font color='grey'>你的回答</font>\n${escapeMd(q.answerText)}`));
+    return out;
+  }
+  if (q.error !== undefined) out.push(md(`<font color='red'>上次提交没有被接受：${escapeMd(q.error)}。请重新选择。</font>`));
+  if (q.pending === true) out.push(md(`<font color='grey'>已提交，等待 pi 确认…</font>`));
+  const single = q.items.length === 1 && q.items[0]!.multiSelect !== true && q.items[0]!.options.length > 0 && q.items[0]!.options.length <= 6;
+  if (single) {
+    const item = q.items[0]!;
+    out.push(md(`${item.header.length > 0 ? `**${escapeMd(item.header)}**  ` : ''}${escapeMd(item.question)}`));
+    const desc = item.options.filter((o) => o.description.length > 0).map((o) => `· **${escapeMd(o.label)}**：${escapeMd(o.description)}`);
+    if (desc.length > 0) out.push(md(desc.join('\n')));
+    if (q.pending !== true) {
+      out.push({
+        tag: 'column_set',
+        flex_mode: 'flow',
+        horizontal_spacing: 'small',
+        columns: item.options.map((o, i) => ({
+          tag: 'column',
+          width: 'auto',
+          elements: [button(o.label.slice(0, 40), withToken({ question: q.id, answers: [{ questionIndex: 0, optionIndexes: [i] }] }), i === 0)],
+        })),
+      });
+      out.push(md(`<font color='grey'>想写自己的答案：在 pi 里回答。</font>`));
+    }
+    return out;
+  }
+  const form: Record<string, unknown>[] = [];
+  q.items.forEach((item, i) => {
+    form.push(md(`**${i + 1}. ${escapeMd(item.header.length > 0 ? `${item.header}  ` : '')}**${escapeMd(item.question)}`));
+    const desc = item.options.filter((o) => o.description.length > 0).map((o) => `· **${escapeMd(o.label)}**：${escapeMd(o.description)}`);
+    if (desc.length > 0) form.push(md(desc.join('\n')));
+    if (item.options.length > 0) {
+      form.push({
+        tag: item.multiSelect ? 'multi_select_static' : 'select_static',
+        name: `q${i}`,
+        placeholder: { tag: 'plain_text', content: item.multiSelect ? '选择（可多选）' : '选择一项' },
+        options: item.options.map((o, k) => ({ text: { tag: 'plain_text', content: o.label.slice(0, 60) }, value: String(k) })),
+        width: 'fill',
+      });
+    }
+    form.push({ tag: 'input', name: `t${i}`, placeholder: { tag: 'plain_text', content: item.options.length > 0 ? '或者写自己的答案（可选）' : '写下你的答案' }, width: 'fill' });
+  });
+  if (q.pending !== true) {
+    form.push({
+      tag: 'button',
+      name: 'submit',
+      text: { tag: 'plain_text', content: '提交回答' },
+      type: 'primary_filled',
+      form_action_type: 'submit',
+      behaviors: [{ type: 'callback', value: withToken({ question: q.id, form: true }) }],
+    });
+  }
+  out.push({ tag: 'form', name: `form_${q.id}`, elements: form });
+  return out;
+}
+
 function button(label: string, value: Record<string, unknown>, primary: boolean): Record<string, unknown> {
   return {
     tag: 'button',
@@ -169,6 +247,7 @@ export interface BuildOptions {
 
 /** 按钮是否应出现：只有运维审批、且仍待处理、且有按钮定义。 */
 export function wantsButtons(card: Card): boolean {
+  if (card.question !== undefined) return card.question.status === 'open' && card.question.pending !== true;
   return cardKind(card) === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending') && (card.actions?.length ?? 0) > 0;
 }
 
@@ -179,6 +258,10 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   const resolved = card.approval === undefined ? undefined : resolvedLine(card.approval);
   if (resolved !== undefined) elements.push(md(`**${escapeMd(resolved)}**`));
   if (card.fields !== undefined && card.fields.length > 0) elements.push(...fieldRows(card.fields));
+  if (card.question !== undefined) {
+    elements.push(...questionElements(card.question, opts.token));
+    return finish(card, elements);
+  }
   if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
   if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text));
   if (kind === 'research-approval') elements.push(md('研究类决定只能在 pi 终端中批准，飞书仅作通知。'));
@@ -197,6 +280,10 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
       })),
     });
   }
+  return finish(card, elements);
+}
+
+function finish(card: Card, elements: Record<string, unknown>[]): FeishuCardJson {
   const capped = capElements(elements);
   if (capped.length === 0) capped.push(md(' '));
   const json: FeishuCardJson = {

@@ -7,9 +7,10 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { isAbsAny, joinLike } from '../common/exec-path.ts';
 import { wantsWake, type AoEvent, EventTypes, type Severity } from '../domain/event.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../rpc/peer.ts';
-import { resolveId } from '../common/ids.ts';
+import { newId, resolveId } from '../common/ids.ts';
 import { callerLabel, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
+import { Questions, answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type AnswerEntry, type QuestionItem, type QuestionRow } from './questions.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
@@ -131,6 +132,8 @@ export class HubService implements WorkspaceHub {
   readonly #packs: HubPack[];
   readonly #channels: Channel[];
   readonly timers: Timers;
+  /** agent 的提问（rpiv ask_user_question），离开时推到渠道、在那里回答。 */
+  readonly questions: Questions;
   /** 常设授权（W2）。 */
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
@@ -176,6 +179,7 @@ export class HubService implements WorkspaceHub {
     this.extensions = new Extensions(config.extensions ?? 'all');
     this.#channels = config.channels ?? [];
     this.timers = new Timers(this.store);
+    this.questions = new Questions(this.store);
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -939,12 +943,12 @@ export class HubService implements WorkspaceHub {
    * - 在场：你在场（任务的会话在场，或桌面客户端在前台）时不推（控制台日志除外），除非 whenPresent 打开；
    * - 例外：早报 / 周报、你主动要的回复（状态、提问、测试）总是推送；审批超时提醒在场也推。
    */
-  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier } & NoticeExtra): void {
+  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier; force?: boolean } & NoticeExtra): void {
     const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
     const extra: NoticeExtra = {};
     if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
     if (m.details !== undefined) extra.details = m.details;
-    const always = userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
+    const always = m.force === true || userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
     const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
     const settings = this.notifySettings();
     const levelOk = always || TIER_RANK[tier] <= LEVEL_RANK[settings.level];
@@ -1008,6 +1012,7 @@ export class HubService implements WorkspaceHub {
       }
     }
     for (const a of this.store.dueApprovals(now)) this.#approvalTimeout(a, now);
+    this.#pushQuestions(now);
     // 使用中的授权到期：通知一次
     for (const g of this.grants.expiredInUse(now)) this.#grantEnded(g, 'expired');
     for (const t of this.timers.takeDue(now)) {
@@ -1089,6 +1094,14 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
+    if (m.dedupeKey.startsWith('question:')) {
+      const q = this.questions.get(m.dedupeKey.slice('question:'.length));
+      if (q !== undefined) {
+        card.kind = 'question';
+        card.question = this.#questionCard(q);
+      }
+      return card;
+    }
     const id = m.dedupeKey.startsWith('approval:') ? m.dedupeKey.slice('approval:'.length) : undefined;
     const a = id === undefined ? undefined : this.store.approval(id);
     if (a === undefined) return card;
@@ -1111,6 +1124,83 @@ export class HubService implements WorkspaceHub {
   }
 
   /** 审批状态变化后，原地更新各渠道上已发出的审批卡。 */
+  // -------------------------------------------------------------------------
+  // agent 的提问（rpiv-ask-user-question）：pi 扩展转来问题；你离开时推到渠道；在那里回答后经扩展发回给提问的工具
+
+  /** 还开着、还没推送过的提问：你不在场时推送；超过一天还没人回答的视为失效。 */
+  #pushQuestions(now: number): void {
+    for (const q of this.questions.listOpen()) {
+      if (now - q.createdAt > 86_400_000) {
+        if (this.questions.close(q.id, 'expired', 'timeout', undefined, now)) void this.#refreshQuestionCards(q.id);
+        continue;
+      }
+      if (q.notified) continue;
+      if (this.#ownerPresent(q.owner) && !this.notifySettings().whenPresent) continue;
+      const first = q.questions[0]!;
+      const title = `agent 在等你回答${q.questions.length > 1 ? `（${q.questions.length} 个问题）` : `：${first.header || first.question.slice(0, 30)}`}`;
+      this.notify({ severity: 'approval', title, body: q.questions.map((x) => x.question).join('\n'), dedupeKey: `question:${q.id}`, owner: q.owner, tier: 'critical' });
+      this.questions.markNotified(q.id);
+    }
+  }
+
+  /**
+   * 渠道上的回答（按钮或表单）：校验后发给提问所在的 pi 会话，由它转成 `rpiv:ask-user:answer`；
+   * pi 的结论（questions.result）回来后再更新卡片。返回给渠道的状态用于提示。
+   */
+  async answerQuestion(id: string, value: Record<string, unknown>, via: string): Promise<string> {
+    const q = this.questions.get(id);
+    if (q === undefined || q.status !== 'open') return 'question:closed';
+    let answers: AnswerEntry[];
+    if (Array.isArray(value['answers'])) answers = value['answers'] as AnswerEntry[];
+    else if (typeof value['formValue'] === 'object' && value['formValue'] !== null) answers = answersFromForm(q.questions, value['formValue'] as Record<string, unknown>);
+    else return 'question:invalid:没有收到回答';
+    const invalid = validateAnswers(q.questions, answers);
+    if (invalid !== undefined) {
+      this.questions.setError(id, invalid);
+      void this.#refreshQuestionCards(id);
+      return `question:invalid:${invalid}`;
+    }
+    if (q.session === '__sample__') {
+      this.questions.close(id, 'answered', via, answers);
+      void this.#refreshQuestionCards(id);
+      return 'question:sent';
+    }
+    const peer = this.#sessions.get(q.session)?.peer;
+    if (peer === undefined || peer.isClosed) {
+      this.questions.close(id, 'expired', 'session-closed');
+      void this.#refreshQuestionCards(id);
+      return 'question:expired';
+    }
+    const requestId = newId('qa');
+    this.questions.setPending(id, { requestId, answers, via });
+    peer.notify('question.answer', { toolCallId: q.toolCallId, requestId, answers });
+    void this.#refreshQuestionCards(id);
+    return 'question:sent';
+  }
+
+  #questionCard(q: QuestionRow): NonNullable<Card['question']> {
+    const view: NonNullable<Card['question']> = { id: q.id, status: q.status, items: q.questions };
+    if (q.via !== undefined) view.via = q.via;
+    if (q.error !== undefined) view.error = q.error;
+    if (q.pending !== undefined) view.pending = true;
+    if (q.answer !== undefined) view.answerText = summarizeAnswers(q.questions, q.answer);
+    return view;
+  }
+
+  async #refreshQuestionCards(id: string): Promise<void> {
+    for (const ch of this.#channels) {
+      if (ch.update === undefined) continue;
+      try {
+        const m = this.store.outbox('sent', ch.name).find((o) => o.dedupeKey === `question:${id}` && o.ref !== undefined);
+        if (m?.ref === undefined) continue;
+        const ref = await ch.update(m.ref, this.#cardFor(m));
+        if (typeof ref === 'string' && ref !== m.ref) this.store.markOutgoing(m.id, 'sent', ref);
+      } catch (error) {
+        this.#log(`[outbox] ${ch.name} question update failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
   async #refreshApprovalCards(id: string): Promise<void> {
     for (const ch of this.#channels) {
       if (ch.update === undefined) continue;
@@ -2016,6 +2106,7 @@ export class HubService implements WorkspaceHub {
   }
 
   async #onChannelAction(value: Record<string, unknown>, _user: string): Promise<string | undefined> {
+    if (typeof value['question'] === 'string') return this.answerQuestion(value['question'], value, String(value['via'] ?? 'feishu'));
     const id = value['approval'];
     const decision = value['decision'];
     if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
@@ -2241,6 +2332,23 @@ export class HubService implements WorkspaceHub {
     const h = new Map<string, Handler>();
     // 渠道连通性测试：向所有渠道发一条 warn（不受摘要合并影响，安静时段会推迟）
     h.set('channels.test', async (params) => {
+      if ((params as { question?: unknown } | undefined)?.question === true) {
+        // 示例问卷：会话名 __sample__，回答由 hub 直接确认（没有 pi 参与），用来检查渠道上的按钮和表单
+        const now = Date.now();
+        for (const [i, items] of [
+          [{ question: '示例：学习率用哪个？', header: '学习率', options: [{ label: '1e-5', description: '保守，收敛慢' }, { label: '3e-5', description: '默认' }, { label: '1e-4', description: '激进' }] }],
+          [
+            { question: '示例：用哪个数据集评测？', header: '数据集', options: [{ label: 'NQ', description: '' }, { label: 'HotpotQA', description: '' }] },
+            { question: '示例：跑哪些 seed？', header: 'seed', multiSelect: true, options: [{ label: '1', description: '' }, { label: '2', description: '' }, { label: '3', description: '' }] },
+          ],
+        ].entries()) {
+          const row = this.questions.open({ toolCallId: `sample_${now}_${i}`, session: '__sample__', owner: 'system', user: 'sample', questions: normalizeQuestions(items) });
+          const first = row.questions[0]!;
+          this.notify({ severity: 'approval', title: `agent 在等你回答（示例）：${first.header}`, body: '', dedupeKey: `question:${row.id}`, owner: 'system', tier: 'critical', force: true });
+          this.questions.markNotified(row.id);
+        }
+        return { channels: this.#channels.map((c) => c.name), question: true };
+      }
       if ((params as { sample?: unknown } | undefined)?.sample === true) {
         await this.#sendSamples();
         return { channels: this.#channels.map((c) => c.name), sample: true };
@@ -2255,6 +2363,42 @@ export class HubService implements WorkspaceHub {
       return { channels: this.#channels.map((c) => c.name) };
     });
     h.set('settings.get', () => this.settings());
+    // agent 的提问：pi 扩展在 rpiv 发出提问事件时调用；关闭（终端里回答或取消）；外部回答的结论
+    h.set('questions.open', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      const q = p as { toolCallId?: unknown; questions?: unknown };
+      if (typeof q.toolCallId !== 'string' || q.toolCallId.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'toolCallId is required');
+      let questions: QuestionItem[];
+      try {
+        questions = normalizeQuestions(q.questions);
+      } catch (error) {
+        throw new RpcError(RpcErrorCode.invalidParams, error instanceof Error ? error.message : String(error));
+      }
+      const row = this.questions.open({ toolCallId: q.toolCallId, session: id, owner: this.ownerFor(id), user: state.user, questions });
+      this.#pushQuestions(Date.now());
+      return { id: row.id, status: row.status };
+    });
+    h.set('questions.closed', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const row = this.questions.byToolCall(id, String((p as { toolCallId?: unknown }).toolCallId ?? ''));
+      if (row === undefined) return { ok: false };
+      // 外部回答已发出、正等结论时关闭：多半就是这个回答生效了，等 questions.result 来定
+      if (row.pending !== undefined) return { ok: true, pending: true };
+      const changed = this.questions.close(row.id, 'terminal', 'terminal');
+      if (changed) void this.#refreshQuestionCards(row.id);
+      return { ok: changed };
+    });
+    h.set('questions.result', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const r = p as { toolCallId?: unknown; requestId?: unknown; ok?: unknown; reason?: unknown; code?: unknown };
+      const row = this.questions.byToolCall(id, String(r.toolCallId ?? ''));
+      if (row === undefined || row.pending === undefined || row.pending.requestId !== r.requestId) return { ok: false };
+      if (r.ok === true) this.questions.close(row.id, 'answered', row.pending.via, row.pending.answers);
+      else if (r.code === 'not_found') this.questions.close(row.id, 'terminal', 'terminal');
+      else this.questions.setError(row.id, String(r.reason ?? r.code ?? '回答没有被接受'));
+      void this.#refreshQuestionCards(row.id);
+      return { ok: true };
+    });
     h.set('hub.info', () => ({
       host: hostname(),
       pid: process.pid,

@@ -803,6 +803,18 @@ test('P4 (D48): datasets.* (plugin-declared with seed, list / get / create / imp
   await main.call('events.unsubscribe', { subscription: sub.subscription });
 });
 
+test('questions: an agent question opened by a session, answered on a channel, delivered back as question.answer', async () => {
+  const ui = await uiClient('questions');
+  await ui.call('session.hello', { sessionId: 'ui:questions', kind: 'ui', presence: 'away', name: '提问测试' });
+  const q = (await ui.call('questions.open', { toolCallId: 'call_x', questions: [{ question: '继续吗？', header: '继续', options: [{ label: '是' }, { label: '否' }] }] })) as { id: string };
+  assert.equal(await daemon.hub!.answerQuestion(q.id, { answers: [{ questionIndex: 0, optionIndexes: [0] }] }, 'feishu'), 'question:sent');
+  const note = await ui.waitNote((x) => x.method === 'question.answer');
+  assert.equal(note.params['toolCallId'], 'call_x');
+  assert.deepEqual(await ui.call('questions.result', { toolCallId: 'call_x', requestId: note.params['requestId'], ok: true }), { ok: true });
+  assert.deepEqual(await ui.call('questions.closed', { toolCallId: 'call_x' }), { ok: false });
+  ui.close();
+});
+
 test('settings: notify level, when-present and idle minutes round-trip and persist', async () => {
   const ui = await uiClient('settings');
   const before = (await ui.call('settings.get', {})) as { notifyLevel: string; idleAwayMinutes: number };

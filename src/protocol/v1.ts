@@ -871,6 +871,17 @@ export const METHODS = {
     Type.Object({ name: Str, ssh: Str, home: Opt(Str), node: Opt(Str), makeDefault: Opt(Bool) }),
     Type.Object({ ok: Bool, saved: Bool, error: Opt(Str), default: Opt(Bool) }),
   ),
+  // agent 的提问（rpiv-ask-user-question）：pi 扩展转来问题、终端里关闭、外部回答的结论（questions.ts）
+  'questions.open': m(
+    Type.Object({ toolCallId: Str, questions: Type.Array(Type.Object({ question: Str, header: Opt(Str), multiSelect: Opt(Bool), options: Opt(Type.Array(Type.Object({ label: Str, description: Opt(Str) }))) })) }),
+    Type.Object({ id: Str, status: Str }),
+    '你离开时推到飞书等渠道；在那里回答后经 question.answer 通知发回提问的会话',
+  ),
+  'questions.closed': m(Type.Object({ toolCallId: Str }), Type.Object({ ok: Bool, pending: Opt(Bool) })),
+  'questions.result': m(
+    Type.Object({ toolCallId: Str, requestId: Str, ok: Bool, code: Opt(Str), reason: Opt(Str) }),
+    Type.Object({ ok: Bool }),
+  ),
   // 通知层级、在场时是否推送、闲置多久算离开（/ao notify、/ao idle）；set 写回 config.json 并立即生效
   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
   'settings.set': m(
@@ -911,7 +922,7 @@ export const METHODS = {
     Type.Object({ proxy: Opt(Str), target: Opt(Str) }),
     Type.Object({ ok: Bool, direct: Bool, target: Str, ms: Int, proxy: Opt(Str), error: Opt(Str), note: Opt(Str) }),
   ),
-  'channels.test': m(Type.Object({ text: Opt(Str), topic: Opt(Bool) }), Type.Object({ channels: StrList })),
+  'channels.test': m(Type.Object({ text: Opt(Str), topic: Opt(Bool), sample: Opt(Bool), question: Opt(Bool) }), Type.Object({ channels: StrList, sample: Opt(Bool), question: Opt(Bool) })),
 
   // 会话
   'session.hello': m(
@@ -1384,6 +1395,8 @@ export const NOTIFICATIONS = {
   'task.observer': Type.Object({ task: Str, title: Str, by: Str }),
   /** 同一会话在别处被打开。 */
   'session.warning': Type.Object({ message: Str }),
+  // 你在渠道上回答了 agent 的提问：提问所在的会话把它转成 rpiv:ask-user:answer
+  'question.answer': Type.Object({ toolCallId: Str, requestId: Str, answers: Type.Array(Type.Object({ questionIndex: Int, optionIndexes: Opt(Type.Array(Int)), text: Opt(Str) })) }),
   /** 以下三个只发给已 agent.hello 的宿主连接；agent.available 不带 params。 */
   'agent.available': Empty,
   'agent.approvalAnswered': Type.Object({ id: Str, status: ApprovalStatus, result: Opt(Type.Unknown()) }),

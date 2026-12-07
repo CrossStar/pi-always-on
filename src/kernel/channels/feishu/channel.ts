@@ -172,7 +172,7 @@ export class FeishuChannel implements Channel {
     if (card.taskKey !== undefined) meta.taskKey = card.taskKey;
     if (token !== undefined) {
       meta.token = token;
-      this.#putToken(token, { approval: card.approval?.id ?? String(card.actions?.[0]?.value['approval'] ?? ''), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
+      this.#putToken(token, { approval: tokenRef(card), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
     }
     this.#putMeta(id, meta);
     if (kind === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending')) this.#cards.set(id, card);
@@ -190,7 +190,10 @@ export class FeishuChannel implements Channel {
     const changedRef = (): string | undefined => (id === ref ? undefined : id);
     const resolved = card.approval !== undefined && card.approval.status !== 'pending';
     if (resolved && meta?.resolved === true) return changedRef();
-    const token = wantsButtons(card) ? (meta?.token ?? randomBytes(12).toString('base64url')) : undefined;
+    // 令牌是一次性的：上一个已被用掉（例如问卷的回答被拒绝后重新显示按钮）就换一个新的
+    const reuse = meta?.token !== undefined && this.#token(meta.token) !== undefined ? meta.token : undefined;
+    const token = wantsButtons(card) ? (reuse ?? randomBytes(12).toString('base64url')) : undefined;
+    if (token !== undefined && token !== reuse) this.#putToken(token, { approval: tokenRef(card), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
     const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
     if (meta?.hash === hash(content)) return changedRef();
 
@@ -202,7 +205,7 @@ export class FeishuChannel implements Channel {
       if (taskKey !== undefined) next.taskKey = taskKey;
       if (token !== undefined) {
         next.token = token;
-        this.#putToken(token, { approval: card.approval?.id ?? '', messageId: newId, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
+        this.#putToken(token, { approval: tokenRef(card), messageId: newId, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
       }
       if (resolved) next.resolved = true;
       this.#putMeta(newId, next);
@@ -312,7 +315,8 @@ export class FeishuChannel implements Channel {
     }
     const { token, ...value } = evt.value;
     const entry = typeof token === 'string' ? this.#token(token) : undefined;
-    if (typeof token !== 'string' || entry === undefined || entry.expiresAt < this.#now() || (entry.approval.length > 0 && entry.approval !== value['approval'])) {
+    const ref = value['approval'] ?? value['question'];
+    if (typeof token !== 'string' || entry === undefined || entry.expiresAt < this.#now() || (entry.approval.length > 0 && entry.approval !== ref)) {
       return { toast: { type: 'warning', content: '按钮已失效，请在 pi 中处理' } };
     }
     this.store.set(`token:${token}`, undefined); // 一次性
@@ -336,6 +340,10 @@ export class FeishuChannel implements Channel {
       void this.#afterAction(messageId, status);
       if (status === 'approved') return { toast: { type: 'success', content: '已同意' } };
       if (status === 'denied') return { toast: { type: 'success', content: '已拒绝' } };
+      if (status === 'question:sent') return { toast: { type: 'success', content: '已提交，pi 收到后会更新这张卡片' } };
+      if (status === 'question:closed') return { toast: { type: 'info', content: '这个问题已经回答过了' } };
+      if (status === 'question:expired') return { toast: { type: 'warning', content: 'pi 会话已关闭，提问已失效' } };
+      if (status?.startsWith('question:invalid:') === true) return { toast: { type: 'warning', content: status.slice('question:invalid:'.length) } };
       return { toast: { type: 'info', content: status === undefined ? '无法处理此按钮' : `已处理（${status}）` } };
     } catch (error) {
       this.#log(`[feishu] action failed: ${errText(error)}`);
@@ -442,4 +450,9 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
     config.rateLimitPerSecond = rate;
   }
   return new FeishuChannel(config, opts);
+}
+
+/** 按钮令牌绑定的对象：审批 ID 或问卷 ID。 */
+function tokenRef(card: Card): string {
+  return card.approval?.id ?? card.question?.id ?? String(card.actions?.[0]?.value['approval'] ?? '');
 }

@@ -1,0 +1,125 @@
+// agent 的提问（rpiv-ask-user-question）经 hub 推到飞书、在那里回答，再回到提问的 pi 会话。
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { HubService } from '../src/kernel/hub/service.ts';
+import { answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type QuestionItem } from '../src/kernel/hub/questions.ts';
+import { buildCard } from '../src/kernel/channels/feishu/cards.ts';
+import { normalizeCardAction } from '../src/kernel/channels/feishu/api.ts';
+import type { Card, Channel } from '../src/kernel/hub/interfaces.ts';
+import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
+
+const qs: QuestionItem[] = normalizeQuestions([
+  { question: '用哪个学习率？', header: '学习率', options: [{ label: '1e-5', description: '保守' }, { label: '3e-5', description: '默认' }] },
+  { question: '要跑哪些 seed？', header: 'seed', multiSelect: true, options: [{ label: '1', description: '' }, { label: '2', description: '' }, { label: '3', description: '' }] },
+]);
+
+test('answers: same strict rules as rpiv; form values map to answers; summary text', () => {
+  assert.equal(validateAnswers(qs, [{ questionIndex: 0, optionIndexes: [1] }, { questionIndex: 1, optionIndexes: [0, 2] }]), undefined);
+  assert.match(validateAnswers(qs, [{ questionIndex: 0, optionIndexes: [1] }])!, /第 2 题还没回答/);
+  assert.match(validateAnswers(qs, [{ questionIndex: 0, optionIndexes: [0, 1] }, { questionIndex: 1, optionIndexes: [0] }])!, /只能选一个/);
+  assert.match(validateAnswers(qs, [{ questionIndex: 0, optionIndexes: [5] }, { questionIndex: 1, optionIndexes: [0] }])!, /超出范围/);
+  assert.match(validateAnswers(qs, [{ questionIndex: 0, text: '  ' }, { questionIndex: 1, optionIndexes: [0] }])!, /不能为空/);
+  const form = answersFromForm(qs, { q0: '1', t0: '', q1: ['0', '2'], t1: '再加 seed 4' });
+  assert.deepEqual(form, [{ questionIndex: 0, optionIndexes: [1] }, { questionIndex: 1, optionIndexes: [0, 2], text: '再加 seed 4' }]);
+  assert.deepEqual(answersFromForm(qs, { q0: '0', t0: '2e-5', q1: ['1'] })[0], { questionIndex: 0, text: '2e-5' }, 'text wins for single-select');
+  assert.equal(summarizeAnswers(qs, form), '学习率：3e-5\nseed：1、3、“再加 seed 4”');
+});
+
+test('feishu card: one single-choice question → buttons; otherwise a form; answered → no controls', () => {
+  const one: Card = { severity: 'approval', title: 't', body: '', question: { id: 'q_1', status: 'open', items: [qs[0]!] } };
+  const j1 = JSON.stringify(buildCard(one, { token: 'TOK' }));
+  assert.match(j1, /"question":"q_1","answers":\[\{"questionIndex":0,"optionIndexes":\[1\]\}\],"token":"TOK"/);
+  assert.doesNotMatch(j1, /"tag":"form"/);
+  const many: Card = { severity: 'approval', title: 't', body: '', question: { id: 'q_2', status: 'open', items: qs } };
+  const j2 = JSON.stringify(buildCard(many, { token: 'TOK' }));
+  assert.match(j2, /"tag":"form"/);
+  assert.match(j2, /"tag":"select_static","name":"q0"/);
+  assert.match(j2, /"tag":"multi_select_static","name":"q1"/);
+  assert.match(j2, /"tag":"input","name":"t1"/);
+  assert.match(j2, /"form_action_type":"submit".*"question":"q_2","form":true,"token":"TOK"/);
+  const done: Card = { ...many, question: { id: 'q_2', status: 'answered', via: 'feishu', items: qs, answerText: '学习率：3e-5' } };
+  const j3 = JSON.stringify(buildCard(done));
+  assert.match(j3, /已在飞书回答/);
+  assert.doesNotMatch(j3, /"tag":"form"|"tag":"button"/);
+  // 飞书表单回调：form_value 传给 hub
+  const evt = normalizeCardAction({ event: { operator: { open_id: 'ou' }, action: { value: { question: 'q_2', form: true }, form_value: { q0: '1' } }, context: {} } });
+  assert.deepEqual(evt.value, { question: 'q_2', form: true, formValue: { q0: '1' } });
+});
+
+function fakePeer(): { peer: RpcPeer; notes: { method: string; params: Record<string, unknown> }[] } {
+  const notes: { method: string; params: Record<string, unknown> }[] = [];
+  const peer = { state: new Map<string, unknown>(), notify: (method: string, params?: unknown) => notes.push({ method, params: (params ?? {}) as Record<string, unknown> }), once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+  return { peer, notes };
+}
+
+test('hub: pushed when away, answered from the channel, confirmed by pi; terminal answers and invalid answers update the card', async () => {
+  const cards: Card[] = [];
+  const updates: Card[] = [];
+  let actionCb: ((v: Record<string, unknown>, u: string) => Promise<string | undefined>) | undefined;
+  const channel: Channel = {
+    name: 'feishu',
+    remote: true,
+    send: async (c) => (cards.push(c), `ref${cards.length}`),
+    update: async (_ref, c) => void updates.push(c),
+    onAction: (cb) => void (actionCb = cb),
+  };
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-q-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  const call = async (method: string, params: unknown): Promise<Record<string, unknown>> => (await h.get(method)!(params, { peer: pi.peer })) as Record<string, unknown>;
+  const flush = async (): Promise<void> => {
+    await new Promise((r) => setImmediate(r));
+    await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
+    await new Promise((r) => setImmediate(r));
+  };
+  try {
+    await call('session.hello', { sessionId: 's1', user: 'u', presence: 'present' });
+    // 在场：不推
+    const q1 = await call('questions.open', { toolCallId: 'call_1', questions: [qs[0]] });
+    await flush();
+    assert.equal(cards.length, 0);
+    // 离开后推送（审批级别，安静时段也照推）
+    await call('session.presence', { presence: 'away' });
+    await flush();
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0]!.question?.id, q1['id']);
+    assert.match(cards[0]!.title, /agent 在等你回答：学习率/);
+    // 飞书按钮：hub 把回答发给提问的会话
+    assert.equal(await actionCb!({ question: q1['id'], answers: [{ questionIndex: 0, optionIndexes: [1] }] }, 'ou'), 'question:sent');
+    const sent = pi.notes.find((n) => n.method === 'question.answer')!;
+    assert.deepEqual(sent.params['answers'], [{ questionIndex: 0, optionIndexes: [1] }]);
+    assert.equal(updates.at(-1)?.question?.pending, true);
+    // pi 确认（rpiv 的 answer-result ok）→ 卡片变为已回答
+    await call('questions.result', { toolCallId: 'call_1', requestId: sent.params['requestId'], ok: true });
+    await flush();
+    assert.equal(updates.at(-1)?.question?.status, 'answered');
+    assert.equal(updates.at(-1)?.question?.answerText, '学习率：3e-5');
+    assert.equal(await actionCb!({ question: q1['id'], answers: [{ questionIndex: 0, optionIndexes: [0] }] }, 'ou'), 'question:closed');
+
+    // 不完整的表单：拒绝并在卡片上显示原因，问卷仍然开着
+    const q2 = await call('questions.open', { toolCallId: 'call_2', questions: qs });
+    await flush();
+    assert.match(String(await actionCb!({ question: q2['id'], formValue: { q0: '0' } }, 'ou')), /^question:invalid:第 2 题还没/);
+    assert.match(updates.at(-1)?.question?.error ?? '', /第 2 题还没/);
+    // 终端里先回答了：卡片改为“已在终端处理”
+    await call('questions.closed', { toolCallId: 'call_2' });
+    await flush();
+    assert.equal(updates.at(-1)?.question?.status, 'terminal');
+
+    // rpiv 拒绝了外部回答（例如 RPC 模式）：卡片显示原因
+    const q3 = await call('questions.open', { toolCallId: 'call_3', questions: [qs[0]] });
+    await flush();
+    await actionCb!({ question: q3['id'], answers: [{ questionIndex: 0, optionIndexes: [0] }] }, 'ou');
+    const sent3 = pi.notes.filter((n) => n.method === 'question.answer').at(-1)!;
+    await call('questions.result', { toolCallId: 'call_3', requestId: sent3.params['requestId'], ok: false, code: 'unsupported_host', reason: 'RPC host' });
+    await flush();
+    assert.equal(updates.at(-1)?.question?.status, 'open');
+    assert.match(updates.at(-1)?.question?.error ?? '', /RPC host/);
+  } finally {
+    await hub.close();
+  }
+});

@@ -197,7 +197,7 @@ export interface CallerInfo {
 export type PackHandler = (params: unknown, caller: CallerInfo) => unknown;
 
 /** 卡片类型（决定飞书卡片颜色与是否带按钮，design.md §14.4）。 */
-export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' | 'info' | 'report' | 'progress' | 'status';
+export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' | 'info' | 'report' | 'progress' | 'status' | 'question';
 
 /** 通知的结构化附加内容：并排显示的字段、可折叠的详情（例如日志末尾）。 */
 export interface NoticeExtra {
@@ -249,6 +249,19 @@ export interface Card {
   fields?: { label: string; value: string }[];
   /** 可折叠的详情（例如最后几行日志）。 */
   details?: { title: string; text: string };
+  /** agent 的提问（rpiv ask_user_question）：渠道把它渲染成选项按钮或表单。 */
+  question?: {
+    id: string;
+    status: 'open' | 'answered' | 'terminal' | 'expired';
+    via?: string;
+    items: { question: string; header: string; multiSelect: boolean; options: { label: string; description: string }[] }[];
+    /** 已回答时的文字说明。 */
+    answerText?: string;
+    /** 上一次回答被拒绝的原因（问卷仍然开着）。 */
+    error?: string;
+    /** 回答已发往 pi，等待确认。 */
+    pending?: boolean;
+  };
 }
 
 export interface Channel {

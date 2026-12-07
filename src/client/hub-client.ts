@@ -110,6 +110,7 @@ export class HubClient extends EventEmitter {
       peer.onNotification('session.presence', (p) => this.emit('presence', p));
       peer.onNotification('task.observer', (p) => this.emit('observer', p));
       peer.onNotification('session.warning', (p) => this.emit('warning', p));
+      peer.onNotification('question.answer', (p) => this.emit('question-answer', p));
       peer.once('close', () => {
         if (this.#peer === peer) this.#peer = undefined;
         this.#setState('disconnected');

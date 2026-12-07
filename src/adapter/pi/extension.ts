@@ -29,6 +29,12 @@ function text(value: string): { content: { type: 'text'; text: string }[]; detai
  * 旧插件 pi-background-tasks 是否也在加载（并存期间它占用 shift+down）。
  * pi 的配置目录可由 PI_CODING_AGENT_DIR 覆盖（docs/environment-variables.md），默认 ~/.pi/agent。
  */
+/** @juicesharp/rpiv-ask-user-question 的公开事件名（rpiv:* 命名空间，名称不会改变）。 */
+const ASK_USER_PROMPT_EVENT = 'rpiv:ask-user:prompt';
+const ASK_USER_BLOCKED_EVENT = 'rpiv:ask-user:blocked';
+const ASK_USER_ANSWER_EVENT = 'rpiv:ask-user:answer';
+const ASK_USER_ANSWER_RESULT_EVENT = 'rpiv:ask-user:answer-result';
+
 export function oldPluginInstalled(agentDir: string = process.env['PI_CODING_AGENT_DIR'] ?? join(homedir(), '.pi', 'agent')): boolean {
   try {
     const settings = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')) as { packages?: unknown[] };
@@ -183,11 +189,35 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       void refreshStatus();
     });
     c.on('warning', (p: { message: string }) => ctx.ui.notify(`ao: ${p.message}`, 'warning'));
+    // 在飞书等渠道上回答了 agent 的提问：交给 rpiv-ask-user-question（先答者胜，它会关掉终端里的对话框）
+    c.on('question-answer', (p: { toolCallId: string; requestId: string; answers: unknown[] }) => {
+      (pi as { events?: { emit(channel: string, d: unknown): void } }).events?.emit(ASK_USER_ANSWER_EVENT, { toolCallId: p.toolCallId, requestId: p.requestId, answers: p.answers });
+    });
     void c.connect({ sessionId: ctx.sessionManager.getSessionId(), user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname() });
     pumpTimer = setInterval(() => void pump(), 5_000);
     pumpTimer.unref();
     statusTimer = setInterval(() => void refreshStatus(), 10_000);
     statusTimer.unref();
+  });
+
+  // agent 的提问（@juicesharp/rpiv-ask-user-question 的公开事件）：转给 hub，你离开时推到飞书等渠道。
+  // 旧版 pi 没有事件总线时跳过
+  const bus = (pi as { events?: { on(channel: string, h: (d: unknown) => void): unknown; emit(channel: string, d: unknown): void } }).events;
+  bus?.on(ASK_USER_PROMPT_EVENT, (data: unknown) => {
+    const d = (data ?? {}) as { toolCallId?: unknown; questions?: unknown };
+    if (typeof d.toolCallId !== 'string' || client?.state !== 'connected') return;
+    void client.call('questions.open', { toolCallId: d.toolCallId, questions: d.questions }).catch(() => undefined);
+  });
+  bus?.on(ASK_USER_BLOCKED_EVENT, (data: unknown) => {
+    const d = (data ?? {}) as { active?: unknown; toolCallId?: unknown };
+    if (d.active !== false || typeof d.toolCallId !== 'string' || client?.state !== 'connected') return;
+    void client.call('questions.closed', { toolCallId: d.toolCallId }).catch(() => undefined);
+  });
+  bus?.on(ASK_USER_ANSWER_RESULT_EVENT, (data: unknown) => {
+    const d = (data ?? {}) as { requestId?: unknown; toolCallId?: unknown; ok?: unknown; code?: unknown; reason?: unknown };
+    // 只回报 hub 发出的回答（requestId 以 qa_ 开头）
+    if (typeof d.requestId !== 'string' || !d.requestId.startsWith('qa_') || client?.state !== 'connected') return;
+    void client.call('questions.result', { toolCallId: d.toolCallId, requestId: d.requestId, ok: d.ok === true, code: d.code, reason: d.reason }).catch(() => undefined);
   });
 
   pi.on('session_shutdown', async () => {

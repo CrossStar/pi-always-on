@@ -121,7 +121,11 @@ export function normalizeCardAction(data: Loose): CardActionEvent {
     operatorOpenId: String(ev?.operator?.open_id ?? ''),
     messageId: str(ev?.context?.open_message_id),
     chatId: str(ev?.context?.open_chat_id),
-    value: typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {},
+    value: {
+      ...(typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}),
+      // 表单提交（问卷）：各控件的值在 action.form_value 里
+      ...(typeof ev?.action?.form_value === 'object' && ev.action.form_value !== null ? { formValue: ev.action.form_value as Record<string, unknown> } : {}),
+    },
   };
 }
 
