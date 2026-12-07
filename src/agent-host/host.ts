@@ -939,7 +939,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       if (args.url !== undefined) watch['url'] = args.url;
       if (args.tool !== undefined) watch['tool'] = args.tool;
       if (args.value !== undefined) watch['value'] = args.value;
-      for (const k of ['cell', 'column', 'key', 'latest', 'threshold'] as const) if (args[k] !== undefined) watch[k] = args[k];
+      // 只有 value 监测才带这些字段（模型常把没用到的填成 0 / 空数组）
+      if (args.value !== undefined) for (const k of ['cell', 'column', 'key', 'latest', 'threshold'] as const) if (args[k] !== undefined) watch[k] = args[k];
       if (args.every !== undefined) watch['every'] = args.every;
       return act(api, { kind: 'trigger.create', title: args.title, say: args.say, watch }, undefined);
     },

@@ -414,7 +414,9 @@ test('threshold trigger (value watch): a price column keyed by device, latest by
     writeFileSync(join(project, '价格库', '价格.csv'), `设备,规格,单价,日期\n风机,6MW,${p},2025-01-01\n风机,6MW,1600,2024-06-01\n塔筒,,9000,2025-01-01\n`);
   write(1650);
   assert.throws(() => hub.triggers.create(task, { title: 'x', watch: { value: '价格库/*.csv', threshold: 0.05 }, say: 'y' }, 'agent'), /需要 cell.*或 column/);
-  assert.throws(() => hub.triggers.create(task, { title: 'x', watch: { glob: '价格库/*', column: '单价' }, say: 'y' }, 'agent'), /只用于 value/);
+  // 文件监测带上 value 专用字段（严格函数调用的默认值）：忽略这些字段，照常建文件监测
+  const fileTrig = hub.triggers.create(task, { title: '文件监测', watch: { glob: '作业/*.docx', column: '', threshold: 0, key: [] }, say: 'y' }, 'agent');
+  assert.deepEqual(fileTrig.watch, { glob: '作业/*.docx' });
   const t = hub.triggers.create(task, { title: '设备价格', watch: { value: '价格库/*.csv', column: '单价', key: ['设备', '规格'], latest: '日期', threshold: 5 }, say: '按新价格重算' }, 'agent');
   assert.equal(t.kind, 'value');
   assert.equal((t.watch as { threshold: number }).threshold, 0.05, '5 means 5%');

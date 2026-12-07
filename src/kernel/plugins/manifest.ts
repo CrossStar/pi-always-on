@@ -46,10 +46,7 @@ export function parseWatch(w: unknown, toolProblem: (tool: string) => string | u
   const given = (k: string): boolean => w[k] !== undefined && w[k] !== null && w[k] !== '' && !(Array.isArray(w[k]) && (w[k] as unknown[]).length === 0);
   const kinds = (['glob', 'file', 'tool', 'url', 'value'] as const).filter((k) => given(k));
   if (kinds.length !== 1) return '必须恰好有 glob（或 file）、tool、url、value 之一';
-  if (kinds[0] !== 'value') {
-    const stray = VALUE_KEYS.filter((k) => given(k));
-    if (stray.length > 0) return `${stray.join('、')} 只用于 value（数值阈值监测）`;
-  }
+  // 不是 value 监测时，cell / column / threshold 等只属于 value 的字段直接忽略：严格函数调用会把它们填成 0、false 之类的默认值
   const every = w['every'] === '' || w['every'] === null ? undefined : w['every'];
   if (every !== undefined && (typeof every !== 'string' || !EVERY.test(every.trim()))) return 'every 必须形如 30m、1h、1d';
   const ev = typeof every === 'string' ? { every: every.trim() } : {};
