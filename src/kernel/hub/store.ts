@@ -680,8 +680,8 @@ export class HubStore {
 
   outbox(status: Outgoing['status'], channel?: string): Outgoing[] {
     const rows = channel === undefined
-      ? this.db.prepare('SELECT * FROM outbox WHERE status = ? ORDER BY created_at').all(status)
-      : this.db.prepare('SELECT * FROM outbox WHERE status = ? AND channel = ? ORDER BY created_at').all(status, channel);
+      ? this.db.prepare('SELECT * FROM outbox WHERE status = ? ORDER BY created_at, rowid').all(status)
+      : this.db.prepare('SELECT * FROM outbox WHERE status = ? AND channel = ? ORDER BY created_at, rowid').all(status, channel);
     return (rows as Row[]).map((r) => ({
       id: s(r['id']),
       channel: s(r['channel']),
