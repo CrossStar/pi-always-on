@@ -114,8 +114,8 @@ try {
   strip(nm);
   log('prune', `types / maps / readmes: ${filesGone.toLocaleString()} files −${mb(bytesGone)} (${dur(Date.now() - t)})`);
 
-  // 必需的运行时依赖都在
-  const need = ['typebox', '@earendil-works/pi-durable', '@earendil-works/pi-ai', '@earendil-works/pi-schema', '@earendil-works/chord'];
+  // 必需的运行时依赖都在（typebox 已经由 build.mjs 经别名 ao-typebox 打进 dist，运行时不再需要单独的包）
+  const need = ['@earendil-works/pi-durable', '@earendil-works/pi-ai', '@earendil-works/pi-schema', '@earendil-works/chord'];
   const missing = need.filter((n) => !existsSync(join(nm, ...n.split('/'), 'package.json')));
   if (missing.length > 0) throw new Error(`missing runtime packages: ${missing.join(', ')}`);
   const total = size(dest);
