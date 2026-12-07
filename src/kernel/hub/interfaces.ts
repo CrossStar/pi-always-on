@@ -268,6 +268,18 @@ export interface Card {
   };
 }
 
+/** 渠道收到的消息的上下文。 */
+export interface MessageContext {
+  /** 消息属于哪个任务（任务话题，或绑定了任务的群）。 */
+  task?: string;
+  /** 回复到这条消息所在的话题。 */
+  replyTo?: string;
+  /** 消息所在的群（渠道自己的 ID）。 */
+  chat?: string;
+  /** 发送人不是你，而是绑定群里的成员：只能查看，不能操作。 */
+  member?: boolean;
+}
+
 export interface Channel {
   readonly name: string;
   /** 远程渠道（飞书、手机推送）。目前仅作标记：在场时所有渠道（控制台日志除外）都不推送。 */
@@ -278,7 +290,13 @@ export interface Channel {
   /** 卡片按钮回调与用户消息。 */
   onAction?(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void;
   /** context.task：消息发在某个任务的话题里（渠道支持话题时）。 */
-  onMessage?(cb: (user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>): void;
+  onMessage?(cb: (user: string, text: string, context?: MessageContext) => Promise<void>): void;
+  /** 把任务绑定到渠道里的一个群（共享给群成员查看）；chat 为渠道自己的群 ID。 */
+  bindChat?(task: string, chat: string): void;
+  /** 解除绑定，返回原来的群。 */
+  unbindChat?(task: string): string | undefined;
+  /** 任务绑定的群（没有则 undefined）。绑定了群的任务，通知在你在场时也照常发到群里。 */
+  boundChat?(task: string): string | undefined;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

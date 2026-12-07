@@ -6,7 +6,7 @@
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { Card, CardKind, Channel } from '../../hub/interfaces.ts';
+import type { Card, CardKind, Channel, MessageContext } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
 import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, wantsButtons } from './cards.ts';
@@ -102,7 +102,7 @@ export class FeishuChannel implements Channel {
   readonly #seenMessages = new Set<string>();
   #nextSlot = 0;
   #actionCb: ((value: Record<string, unknown>, user: string) => Promise<string | undefined>) | undefined;
-  #messageCb: ((user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>) | undefined;
+  #messageCb: ((user: string, text: string, context?: MessageContext) => Promise<void>) | undefined;
 
   constructor(config: FeishuConfig, opts: FeishuChannelOptions = {}) {
     if (config.userOpenId.length === 0) throw new Error('feishu: userOpenId is required');
@@ -137,7 +137,7 @@ export class FeishuChannel implements Channel {
     this.#actionCb = cb;
   }
 
-  onMessage(cb: (user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>): void {
+  onMessage(cb: (user: string, text: string, context?: MessageContext) => Promise<void>): void {
     this.#messageCb = cb;
   }
 
@@ -247,6 +247,9 @@ export class FeishuChannel implements Channel {
 
   /** 投递到话题（taskKey）或话题外。 */
   async #deliver(taskKey: string | undefined, content: string): Promise<string> {
+    // 绑定了群的任务：直接发到那个群（群里只有这一个任务，不再开话题）
+    const shared = taskKey === undefined ? undefined : this.store.get(`taskchat:${taskKey}`);
+    if (shared !== undefined) return this.#sendTo('chat_id', shared, content);
     const mode = this.#topicMode();
     if (taskKey === undefined || mode === 'off') return this.#sendTo('open_id', this.config.userOpenId, content);
     const key = `topic:${taskKey}`;
@@ -377,24 +380,53 @@ export class FeishuChannel implements Channel {
   }
 
   async handleMessage(evt: MessageEvent): Promise<void> {
-    if (!this.#allowed.has(evt.senderOpenId)) {
+    const owner = this.#allowed.has(evt.senderOpenId);
+    const boundTask = evt.chatType === 'group' ? this.store.get(`chattask:${evt.chatId}`) : undefined;
+    // 不是你：只有在绑定了任务的群里才处理（群成员对这个任务有查看权限）
+    if (!owner && boundTask === undefined) {
       // 打印 open_id 和 chat_id，供首次配置时抄写（见 docs/feishu.md）
       this.#log(`[feishu] ignored message from non-whitelisted ${evt.senderOpenId} (chat_type=${evt.chatType} chat_id=${evt.chatId})`);
       return;
     }
-    if (evt.chatType === 'group' && evt.chatId !== this.config.groupChatId) this.#log(`[feishu] message in group chat_id=${evt.chatId} (not the configured groupChatId)`);
+    if (owner && evt.chatType === 'group' && evt.chatId !== this.config.groupChatId && boundTask === undefined) this.#log(`[feishu] message in group chat_id=${evt.chatId} (not the configured groupChatId; say "绑定 <任务>" here to share a task with this group)`);
     if (this.#seenMessages.has(evt.messageId)) return; // 重推去重
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
-    const task = evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`);
+    const task = boundTask ?? (evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`));
     // 每条消息记一行：排查“发了没反应”时能看出卡在哪一步
-    this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}: ${evt.text === undefined ? 'no text, ignored' : `${evt.text.length} chars`}`);
+    this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}${owner ? '' : ` from member ${evt.senderOpenId.slice(0, 12)}`}: ${evt.text === undefined ? 'no text, ignored' : `${evt.text.length} chars`}`);
     if (evt.text === undefined || evt.text.trim().length === 0) return;
-    // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
-    const context: { task?: string; replyTo?: string } = {};
+    const context: MessageContext = {};
     if (task !== undefined) context.task = task;
+    // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
     else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
-    await this.#messageCb?.(evt.senderOpenId, evt.text, Object.keys(context).length === 0 ? undefined : context);
+    if (evt.chatType === 'group') context.chat = evt.chatId;
+    if (!owner) context.member = true;
+    await this.#messageCb?.(evt.senderOpenId, evt.text, context);
+  }
+
+  // 任务绑定的群（共享）：chattask:<群> → 任务，taskchat:<任务> → 群
+  bindChat(task: string, chat: string): void {
+    const prevChat = this.store.get(`taskchat:${task}`);
+    if (prevChat !== undefined) this.store.set(`chattask:${prevChat}`, undefined);
+    const prevTask = this.store.get(`chattask:${chat}`);
+    if (prevTask !== undefined) this.store.set(`taskchat:${prevTask}`, undefined);
+    this.store.set(`chattask:${chat}`, task);
+    this.store.set(`taskchat:${task}`, chat);
+    this.#log(`[feishu] task ${task} bound to chat ${chat}`);
+  }
+
+  unbindChat(task: string): string | undefined {
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined) return undefined;
+    this.store.set(`taskchat:${task}`, undefined);
+    this.store.set(`chattask:${chat}`, undefined);
+    this.#log(`[feishu] task ${task} unbound from chat ${chat}`);
+    return chat;
+  }
+
+  boundChat(task: string): string | undefined {
+    return this.store.get(`taskchat:${task}`);
   }
 
   // -------------------------------------------------------------------------

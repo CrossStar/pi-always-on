@@ -65,10 +65,12 @@ export function wantsWake(event: Pick<AoEvent, 'type' | 'severity' | 'payload'>)
     case EventTypes.jobTerminal:
       // 定时命令（ao_timer command）成功结束只记录，不叫醒；失败照常叫醒
       return !(event.payload['timer'] !== undefined && event.payload['state'] === 'completed');
+    case EventTypes.userMessage:
+      // 绑定群里别人的留言：进收件箱，但不叫醒 agent（不能让别人间接指挥你的 pi）
+      return event.payload['member'] !== true;
     case EventTypes.matrixDone:
     case EventTypes.timerDue:
     case EventTypes.approvalAnswer:
-    case EventTypes.userMessage:
     case EventTypes.agentPost:
       return true;
     case EventTypes.jobAlert:

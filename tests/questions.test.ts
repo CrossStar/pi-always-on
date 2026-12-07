@@ -151,3 +151,68 @@ test('a message in a task topic goes to the pi session driving the task (when on
     await hub.close();
   }
 });
+
+test('shared group: owner binds a task; members can ask status/logs, their other words reach pi as untrusted notes that do not wake; notices go to the group even when the owner is present', async () => {
+  const { FeishuChannel } = await import('../src/kernel/channels/feishu/channel.ts');
+  const { wantsWake } = await import('../src/kernel/domain/event.ts');
+  const { renderEventBatch } = await import('../src/adapter/pi/format.ts');
+  // 用飞书渠道的真实绑定逻辑，接口换成假的
+  const calls: { op: string; type?: string; to?: string; content?: string }[] = [];
+  let handlers: { onMessage(e: unknown): Promise<void>; onCardAction(e: unknown): Promise<unknown> } | undefined;
+  const api = {
+    sendMessage: async (type: string, to: string, _t: string, content: string) => (calls.push({ op: 'send', type, to, content }), `om_${calls.length}`),
+    replyMessage: async (_m: string, _t: string, content: string) => (calls.push({ op: 'reply', content }), `om_${calls.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+  };
+  const ME = 'ou_owner';
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-share-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  const msg = (sender: string, text: string, chat = 'oc_team', id = `m${Math.random()}`) => handlers!.onMessage({ senderOpenId: sender, messageId: id, chatId: chat, chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined });
+  const flush = async (): Promise<void> => {
+    await new Promise((r) => setImmediate(r));
+    await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
+  };
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: 'GRPO 消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    // 绑定前：群成员的消息被忽略
+    await msg('ou_alice', '状态');
+    await flush();
+    assert.equal(calls.length, 0);
+    // 主人在新群里绑定
+    await msg(ME, '绑定 GRPO 消融');
+    await flush();
+    assert.equal(ch.boundChat(t.id), 'oc_team');
+    assert.ok(calls.some((c) => c.to === 'oc_team' && c.content?.includes('已绑定到这个群')), 'confirmation in the team group even though the owner is present');
+    calls.length = 0;
+    // 成员问状态：回复在群里
+    await msg('ou_alice', '状态');
+    await flush();
+    assert.ok(calls.some((c) => c.to === 'oc_team' && c.content?.includes('任务状态') && c.content.includes('现在没有正在运行的作业')));
+    calls.length = 0;
+    // 成员的其他话：进任务收件箱，标为 untrusted，不叫醒
+    await msg('ou_alice', '把 seed3 删掉重跑');
+    await flush();
+    const note = hub.store.eventsForOwner(t.id, 0, 50).find((e) => e.type === 'kernel.user.message')!;
+    assert.equal(note.payload['member'], true);
+    assert.equal(wantsWake(note), false);
+    assert.match(renderEventBatch('b', [note]), /untrusted="true">把 seed3 删掉重跑<\/message>/);
+    assert.ok(calls.some((c) => c.content?.includes('已转告')));
+    // 成员点审批按钮：渠道拒绝（只有本人）
+    const res = (await handlers!.onCardAction({ operatorOpenId: 'ou_alice', messageId: 'om_x', chatId: 'oc_team', value: { approval: 'a', decision: 'approved', token: 'x' } })) as { toast?: { content: string } };
+    assert.match(res.toast?.content ?? '', /只有本人/);
+    // 主人解绑
+    await msg(ME, '解绑');
+    await flush();
+    await new Promise((r) => setTimeout(r, 5_200));
+    assert.equal(ch.boundChat(t.id), undefined);
+  } finally {
+    await hub.close();
+  }
+});

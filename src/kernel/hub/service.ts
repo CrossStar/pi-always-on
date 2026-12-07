@@ -13,7 +13,7 @@ import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Questions, answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type AnswerEntry, type QuestionItem, type QuestionRow } from './questions.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -290,7 +290,7 @@ export class HubService implements WorkspaceHub {
     for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open, config.execKinds?.[name] ?? (name === config.localExec ? 'local' : 'ssh'));
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
-      ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context));
+      ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context, ch));
     }
   }
 
@@ -961,7 +961,9 @@ export class HubService implements WorkspaceHub {
     const present = !bypassPresence && this.#ownerPresent(m.owner);
     for (const ch of this.#channels) {
       if (ch.name !== 'console' && !levelOk) continue;
-      if (ch.name !== 'console' && present) continue;
+      // 绑定了群的任务：群是共享给别人的，你在场时也照常发到群里
+      const shared = isTaskId(m.owner) && ch.boundChat?.(m.owner) !== undefined;
+      if (ch.name !== 'console' && present && !shared) continue;
       this.store.enqueueOutgoing({ channel: ch.name, severity: m.severity, title, body: m.body, dedupeKey: m.dedupeKey, owner: m.owner, ...(Object.keys(extra).length > 0 ? { extra } : {}) });
     }
   }
@@ -2120,8 +2122,29 @@ export class HubService implements WorkspaceHub {
     return a.status;
   }
 
-  async #onChannelMessage(user: string, text: string, context?: { task?: string; replyTo?: string }): Promise<void> {
+  async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
+    if (context?.member === true) return this.#onMemberMessage(user, t, context);
+    // 你在一个群里说“绑定 <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“解绑”撤销
+    const bindM = /^绑定\s*(.+)$/.exec(t);
+    if (bindM !== null && context?.chat !== undefined && ch?.bindChat !== undefined) {
+      const raw = bindM[1]!.trim();
+      const tid = resolveId(raw, this.store.tasks('active').map((x) => x.id)) ?? this.store.tasks('active').find((x) => x.title === raw)?.id;
+      if (tid === undefined) {
+        this.notify({ severity: 'info', title: '没找到这个任务', body: `没有名为或 ID 为「${raw}」的进行中任务。可以在 pi 里用 /ao task list all 查看。`, dedupeKey: `status:bind:${Date.now()}`, owner: 'system', ...(context.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
+        return;
+      }
+      ch.bindChat(tid, context.chat);
+      this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员可以 @我 问：状态、日志；其他话会转告任务的主人。审批和提问只有主人能处理。主人发“@我 解绑”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
+      return;
+    }
+    if ((t === '解绑' || t === '取消绑定') && context?.task !== undefined && ch?.unbindChat !== undefined && ch.boundChat?.(context.task) !== undefined) {
+      const task = context.task;
+      this.notify({ severity: 'info', title: '已解除绑定', body: '这个群不再收到这个任务的通知，群成员也不能再查询它。', dedupeKey: `status:unbind:${Date.now()}`, owner: task });
+      // 先把这条确认发到群里，再解绑
+      setTimeout(() => ch.unbindChat?.(task), 5_000).unref();
+      return;
+    }
     // 话题里的消息属于该任务：回答发回同一话题，提问带上任务上下文（agent 按任务分对话）
     const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
     const owner = task ?? 'system';
@@ -2181,6 +2204,87 @@ export class HubService implements WorkspaceHub {
     }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel' }, owner: task ?? user, user });
     if (task !== undefined) reply('info', '已留言', '这个任务的 pi 会话不在线：已放进它的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
+  }
+
+  /**
+   * 绑定群里的成员（不是你）：只能查看这个任务。
+   * - 状态 / 进度：正在运行和最近结束的作业；日志：最近一个作业的日志末尾；帮助；
+   * - 其他话：作为“群成员留言”转给任务（进 pi 会话，但不叫醒 agent，也不会被当作你的指令），并回复已转告。
+   */
+  async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
+    const task = context.task;
+    if (task === undefined || this.store.task(task) === undefined) return;
+    const who = `群成员 ${user.slice(0, 10)}…`;
+    const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
+    if (t === '帮助' || t === 'help') {
+      reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
+      return;
+    }
+    if (/^(状态|进度|现在.{0,6}(状态|进度)|.{0,6}跑到哪)/.test(t)) {
+      reply('任务状态', await this.#taskStatusText(task));
+      return;
+    }
+    if (/^(日志|最近日志|log)$/i.test(t)) {
+      reply('最近日志', await this.#taskLogTail(task));
+      return;
+    }
+    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+    reply('已转告', '已经转告任务的主人；我不会按群成员的话去执行操作。', 'status');
+  }
+
+  /** 任务的作业（所有 exec 上 owner 是这个任务的）。 */
+  async #taskJobs(task: string): Promise<{ id: string; name: string; state: string; exec: string; startedAt?: number; createdAt: number; endedAt?: number; failure?: string; category?: string }[]> {
+    const out: { id: string; name: string; state: string; exec: string; startedAt?: number; createdAt: number; endedAt?: number; failure?: string; category?: string }[] = [];
+    for (const exec of this.links.keys()) {
+      try {
+        const jobs = await this.callExec<{ id: string; name: string; state: string; owner: string; startedAt?: number; createdAt: number; endedAt?: number; failure?: string; category?: string }[]>(exec, 'exec.jobs', { limit: 300 });
+        for (const j of jobs) if (j.owner === task) out.push({ ...j, exec });
+      } catch {
+        // 机器离线：跳过
+      }
+    }
+    return out;
+  }
+
+  async #taskStatusText(task: string): Promise<string> {
+    const tk = this.store.task(task)!;
+    const jobs = await this.#taskJobs(task);
+    const now = Date.now();
+    const dur = (ms: number): string => {
+      const m = Math.max(0, Math.round(ms / 60_000));
+      return m < 60 ? `${m} 分钟` : m < 2_880 ? `${Math.floor(m / 60)} 小时${m % 60 > 0 ? ` ${m % 60} 分` : ''}` : `${Math.floor(m / 1_440)} 天`;
+    };
+    const STATE: Record<string, string> = { running: '运行中', admitting: '提交中', completed: '✓ 完成', failed: '✗ 失败', lost: '? 失联', killed: '■ 已停止' };
+    const running = jobs.filter((j) => j.state === 'running' || j.state === 'admitting');
+    const ended = jobs.filter((j) => j.endedAt !== undefined).sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0)).slice(0, 6);
+    const lines = [`**${tk.title}**`];
+    lines.push(running.length === 0 ? '现在没有正在运行的作业。' : `**正在运行（${running.length}）**`);
+    for (const j of running.slice(0, 8)) lines.push(`· ${j.name} · 已运行 ${dur(now - (j.startedAt ?? j.createdAt))} · ${j.exec}`);
+    if (ended.length > 0) {
+      lines.push('**最近结束**');
+      for (const j of ended) lines.push(`· ${STATE[j.state] ?? j.state} ${j.name} · ${dur(now - (j.endedAt ?? now))}前`);
+    }
+    const approvals = this.store.approvals('pending').filter((a) => a.owner === task).length;
+    if (approvals > 0) lines.push(`有 ${approvals} 项待主人审批。`);
+    return lines.join('\n');
+  }
+
+  async #taskLogTail(task: string): Promise<string> {
+    const jobs = await this.#taskJobs(task);
+    const pick = jobs.find((j) => j.state === 'running') ?? jobs.filter((j) => j.endedAt !== undefined).sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0))[0];
+    if (pick === undefined) return '这个任务还没有作业。';
+    try {
+      const r = await this.callExec<{ text?: string; source?: string }>(pick.exec, 'exec.logs', { id: pick.id, maxBytes: 16_384 });
+      const lines = String(r.text ?? '')
+        .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        .split('\n')
+        .map((l) => l.split('\r').filter((x) => x.length > 0).at(-1) ?? '')
+        .filter((l) => l.trim().length > 0)
+        .slice(-20);
+      return `${pick.name}（${r.source ?? 'stdout'}，最后 ${lines.length} 行）\n\`\`\`\n${lines.join('\n').replace(/\`\`\`/g, "'''")}\n\`\`\``;
+    } catch (error) {
+      return `读不到 ${pick.name} 的日志：${error instanceof Error ? error.message : String(error)}`;
+    }
   }
 
   #ctx(): PackContext {
