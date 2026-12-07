@@ -379,3 +379,25 @@ test('hub integration: ops approval card has buttons, click answers it and the c
     await hub.close();
   }
 });
+
+test('rich-text (post) messages are read; own group topics carry replyTo; replies go into that thread', async () => {
+  const { parseText } = await import('../src/kernel/channels/feishu/api.ts');
+  const post = JSON.stringify({ title: '', content: [[{ tag: 'at', user_id: '@_user_1' }, { tag: 'text', text: ' 现在训练' }, { tag: 'text', text: '到哪了？' }], [{ tag: 'a', text: '链接', href: 'x' }]] });
+  assert.equal(parseText('post', post), '现在训练到哪了？\n链接');
+  assert.equal(parseText('post', JSON.stringify({ zh_cn: { title: '标题', content: [[{ tag: 'text', text: '正文' }]] } })), '标题\n正文');
+  assert.equal(parseText('image', '{}'), undefined);
+
+  const { api, ch, logs } = setup({ topics: 'group', groupChatId: 'oc_group' });
+  const got: { text: string; ctx: unknown }[] = [];
+  ch.onMessage(async (_u, text, context) => void got.push({ text, ctx: context }));
+  await ch.start();
+  await api.message({ senderOpenId: ME, messageId: 'om_root', chatId: 'oc_group', chatType: 'group', messageType: 'post', text: '我开的讨论', rootId: undefined, threadId: undefined });
+  await api.message({ senderOpenId: ME, messageId: 'om_img', chatId: 'oc_group', chatType: 'group', messageType: 'image', text: undefined, rootId: 'om_root', threadId: 't' });
+  assert.deepEqual(got, [{ text: '我开的讨论', ctx: { replyTo: 'om_root' } }]);
+  assert.ok(logs.some((l) => /message image in group thread: no text, ignored/.test(l)));
+  // hub 的回复带 replyTo：作为话题回复发出
+  await ch.send({ severity: 'info', title: '回答', body: 'x', replyTo: 'om_root' });
+  const reply = api.of('reply').at(-1)!;
+  assert.equal(reply.root, 'om_root');
+  assert.equal(reply.inThread, true);
+});

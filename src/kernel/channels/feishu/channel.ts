@@ -102,7 +102,7 @@ export class FeishuChannel implements Channel {
   readonly #seenMessages = new Set<string>();
   #nextSlot = 0;
   #actionCb: ((value: Record<string, unknown>, user: string) => Promise<string | undefined>) | undefined;
-  #messageCb: ((user: string, text: string, context?: { task?: string }) => Promise<void>) | undefined;
+  #messageCb: ((user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>) | undefined;
 
   constructor(config: FeishuConfig, opts: FeishuChannelOptions = {}) {
     if (config.userOpenId.length === 0) throw new Error('feishu: userOpenId is required');
@@ -137,7 +137,7 @@ export class FeishuChannel implements Channel {
     this.#actionCb = cb;
   }
 
-  onMessage(cb: (user: string, text: string, context?: { task?: string }) => Promise<void>): void {
+  onMessage(cb: (user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>): void {
     this.#messageCb = cb;
   }
 
@@ -167,7 +167,16 @@ export class FeishuChannel implements Channel {
     const kind = cardKind(card);
     const token = wantsButtons(card) ? randomBytes(12).toString('base64url') : undefined;
     const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
-    const id = await this.#deliver(card.taskKey, content);
+    // 回复到指定的话题（你在话题群里自己开的话题）；失败时退回正常投递
+    let id: string;
+    if (card.replyTo !== undefined) {
+      try {
+        id = await this.#call(() => this.api.replyMessage(card.replyTo!, 'interactive', content, true));
+      } catch (error) {
+        this.#log(`[feishu] reply in thread failed, sending normally: ${errText(error)}`);
+        id = await this.#deliver(card.taskKey, content);
+      }
+    } else id = await this.#deliver(card.taskKey, content);
     const meta: MsgMeta = { sentAt: this.#now(), hash: hash(content) };
     if (card.taskKey !== undefined) meta.taskKey = card.taskKey;
     if (token !== undefined) {
@@ -377,9 +386,15 @@ export class FeishuChannel implements Channel {
     if (this.#seenMessages.has(evt.messageId)) return; // 重推去重
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
-    if (evt.text === undefined || evt.text.trim().length === 0) return;
     const task = evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`);
-    await this.#messageCb?.(evt.senderOpenId, evt.text, task === undefined ? undefined : { task });
+    // 每条消息记一行：排查“发了没反应”时能看出卡在哪一步
+    this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}: ${evt.text === undefined ? 'no text, ignored' : `${evt.text.length} chars`}`);
+    if (evt.text === undefined || evt.text.trim().length === 0) return;
+    // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
+    const context: { task?: string; replyTo?: string } = {};
+    if (task !== undefined) context.task = task;
+    else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
+    await this.#messageCb?.(evt.senderOpenId, evt.text, Object.keys(context).length === 0 ? undefined : context);
   }
 
   // -------------------------------------------------------------------------

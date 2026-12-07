@@ -102,12 +102,35 @@ async function call(fn: () => Promise<Loose>): Promise<Loose> {
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
 
-function parseText(messageType: string, content: unknown): string | undefined {
-  if (messageType !== 'text' || typeof content !== 'string') return undefined;
+export function parseText(messageType: string, content: unknown): string | undefined {
+  if (typeof content !== 'string') return undefined;
   try {
-    const t: unknown = (JSON.parse(content) as Record<string, unknown>)['text'];
-    // 群里 @机器人 时正文带 @_user_N 占位符，去掉
-    return typeof t === 'string' ? t.replace(/@_user_\d+/g, '').trim() : undefined;
+    const c = JSON.parse(content) as Record<string, unknown>;
+    if (messageType === 'text') {
+      const t = c['text'];
+      // 群里 @机器人 时正文带 @_user_N 占位符，去掉
+      return typeof t === 'string' ? t.replace(/@_user_\d+/g, '').trim() : undefined;
+    }
+    if (messageType === 'post') {
+      // 富文本（话题里回复、带格式的消息）：{ title, content: [[{tag:'text',text}, {tag:'at'}, {tag:'a',text}], …] }，
+      // 有时外面还包一层语言（zh_cn / en_us）
+      const body = (Array.isArray(c['content']) ? c : (Object.values(c).find((v) => typeof v === 'object' && v !== null && Array.isArray((v as Record<string, unknown>)['content'])) as Record<string, unknown> | undefined)) ?? {};
+      const lines: string[] = [];
+      if (typeof body['title'] === 'string' && body['title'].trim().length > 0) lines.push(body['title'].trim());
+      for (const para of (body['content'] as unknown[] | undefined) ?? []) {
+        if (!Array.isArray(para)) continue;
+        const parts = para.map((el) => {
+          const e = (el ?? {}) as Record<string, unknown>;
+          if (e['tag'] === 'text' || e['tag'] === 'a' || e['tag'] === 'code_block') return String(e['text'] ?? '');
+          if (e['tag'] === 'md') return String(e['text'] ?? '');
+          return ''; // at、img、emotion 等不计入正文
+        });
+        lines.push(parts.join(''));
+      }
+      const text = lines.join('\n').replace(/@_user_\d+/g, '').trim();
+      return text.length > 0 ? text : undefined;
+    }
+    return undefined;
   } catch {
     return undefined;
   }

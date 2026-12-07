@@ -31,5 +31,5 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - name: test
-        run: npx tsx --test --test-concurrency=4 "tests/**/*.test.ts"
+        run: npx tsx --test --test-concurrency=4 --import ./tests/support/tmp.ts "tests/**/*.test.ts"
         shell: bash

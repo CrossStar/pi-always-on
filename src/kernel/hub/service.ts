@@ -952,6 +952,7 @@ export class HubService implements WorkspaceHub {
     const extra: NoticeExtra = {};
     if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
     if (m.details !== undefined) extra.details = m.details;
+    if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
     const always = m.force === true || userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
     const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
     const settings = this.notifySettings();
@@ -1096,6 +1097,7 @@ export class HubService implements WorkspaceHub {
     const card: Card = { severity: m.severity, title: m.title, body: m.body };
     if (m.extra?.fields !== undefined) card.fields = m.extra.fields;
     if (m.extra?.details !== undefined) card.details = m.extra.details;
+    if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     if (m.dedupeKey.startsWith('question:')) {
@@ -2118,13 +2120,13 @@ export class HubService implements WorkspaceHub {
     return a.status;
   }
 
-  async #onChannelMessage(user: string, text: string, context?: { task?: string }): Promise<void> {
+  async #onChannelMessage(user: string, text: string, context?: { task?: string; replyTo?: string }): Promise<void> {
     const t = text.trim();
     // 话题里的消息属于该任务：回答发回同一话题，提问带上任务上下文（agent 按任务分对话）
     const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
     const owner = task ?? 'system';
     const reply = (severity: Severity, title: string, body: string, key: string): void =>
-      this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner });
+      this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
     if (t === '帮助' || t === 'help') {
       reply('info', '可用指令', ['状态：待审批与进行中的任务（在任务话题里发送则只看该任务）', '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）', '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理'].join('\n'), 'status');
       return;

@@ -203,6 +203,8 @@ export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' |
 export interface NoticeExtra {
   fields?: { label: string; value: string }[];
   details?: { title: string; text: string };
+  /** 渠道里要回复到的消息（例如你在飞书话题群里自己开的话题的根消息）。 */
+  replyTo?: string;
 }
 
 /**
@@ -249,6 +251,8 @@ export interface Card {
   fields?: { label: string; value: string }[];
   /** 可折叠的详情（例如最后几行日志）。 */
   details?: { title: string; text: string };
+  /** 回复到渠道里的这条消息（话题里），而不是另发一条。 */
+  replyTo?: string;
   /** agent 的提问（rpiv ask_user_question）：渠道把它渲染成选项按钮或表单。 */
   question?: {
     id: string;
@@ -274,7 +278,7 @@ export interface Channel {
   /** 卡片按钮回调与用户消息。 */
   onAction?(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void;
   /** context.task：消息发在某个任务的话题里（渠道支持话题时）。 */
-  onMessage?(cb: (user: string, text: string, context?: { task?: string }) => Promise<void>): void;
+  onMessage?(cb: (user: string, text: string, context?: { task?: string; replyTo?: string }) => Promise<void>): void;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

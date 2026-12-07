@@ -183,6 +183,14 @@ export interface Classification {
 }
 
 const INFRA_STATES = new Set(['NODE_FAIL', 'PREEMPTED', 'BOOT_FAIL']);
+/** 文件系统、网络、节点通信类错误：与代码无关，可以原样重跑（例如 BeeGFS 的 Errno 70）。 */
+const INFRA_TEXT = [
+  /Communication error on send|\[Errno 70\]/i,
+  /Stale file handle|\[Errno 116\]/i,
+  /Transport endpoint is not connected|\[Errno 107\]/i,
+  /NCCL[^\n]{0,80}(Watchdog caught collective operation timeout|unhandled system error|remote process exited)/i,
+  /slurm_load_jobs error: Socket timed out/i,
+];
 const RESOURCE_STATES = new Set(['OUT_OF_MEMORY', 'OUT_OF_ME', 'TIMEOUT', 'DEADLINE']);
 const RESOURCE_TEXT = [/CUDA out of memory/i, /OutOfMemoryError/, /No space left on device/i, /Killed\s*$/, /oom-kill/i, /DUE TO TIME LIMIT/i];
 const NUMERIC_TEXT = [/\bloss\b[^\n]{0,40}\bnan\b/i, /\bnan\b[^\n]{0,20}\bloss\b/i, /\binf\b[^\n]{0,20}(loss|grad)/i];
@@ -203,7 +211,7 @@ export function classifyFailure(input: ClassifyInput): Classification {
     return { failure: 'infra', evidence: `sacct State=${input.schedulerState}` };
   }
   if (input.verdict === 'allocation_gone_without_exit') return { failure: 'infra', evidence: 'allocation ended without exit record' };
-  const infraText = firstMatch(input.logTail, extra('infra'));
+  const infraText = firstMatch(input.logTail, [...INFRA_TEXT, ...extra('infra')]);
   if (infraText !== undefined) return { failure: 'infra', evidence: infraText };
   if (input.schedulerState !== undefined && RESOURCE_STATES.has(input.schedulerState)) {
     return { failure: 'resource', evidence: `sacct State=${input.schedulerState}` };

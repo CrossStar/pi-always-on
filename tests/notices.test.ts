@@ -160,3 +160,10 @@ test('hub: one gate for every notice — tier vs level, presence for remote chan
     await hub.close();
   }
 });
+
+test('filesystem / network errors (BeeGFS Errno 70 …) are infrastructure failures, not code errors', async () => {
+  const { classifyFailure } = await import('../src/packs/research/domain/job.ts');
+  const r = classifyFailure({ verdict: 'consistent', logTail: ['Traceback (most recent call last):', 'OSError: [Errno 70] Communication error on send'], nonfiniteMetric: false, exitCode: 1 } as never);
+  assert.equal(r.failure, 'infra');
+  assert.match(r.evidence, /Errno 70/);
+});
