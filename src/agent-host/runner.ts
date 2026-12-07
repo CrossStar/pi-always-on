@@ -295,8 +295,21 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
   api.serve('host.reconfigure', (p) =>
     serial(async () => {
       const cfg = (p as { config?: Record<string, unknown> } | undefined)?.config;
-      if (host === undefined || cfg === undefined) {
-        if (cfg !== undefined) lastConfig = cfg;
+      if (cfg === undefined) return;
+      if (host === undefined) {
+        lastConfig = cfg;
+        // 启动时没有模型 → 宿主没起来（attach failed）。现在有配置了：直接接班启动，否则用户的消息永远没人回
+        // tryAttach 自己走 serial 队列：这里不能等它（会排在本任务之后，互相等待），放到队列后面执行
+        if (state !== 'checkpointed') {
+          queueMicrotask(() => {
+            void tryAttach()
+              .then(() => host !== undefined && log('[agent] host started with the new configuration'))
+              .catch((e: unknown) => {
+                lastError = errText(e);
+                log(`[agent] attach after reconfigure failed: ${lastError}`);
+              });
+          });
+        }
         return;
       }
       await stopHost();
