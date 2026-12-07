@@ -43,6 +43,7 @@ import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, Dut
 import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type PostAttachment, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
 import { WsExecEnv } from './exec-env.ts';
 import { createPiTools } from './pi-tools.ts';
+import { entryThinking, type StreamView, WsStreamer } from './stream.ts';
 import { assertLocalDisk, defaultFsTypeProbe, type FsTypeProbe } from './fs-check.ts';
 import { registerCustomProviders } from './providers.ts';
 import { withFetch } from './net.ts';
@@ -1471,8 +1472,60 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     return current;
   }
 
+  // -------------------------------------------------------------------------------------------
+  // 实时片段（思考、回答文字、工具步骤 → agent.wsStream）：每个正在运行的工作区对话一个视图监视
+
+  const streams = new Map<number, { s: WsStreamer; refs: number; stop: () => Promise<unknown> }>();
+  /** hub 不支持 agent.wsStream（旧版本）时关掉，不再尝试。 */
+  let streamOff = false;
+
+  async function openStream(task: string, conv: Conversation): Promise<WsStreamer | undefined> {
+    const send = hub.wsStream;
+    if (streamOff || send === undefined) return undefined;
+    const key = Number(conv.id);
+    const known = streams.get(key);
+    if (known !== undefined) {
+      known.refs++;
+      return known.s;
+    }
+    const s = new WsStreamer({
+      task,
+      send: (p) => send.call(hub, p),
+      now,
+      onError: (e) => {
+        if ((e as { code?: unknown }).code === -32601) {
+          streamOff = true;
+          return true;
+        }
+        return false;
+      },
+    });
+    const rec = { s, refs: 1, stop: async (): Promise<unknown> => undefined };
+    streams.set(key, rec);
+    try {
+      const w = await conv.watch(ctx, { min: 1, max: 40 });
+      s.feed(w.value as unknown as StreamView);
+      w.start(async (call) => {
+        if (call.kind === 'value') s.feed(call.value as unknown as StreamView);
+      });
+      rec.stop = () => w.stop();
+    } catch (e) {
+      if (!closed) noteError(e);
+    }
+    return s;
+  }
+
+  function closeStream(conv: Conversation): void {
+    const key = Number(conv.id);
+    const rec = streams.get(key);
+    if (rec === undefined || --rec.refs > 0) return;
+    streams.delete(key);
+    rec.s.close();
+    void rec.stop().catch(() => undefined);
+  }
+
   /** 工作区对话的一轮结束：把回答记进 hub 的任务对话（经 agent.message 推给界面与手机）。 */
-  async function deliverReply(task: string, conv: Conversation, subId: SubmissionId, settled: SettledSubmissionRecord): Promise<void> {
+  async function deliverReply(task: string, conv: Conversation, subId: SubmissionId, settled: SettledSubmissionRecord, stream?: WsStreamer): Promise<void> {
     let rec: SubmissionRecord = settled;
     if (settled.status !== 'done' || settled.type !== 'input') {
       // 回退模型续上的一轮：原输入可能已经被回答
@@ -1487,7 +1540,12 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       repliedEntries.add(key);
       const entry = await conv.commit((tx) => tx.entry(answerId), ctx);
       const answer = assistantText(entry);
-      if (answer.length > 0) await hub.wsSay({ task, text: answer });
+      // 思考文字：这一轮实时收集的（含工具调用前的几次生成）；没有时用回答条目自身的
+      if (stream !== undefined) await stream.seen(Number(answerId), 1_000);
+      const live = stream?.thinking();
+      const own = entryThinking(entry);
+      const thinking = live !== undefined && live.text.length >= own.length ? live : own.length > 0 ? { text: own } : undefined;
+      if (answer.length > 0) await hub.wsSay({ task, text: answer, ...(thinking === undefined ? {} : { thinking }) });
       return;
     }
     if (rec.status === 'unanswered' && !(rec.reason === 'aborted' && closed)) {
@@ -1501,11 +1559,17 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       const sub = await h().submission(subId, ctx);
       if (sub === undefined) return;
       if (runTimeoutMs > 0) armTimer(runTimeoutMs, () => void checkTimeout(owner, conv, subId));
-      let settled = await sub.wait(ctx);
-      if (settled.status === 'unanswered' && (settled.reason === 'model_error' || settled.reason === 'no_model')) {
-        settled = await tryFallback(owner, conv, settled, role);
+      const stream = opts.ws === undefined ? undefined : await openStream(opts.ws, conv).catch(() => undefined);
+      let settled: SettledSubmissionRecord;
+      try {
+        settled = await sub.wait(ctx);
+        if (settled.status === 'unanswered' && (settled.reason === 'model_error' || settled.reason === 'no_model')) {
+          settled = await tryFallback(owner, conv, settled, role);
+        }
+        if (opts.ws !== undefined) await deliverReply(opts.ws, conv, subId, settled, stream).catch((e: unknown) => noteError(e));
+      } finally {
+        if (stream !== undefined) closeStream(conv);
       }
-      if (opts.ws !== undefined) await deliverReply(opts.ws, conv, subId, settled).catch((e: unknown) => noteError(e));
       if (settled.status === 'done') {
         counters.runsDone++;
         consecutiveFailures = 0;
@@ -1976,6 +2040,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       closed = true;
       for (const t of timers) clearTimeout(t);
       timers.clear();
+      for (const r of streams.values()) {
+        r.s.close();
+        void r.stop().catch(() => undefined);
+      }
+      streams.clear();
       const hs = harness;
       // 先关 harness（运行中的任务停在检查点，下次启动续跑），再取消宿主自己的等待。
       if (hs !== undefined) await hs.close(BACKGROUND_CONTEXT);

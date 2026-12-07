@@ -22,6 +22,31 @@ export interface ApprovalAnswer {
   result?: unknown;
 }
 
+/** 一轮回答的思考文字（推理模型的 reasoning 摘要 / thinking 块）与大致耗时。 */
+export interface WsThinking {
+  text: string;
+  ms?: number;
+}
+
+/**
+ * 实时片段（agent.wsStream → agent.stream）：一轮（turn）里按顺序的若干段，i 是段的序号。
+ * delta 追加到该段的文字；title 是工具步骤的说明（整体替换）；reset 表示从这一段起重来（模型重试）。
+ * done 表示这一轮结束（最终回答经 agent.message 到达）。
+ */
+export interface WsStreamPart {
+  i: number;
+  kind: 'thinking' | 'text' | 'tool';
+  delta?: string;
+  title?: string;
+  reset?: boolean;
+}
+export interface WsStreamParams {
+  task: string;
+  turn: string;
+  parts: WsStreamPart[];
+  done?: boolean;
+}
+
 export interface AgentHubApi {
   /** 认领交给 agent 的事件（hub 已按任务路由）。 */
   claim(limit: number): Promise<AgentClaim>;
@@ -55,8 +80,10 @@ export interface AgentHubApi {
   wsInfo(task: string): Promise<WorkspaceInfo>;
   /** 对话里 after 之后的消息（正序）。 */
   wsMessages(params: { task: string; after?: number; limit?: number }): Promise<WorkspaceMessage[]>;
-  /** 在对话里说一句（agent 的回答，或系统说明）；经 agent.message 推给界面与手机。 */
-  wsSay(params: { task: string; text: string; role?: 'agent' | 'system'; card?: Record<string, unknown> }): Promise<void>;
+  /** 在对话里说一句（agent 的回答，或系统说明）；经 agent.message 推给界面与手机。thinking：这一轮的思考文字（推理模型），随回答存下。 */
+  wsSay(params: { task: string; text: string; role?: 'agent' | 'system'; card?: Record<string, unknown>; thinking?: WsThinking }): Promise<void>;
+  /** 正在进行的一轮的实时片段（思考、回答、工具步骤）；经 agent.stream 推给正在看的界面，不存。旧 hub 没有时可省略。 */
+  wsStream?(params: WsStreamParams): Promise<void>;
   /** 列目录 / 读文字（限工作区文件夹，或用户在对话里给过的绝对路径）。 */
   wsFiles(params: { task: string; op: 'list' | 'read'; path?: string; maxChars?: number }): Promise<Record<string, unknown>>;
   /** 有副作用的工作区动作：hub 按风险等级判定（直接做 / 依据授权 / 发审批卡）。 */

@@ -73,6 +73,8 @@ export const HUB_MIGRATIONS: readonly string[] = [
   `ALTER TABLE outbox ADD COLUMN extra TEXT;`,
   // 消息附件（工作区文件夹里的文件，JSON 数组；旧消息为 NULL）
   `ALTER TABLE agent_messages ADD COLUMN attachments TEXT;`,
+  // agent 回答的思考文字与耗时（JSON { text, ms }；旧消息为 NULL）
+  `ALTER TABLE agent_messages ADD COLUMN thinking TEXT;`,
 ];
 
 export interface Task {

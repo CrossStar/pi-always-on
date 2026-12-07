@@ -12,7 +12,7 @@ import { EventTypes } from '../kernel/domain/event.ts';
 const AGENT = 'agent';
 
 /** 宿主可调用的 hub 操作（不含回调注册）。 */
-export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'>;
+export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'> & Required<Pick<AgentHubApi, 'wsStream'>>;
 
 export function agentOps(hub: HubService): AgentOps {
   const execOf = async (jobId: string): Promise<{ exec: string; id: string }> => {
@@ -105,11 +105,32 @@ export function agentOps(hub: HubService): AgentOps {
       return shell === undefined || shell.guessed === true ? info : { ...info, shell: { kind: shell.kind, label: shell.label } };
     },
     wsMessages: async ({ task, after, limit }) => hub.workspace.messages(task, after, limit),
-    wsSay: async ({ task, text, role, card }) => {
+    wsSay: async ({ task, text, role, card, thinking }) => {
       if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);
       const t = String(text ?? '').trim();
       if (t.length === 0) return;
-      hub.say(task, role === 'system' ? 'system' : 'agent', t.slice(0, 20_000), card);
+      const think = typeof thinking?.text === 'string' ? thinking.text.trim() : '';
+      const ms = typeof thinking?.ms === 'number' && Number.isFinite(thinking.ms) && thinking.ms >= 0 ? Math.round(thinking.ms) : undefined;
+      // 思考文字最多存 20k 字（超出时留开头与结尾）
+      const kept = think.length <= 20_000 ? think : `${think.slice(0, 12_000)}\n\n…\n\n${think.slice(-8_000)}`;
+      hub.say(task, role === 'system' ? 'system' : 'agent', t.slice(0, 20_000), card, undefined, kept.length === 0 ? undefined : { text: kept, ...(ms === undefined ? {} : { ms }) });
+    },
+    wsStream: async ({ task, turn, parts, done }) => {
+      if (hub.store.task(task) === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${task}`);
+      const clean = (Array.isArray(parts) ? parts : []).slice(0, 64).flatMap((p) => {
+        if (typeof p !== 'object' || p === null || !Number.isInteger(p.i) || p.i < 0 || p.i > 10_000) return [];
+        if (p.kind !== 'thinking' && p.kind !== 'text' && p.kind !== 'tool') return [];
+        return [
+          {
+            i: p.i,
+            kind: p.kind,
+            ...(typeof p.delta === 'string' && p.delta.length > 0 ? { delta: p.delta.slice(0, 16_000) } : {}),
+            ...(typeof p.title === 'string' ? { title: p.title.slice(0, 300) } : {}),
+            ...(p.reset === true ? { reset: true } : {}),
+          },
+        ];
+      });
+      hub.streamAgent({ task, turn: String(turn).slice(0, 80), parts: clean, ...(done === true ? { done: true } : {}) });
     },
     wsFiles: async ({ task, op, path, maxChars }) => hub.workspace.files(task, op === 'read' ? 'read' : 'list', path, maxChars),
     wsAct: async ({ task, action, cite }) => hub.workspace.act(task, action, cite),
@@ -201,6 +222,7 @@ export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = 
     wsInfo: g(ops.wsInfo),
     wsMessages: g(ops.wsMessages),
     wsSay: g(ops.wsSay),
+    wsStream: g(ops.wsStream),
     wsFiles: g(ops.wsFiles),
     wsAct: g(ops.wsAct),
     wsBatch: g(ops.wsBatch),

@@ -86,6 +86,10 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
     await ops.wsSay(p as unknown as Parameters<AgentOps['wsSay']>[0]);
     return { ok: true };
   });
+  guarded('agent.wsStream', async (p) => {
+    await ops.wsStream(p as unknown as Parameters<AgentOps['wsStream']>[0]);
+    return { ok: true };
+  });
   guarded('agent.wsFiles', (p) => ops.wsFiles(p as unknown as Parameters<AgentOps['wsFiles']>[0]));
   guarded('agent.wsAct', (p) => ops.wsAct(p as unknown as Parameters<AgentOps['wsAct']>[0]));
   guarded('agent.wsArtifacts', (p) =>

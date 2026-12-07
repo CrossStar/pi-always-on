@@ -14,7 +14,7 @@ import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } fro
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
 import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, NoticeContent, NoticeExtra, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
-import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole } from './conversation.ts';
+import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
 import { AgentDuty } from './agent-duty.ts';
 import { DEFAULT_REQUEST_WINDOW_MS, OUTPUT_DIRS, resultCard, WorkspaceActions, type WorkspaceHub } from './agent-actions.ts';
@@ -1313,11 +1313,16 @@ export class HubService implements WorkspaceHub {
   // 对话、值守、离开摘要（W2）
 
   /** 记一条对话消息并推给图形客户端（agent.message）与手机（signals → 中继）。 */
-  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>, attachments?: MessageAttachment[]): AgentMessage {
-    const message = this.conversation.append({ task, role, text, card, attachments });
+  say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>, attachments?: MessageAttachment[], thinking?: MessageThinking): AgentMessage {
+    const message = this.conversation.append({ task, role, text, card, attachments, thinking });
     this.feed.message(task, message);
     this.signals.emit('agent.message', { task, message });
     return message;
+  }
+
+  /** agent 正在进行的一轮的实时片段（思考、回答、工具步骤）：只推给订阅了该任务的连接，不存、不经中继广播。 */
+  streamAgent(params: { task: string; turn: string; parts: { i: number; kind: 'thinking' | 'text' | 'tool'; delta?: string; title?: string; reset?: boolean }[]; done?: boolean }): void {
+    this.feed.stream(params.task, params);
   }
 
   /** 事件的中文描述：包优先（null 表示不进摘要），其次内核。 */

@@ -486,9 +486,25 @@ export const AgentMessage = Type.Object({
   text: Str,
   /** 用户消息附带的文件（agent.post 的 attachments，已核对在工作区文件夹里）。 */
   attachments: Opt(Type.Array(MessageAttachment)),
+  /** agent 回答的思考文字（推理模型的 reasoning 摘要 / thinking；最多 20k 字）与大致耗时（毫秒）。 */
+  thinking: Opt(Type.Object({ text: Str, ms: Opt(Int) })),
   /** 卡片：type 为 approval、grant、grant-ended、grant-created、grant-revoked、batch、presence、job、timer、file、artifact 等。 */
   card: Opt(OpenObject),
   at: Ms,
+});
+
+/**
+ * agent 一轮的实时片段：parts 按序号 i 指向这一轮里的第 i 段（thinking 思考 / text 回答 / tool 工具步骤）。
+ * delta 追加到该段的文字；title 是工具步骤的说明（整体替换）；reset 表示从这一段起作废重来（模型重试）。
+ * done 表示这一轮结束，最终回答随后经 agent.message 到达（带 thinking）。
+ */
+export const AgentStream = Type.Object({
+  task: Str,
+  turn: Str,
+  parts: Type.Array(
+    Type.Object({ i: Int, kind: Lits(['thinking', 'text', 'tool'] as const), delta: Opt(Str), title: Opt(Str), reset: Opt(Bool) }),
+  ),
+  done: Opt(Bool),
 });
 
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
@@ -1123,7 +1139,15 @@ export const METHODS = {
   // 工作区（W3）：任务对话与工具；风险判定在 hub（直接做 / 依据授权 / 发审批卡）
   'agent.wsInfo': m(Type.Object({ token: Opt(Int), task: Str }), WorkspaceInfo),
   'agent.wsMessages': m(Type.Object({ token: Opt(Int), task: Str, after: Opt(Int), limit: Opt(Int) }), Type.Array(AgentMessageLine)),
-  'agent.wsSay': m(Type.Object({ token: Opt(Int), task: Str, text: Str, role: Opt(Lits(['agent', 'system'] as const)), card: Opt(OpenObject) }), Ok),
+  'agent.wsSay': m(
+    Type.Object({ token: Opt(Int), task: Str, text: Str, role: Opt(Lits(['agent', 'system'] as const)), card: Opt(OpenObject), thinking: Opt(Type.Object({ text: Str, ms: Opt(Int) })) }),
+    Ok,
+  ),
+  'agent.wsStream': m(
+    Type.Object({ token: Opt(Int), ...AgentStream.properties }),
+    Ok,
+    '正在进行的一轮的实时片段（约 100 ms 一批），原样经 agent.stream 推给订阅了该任务的连接，不存',
+  ),
   'agent.wsFiles': m(
     Type.Object({ token: Opt(Int), task: Str, op: Lits(['list', 'read'] as const), path: Opt(Str), maxChars: Opt(Int) }),
     OpenObject,
@@ -1361,6 +1385,8 @@ export const NOTIFICATIONS = {
   'devices.pairing': Type.Object({ slot: Str, device: Str, name: Str, platform: Str, code: Str, role: DeviceRole, kind: DeviceKind }),
   /** 任务对话的新消息（W2）：发给订阅了全部或该任务事件的连接，也经中继发给手机。 */
   'agent.message': Type.Object({ task: Str, message: AgentMessage }),
+  /** agent 正在进行的一轮的实时片段（思考、回答、工具步骤；约 100 ms 一批）：只发给订阅了全部或该任务事件的连接。 */
+  'agent.stream': AgentStream,
 } satisfies Record<string, TSchema>;
 
 export type NotificationName = keyof typeof NOTIFICATIONS;
@@ -1386,7 +1412,7 @@ export const NAMED_SCHEMAS: Record<string, TSchema> = {
   FsInfo, MoveResult, AgentDutyInfo, MatrixCounts, Matrix, MatrixCell, MatrixDetail, PipelineStage, AutonomyProfile,
   RunSpecParams, MatrixSpecParams, DesktopNotification, Device, DeviceKind, DeferredWork, ExecKind,
   DocsErrorKind, DocsReviewStatus, DocsFileEntry, DocsBatch, DocsItemResult, DocsReview, DocsItem, DocsBatchDetail, DocsModelInfo, DocsProvider, ModelApi,
-  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, MessageAttachment, AgentMessage, Extension,
+  OnTimeout, GrantScope, GrantAction, Grant, WatchItem, AwayEntry, MessageAttachment, AgentMessage, AgentStream, Extension,
   ArtifactType, ChartSpec, CellSource, TableData, FileData, GateResult, Artifact, DeliverResult, Rule, Trigger, DatasetColumn, DatasetSchema, Dataset,
 };
 

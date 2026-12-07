@@ -124,6 +124,17 @@ export class ClientFeed {
     }
   }
 
+  /** agent 一轮的实时片段（agent.stream）：同 message 的范围，每条连接一次。 */
+  stream(task: string, params: Record<string, unknown> & { task: string }): void {
+    const seen = new Set<RpcPeer>();
+    for (const sub of this.#subs.values()) {
+      if (seen.has(sub.peer) || sub.peer.isClosed) continue;
+      if (sub.scope !== 'all' && !('task' in sub.scope && sub.scope.task === task)) continue;
+      seen.add(sub.peer);
+      sub.peer.notify('agent.stream', params);
+    }
+  }
+
   #deliver(sub: Subscription, e: AoEvent): void {
     if (e.seq <= sub.cursor || sub.peer.isClosed) return;
     sub.cursor = e.seq;

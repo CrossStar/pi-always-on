@@ -93,6 +93,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     wsInfo: (task) => api.wsInfo(task),
     wsMessages: (p) => api.wsMessages(p),
     wsSay: (p) => api.wsSay(p),
+    wsStream: (p) => api.wsStream?.(p) ?? Promise.resolve(),
     wsFiles: (p) => api.wsFiles(p),
     wsAct: (p) => api.wsAct(p),
     wsBatch: (p) => api.wsBatch(p),

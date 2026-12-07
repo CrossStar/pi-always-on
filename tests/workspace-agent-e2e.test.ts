@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
+import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import { ExecService } from '../src/packs/research/exec/service.ts';
 import { ResearchHubPack } from '../src/packs/research/hub-pack.ts';
 import { DocsExec } from '../src/packs/docs/exec.ts';
@@ -126,7 +126,7 @@ async function newTask(title: string): Promise<string> {
   return (await call<{ id: string }>(pi, 'tasks.create', { title, project })).id;
 }
 
-function history(task: string): { id: number; role: string; text: string; card?: Rec }[] {
+function history(task: string): { id: number; role: string; text: string; card?: Rec; thinking?: { text: string; ms?: number } }[] {
   return hub.conversation.history(task, undefined, 200).messages;
 }
 
@@ -263,4 +263,39 @@ test('ws_write refuses paths outside 输出/ or outputs/ and writes a new file i
   assert.ok(history(task).some((m) => m.card?.['type'] === 'file' && m.card['path'] === join(project, '输出', '成绩表.csv')));
   assert.ok(!existsSync(join(project, '输出', 'notes.txt')));
   assert.equal(hub.store.pendingCount('agent'), 0, 'agent queue drained');
+});
+
+test('agent.stream: thinking, a tool step and the answer stream live in order; the reply keeps the whole turn\'s thinking', async () => {
+  const task = await newTask('思考流');
+  const ui = fakePeer({ clientClass: 'local-ui' });
+  await call(ui, 'events.subscribe', { scope: { task } });
+  faux.setResponses([
+    fauxAssistantMessage([fauxThinking('先看看文件夹里有什么。'), fauxToolCall('ws_files', { op: 'list' })], toolUse),
+    fauxAssistantMessage([fauxThinking('有作文和笔记。'), fauxText('文件夹里有作文和一份笔记。')]),
+  ]);
+  await call(ui, 'agent.post', { task, text: '文件夹里有什么？' });
+  await until(() => history(task).some((m) => m.role === 'agent' && m.text === '文件夹里有作文和一份笔记。'), 'agent reply');
+  const reply = history(task).find((m) => m.role === 'agent' && m.text === '文件夹里有作文和一份笔记。')!;
+  assert.match(reply.thinking?.text ?? '', /先看看文件夹里有什么。[^]*有作文和笔记。/, 'thinking of both generations');
+  assert.equal(typeof reply.thinking?.ms, 'number');
+  await until(() => ui.notes.some((n) => n.method === 'agent.stream' && n.params['done'] === true), 'stream done');
+  // 按客户端的方式拼起来：同一轮、按序号追加
+  const notes = ui.notes.filter((n) => n.method === 'agent.stream');
+  const turns = new Set(notes.map((n) => n.params['turn']));
+  assert.equal(turns.size, 1, 'one turn');
+  const parts: { kind: string; text: string; title?: string }[] = [];
+  for (const n of notes) {
+    for (const p of n.params['parts'] as { i: number; kind: string; delta?: string; title?: string; reset?: boolean }[]) {
+      if (p.reset === true) parts.length = Math.min(parts.length, p.i);
+      const cur = parts[p.i] ?? { kind: p.kind, text: '' };
+      cur.text += p.delta ?? '';
+      if (p.title !== undefined) cur.title = p.title;
+      parts[p.i] = cur;
+    }
+  }
+  assert.deepEqual(
+    parts.map((p) => (p.kind === 'tool' ? `tool:${p.title}` : `${p.kind}:${p.text}`)),
+    ['thinking:先看看文件夹里有什么。', 'tool:ws_files', 'thinking:有作文和笔记。', 'text:文件夹里有作文和一份笔记。'],
+  );
+  await settle();
 });

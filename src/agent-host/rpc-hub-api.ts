@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import type { Severity } from '../kernel/domain/event.ts';
 import { AGENT_PROTOCOL, type AttachResult } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../kernel/rpc/peer.ts';
-import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite, WsFsParams, WsShellParams, WsWebParams } from './api.ts';
+import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite, WsFsParams, WsShellParams, WsStreamParams, WsThinking, WsWebParams } from './api.ts';
 
 export interface RpcHubApiOptions {
   /** 本宿主在系统中的名字。 */
@@ -216,8 +216,11 @@ export class RpcHubApi implements DutyHubApi {
   wsMessages(params: { task: string; after?: number; limit?: number }): Promise<WorkspaceMessage[]> {
     return this.#guarded('agent.wsMessages', params);
   }
-  async wsSay(params: { task: string; text: string; role?: 'agent' | 'system'; card?: Record<string, unknown> }): Promise<void> {
-    await this.#guarded('agent.wsSay', params);
+  async wsSay(params: { task: string; text: string; role?: 'agent' | 'system'; card?: Record<string, unknown>; thinking?: WsThinking }): Promise<void> {
+    await this.#guarded('agent.wsSay', params as unknown as Record<string, unknown>);
+  }
+  async wsStream(params: WsStreamParams): Promise<void> {
+    await this.#guarded('agent.wsStream', params as unknown as Record<string, unknown>);
   }
   wsFiles(params: { task: string; op: 'list' | 'read'; path?: string; maxChars?: number }): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsFiles', params);

@@ -562,6 +562,17 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   const v1 = await main.call<{ chart: { series: { values: number[] }[] } }>('artifacts.get', { id: made.result.id, version: 1 });
   assert.deepEqual(v1.chart.series[0]?.values, [1.2, 0.8, 0.5]);
   await main.call('artifacts.get', { id: made.result.id });
+  // 实时片段：agent.wsStream 原样经 agent.stream 推给订阅了该任务的连接；回答带思考文字存下
+  await host.call('agent.wsStream', { token, task: taskId, turn: 'c1', parts: [{ i: 0, kind: 'thinking', delta: '先想一想' }, { i: 1, kind: 'tool', title: 'read · notes.txt' }] });
+  const streamed = await main.waitNote((n) => n.method === 'agent.stream' && n.params['turn'] === 'c1');
+  assert.deepEqual((streamed.params['parts'] as unknown[])[0], { i: 0, kind: 'thinking', delta: '先想一想' });
+  await host.call('agent.wsStream', { token, task: taskId, turn: 'c1', parts: [{ i: 2, kind: 'text', delta: '答' }], done: true });
+  await main.waitNote((n) => n.method === 'agent.stream' && n.params['done'] === true);
+  await host.call('agent.wsSay', { token, task: taskId, text: '带思考的回答', thinking: { text: '先想一想', ms: 1200 } });
+  const said = await main.waitNote((n) => n.method === 'agent.message' && (n.params['message'] as { text?: string }).text === '带思考的回答');
+  assert.deepEqual((said.params['message'] as { thinking?: unknown }).thinking, { text: '先想一想', ms: 1200 });
+  const hist = await main.call<{ messages: { text: string; thinking?: { text: string } }[] }>('agent.history', { task: taskId, limit: 5 });
+  assert.equal(hist.messages.find((m) => m.text === '带思考的回答')?.thinking?.text, '先想一想');
   await main.callError('artifacts.get', { id: 'art_missing' }, /unknown artifact/);
   // file 类产出（D43）：生成的 Excel 与文件夹里已有的文件；list 不带 data，get 带
   const xlsx = await host.call<{ status: string; result: { id: string; path?: string; file?: { name: string } } }>('agent.wsAct', {
