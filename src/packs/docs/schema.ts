@@ -59,7 +59,8 @@ export function validate(schema: JsonSchema, value: unknown, path = '$'): string
       return errors;
     }
   }
-  if (schema.enum !== undefined && !schema.enum.some((e) => JSON.stringify(e) === JSON.stringify(value))) {
+  // 空的 enum 不算约束（旧批次的 batch.json 里可能有 enum: []，见 agent-host ws_batch）
+  if (schema.enum !== undefined && schema.enum.length > 0 && !schema.enum.some((e) => JSON.stringify(e) === JSON.stringify(value))) {
     errors.push(`${path}: must be one of ${schema.enum.map((e) => JSON.stringify(e)).join(', ')}`);
   }
   if (typeof value === 'number') {

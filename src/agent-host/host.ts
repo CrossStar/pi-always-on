@@ -615,7 +615,8 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
             // 带来源的字段允许 null（资料里找不到时）
             type: f.source === true ? [f.type ?? 'string', 'null'] : (f.type ?? 'string'),
             ...(f.description === undefined ? {} : { description: f.description }),
-            ...(f.enum === undefined ? {} : { enum: f.enum }),
+            // 模型常把“没有枚举”写成 enum: []：空列表不算约束（否则每份输出都不合格）
+            ...(f.enum === undefined || f.enum.length === 0 ? {} : { enum: f.enum }),
             ...(f.source === true ? { 'x-source': true } : {}),
           };
         }

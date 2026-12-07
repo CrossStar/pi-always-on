@@ -70,6 +70,8 @@ test('schema: checkSchema and validate cover type, required, enum, bounds, items
   assert.ok(errors.some((e) => e.includes('$.score: expected integer')));
   assert.ok(errors.some((e) => e.includes('$.level: must be one of')));
   assert.ok(errors.some((e) => e.includes('$.comment: is required')));
+  // 模型给的 enum: [] 不算约束
+  assert.deepEqual(validate({ type: 'object', properties: { title: { type: 'string', enum: [] } } }, { title: '风电场' }), []);
   assert.deepEqual(validate({ type: 'integer', maximum: 40 }, 41), ['$: must be <= 40']);
   assert.deepEqual(validate({ type: 'array', items: { type: 'string' }, minItems: 1 }, [1]), ['$[0]: expected string, got integer']);
   assert.deepEqual(validate({ type: 'number' }, 3), []);
