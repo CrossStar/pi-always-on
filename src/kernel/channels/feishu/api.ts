@@ -50,6 +50,12 @@ export interface MessageEvent {
   mentions?: { openId: string; name: string }[];
   /** 消息里 @所有人（正文里的 @_all；飞书有时不放进 mentions）。 */
   mentionAll?: boolean;
+  /** 被 @ 的所有 open_id（含机器人），用来判断是否 @ 了我们的机器人。 */
+  mentionedIds?: string[];
+  /** 有机器人被 @（mentioned_type = bot）。 */
+  mentionsBot?: boolean;
+  /** user 或 app（机器人自己发的消息不处理）。 */
+  senderType?: string;
 }
 
 export interface FeishuHandlers {
@@ -67,6 +73,10 @@ export interface FeishuApi {
   patchMessage(messageId: string, content: string): Promise<void>;
   /** 应用内加急。 */
   urgentApp(messageId: string, userOpenIds: string[]): Promise<void>;
+  /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
+  botOpenId?(): Promise<string | undefined>;
+  /** 群成员的名字（需要“获取群成员信息”权限）：open_id → 名字。 */
+  chatMemberNames?(chatId: string): Promise<Record<string, string>>;
   /** 建立长连接，接收卡片回调与消息。 */
   startWs(handlers: FeishuHandlers): Promise<void>;
   close(): Promise<void>;
@@ -173,6 +183,9 @@ export function normalizeMessage(data: Loose): MessageEvent {
       .filter((m) => m?.mentioned_type !== 'bot' && typeof m?.id?.open_id === 'string')
       .map((m) => ({ openId: String(m.id.open_id), name: String(m.name ?? '') })),
     mentionAll: typeof msg.content === 'string' && msg.content.includes('@_all'),
+    mentionedIds: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : []).map((m) => String(m?.id?.open_id ?? '')).filter((x) => x.length > 0),
+    mentionsBot: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : []).some((m) => m?.mentioned_type === 'bot'),
+    senderType: String(ev?.sender?.sender_type ?? 'user'),
   };
 }
 
@@ -203,6 +216,29 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
     async urgentApp(messageId, userOpenIds) {
       const c = await ready();
       await call(() => c.im.v1.message.urgentApp({ path: { message_id: messageId }, params: { user_id_type: 'open_id' }, data: { user_id_list: userOpenIds } }));
+    },
+    async botOpenId() {
+      const c = await ready();
+      try {
+        const r = (await c.request({ url: '/open-apis/bot/v3/info', method: 'GET' })) as Loose;
+        const id = r?.bot?.open_id ?? r?.data?.bot?.open_id;
+        return typeof id === 'string' ? id : undefined;
+      } catch (error) {
+        log(`[feishu] bot/v3/info failed: ${error instanceof Error ? error.message : String(error)}`);
+        return undefined;
+      }
+    },
+    async chatMemberNames(chatId) {
+      const c = await ready();
+      const out: Record<string, string> = {};
+      let pageToken: string | undefined;
+      for (let i = 0; i < 10; i += 1) {
+        const r = (await call(() => c.im.v1.chatMembers.get({ path: { chat_id: chatId }, params: { member_id_type: 'open_id', page_size: 100, ...(pageToken === undefined ? {} : { page_token: pageToken }) } }))) as Loose;
+        for (const m of (r?.data?.items ?? []) as Loose[]) if (typeof m?.member_id === 'string' && typeof m?.name === 'string') out[m.member_id] = m.name;
+        if (r?.data?.has_more !== true || typeof r?.data?.page_token !== 'string') break;
+        pageToken = r.data.page_token;
+      }
+      return out;
     },
     async startWs(handlers) {
       await ready();

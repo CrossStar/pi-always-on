@@ -143,7 +143,58 @@ export class FeishuChannel implements Channel {
 
   async start(): Promise<void> {
     await this.api.startWs({ onCardAction: (evt) => this.handleCardAction(evt), onMessage: (evt) => this.handleMessage(evt) });
-    this.#log(`[feishu] connected (topics=${this.#topicMode()})`);
+    // 机器人自己的 open_id：群里读到所有消息时（开通了“获取群组中所有消息”），只有 @ 了它才触发
+    this.#botId = await this.api.botOpenId?.().catch(() => undefined);
+    this.#log(`[feishu] connected (topics=${this.#topicMode()}${this.#botId === undefined ? '' : `, bot ${this.#botId.slice(0, 10)}…`})`);
+  }
+
+  #botId: string | undefined;
+
+  /** 这条群消息是否 @ 了我们的机器人。没有 @ 信息的旧格式事件视为 @ 了（只开通 @ 消息权限时，推来的都是 @ 消息）。 */
+  #mentionsUs(evt: MessageEvent): boolean {
+    if (evt.mentionedIds === undefined) return true;
+    if (this.#botId !== undefined) return evt.mentionedIds.includes(this.#botId);
+    return evt.mentionsBot === true;
+  }
+
+  /** 记下群里没有 @ 机器人的消息（讨论），@ 时作为上下文交出去。最多 200 条、24 小时。 */
+  #remember(evt: MessageEvent): void {
+    const key = `history:${evt.chatId}`;
+    const now = this.#now();
+    const list = (JSON.parse(this.store.get(key) ?? '[]') as { id: string; text: string; at: number; seq?: number }[]).filter((x) => now - x.at < 86_400_000);
+    // 递增序号：“上一次 @ 之后”按序号判断（同一毫秒的消息也不会漏）
+    const seq = Number(this.store.get(`historyseq:${evt.chatId}`) ?? 0) + 1;
+    this.store.set(`historyseq:${evt.chatId}`, String(seq));
+    list.push({ id: evt.senderOpenId, text: (evt.text ?? `[${evt.messageType}]`).slice(0, 2_000), at: now, seq });
+    this.store.set(key, JSON.stringify(list.slice(-200)));
+    if (this.store.get(`name:${evt.senderOpenId}`) === undefined) void this.#fetchNames(evt.chatId);
+  }
+
+  /** 上一次 @ 之后的讨论（6 小时内、最多 40 条、总长 6000 字以内）。 */
+  #discussion(chat: string): { name: string; text: string; at: number }[] {
+    const now = this.#now();
+    const afterSeq = Number(this.store.get(`lasttrigger:${chat}`) ?? 0);
+    const list = (JSON.parse(this.store.get(`history:${chat}`) ?? '[]') as { id: string; text: string; at: number; seq?: number }[])
+      .filter((x) => (x.seq ?? 0) > afterSeq && now - x.at < 6 * 3_600_000)
+      .slice(-40);
+    const out = list.map((x) => ({ name: this.store.get(`name:${x.id}`) ?? `成员 ${x.id.slice(0, 10)}…`, text: x.text, at: x.at }));
+    let total = out.reduce((n, x) => n + x.text.length, 0);
+    while (total > 6_000 && out.length > 0) total -= out.shift()!.text.length;
+    return out;
+  }
+
+  /** 群成员名字（需要“获取群成员信息”权限）：每个群 6 小时最多取一次。 */
+  async #fetchNames(chat: string): Promise<void> {
+    if (this.api.chatMemberNames === undefined) return;
+    const key = `memberfetch:${chat}`;
+    if (this.#now() - Number(this.store.get(key) ?? 0) < 6 * 3_600_000) return;
+    this.store.set(key, String(this.#now()));
+    try {
+      const names = await this.api.chatMemberNames(chat);
+      for (const [id, name] of Object.entries(names)) if (name.length > 0) this.store.set(`name:${id}`, name);
+    } catch (error) {
+      this.#log(`[feishu] chat members not readable (grant "获取群成员信息" to show names): ${errText(error)}`);
+    }
   }
 
   async close(): Promise<void> {
@@ -390,6 +441,16 @@ export class FeishuChannel implements Channel {
   async handleMessage(evt: MessageEvent): Promise<void> {
     const owner = this.#allowed.has(evt.senderOpenId);
     const boundTask = evt.chatType === 'group' ? this.store.get(`chattask:${evt.chatId}`) : undefined;
+    if (evt.senderType === 'app') return; // 机器人（包括我们自己）的消息
+    // 群里没有 @ 机器人的消息：只记下来（已绑定任务的群、私人话题群），不触发
+    if (evt.chatType === 'group' && !this.#mentionsUs(evt)) {
+      if ((boundTask !== undefined || evt.chatId === this.config.groupChatId) && !this.#seenMessages.has(evt.messageId)) {
+        this.#seenMessages.add(evt.messageId);
+        this.#remember(evt);
+      }
+      return;
+    }
+
     // 不是你：只有在绑定了任务的群里才处理（群成员对这个任务有查看权限）
     if (!owner && boundTask === undefined) {
       // 打印 open_id 和 chat_id，供首次配置时抄写（见 docs/feishu.md）
@@ -414,7 +475,13 @@ export class FeishuChannel implements Channel {
     if (task !== undefined) context.task = task;
     // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
     else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
-    if (evt.chatType === 'group') context.chat = evt.chatId;
+    if (evt.chatType === 'group') {
+      context.chat = evt.chatId;
+      // 上一次 @ 之后群里的讨论，随这条指令一起交出去
+      const discussion = this.#discussion(evt.chatId);
+      if (discussion.length > 0) context.history = discussion;
+      this.store.set(`lasttrigger:${evt.chatId}`, this.store.get(`historyseq:${evt.chatId}`) ?? '0');
+    }
     if (!owner) {
       context.member = true;
       context.role = task === undefined ? 'viewer' : this.#role(task, evt.senderOpenId);

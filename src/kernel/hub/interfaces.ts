@@ -286,6 +286,8 @@ export interface MessageContext {
   mentions?: { id: string; name: string }[];
   /** 消息里 @所有人。 */
   mentionAll?: boolean;
+  /** 上一次 @ 机器人之后群里的讨论（开通“获取群组中所有消息”后才有）。 */
+  history?: { name: string; text: string; at: number }[];
 }
 
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */

@@ -2253,18 +2253,18 @@ export class HubService implements WorkspaceHub {
       reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
-    return this.#ownerLikeMessage(user, t, task, reply);
+    return this.#ownerLikeMessage(user, t, task, reply, undefined, context?.history);
   }
 
   /**
    * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
    * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
    */
-  async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string) => void, from?: string): Promise<void> {
+  async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string) => void, from?: string, history?: MessageContext['history']): Promise<void> {
     if (task !== undefined) {
       const driver = this.store.task(task)?.driver;
       if (driver !== undefined && this.#sessions.has(driver)) {
-        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }) }, owner: task, user });
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }) }, owner: task, user });
         // 不发“已送到”的确认：这一轮结束后 pi 会把回复直接发回来（session.reply）
         return;
       }
@@ -2273,7 +2273,7 @@ export class HubService implements WorkspaceHub {
     if (task !== undefined) this.say(task, 'user', t);
     if (this.agent !== undefined) {
       try {
-        const answer = await this.agent.ask(task ?? `channel:${user}`, from === undefined ? t : `（${from} 说）${t}`);
+        const answer = await this.agent.ask(task ?? `channel:${user}`, withDiscussion(from === undefined ? t : `（${from} 说）${t}`, history));
         if (task !== undefined) this.say(task, 'agent', answer);
         reply('info', '回答', answer.slice(0, 3_000), 'answer');
       } catch (error) {
@@ -2316,13 +2316,13 @@ export class HubService implements WorkspaceHub {
     }
     // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
     if (context.role === 'full') {
-      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who);
+      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who, context.history);
     }
     // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
     if (context.role === 'qa' && this.agent !== undefined) {
       this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
       try {
-        const answer = await this.agent.ask(task, t, { guest: name });
+        const answer = await this.agent.ask(task, withDiscussion(t, context.history), { guest: name });
         reply('回答', answer.slice(0, 3_000), 'answer');
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
@@ -2340,7 +2340,7 @@ export class HubService implements WorkspaceHub {
         return;
       }
       try {
-        const answer = await this.agent.ask(task, t, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
+        const answer = await this.agent.ask(task, withDiscussion(t, context.history), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
         reply('回答', `${answer.slice(0, 3_000)}${committed === '' ? '' : `\n\n${committed}`}`, 'answer');
       } catch (error) {
@@ -3677,4 +3677,11 @@ export function folderName(title: string): string {
   if (s === '' || /^_+$/.test(s)) s = '工作区';
   if (/^(con|prn|aux|nul|com\d|lpt\d)$/i.test(s)) s = `${s}_`;
   return s;
+}
+
+/** 群里的讨论（上一次 @ 之后）放在指令前面，交给 agent。 */
+function withDiscussion(text: string, history: MessageContext['history']): string {
+  if (history === undefined || history.length === 0) return text;
+  const hhmm = (at: number): string => new Date(at).toTimeString().slice(0, 5);
+  return `[群里之前的讨论]\n${history.map((h) => `${hhmm(h.at)} ${h.name}：${h.text}`).join('\n')}\n[讨论结束]\n\n${text}`;
 }
