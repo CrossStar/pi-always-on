@@ -291,6 +291,7 @@ export class FeishuChannel implements Channel {
       }
     }
     this.#log(`[feishu] ${id.slice(0, 12)}… renamed: ${prev} → ${name}`);
+    this.#renames?.push({ from: prev, to: name });
     this.#namesCb?.([{ id, name }]);
   }
 
@@ -306,10 +307,20 @@ export class FeishuChannel implements Channel {
   }
 
   /** 定期（每 30 分钟）刷新绑定群和你的话题群的成员名字：有人在飞书里改了名，机器人这边跟着改。 */
-  async refreshNames(): Promise<void> {
+  async refreshNames(opts: { force?: boolean } = {}): Promise<{ chats: number; changed: { from: string; to: string }[] }> {
     const chats = new Set<string>([...[...this.#boundTasks()].map(([, chat]) => chat), ...(this.config.groupChatId === undefined ? [] : [this.config.groupChatId])]);
-    for (const chat of chats) await this.#fetchNames(chat, 25 * 60_000);
+    const changed: { from: string; to: string }[] = [];
+    this.#renames = changed;
+    try {
+      for (const chat of chats) await this.#fetchNames(chat, opts.force === true ? 0 : 25 * 60_000);
+    } finally {
+      this.#renames = undefined;
+    }
+    return { chats: chats.size, changed };
   }
+
+  /** refreshNames 期间收集改名（给“刷新名字”的回复用）。 */
+  #renames: { from: string; to: string }[] | undefined;
 
   #namesTimer: NodeJS.Timeout | undefined;
 
@@ -741,6 +752,14 @@ export class FeishuChannel implements Channel {
     // 记下见过的名字（@ 提及里带名字），以后显示名字而不是 ID
     for (const m of evt.mentions ?? []) this.#rememberName(m.openId, m.name);
     if ((evt.text === undefined || evt.text.trim().length === 0) && resources.length === 0) return;
+    // 主人：立即刷新群成员的名字（平时每 30 分钟一次）
+    if (owner && /^刷新名字$/.test((evt.text ?? '').trim())) {
+      const r = await this.refreshNames({ force: true });
+      const body = r.changed.length > 0 ? `有 ${r.changed.length} 人改了名：${r.changed.map((c) => `${c.from} → ${c.to}`).join('、')}` : `没有人改名（查了 ${r.chats} 个群）。名字显示成“用户123456”的，是本人在飞书里还没设置名字。`;
+      const content = JSON.stringify(buildCard({ severity: 'info', title: '已刷新名字', body }));
+      await (evt.chatType === 'group' ? this.#call(() => this.api.replyMessage(evt.messageId, 'interactive', content, evt.rootId !== undefined)) : this.#sendTo('open_id', evt.senderOpenId, content)).catch((error: unknown) => this.#log(`[feishu] refresh names reply failed: ${errText(error)}`));
+      return;
+    }
     const context: MessageContext = {};
     if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));
     if (evt.mentionAll === true) context.mentionAll = true;

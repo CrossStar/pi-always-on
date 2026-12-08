@@ -287,6 +287,11 @@ test('names refresh: members renamed in Feishu are picked up (name table, member
   assert.equal(ch.store.get('name:ou_a'), '王小明');
   assert.deepEqual(changes, [{ id: 'ou_a', name: '王小明' }]);
   assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '王小明');
+  // “刷新名字”：立即刷新（不受 25 分钟间隔限制），回复谁改了名
+  names = { ou_a: '王晓明', ou_b: '林雨生' };
+  const r = await ch.refreshNames({ force: true });
+  assert.deepEqual(r.changed, [{ from: '王小明', to: '王晓明' }]);
+  assert.equal(r.chats, 2);
   // hub：成员工作区记录里的名字跟着改
   const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-rename-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [], packs: [], reports: { daily: null, weekly: null } });
   try {
