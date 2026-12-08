@@ -364,6 +364,22 @@ export interface InboundMedia {
   fromDiscussion?: boolean;
 }
 
+/** pi 会话里的一个子 agent（pi-subagents 的 subagents:started / completed / failed 事件）。 */
+export interface SubagentItem {
+  id: string;
+  state: 'running' | 'completed' | 'failed';
+  description: string;
+  type?: string;
+  startedAt: number;
+  /** 结束时间（completed / failed）。 */
+  endedAt?: number;
+  durationMs?: number;
+  toolUses?: number;
+  tokens?: number;
+  /** 失败原因的第一行。 */
+  error?: string;
+}
+
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */
 export type MemberRole = 'viewer' | 'collaborator' | 'qa' | 'dev' | 'full';
 
@@ -404,6 +420,8 @@ export interface Channel {
   acknowledge?(messageId: string): Promise<void>;
   /** pi 正在处理这条消息时的最新一步（渠道配置了进度卡时显示，否则忽略）。 */
   progress?(messageId: string, text: string): Promise<void>;
+  /** 驱动这个任务的 pi 会话里子 agent 的状态（一张原地更新的卡片；渠道不支持时忽略）。 */
+  subagents?(task: string, items: readonly SubagentItem[]): Promise<void>;
   /**
    * 群里记下的讨论（没有 @ 机器人的消息），从游标 cursor 上次推进处开始（“记下来”与群日报各用一个游标）。
    * root：只取这个话题里的；advance：取完把游标推进到最新。

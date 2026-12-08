@@ -814,6 +814,8 @@ test('questions: an agent question opened by a session, answered on a channel, d
   assert.deepEqual(await ui.call('questions.closed', { toolCallId: 'call_x' }), { ok: false });
   assert.deepEqual(await ui.call('session.reply', { text: '回复' }), { ok: true });
   assert.deepEqual(await ui.call('session.progress', { text: '运行 ls', messages: ['om_unknown'] }), { ok: false });
+  // 子 agent 状态（SDK 加上 session.subagent 的 schema 后才有；design/patches/session-subagent.patch）：会话没有任务时不显示
+  if ('session.subagent' in METHODS) assert.deepEqual(await ui.call('session.subagent', { id: 'sa_1', state: 'running', description: '测试' }), { ok: false });
   await ui.callError('media.read', { id: 'md_unknown' }, /unknown media/);
   const shared = (await ui.call('session.share', { name: 'a.md', data: Buffer.from('# a').toString('base64') })) as { ok: boolean; place: string };
   assert.equal(shared.ok, true);

@@ -315,6 +315,30 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     void pump();
   });
 
+  // 子 agent（pi-subagents 的事件总线）：开始、完成、失败报给 hub，在任务话题或绑定群里显示状态板
+  const reportSubagent = (state: 'running' | 'completed' | 'failed') => (data: unknown): void => {
+    if (client?.state !== 'connected') return;
+    const d = (data ?? {}) as { id?: unknown; type?: unknown; description?: unknown; durationMs?: unknown; toolUses?: unknown; tokens?: unknown; error?: unknown };
+    if (typeof d.id !== 'string') return;
+    const tokens = typeof d.tokens === 'object' && d.tokens !== null ? (d.tokens as { total?: unknown }).total : d.tokens;
+    void client
+      .call('session.subagent', {
+        id: d.id,
+        state,
+        ...(typeof d.description === 'string' ? { description: d.description } : {}),
+        ...(typeof d.type === 'string' ? { type: d.type } : {}),
+        ...(typeof d.durationMs === 'number' ? { durationMs: d.durationMs } : {}),
+        ...(typeof d.toolUses === 'number' ? { toolUses: d.toolUses } : {}),
+        ...(typeof tokens === 'number' ? { tokens } : {}),
+        ...(state === 'failed' && typeof d.error === 'string' ? { error: d.error } : {}),
+      })
+      .catch(() => undefined); // hub 还不认识 session.subagent（协议未同步）时静默
+  };
+  // 用上面的事件总线（旧版 pi、测试替身没有时为 undefined，就不报）
+  bus?.on('subagents:started', reportSubagent('running'));
+  bus?.on('subagents:completed', reportSubagent('completed'));
+  bus?.on('subagents:failed', reportSubagent('failed'));
+
   // 飞书消息触发的这一轮：把正在做的一步报给 hub（至少隔 3 秒），配置了进度卡时显示在飞书里
   pi.on('tool_execution_start', async (event) => {
     const pending = feishuReply;

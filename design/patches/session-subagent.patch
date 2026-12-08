@@ -1,0 +1,35 @@
+always-on SDK 的协议补丁：给网关协议 v1 加 session.subagent（pi 会话里子 agent 的状态，飞书里显示一张原地更新的状态卡）。
+
+在 SDK（CrossStar/always-on）的 packages/protocol/src/v1.ts 应用（下面的路径是引擎里的 vendor 副本，同一份文件，基于 SDK 47ec8b6715a4），
+重新生成客户端类型和 schemaHash，再按 vendor/always-on/README.md 同步进引擎。引擎这边已经写好：
+  · hub：src/kernel/hub/service.ts 里 `if ('session.subagent' in METHODS)` 时注册 handler；
+  · pi 扩展：src/adapter/pi/extension.ts 监听 pi-subagents 的 subagents:started / completed / failed 后调用；
+  · 测试：tests/subagents-board.test.ts 第三项与 tests/gateway-contract.test.ts 的调用在协议有这个方法时自动启用。
+同步后可以去掉这两处 `in METHODS` 条件和测试里的 skip。
+本地验证：临时应用本补丁 + npm run build 后 tests/subagents-board.test.ts 3/3、tests/gateway-contract.test.ts 21/21 通过（验证后已撤回 vendor/ 的改动）。
+
+diff --git a/vendor/always-on/protocol/src/v1.ts b/vendor/always-on/protocol/src/v1.ts
+index 407e337..9328d25 100644
+--- a/vendor/always-on/protocol/src/v1.ts
++++ b/vendor/always-on/protocol/src/v1.ts
+@@ -902,6 +902,20 @@ export const METHODS = {
+   // 通知层级、在场时是否推送、闲置多久算离开（/ao notify、/ao idle）；set 写回 config.json 并立即生效
+   'session.reply': m(Type.Object({ text: Str, aborted: Opt(Bool), messages: Opt(StrList) }), Type.Object({ ok: Bool, private: Opt(Bool) }), '把 agent 对飞书消息的回复发回飞书（这个会话的任务话题或绑定群）；messages 是这一轮回答的飞书消息 ID（换“完成”表情、替换进度卡）'),
+   'session.progress': m(Type.Object({ text: Str, messages: Opt(StrList) }), Type.Object({ ok: Bool }), 'pi 处理飞书消息时的最新一步（渠道配置了进度卡时显示）'),
++  'session.subagent': m(
++    Type.Object({
++      id: Str,
++      state: Lits(['running', 'completed', 'failed'] as const),
++      description: Opt(Str),
++      type: Opt(Str),
++      durationMs: Opt(Int),
++      toolUses: Opt(Int),
++      tokens: Opt(Int),
++      error: Opt(Str),
++    }),
++    Type.Object({ ok: Bool }),
++    'pi 会话里子 agent（pi-subagents）的状态：开始（running）、完成、失败；hub 在任务话题或绑定群里显示一张原地更新的状态卡。会话没有任务时 ok=false',
++  ),
+   'session.share': m(
+     Type.Object({ name: Str, data: Str, as: Opt(Type.Union([Type.Literal('file'), Type.Literal('doc')])), caption: Opt(Str), images: Opt(Type.Array(Type.Object({ ref: Str, name: Str, data: Str }))) }),
+     Type.Object({ ok: Bool, place: Str }),

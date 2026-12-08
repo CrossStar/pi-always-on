@@ -39,7 +39,8 @@ import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-wor
 import { MemberCollab } from './member-collab.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
-import type { Attachment, NoticeImage } from './interfaces.ts';
+import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
+import { METHODS } from '../../sdk/protocol.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
 
 export interface HubConfig {
@@ -2542,6 +2543,9 @@ export class HubService implements WorkspaceHub {
    * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
    * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
    */
+  /** 每个任务的子 agent 状态板（session.subagent）。只在内存里：daemon 重启后从下一个事件重新开始。 */
+  readonly #subagents = new Map<string, Map<string, SubagentItem>>();
+
   /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
   #audience(task: string | undefined): { audience?: string } {
     if (task === undefined) return {};
@@ -3136,6 +3140,40 @@ export class HubService implements WorkspaceHub {
       return { ok: true, place: aud ?? "the user's own Feishu chat / task topic" };
     });
     // pi 正在处理渠道消息时的最新一步（扩展按工具调用上报，至少隔 3 秒）：渠道配置了进度卡时显示
+    // pi 会话里子 agent 的状态（扩展监听 pi-subagents 的事件后上报）：在任务的话题或绑定群里显示一张原地更新的卡片
+    // 协议里有 session.subagent 时才注册（always-on SDK 加上 schema 之后；见 design/patches/session-subagent.patch）
+    if ('session.subagent' in METHODS) h.set('session.subagent', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const owner = this.ownerFor(id);
+      if (!isTaskId(owner)) return { ok: false };
+      const q = (p ?? {}) as Record<string, unknown>;
+      const sid = String(q['id'] ?? '');
+      const state = q['state'];
+      if (sid.length === 0 || (state !== 'running' && state !== 'completed' && state !== 'failed')) throw new RpcError(RpcErrorCode.invalidParams, 'id and state (running | completed | failed) are required');
+      const now = Date.now();
+      const board = this.#subagents.get(owner) ?? new Map<string, SubagentItem>();
+      this.#subagents.set(owner, board);
+      const prev = board.get(sid);
+      const num = (k: string): number | undefined => (typeof q[k] === 'number' && Number.isFinite(q[k]) ? Math.max(0, Math.round(q[k] as number)) : undefined);
+      const item: SubagentItem = {
+        id: sid,
+        state,
+        description: String(q['description'] ?? prev?.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || '子 agent',
+        startedAt: prev?.startedAt ?? now,
+        ...(typeof q['type'] === 'string' ? { type: q['type'].slice(0, 40) } : prev?.type === undefined ? {} : { type: prev.type }),
+        ...(state === 'running' ? {} : { endedAt: now }),
+        ...(num('durationMs') === undefined ? {} : { durationMs: num('durationMs')! }),
+        ...(num('toolUses') === undefined ? {} : { toolUses: num('toolUses')! }),
+        ...(num('tokens') === undefined ? {} : { tokens: num('tokens')! }),
+        ...(state === 'failed' && typeof q['error'] === 'string' && q['error'].trim() !== '' ? { error: q['error'].trim().split('\n')[0]!.slice(0, 200) } : {}),
+      };
+      board.set(sid, item);
+      // 只留最近的：结束超过 2 小时的去掉，最多 12 个（运行中的优先）
+      for (const [k, v] of board) if (v.endedAt !== undefined && now - v.endedAt > 2 * 3_600_000) board.delete(k);
+      const items = [...board.values()].sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || b.startedAt - a.startedAt).slice(0, 12);
+      for (const c of this.#channels) void c.subagents?.(owner, items).catch((error: unknown) => this.#log(`[channel] ${c.name} subagents failed: ${error instanceof Error ? error.message : String(error)}`));
+      return { ok: true };
+    });
     h.set('session.progress', (p, { peer }) => {
       const { id } = this.#session(peer);
       const q = (p ?? {}) as { text?: unknown; messages?: unknown };

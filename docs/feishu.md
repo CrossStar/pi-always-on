@@ -299,6 +299,8 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 **pi 分享文件（`ao_share`）**：pi 可以把项目目录里的文件发到任务话题或绑定群，例如“把阶段总结发给大家”。默认发文件本身；`as="doc"` 把 Markdown 或文本转成飞书云文档（手机上排版更好，可以批注；需要第 9 节的云文档权限，失败时退回文件）。限制：只能分享 pi 会话工作目录内的文件（解析符号链接后再核对），最大 20 MB，拒绝 `.env`、`.ssh`、`.git`、`*.pem`、`*.key`、`id_rsa`、`credentials`、`secrets.*` 这类文件。
 
+**子 agent 状态板**：驱动任务的 pi 用子 agent（pi-subagents 的 Agent 工具）干活时，任务话题或绑定群里会有一张“子 agent”卡片，原地更新：每个子 agent 一行（⏳ 运行中 / ✅ 完成 / ❌ 失败，描述、类型、用时、工具调用次数、token，失败时附原因的第一行），不显示子 agent 的结果内容。至少隔 3 秒更新一次；全部结束 30 分钟后再有子 agent 时另起一张。不想显示：`hub.channels.feishu.subagents: "off"`。需要 always-on SDK 的协议里有 `session.subagent`（见 `design/patches/session-subagent.patch`），在那之前不显示。
+
 **超长回复作为文件发出**：pi 或后台 agent 的回复超过 30 行或 2500 字时，卡片只放开头，完整内容作为 `.md` 文件随后发到同一个话题或群里。需要开通 **获取与上传图片或文件资源**（`im:resource`）；没开通时会发一张提示卡，完整内容在 pi 里看。
 
 **什么时候需要 @ 机器人**：单聊不用 @；你自己的话题群（`groupChatId`）里你发的消息也不用 @（需要开通 `im:message.group_msg`，否则飞书只推 @ 机器人的消息）；共享的项目群里必须 @，没 @ 的消息只记作讨论。

@@ -6,7 +6,7 @@
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
+import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, SubagentItem, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
 import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type DocImagesResult, type FeishuApi, type MenuEvent, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, linkCard, wantsButtons } from './cards.ts';
@@ -48,6 +48,8 @@ export interface FeishuConfig {
   rateLimitPerSecond?: number;
   /** 交给 pi 的消息怎么显示进展：reaction = 只加表情标记（默认）；card = 另发一张“处理中”卡片显示最新一步，回复直接替换它。 */
   progress?: 'reaction' | 'card';
+  /** pi 会话里子 agent 的状态板：card = 在任务话题或绑定群里显示一张原地更新的卡片（默认）；off = 不显示。 */
+  subagents?: 'card' | 'off';
   /** 超长内容（卡片的附件）怎么发：file = .md 文件（默认）；doc = 飞书云文档（失败时退回文件）。 */
   longAs?: 'file' | 'doc';
   /** longAs = doc 时云文档建在哪个文件夹（folder_token）；省略时建在应用自己的空间。 */
@@ -867,6 +869,49 @@ export class FeishuChannel implements Channel {
   }
 
   /** 进度卡（progress = card）：第一次发一张“处理中…”，之后原地更新成最新一步（至少隔 3 秒）。 */
+  /**
+   * 子 agent 状态板：每个任务一张卡片，在任务话题或绑定群里原地更新（至少隔 3 秒，期间的变化合并到下一次）。
+   * 上一张卡上的子 agent 都已结束超过 30 分钟时另起一张（不在旧消息上改，免得被刷上去看不到）。配置 subagents: off 时不发。
+   */
+  async subagents(task: string, items: readonly SubagentItem[]): Promise<void> {
+    if (this.config.subagents === 'off') return;
+    const st = this.#boards.get(task) ?? { pending: undefined as readonly SubagentItem[] | undefined, busy: false, at: 0 };
+    this.#boards.set(task, st);
+    st.pending = items;
+    if (st.busy) return;
+    st.busy = true;
+    try {
+      while (st.pending !== undefined) {
+        const wait = PROGRESS_INTERVAL_MS - (this.#now() - st.at);
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        const list = st.pending;
+        st.pending = undefined;
+        st.at = this.#now();
+        const card = subagentCard(task, list, this.#now());
+        const key = `subagentcard:${task}`;
+        const prev = JSON.parse(this.store.get(key) ?? 'null') as { ref: string; quietSince?: number } | null;
+        const running = list.some((x) => x.state === 'running');
+        try {
+          if (prev !== null && (prev.quietSince === undefined || this.#now() - prev.quietSince < 30 * 60_000)) {
+            const ref = (await this.update(prev.ref, card)) ?? prev.ref;
+            this.store.set(key, JSON.stringify({ ref, ...(running ? {} : { quietSince: prev.quietSince ?? this.#now() }) }));
+          } else {
+            // 新的一轮：只列这次的（运行中的和刚结束的）
+            const fresh = prev === null ? list : list.filter((x) => x.state === 'running' || (x.endedAt ?? 0) > (prev.quietSince ?? 0));
+            const ref = await this.send(subagentCard(task, fresh.length > 0 ? fresh : list, this.#now()));
+            if (ref !== undefined) this.store.set(key, JSON.stringify({ ref, ...(running ? {} : { quietSince: this.#now() }) }));
+          }
+        } catch (error) {
+          this.#log(`[feishu] subagent card failed: ${errText(error)}`);
+        }
+      }
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  readonly #boards = new Map<string, { pending: readonly SubagentItem[] | undefined; busy: boolean; at: number }>();
+
   async progress(messageId: string, text: string): Promise<void> {
     if (this.config.progress !== 'card') return;
     const place = this.#incoming.get(messageId);
@@ -1124,6 +1169,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
     if (typeof rate !== 'number' || !(rate > 0) || rate > 5) throw new Error('feishu: rateLimitPerSecond must be in (0, 5]');
     config.rateLimitPerSecond = rate;
   }
+  const subagents = raw['subagents'];
+  if (subagents !== undefined) {
+    if (subagents !== 'card' && subagents !== 'off') throw new Error('feishu: subagents must be "card" or "off"');
+    config.subagents = subagents;
+  }
   const progress = raw['progress'];
   if (progress !== undefined) {
     if (progress !== 'reaction' && progress !== 'card') throw new Error('feishu: progress must be "reaction" or "card"');
@@ -1153,3 +1203,19 @@ const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, de
 
 /** 机器人菜单的 event_key → 等价的文字指令（docs/feishu.md）。 */
 export const MENU_TEXT: Record<string, string> = { status: '状态', report: '日报', mute2h: '静音 2小时', unmute: '取消静音', help: '帮助' };
+
+/** 子 agent 状态板的卡片：运行中的在前，每个一行（状态、描述、类型、用时、工具调用次数、token；失败的附原因）。 */
+export function subagentCard(task: string, items: readonly SubagentItem[], now: number): Card {
+  const dur = (ms: number): string => (ms < 60_000 ? `${Math.max(1, Math.round(ms / 1000))} 秒` : ms < 3_600_000 ? `${Math.round(ms / 60_000)} 分钟` : `${(ms / 3_600_000).toFixed(1)} 小时`);
+  const tok = (n: number): string => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1_000 ? `${Math.round(n / 1_000)}k` : String(n));
+  const icon = { running: '⏳', completed: '✅', failed: '❌' } as const;
+  const lines = items.map((x) => {
+    const took = x.durationMs ?? (x.endedAt ?? now) - x.startedAt;
+    const meta = [x.type, x.state === 'running' ? `已运行 ${dur(now - x.startedAt)}` : `用时 ${dur(took)}`, x.toolUses === undefined ? undefined : `${x.toolUses} 次工具调用`, x.tokens === undefined ? undefined : `${tok(x.tokens)} token`].filter((v) => v !== undefined && v !== '').join(' · ');
+    return `${icon[x.state]} **${x.description}**\n${meta}${x.error === undefined ? '' : `\n原因：${x.error.split('\n')[0]!.slice(0, 200)}`}`;
+  });
+  const running = items.filter((x) => x.state === 'running').length;
+  const failed = items.filter((x) => x.state === 'failed').length;
+  const title = running > 0 ? `子 agent：${running} 个运行中` : failed > 0 ? `子 agent：已结束（${failed} 个失败）` : '子 agent：全部完成';
+  return { severity: failed > 0 && running === 0 ? 'warn' : 'info', title, body: lines.join('\n\n') || '（没有子 agent）', taskKey: task };
+}
