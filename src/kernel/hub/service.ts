@@ -2995,7 +2995,7 @@ export class HubService implements WorkspaceHub {
     // pi 分享文件（ao_share）：发到这个任务的话题或绑定群；文字文件可以做成云文档。路径限制在扩展里（会话的项目目录内）
     h.set('session.share', (p, { peer }) => {
       const { id } = this.#session(peer);
-      const q = (p ?? {}) as { name?: unknown; data?: unknown; as?: unknown; caption?: unknown };
+      const q = (p ?? {}) as { name?: unknown; data?: unknown; as?: unknown; caption?: unknown; images?: unknown };
       const name = String(q.name ?? '').split(/[\\/]/).pop()?.trim() ?? '';
       const data = typeof q.data === 'string' ? q.data : '';
       if (name.length === 0 || data.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'name and data are required');
@@ -3004,7 +3004,9 @@ export class HubService implements WorkspaceHub {
       const owner = this.ownerFor(id);
       if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel (Feishu) is configured; nothing to share to');
       const asDoc = q.as === 'doc';
-      const attachment: Attachment = asDoc ? { name, text: Buffer.from(data, 'base64').toString('utf8'), as: 'doc' } : { name, text: '', data, as: 'file' };
+      // as=doc 时 Markdown 引用的本地图片（扩展已按路径规则筛过）：最多 SHARE_IMAGES_MAX 张、合计不超过 SHARE_MAX
+      const images = asDoc && Array.isArray(q.images) ? shareImages(q.images) : [];
+      const attachment: Attachment = asDoc ? { name, text: Buffer.from(data, 'base64').toString('utf8'), as: 'doc', ...(images.length === 0 ? {} : { images }) } : { name, text: '', data, as: 'file' };
       const caption = typeof q.caption === 'string' ? q.caption.trim().slice(0, 2_000) : '';
       this.notify({ severity: 'info', title: `pi 分享了${asDoc ? '文档' : '文件'}：${name}`, body: caption, dedupeKey: `answer:share:${Date.now()}:${Math.random()}`, owner, attachment });
       const aud = isTaskId(owner) ? this.#audience(owner).audience : undefined;
@@ -4185,6 +4187,21 @@ function reportExtra(r: NoticeContent, prefix: string): NoticeExtra {
 
 /** ao_share 一次最多分享多少字节。 */
 const SHARE_MAX = 20 * 1024 * 1024;
+/** ao_share as=doc 一次最多带的图片数。 */
+const SHARE_IMAGES_MAX = 50;
+
+/** session.share 的 images 参数：校验形状、数量与合计大小。 */
+function shareImages(raw: unknown[]): { ref: string; name: string; data: string }[] {
+  if (raw.length > SHARE_IMAGES_MAX) throw new RpcError(RpcErrorCode.invalidParams, `at most ${SHARE_IMAGES_MAX} images`);
+  let total = 0;
+  return raw.map((x) => {
+    const i = (x ?? {}) as { ref?: unknown; name?: unknown; data?: unknown };
+    if (typeof i.ref !== 'string' || typeof i.name !== 'string' || typeof i.data !== 'string' || i.ref.length === 0 || i.data.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'images: each needs ref, name and data');
+    total += Math.floor((i.data.length * 3) / 4);
+    if (total > SHARE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `images are about ${total} bytes in total; at most ${SHARE_MAX}`);
+    return { ref: i.ref, name: i.name.split(/[\\/]/).pop() ?? i.name, data: i.data };
+  });
+}
 
 /** 回复里“仅自己可见：”开头的那一行起，到结尾，是只给主人看的部分。 */
 export function splitPrivate(text: string): { public: string; private?: string } {

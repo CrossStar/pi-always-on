@@ -8,8 +8,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
-import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MenuEvent, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
+import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type DocImagesResult, type FeishuApi, type MenuEvent, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, linkCard, wantsButtons } from './cards.ts';
+import { applyDocShare, type DocShareMode } from './doc-share.ts';
 import { defaultTranscode, extForMime, fmtSize, MAX_MEDIA_BYTES, safeFileName, saveMedia, sniffMime } from './media.ts';
 
 /** 渠道状态的持久化钩子（话题根消息、消息元数据、一次性令牌）。hub 可以用自己的数据库实现。 */
@@ -51,6 +52,8 @@ export interface FeishuConfig {
   longAs?: 'file' | 'doc';
   /** longAs = doc 时云文档建在哪个文件夹（folder_token）；省略时建在应用自己的空间。 */
   docFolderToken?: string;
+  /** 云文档的可阅读范围：chat = 只有链接卡片所在的群和你（默认）；tenant = 再加组织内获得链接的人；anyone = 获得链接的任何人（群里有外部成员时需要）。 */
+  docShare?: DocShareMode;
 }
 
 export interface FeishuChannelOptions {
@@ -471,32 +474,56 @@ export class FeishuChannel implements Channel {
    * 长内容做成云文档：新建 docx、写入 markdown、给你开可管理权限、给卡片所在的群（绑定群 / 话题群）开可阅读权限，再发一张带链接的卡片。
    * 任何一步失败（群授权除外）返回 false，由调用方退回 .md 文件。
    */
-  async #sendAsDoc(card: Card, a: { name: string; text: string }, target: (content: string, msgType: string) => Promise<string>): Promise<boolean> {
+  async #sendAsDoc(card: Card, a: { name: string; text: string; images?: { ref: string; name: string; data: string }[] }, target: (content: string, msgType: string) => Promise<string>): Promise<boolean> {
     if (this.api.createDoc === undefined || this.api.grantDoc === undefined) return false;
     const title = a.name.replace(/\.md$/i, '');
-    let doc: { documentId: string; url: string };
+    let doc: { documentId: string; url: string; images?: DocImagesResult };
+    // Markdown 里引用的本地图片（ao_share 一起发来的字节）：建文档时上传并替换对应的图片块
+    const images = (a.images ?? []).map((i) => ({ ref: i.ref, name: i.name, data: Buffer.from(i.data, 'base64') }));
     try {
-      doc = await this.#call(() => this.api.createDoc!(title, a.text, this.config.docFolderToken));
-      await this.#call(() => this.api.grantDoc!(doc.documentId, 'openid', this.config.userOpenId, 'full_access'));
+      doc = await this.#call(() => this.api.createDoc!(title, a.text, this.config.docFolderToken, images));
+      // 可阅读范围：主人可管理；链接卡片发到哪个群就给哪个群可阅读；再按 docShare 设公开范围
+      const chat = await this.#docChat(card);
+      await applyDocShare(this.api, doc.documentId, { userOpenId: this.config.userOpenId, mode: this.config.docShare ?? 'chat', ...(chat === undefined ? {} : { chat }) }, (line) => this.#log(line), (fn) => this.#call(fn));
+      this.#rememberDoc(doc.documentId, title, chat);
     } catch (error) {
       this.#log(`[feishu] cloud doc failed, sending a .md file instead (grant docx:document, docx:document.block:convert, docs:permission.member:create): ${errText(error)}`);
       return false;
     }
-    const shared = card.taskKey === undefined ? undefined : this.store.get(`taskchat:${card.taskKey}`);
-    const chat = shared ?? (this.#topicMode() === 'group' && (card.taskKey !== undefined || card.replyTo !== undefined) ? this.config.groupChatId : undefined);
-    if (chat !== undefined) {
-      try {
-        await this.#call(() => this.api.grantDoc!(doc.documentId, 'openchat', chat, 'view'));
-      } catch (error) {
-        this.#log(`[feishu] could not share doc ${doc.documentId} with chat ${chat} (the bot must be in the group; docs:permission.member:create): ${errText(error)}`);
-      }
-    }
     try {
-      await target(JSON.stringify(linkCard('完整内容', `「${title}」已保存为飞书云文档。`, '打开文档', doc.url)), 'interactive');
+      const im = doc.images;
+      const note = im === undefined || im.failed.length === 0 ? '' : im.permission !== undefined ? `\n${im.failed.length} 张图片没能放进文档：${im.permission}。` : `\n${im.failed.length} 张图片没能放进文档（${im.failed.slice(0, 5).join('、')}${im.failed.length > 5 ? ' 等' : ''}）。`;
+      await target(JSON.stringify(linkCard('完整内容', `「${title}」已保存为飞书云文档。${note}`, '打开文档', doc.url)), 'interactive');
     } catch (error) {
       this.#log(`[feishu] doc link card failed: ${errText(error)}`);
     }
     return true;
+  }
+
+  /** 文档链接卡片会发到的群（与 #sendAttachment 的 target 一致）：回复某条消息时是那条消息所在的群；绑定群的任务是那个群；话题群模式是话题群；单聊为 undefined。 */
+  async #docChat(card: Card): Promise<string | undefined> {
+    if (card.replyTo !== undefined && this.api.getMessage !== undefined) {
+      try {
+        const m = await this.#call(() => this.api.getMessage!(card.replyTo!));
+        // 只认已知的群（话题群、绑定了任务的群）；其他（单聊）不授权
+        if (m?.chatId !== undefined) return m.chatId === this.config.groupChatId || this.store.get(`chattask:${m.chatId}`) !== undefined ? m.chatId : undefined;
+      } catch (error) {
+        this.#log(`[feishu] could not look up the chat of message ${card.replyTo}: ${errText(error)}`);
+      }
+    }
+    const shared = card.taskKey === undefined ? undefined : this.store.get(`taskchat:${card.taskKey}`);
+    if (shared !== undefined) return shared;
+    const mode = this.#topicMode();
+    if (mode === 'group' && (card.taskKey !== undefined || card.replyTo !== undefined)) return this.config.groupChatId;
+    return undefined;
+  }
+
+  /** 记下建过的云文档（scripts/feishu-reshare-docs.ts 据此重新应用分享设置）：doc:<ID> → {title, chat, at}，doc:index 最多 500 个。 */
+  #rememberDoc(documentId: string, title: string, chat: string | undefined): void {
+    this.store.set(`doc:${documentId}`, JSON.stringify({ title, ...(chat === undefined ? {} : { chat }), at: this.#now() }));
+    const index = (JSON.parse(this.store.get('doc:index') ?? '[]') as string[]).filter((x) => x !== documentId);
+    index.push(documentId);
+    this.store.set('doc:index', JSON.stringify(index.slice(-500)));
   }
 
   /** 节流（每用户每秒最多 rateLimitPerSecond 次）并在 230020 时退避重试。 */
@@ -1107,6 +1134,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
   }
   const folder = str('docFolderToken');
   if (folder !== undefined && folder.length > 0) config.docFolderToken = folder;
+  const docShare = raw['docShare'];
+  if (docShare !== undefined) {
+    if (docShare !== 'chat' && docShare !== 'tenant' && docShare !== 'anyone') throw new Error('feishu: docShare must be "chat", "tenant" or "anyone"');
+    config.docShare = docShare;
+  }
   return new FeishuChannel(config, opts);
 }
 

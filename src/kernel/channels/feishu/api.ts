@@ -6,10 +6,13 @@ export type ReceiveIdType = 'open_id' | 'chat_id' | 'user_id' | 'union_id' | 'em
 /** 飞书接口返回非 0 错误码时抛出。 */
 export class FeishuApiError extends Error {
   readonly code: number;
-  constructor(code: number, message: string) {
+  /** HTTP 状态码（知道时）。 */
+  readonly status: number | undefined;
+  constructor(code: number, message: string, status?: number) {
     super(`feishu error ${code}: ${message}`);
     this.name = 'FeishuApiError';
     this.code = code;
+    this.status = status;
   }
 }
 
@@ -109,6 +112,24 @@ export interface MenuEvent {
 /** 云文档协作者：用户（open_id）或群（chat_id）。 */
 export type DocMemberType = 'openid' | 'openchat';
 
+/** 云文档里要嵌入的本地图片：ref 是 markdown 里写的路径原文（![](ref) 或 <img src="ref">）。 */
+export interface DocImage {
+  ref: string;
+  name: string;
+  data: Buffer;
+}
+
+/** 云文档图片的处理结果。 */
+export interface DocImagesResult {
+  /** 文档里的图片块总数。 */
+  total: number;
+  uploaded: number;
+  /** 没能上传的图片（名字或 markdown 里的路径），已换成文字占位（占位失败时只记日志）。 */
+  failed: string[];
+  /** 应用缺少上传云文档图片的权限时，给人看的说明（要开通哪个 scope）。 */
+  permission?: string;
+}
+
 export interface FeishuApi {
   /** 发送消息，返回 message_id。content 为 JSON 字符串。 */
   sendMessage(receiveIdType: ReceiveIdType, receiveId: string, msgType: string, content: string): Promise<string>;
@@ -122,8 +143,16 @@ export interface FeishuApi {
   uploadFile?(name: string, data: Buffer): Promise<string>;
   /** 上传消息图片（im:resource），返回 image_key。 */
   uploadImage?(name: string, data: Buffer): Promise<string>;
-  /** 新建云文档（docx）并写入 markdown（转换成文档块），返回文档 ID 与链接。folderToken 省略时建在应用自己的空间。 */
-  createDoc?(title: string, markdown: string, folderToken?: string): Promise<{ documentId: string; url: string }>;
+  /**
+   * 新建云文档（docx）并写入 markdown（转换成文档块），返回文档 ID 与链接。folderToken 省略时建在应用自己的空间。
+   * images：markdown 里引用的本地图片（ref 是 markdown 里写的路径原文）；上传后替换对应的图片块，结果在返回的 images 里。
+   */
+  createDoc?(title: string, markdown: string, folderToken?: string, images?: DocImage[]): Promise<{ documentId: string; url: string; images?: DocImagesResult }>;
+  /**
+   * 云文档的公开设置（drive.v1.permissionPublic.patch）：tenant = 组织内获得链接的人可阅读；anyone = 互联网上获得链接的人可阅读（同时允许分享到组织外）。
+   * 两种都让可阅读的人能评论，只有可管理的人能再分享。
+   */
+  setDocPublic?(documentId: string, mode: 'tenant' | 'anyone'): Promise<void>;
   /** 给云文档加协作者（用户或群）。 */
   grantDoc?(documentId: string, memberType: DocMemberType, memberId: string, perm: 'view' | 'edit' | 'full_access'): Promise<void>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
@@ -131,7 +160,7 @@ export interface FeishuApi {
   /** 下载消息里的资源（需要“获取与上传图片或文件资源”权限 im:resource）。超过 maxBytes 抛 ResourceTooLargeError。 */
   downloadResource?(messageId: string, key: string, type: 'image' | 'file', maxBytes: number): Promise<DownloadedResource>;
   /** 读一条消息（被引用的消息）：类型、内容 JSON、发送者类型。 */
-  getMessage?(messageId: string): Promise<{ messageType: string; content: string; senderType?: string; senderId?: string } | undefined>;
+  getMessage?(messageId: string): Promise<{ messageType: string; content: string; senderType?: string; senderId?: string; chatId?: string } | undefined>;
   /** 给消息加表情回复，返回 reaction_id。 */
   addReaction?(messageId: string, emojiType: string): Promise<string>;
   deleteReaction?(messageId: string, reactionId: string): Promise<void>;
@@ -169,7 +198,7 @@ async function call(fn: () => Promise<Loose>): Promise<Loose> {
     res = await fn();
   } catch (error) {
     const data: Loose = (error as Loose)?.response?.data;
-    if (data !== undefined && typeof data?.code === 'number') throw new FeishuApiError(data.code, String(data.msg ?? ''));
+    if (data !== undefined && typeof data?.code === 'number') throw new FeishuApiError(data.code, String(data.msg ?? ''), (error as Loose)?.response?.status);
     throw error;
   }
   if (res !== undefined && res !== null && typeof res.code === 'number' && res.code !== 0) throw new FeishuApiError(res.code, String(res.msg ?? ''));
@@ -353,53 +382,12 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
       if (typeof key !== 'string') throw new Error(`upload returned no image_key: ${JSON.stringify(r).slice(0, 200)}`);
       return key;
     },
-    async createDoc(title, markdown, folderToken) {
+    async createDoc(title, markdown, folderToken, images) {
+      return createDocWith(await ready(), title, markdown, folderToken, images, log);
+    },
+    async setDocPublic(documentId, mode) {
       const c = await ready();
-      const created = (await call(() => c.docx.v1.document.create({ data: { title: title.slice(0, 200), ...(folderToken === undefined ? {} : { folder_token: folderToken }) } }))) as Loose;
-      const documentId = created?.data?.document?.document_id;
-      if (typeof documentId !== 'string') throw new Error(`document.create returned no document_id: ${JSON.stringify(created).slice(0, 200)}`);
-      const conv = (await call(() => c.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }))) as Loose;
-      const firsts: string[] = conv?.data?.first_level_block_ids ?? [];
-      // 表格块的 merge_info 是只读字段，插入前要去掉
-      const blocks: Loose[] = ((conv?.data?.blocks ?? []) as Loose[]).map((b) => {
-        if (b?.table?.property?.merge_info === undefined) return b;
-        const { merge_info: _m, ...property } = b.table.property;
-        return { ...b, table: { ...b.table, property } };
-      });
-      // 一次最多插 1000 个块：按顶层块分批（每批带上它们的全部子孙）
-      const byId = new Map<string, Loose>(blocks.map((b) => [String(b.block_id), b]));
-      const subtree = (id: string, out: Loose[]): void => {
-        const b = byId.get(id);
-        if (b === undefined) return;
-        out.push(b);
-        for (const child of (b.children ?? []) as string[]) subtree(child, out);
-      };
-      let index = 0;
-      let batch: { ids: string[]; blocks: Loose[] } = { ids: [], blocks: [] };
-      const flush = async (): Promise<void> => {
-        if (batch.ids.length === 0) return;
-        const b = batch;
-        batch = { ids: [], blocks: [] };
-        await call(() => c.docx.v1.documentBlockDescendant.create({ path: { document_id: documentId, block_id: documentId }, data: { children_id: b.ids, index, descendants: b.blocks } }));
-        index += b.ids.length;
-      };
-      for (const id of firsts) {
-        const tree: Loose[] = [];
-        subtree(id, tree);
-        if (batch.blocks.length + tree.length > 900) await flush();
-        batch.ids.push(id);
-        batch.blocks.push(...tree);
-      }
-      await flush();
-      let url = `https://feishu.cn/docx/${documentId}`;
-      try {
-        const meta = (await c.drive.v1.meta.batchQuery({ data: { request_docs: [{ doc_token: documentId, doc_type: 'docx' }], with_url: true } })) as Loose;
-        const u = meta?.data?.metas?.[0]?.url;
-        if (typeof u === 'string' && u.startsWith('https://')) url = u;
-      } catch (error) {
-        log(`[feishu] doc url lookup failed (using ${url}): ${error instanceof Error ? error.message : String(error)}`);
-      }
-      return { documentId, url };
+      await call(() => c.drive.v1.permissionPublic.patch({ path: { token: documentId }, params: { type: 'docx' }, data: docPublicSettings(mode) }));
     },
     async grantDoc(documentId, memberType, memberId, perm) {
       const c = await ready();
@@ -462,6 +450,7 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
         content: String(item.body?.content ?? ''),
         ...(typeof item.sender?.sender_type === 'string' ? { senderType: item.sender.sender_type as string } : {}),
         ...(typeof item.sender?.id === 'string' ? { senderId: item.sender.id as string } : {}),
+        ...(typeof item.chat_id === 'string' ? { chatId: item.chat_id as string } : {}),
       };
     },
     async addReaction(messageId, emojiType) {
@@ -518,4 +507,219 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
       ws = undefined;
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// 云文档：markdown → 文档块，并把 markdown 里引用的本地图片上传进去。
+
+/** 云文档公开设置（docShare = tenant / anyone）对应的 permissionPublic 字段。 */
+export function docPublicSettings(mode: 'tenant' | 'anyone'): Record<string, unknown> {
+  return mode === 'anyone'
+    ? { external_access: true, link_share_entity: 'anyone_readable', comment_entity: 'anyone_can_view', share_entity: 'only_full_access' }
+    : { link_share_entity: 'tenant_readable', comment_entity: 'anyone_can_view', share_entity: 'only_full_access' };
+}
+
+/** 文档块类型：文本、图片（docx 文档块的 block_type）。 */
+const BLOCK_TEXT = 2;
+const BLOCK_IMAGE = 27;
+/** 图片在文档里的最大显示宽度（像素），更宽的按比例缩小。 */
+const DOC_IMAGE_MAX_WIDTH = 1200;
+/** 上传云文档图片要开通的权限（任选其一；docs:document.media:upload 最小）。 */
+export const DOC_IMAGE_SCOPE = 'docs:document.media:upload（上传云文档中的图片和附件），或 drive:drive';
+
+/**
+ * 用一个飞书 SDK 客户端（或测试里的假客户端）新建云文档：document.create → document.convert（markdown → 块）→
+ * documentBlockDescendant.create 分批插入；再把图片块逐个换成上传的图片（drive.v1.media.uploadAll + documentBlock.patch 的 replace_image）。
+ * 找不到对应图片或上传失败的图片块换成一行文字占位，避免文档里留下一直“加载中”的空图片。
+ */
+export async function createDocWith(
+  c: Loose,
+  title: string,
+  markdown: string,
+  folderToken: string | undefined,
+  images: DocImage[] | undefined,
+  log: (line: string) => void,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+): Promise<{ documentId: string; url: string; images?: DocImagesResult }> {
+  const created = (await call(() => c.docx.v1.document.create({ data: { title: title.slice(0, 200), ...(folderToken === undefined ? {} : { folder_token: folderToken }) } }))) as Loose;
+  const documentId = created?.data?.document?.document_id;
+  if (typeof documentId !== 'string') throw new Error(`document.create returned no document_id: ${JSON.stringify(created).slice(0, 200)}`);
+  const conv = (await call(() => c.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }))) as Loose;
+  const firsts: string[] = conv?.data?.first_level_block_ids ?? [];
+  // 表格块的 merge_info 是只读字段，插入前要去掉
+  const blocks: Loose[] = ((conv?.data?.blocks ?? []) as Loose[]).map((b) => {
+    if (b?.table?.property?.merge_info === undefined) return b;
+    const { merge_info: _m, ...property } = b.table.property;
+    return { ...b, table: { ...b.table, property } };
+  });
+  // 一次最多插 1000 个块：按顶层块分批（每批带上它们的全部子孙）
+  const byId = new Map<string, Loose>(blocks.map((b) => [String(b.block_id), b]));
+  const subtree = (id: string, out: Loose[]): void => {
+    const b = byId.get(id);
+    if (b === undefined) return;
+    out.push(b);
+    for (const child of (b.children ?? []) as string[]) subtree(child, out);
+  };
+  // 临时块 ID → 插入后的真实块 ID
+  const realId = new Map<string, string>();
+  let index = 0;
+  let batch: { ids: string[]; blocks: Loose[] } = { ids: [], blocks: [] };
+  const flush = async (): Promise<void> => {
+    if (batch.ids.length === 0) return;
+    const b = batch;
+    batch = { ids: [], blocks: [] };
+    const r = (await call(() => c.docx.v1.documentBlockDescendant.create({ path: { document_id: documentId, block_id: documentId }, data: { children_id: b.ids, index, descendants: b.blocks } }))) as Loose;
+    for (const rel of (r?.data?.block_id_relations ?? []) as Loose[]) if (typeof rel?.temporary_block_id === 'string' && typeof rel?.block_id === 'string') realId.set(rel.temporary_block_id, rel.block_id);
+    index += b.ids.length;
+  };
+  for (const id of firsts) {
+    const tree: Loose[] = [];
+    subtree(id, tree);
+    if (batch.blocks.length + tree.length > 900) await flush();
+    batch.ids.push(id);
+    batch.blocks.push(...tree);
+  }
+  await flush();
+  const imageUrls = new Map<string, string>();
+  for (const m of (conv?.data?.block_id_to_image_urls ?? []) as Loose[]) if (typeof m?.block_id === 'string') imageUrls.set(m.block_id, String(m.image_url ?? ''));
+  const imageBlocks = blocks.filter((b) => b?.block_type === BLOCK_IMAGE).map((b) => String(b.block_id));
+  const result = imageBlocks.length === 0 ? undefined : await fillDocImages(c, documentId, firsts, byId, realId, imageBlocks, imageUrls, images ?? [], log, sleep);
+  let url = `https://feishu.cn/docx/${documentId}`;
+  try {
+    const meta = (await c.drive.v1.meta.batchQuery({ data: { request_docs: [{ doc_token: documentId, doc_type: 'docx' }], with_url: true } })) as Loose;
+    const u = meta?.data?.metas?.[0]?.url;
+    if (typeof u === 'string' && u.startsWith('https://')) url = u;
+  } catch (error) {
+    log(`[feishu] doc url lookup failed (using ${url}): ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { documentId, url, ...(result === undefined ? {} : { images: result }) };
+}
+
+/** 逐个处理图片块（顺序进行，限流 / 5xx 时退避重试）：上传并替换，或换成文字占位。 */
+async function fillDocImages(
+  c: Loose,
+  documentId: string,
+  firsts: string[],
+  byId: Map<string, Loose>,
+  realId: Map<string, string>,
+  imageBlocks: string[],
+  imageUrls: Map<string, string>,
+  images: DocImage[],
+  log: (line: string) => void,
+  sleep: (ms: number) => Promise<void>,
+): Promise<DocImagesResult> {
+  const out: DocImagesResult = { total: imageBlocks.length, uploaded: 0, failed: [] };
+  const retry = <T>(fn: () => Promise<T>): Promise<T> => withRetry(() => call(fn as () => Promise<Loose>) as Promise<T>, sleep, log);
+  const parentOf = new Map<string, string>();
+  for (const b of byId.values()) for (const child of (b.children ?? []) as string[]) parentOf.set(child, String(b.block_id));
+  for (const temp of imageBlocks) {
+    const ref = imageUrls.get(temp) ?? '';
+    const img = images.find((i) => sameRef(i.ref, ref));
+    const label = img?.name ?? (ref.length > 0 ? ref : '（无路径）');
+    const block = realId.get(temp);
+    let reason = img === undefined ? '没有找到这个本地文件' : '上传失败';
+    if (img !== undefined && block !== undefined && out.permission === undefined) {
+      try {
+        const up = (await retry(() =>
+          c.drive.v1.media.uploadAll({ data: { file_name: img.name, parent_type: 'docx_image', parent_node: block, size: img.data.byteLength, extra: JSON.stringify({ drive_route_token: documentId }), file: img.data } }),
+        )) as Loose;
+        const token = up?.file_token ?? up?.data?.file_token;
+        if (typeof token !== 'string' || token.length === 0) throw new Error(`upload returned no file_token: ${JSON.stringify(up).slice(0, 200)}`);
+        const size = imageSize(img.data);
+        const scaled = size === undefined ? undefined : size.width > DOC_IMAGE_MAX_WIDTH ? { width: DOC_IMAGE_MAX_WIDTH, height: Math.max(1, Math.round((size.height * DOC_IMAGE_MAX_WIDTH) / size.width)) } : size;
+        await retry(() => c.docx.v1.documentBlock.patch({ path: { document_id: documentId, block_id: block }, data: { replace_image: { token, ...(scaled ?? {}) } } }));
+        out.uploaded += 1;
+        continue;
+      } catch (error) {
+        if (isPermissionError(error)) {
+          out.permission = `飞书应用缺少上传云文档图片的权限，请在开发者后台开通 ${DOC_IMAGE_SCOPE}`;
+          log(`[feishu] doc image upload not permitted (grant ${DOC_IMAGE_SCOPE}): ${error instanceof Error ? error.message : String(error)}`);
+        } else {
+          log(`[feishu] doc image ${label} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+    if (img !== undefined && out.permission !== undefined) reason = '应用缺少上传权限';
+    out.failed.push(label);
+    // 空图片块会一直显示“加载中”：删掉，在原位置插一行文字
+    const parentTemp = parentOf.get(temp);
+    const parent = parentTemp === undefined ? documentId : realId.get(parentTemp);
+    const at = parentTemp === undefined ? firsts.indexOf(temp) : ((byId.get(parentTemp)?.children ?? []) as string[]).indexOf(temp);
+    if (parent === undefined || at < 0 || block === undefined) {
+      log(`[feishu] doc image ${label}: ${reason}; could not locate the block to replace it with a placeholder`);
+      continue;
+    }
+    try {
+      await retry(() => c.docx.v1.documentBlockChildren.batchDelete({ path: { document_id: documentId, block_id: parent }, data: { start_index: at, end_index: at + 1 } }));
+      await retry(() =>
+        c.docx.v1.documentBlockChildren.create({ path: { document_id: documentId, block_id: parent }, data: { index: at, children: [{ block_type: BLOCK_TEXT, text: { elements: [{ text_run: { content: `（图片 ${label} ${reason}）` } }] } }] } }),
+      );
+    } catch (error) {
+      log(`[feishu] doc image ${label}: placeholder failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return out;
+}
+
+/** markdown 里的图片路径与 convert 返回的 image_url 是否指同一个：原文相同，或去掉 ./、URL 解码后相同。 */
+export function sameRef(a: string, b: string): boolean {
+  if (a === b) return true;
+  const norm = (s: string): string => {
+    let t = s.trim().replace(/^<|>$/g, '');
+    try {
+      t = decodeURI(t);
+    } catch {
+      // 保留原文
+    }
+    return t.replace(/^\.\//, '');
+  };
+  return norm(a) === norm(b);
+}
+
+/** 限流（HTTP 429、99991400）或服务端错误（5xx）时退避重试，最多 4 次。 */
+async function withRetry<T>(fn: () => Promise<T>, sleep: (ms: number) => Promise<void>, log: (line: string) => void): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn();
+    } catch (error) {
+      const status = error instanceof FeishuApiError ? error.status : (error as Loose)?.response?.status;
+      const retriable = status === 429 || (typeof status === 'number' && status >= 500) || (error instanceof FeishuApiError && error.code === 99991400);
+      if (!retriable || attempt >= 3) throw error;
+      const wait = 500 * 2 ** attempt;
+      log(`[feishu] doc API ${status ?? ''} ${error instanceof Error ? error.message : ''}; retry ${attempt + 1}/3 in ${wait}ms`);
+      await sleep(wait);
+    }
+  }
+}
+
+/** 从图片字节里读宽高（PNG、JPEG、GIF、WebP）；认不出时返回 undefined。 */
+export function imageSize(b: Buffer): { width: number; height: number } | undefined {
+  if (b.length >= 24 && b.readUInt32BE(0) === 0x89504e47 && b.toString('ascii', 12, 16) === 'IHDR') return { width: b.readUInt32BE(16), height: b.readUInt32BE(20) };
+  if (b.length >= 10 && b.toString('ascii', 0, 3) === 'GIF') return { width: b.readUInt16LE(6), height: b.readUInt16LE(8) };
+  if (b.length >= 30 && b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP') {
+    const kind = b.toString('ascii', 12, 16);
+    if (kind === 'VP8X') return { width: 1 + b.readUIntLE(24, 3), height: 1 + b.readUIntLE(27, 3) };
+    if (kind === 'VP8L') {
+      const bits = b.readUInt32LE(21);
+      return { width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (kind === 'VP8 ') return { width: b.readUInt16LE(26) & 0x3fff, height: b.readUInt16LE(28) & 0x3fff };
+    return undefined;
+  }
+  if (b.length >= 4 && b[0] === 0xff && b[1] === 0xd8) {
+    // JPEG：逐段找 SOF0..SOF15（除去 DHT C4、JPG C8、DAC CC）
+    let i = 2;
+    while (i + 9 < b.length) {
+      if (b[i] !== 0xff) return undefined;
+      const marker = b[i + 1]!;
+      if (marker === 0xff) {
+        i += 1;
+        continue;
+      }
+      const len = b.readUInt16BE(i + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return { width: b.readUInt16BE(i + 7), height: b.readUInt16BE(i + 5) };
+      i += 2 + len;
+    }
+  }
+  return undefined;
 }

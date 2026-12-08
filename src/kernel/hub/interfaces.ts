@@ -223,6 +223,8 @@ export interface Attachment {
   text: string;
   data?: string;
   as?: 'file' | 'doc';
+  /** as = doc 时 markdown 里引用的本地图片（ref 是 markdown 里写的路径原文，data 为 base64）：渠道建云文档时上传并替换对应的图片块。 */
+  images?: { ref: string; name: string; data: string }[];
 }
 
 /** 一张折线图：每条线是 [x, y] 点列（x 一般是步数）。渠道自行降采样。 */

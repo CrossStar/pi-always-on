@@ -553,7 +553,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     name: 'ao_share',
     label: 'ao share',
     description:
-      "Send a file from this project to the user's Feishu: the task topic, or the shared project group if the task is bound to one (everyone there sees it). Use it whenever people in Feishu should read a file — they cannot open paths on this computer or private repository links. as=\"doc\" turns a Markdown/text file into a Feishu cloud doc (readable and commentable on phones); default sends the file itself. Only files inside the session's working directory, at most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.",
+      "Send a file from this project to the user's Feishu: the task topic, or the shared project group if the task is bound to one (everyone there sees it). Use it whenever people in Feishu should read a file — they cannot open paths on this computer or private repository links. as=\"doc\" turns a Markdown/text file into a Feishu cloud doc (readable and commentable on phones); local images it references (![](path) or <img src>, relative to the Markdown file, inside the working directory) are embedded; default sends the file itself. Only files inside the session's working directory, at most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.",
     promptSnippet: 'Share a project file to Feishu (task topic or the shared project group)',
     parameters: Type.Object({
       path: Type.String({ description: 'File path, relative to the working directory or absolute inside it' }),
@@ -565,9 +565,19 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const c = need();
       const file = shareablePath(ctx.cwd, p.path);
       if (p.as === 'doc' && !/\.(md|markdown|txt)$/i.test(file)) throw new Error('as="doc" is only for Markdown or text files');
-      const data = readFileSync(file).toString('base64');
-      const r = await c.call<{ ok: boolean; place: string }>('session.share', { name: basename(file), data, ...(p.as === undefined ? {} : { as: p.as }), ...(p.caption === undefined ? {} : { caption: p.caption }) });
-      return text(`Shared ${relative(ctx.cwd, file)} to ${r.place}${p.as === 'doc' ? ' as a cloud doc' : ''}.`);
+      const bytes = readFileSync(file);
+      const data = bytes.toString('base64');
+      // 做成云文档时带上 Markdown 引用的本地图片；有问题的图片跳过并在结果里提醒，不影响分享
+      const imgs = p.as === 'doc' ? docImages(ctx.cwd, file, bytes.toString('utf8')) : { images: [], warnings: [] };
+      const r = await c.call<{ ok: boolean; place: string }>('session.share', {
+        name: basename(file),
+        data,
+        ...(p.as === undefined ? {} : { as: p.as }),
+        ...(p.caption === undefined ? {} : { caption: p.caption }),
+        ...(imgs.images.length === 0 ? {} : { images: imgs.images.map((i) => ({ ref: i.ref, name: i.name, data: i.data.toString('base64') })) }),
+      });
+      const extra = [imgs.images.length > 0 ? `${imgs.images.length} image(s) sent for embedding.` : '', ...imgs.warnings.map((w) => `Warning: ${w}`)].filter((x) => x.length > 0);
+      return text([`Shared ${relative(ctx.cwd, file)} to ${r.place}${p.as === 'doc' ? ' as a cloud doc' : ''}.`, ...extra].join('\n'));
     },
   });
 
@@ -979,6 +989,63 @@ export function formatSettings(st: Record<string, unknown>): string {
     `自动离开  ${idle === 0 ? '关闭（只有 /ao away 才算离开）' : `${idle} 分钟没有输入`}`,
     '修改：/ao notify critical|important|all · /ao notify --present on|off · /ao idle <分钟>',
   ].join('\n');
+}
+
+/** 云文档里能嵌入的图片：扩展名、单张上限、张数上限、合计上限（连同 Markdown 本身；本机 RPC 一行最多 16 MB，base64 后要放得下）。 */
+const DOC_IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
+const DOC_IMAGE_MAX = 10 * 1024 * 1024;
+const DOC_IMAGES_MAX = 50;
+const DOC_IMAGES_TOTAL = 11 * 1024 * 1024;
+
+/**
+ * Markdown 里引用的本地图片（![alt](path)、<img src="path">；跳过 http/https/data 与代码块）：相对 Markdown 文件所在目录解析，
+ * 规则同 ao_share（工作目录内、解析符号链接后再核对、不是密钥类文件），只收 png/jpg/jpeg/gif/webp，每张 ≤ 10 MB、最多 50 张、合计有上限。
+ * ref 是 Markdown 里写的路径原文（飞书转换后按它对应图片块）；不合规的跳过并给出 warning。
+ */
+export function docImages(cwd: string, mdFile: string, markdown: string): { images: { ref: string; name: string; data: Buffer }[]; warnings: string[] } {
+  const body = markdown.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '').replace(/`[^`\n]*`/g, '');
+  const refs: string[] = [];
+  for (const m of body.matchAll(/!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) refs.push(m[1]!.replace(/^<|>$/g, ''));
+  for (const m of body.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) refs.push((m[1] ?? m[2] ?? m[3])!);
+  const images: { ref: string; name: string; data: Buffer }[] = [];
+  const warnings: string[] = [];
+  let total = Buffer.byteLength(markdown);
+  for (const ref of [...new Set(refs)]) {
+    if (/^(https?:|data:|\/\/)/i.test(ref)) continue;
+    if (images.length >= DOC_IMAGES_MAX) {
+      warnings.push(`more than ${DOC_IMAGES_MAX} local images; ${ref} and later ones are not embedded`);
+      break;
+    }
+    let raw = ref.replace(/^file:\/\//i, '').replace(/[?#].*$/, '');
+    try {
+      raw = existsSync(resolve(dirname(mdFile), raw)) || isAbsolute(raw) && existsSync(raw) ? raw : decodeURI(raw);
+    } catch {
+      // 保留原文
+    }
+    let file: string;
+    try {
+      file = shareablePath(cwd, isAbsolute(raw) ? raw : resolve(dirname(mdFile), raw));
+    } catch (error) {
+      warnings.push(`image ${ref} skipped: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (!DOC_IMAGE_EXT.test(file)) {
+      warnings.push(`image ${ref} skipped: only png, jpg, jpeg, gif and webp can be embedded`);
+      continue;
+    }
+    const size = statSync(file).size;
+    if (size > DOC_IMAGE_MAX) {
+      warnings.push(`image ${ref} skipped: ${size} bytes (at most ${DOC_IMAGE_MAX})`);
+      continue;
+    }
+    if (total + size > DOC_IMAGES_TOTAL) {
+      warnings.push(`image ${ref} skipped: images would exceed ${DOC_IMAGES_TOTAL} bytes in total`);
+      continue;
+    }
+    total += size;
+    images.push({ ref, name: basename(file), data: readFileSync(file) });
+  }
+  return { images, warnings };
 }
 
 /** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件。 */

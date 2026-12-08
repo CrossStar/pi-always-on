@@ -308,7 +308,8 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
   "appIdEnv": "FEISHU_APP_ID",            // 凭据变量名可改
   "appSecretEnv": "FEISHU_APP_SECRET",
   "longAs": "file",                       // 超长内容怎么发：file = .md 文件（默认）；doc = 飞书云文档（第 9.2 节）
-  "docFolderToken": "fldcn…"               // longAs=doc 时文档放在哪个文件夹；省略时放在应用自己的空间
+  "docFolderToken": "fldcn…",              // longAs=doc 时文档放在哪个文件夹；省略时放在应用自己的空间
+  "docShare": "chat"                      // 云文档谁能读：chat = 链接卡片所在的群和你（默认）；tenant = 再加组织内拿到链接的人；anyone = 拿到链接的任何人（第 9.2 节）
 }
 ```
 
@@ -347,10 +348,18 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 默认（`longAs: "file"`）超长回复作为 `.md` 文件发出。改成 `"doc"` 后：
 
 1. 用应用身份新建一篇新版文档（docx），写入 markdown（飞书的“Markdown 转文档块”接口，表格、代码块、列表都保留）；
-2. 给你（`userOpenId`）开**可管理**权限（文档归应用所有，你可以转移、分享、删除）；卡片发在绑定群或话题群里时，给那个群开**可阅读**权限（机器人必须在群里）；
-3. 在同一个地方发一张“完整内容”卡片，带“打开文档”按钮。
+   markdown 里引用的本地图片（`ao_share` 一起发来的，见下）上传进文档（`drive.v1.media.uploadAll`，`docx_image`）并替换对应的图片块，宽度超过 1200 像素的按比例缩小；
+   找不到或上传失败的图片换成一行“（图片 xxx 上传失败）”，不留一直“加载中”的空图片；
+2. 给你（`userOpenId`）开**可管理**权限（文档归应用所有，你可以转移、分享、删除）；“完整内容”卡片发到哪个群（绑定群、话题群、被回复的消息所在的群）就给哪个群开**可阅读**权限（机器人必须在群里），成功和失败都记一行日志；单聊里只给你；
+   再按 `docShare` 设公开范围：`chat`（默认）不改；`tenant` = 组织内获得链接的人可阅读；`anyone` = 互联网上获得链接的人可阅读并允许分享到组织外（群里有其他组织的成员时需要；组织管理员可能禁止）。两者都只允许可管理的人再分享；
+3. 在同一个地方发一张“完整内容”卡片，带“打开文档”按钮；有图片没放进去时卡片里写明几张、哪些（缺权限时写要开通的权限）。
 
-需要的权限：`docx:document`、`docx:document.block:convert`、`docs:permission.member:create`（或 `drive:drive`）；可选 `drive:drive.metadata:readonly` 取正式链接。任何一步失败（给群授权除外）都退回 `.md` 文件，日志里有 `cloud doc failed, sending a .md file instead` 和缺的权限。
+需要的权限：`docx:document`、`docx:document.block:convert`、`docs:permission.member:create`（或 `drive:drive`）；可选 `drive:drive.metadata:readonly` 取正式链接；
+文档里的图片需要 `docs:document.media:upload`（或 `drive:drive`），没开通时文档照常发出，图片换成文字占位，日志里有 `doc image upload not permitted`；`docShare` 为 tenant / anyone 时需要能改公开设置（`docs:permission.setting:write_only` 或 `drive:drive`）。
+
+`ao_share` 的 `as: "doc"`：扫描 Markdown 里的 `![alt](路径)` 和 `<img src="路径">`（跳过 http / https / data 和代码块），相对 Markdown 文件所在目录解析，规则同 `ao_share`（工作目录内、解析符号链接后再核对、不是密钥类文件），只收 png / jpg / jpeg / gif / webp，每张 ≤ 10 MB、最多 50 张、连同 Markdown 合计 ≤ 11 MB（本机 RPC 一行 16 MB，base64 之后要放得下）。不合规的图片跳过，工具结果里有提醒，不影响分享。
+
+已经建好的文档要改分享范围（例如改了 `docShare`）：`npx tsx scripts/feishu-reshare-docs.ts [--mode chat|tenant|anyone] [--doc <文档ID>[@<chat_id>]]…`。不带 `--doc` 时处理 hub 记下的全部文档（渠道建文档时记进 hub.db 的 `doc:<ID>`），`--dry-run` 只列出；只调权限接口，不发消息。任何一步失败（给群授权除外）都退回 `.md` 文件，日志里有 `cloud doc failed, sending a .md file instead` 和缺的权限。
 文档默认建在应用自己的云空间；想放进某个文件夹，把文件夹分享给机器人所在的群（可编辑），再把文件夹 token（链接里 `folder/` 后面那段）填进 `docFolderToken`。
 早报 / 周报 / 群日报的正文超过 40 行或 6000 字时，全文也按这里的方式另发（卡片里仍是截断的正文）。
 
