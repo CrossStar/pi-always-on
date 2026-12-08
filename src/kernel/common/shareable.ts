@@ -1,6 +1,7 @@
 // 能分享出去的文件（pi 的 ao_share、群成员开发对话的 share_file 共用）：在某个根目录内（解析符号链接后再核对）、
 // 不超过 20 MB、不是密钥类文件。错误信息是英文（pi 扩展原样交给模型）。
 
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
@@ -38,7 +39,8 @@ const DOC_IMAGES_TOTAL = 11 * 1024 * 1024;
  * 规则同 ao_share（工作目录内、解析符号链接后再核对、不是密钥类文件），只收 png/jpg/jpeg/gif/webp，每张 ≤ 10 MB、最多 50 张、合计有上限。
  * ref 是 Markdown 里写的路径原文（飞书转换后按它对应图片块）；不合规的跳过并给出 warning。
  */
-export function docImages(cwd: string, mdFile: string, markdown: string): { images: { ref: string; name: string; data: Buffer }[]; warnings: string[] } {
+export function docImages(cwd: string, mdFile: string, markdown: string, opts: { svgToPng?: SvgToPng } = {}): { images: { ref: string; name: string; data: Buffer }[]; warnings: string[] } {
+  const svgToPng = opts.svgToPng ?? rsvgConvert;
   const body = markdown.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '').replace(/`[^`\n]*`/g, '');
   const refs: string[] = [];
   for (const m of body.matchAll(/!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) refs.push(m[1]!.replace(/^<|>$/g, ''));
@@ -65,8 +67,35 @@ export function docImages(cwd: string, mdFile: string, markdown: string): { imag
       warnings.push(`image ${ref} skipped: ${error instanceof Error ? error.message : String(error)}`);
       continue;
     }
+    // SVG：飞书文档放不了。旁边有同名 PNG 就用它；否则用 rsvg-convert 转成 PNG（2 倍分辨率）；都不行时说明原因
+    if (/\.svg$/i.test(file)) {
+      const sibling = file.replace(/\.svg$/i, '.png');
+      let png: Buffer | undefined;
+      if (existsSync(sibling)) {
+        try {
+          png = readFileSync(shareablePath(cwd, sibling));
+        } catch {
+          png = undefined;
+        }
+      }
+      if (png === undefined) {
+        const r = svgToPng(file);
+        if ('error' in r) {
+          warnings.push(`image ${ref} skipped: ${r.error}`);
+          continue;
+        }
+        png = r.png;
+      }
+      if (png.byteLength > DOC_IMAGE_MAX || total + png.byteLength > DOC_IMAGES_TOTAL) {
+        warnings.push(`image ${ref} skipped: the PNG of this SVG is too large (${png.byteLength} bytes)`);
+        continue;
+      }
+      total += png.byteLength;
+      images.push({ ref, name: basename(file).replace(/\.svg$/i, '.png'), data: png });
+      continue;
+    }
     if (!DOC_IMAGE_EXT.test(file)) {
-      warnings.push(`image ${ref} skipped: only png, jpg, jpeg, gif and webp can be embedded`);
+      warnings.push(`image ${ref} skipped: only png, jpg, jpeg, gif, webp (and svg, converted to png) can be embedded`);
       continue;
     }
     const size = statSync(file).size;
@@ -83,3 +112,17 @@ export function docImages(cwd: string, mdFile: string, markdown: string): { imag
   }
   return { images, warnings };
 }
+
+/** SVG → PNG（文档嵌图用）；失败时给出原因。 */
+export type SvgToPng = (file: string) => { png: Buffer } | { error: string };
+
+/** 默认的转换：rsvg-convert（librsvg，用系统字体，中文正常），2 倍分辨率，20 秒超时，输出最多 10 MB。参数是数组，不经过 shell。 */
+export const rsvgConvert: SvgToPng = (file) => {
+  const r = spawnSync('rsvg-convert', ['--format=png', '--zoom=2', file], { maxBuffer: DOC_IMAGE_MAX, timeout: 20_000 });
+  if (r.error !== undefined) {
+    const missing = (r.error as NodeJS.ErrnoException).code === 'ENOENT';
+    return { error: missing ? 'SVG needs converting to PNG and rsvg-convert is not installed on this computer (sudo apt install librsvg2-bin)' : `rsvg-convert failed: ${r.error.message}` };
+  }
+  if (r.status !== 0 || r.stdout.byteLength === 0) return { error: `rsvg-convert failed: ${String(r.stderr).trim().slice(0, 200) || `exit ${String(r.status)}`}` };
+  return { png: r.stdout };
+};

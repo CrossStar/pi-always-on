@@ -191,3 +191,22 @@ test('feishu: a shared image is sent as an image message (shown inline); falls b
   await ch.send({ ...card, attachment: { ...card.attachment, name: 'data.csv' } });
   assert.deepEqual(calls.slice(1), ['file:{"file_key":"file_k"}'], 'non-images stay files');
 });
+
+test('docImages: SVG uses a same-name PNG when present, otherwise converts to PNG; without a converter the reason is given', async () => {
+  const { docImages } = await import('../src/kernel/common/shareable.ts');
+  const root = mkdtempSync(join(tmpdir(), 'ao-svg-'));
+  mkdirSync(join(root, 'ui'), { recursive: true });
+  writeFileSync(join(root, 'ui', 'a.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  writeFileSync(join(root, 'ui', 'a.png'), Buffer.from('89504e47aa', 'hex'));
+  writeFileSync(join(root, 'ui', 'b.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  const md = join(root, 'doc.md');
+  const text = '![a](ui/a.svg)\n![b](ui/b.svg)\n';
+  writeFileSync(md, text);
+  const converted: string[] = [];
+  const ok = docImages(root, md, text, { svgToPng: (f) => (converted.push(f), { png: Buffer.from('89504e47bb', 'hex') }) });
+  assert.deepEqual(ok.images.map((i) => [i.ref, i.name, i.data.toString('hex')]), [['ui/a.svg', 'a.png', '89504e47aa'], ['ui/b.svg', 'b.png', '89504e47bb']]);
+  assert.deepEqual(converted, [join(root, 'ui', 'b.svg')], 'only the SVG without a PNG is converted');
+  const none = docImages(root, md, text, { svgToPng: () => ({ error: 'rsvg-convert is not installed' }) });
+  assert.deepEqual(none.images.map((i) => i.ref), ['ui/a.svg']);
+  assert.match(none.warnings[0]!, /ui\/b\.svg skipped: rsvg-convert is not installed/);
+});

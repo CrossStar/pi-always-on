@@ -509,7 +509,8 @@ export class FeishuChannel implements Channel {
     }
     try {
       const im = doc.images;
-      const note = im === undefined || im.failed.length === 0 ? '' : im.permission !== undefined ? `\n${im.failed.length} 张图片没能放进文档：${im.permission}。` : `\n${im.failed.length} 张图片没能放进文档（${im.failed.slice(0, 5).join('、')}${im.failed.length > 5 ? ' 等' : ''}）。`;
+      const svgHint = im !== undefined && im.failed.some((f) => /\.svg$/i.test(f)) ? '；SVG 要先转成 PNG：在 hub 所在电脑安装 librsvg2-bin（sudo apt install librsvg2-bin），或在 SVG 旁边放一张同名的 PNG' : '';
+      const note = im === undefined || im.failed.length === 0 ? '' : im.permission !== undefined ? `\n${im.failed.length} 张图片没能放进文档：${im.permission}。` : `\n${im.failed.length} 张图片没能放进文档（${im.failed.slice(0, 5).join('、')}${im.failed.length > 5 ? ' 等' : ''}${svgHint}）。`;
       await target(JSON.stringify(linkCard('完整内容', `「${title}」已保存为飞书云文档。${note}`, '打开文档', doc.url)), 'interactive');
     } catch (error) {
       this.#log(`[feishu] doc link card failed: ${errText(error)}`);
