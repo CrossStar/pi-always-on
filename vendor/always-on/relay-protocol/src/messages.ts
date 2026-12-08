@@ -1,7 +1,5 @@
-// 从 ao-desk 仓库 main 分支复制（packages/relay-protocol/src/messages.ts，@always-on/relay-protocol），线上格式必须与中继和
-// 已安装的客户端保持逐字节兼容：修改请先改那边再同步过来，不要只改这里。复制自 cb1102c（配对链接接受 alwayson:// 与 aodesk://）。
-// 引擎侧唯一的改动：CryptoKey 类型从 ./crypto.ts 导入（tsconfig 的 lib 不含 DOM）。
-
+// vendored from always-on f3839002812e (packages/relay-protocol/src/messages.ts); edit in the SDK, then re-sync.
+// 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 /**
  * Relay wire protocol (JSON text frames over WSS) and the end-to-end layer on top of it.
  * The relay sees only the envelope header (to, from, seq) and opaque sealed bodies.

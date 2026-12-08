@@ -2,8 +2,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalJson } from '../src/kernel/common/canonical-json.ts';
-import { METHODS, NAMED_SCHEMAS, NOTIFICATIONS, protocolDocument } from '../src/protocol/v1.ts';
+import { canonicalJson, METHODS, NAMED_SCHEMAS, NOTIFICATIONS, protocolDocument } from '../src/sdk/protocol.ts';
 
 function expand(node: unknown, defs: Record<string, unknown>, depth = 0): unknown {
   assert.ok(depth < 50, 'ref cycle');

@@ -1,14 +1,17 @@
+// vendored from always-on f3839002812e (packages/protocol/src/v1.ts); edit in the SDK, then re-sync.
+// 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 // 网关协议 v1 的机器可读定义（gateway.md §5、§5.2，里程碑 G3）。
 // 每个暴露给 local-ui 客户端的方法都有 params / result 的 TypeBox schema，网关推送的通知也有。
-// 这里是唯一来源：api.describe 的 schemaHash、构建导出的 dist/protocol/gateway.v1.schema.json、
-// 契约测试都从这里取。
+// 这里是唯一来源（always-on SDK 的 @always-on/protocol；引擎 pi-always-on 用 vendor/always-on/ 下的固定副本）：
+// 引擎 api.describe 的 schemaHash、引擎构建导出的 dist/protocol/gateway.v1.schema.json、
+// SDK 客户端生成的类型、契约测试都从这里取。
 //
 // 同一主版本内只做加法（§5.1）：结果对象允许出现 schema 未列出的字段，客户端必须忽略不认识的字段。
 // 因此对象 schema 不设 additionalProperties: false。服务端省略的可选字段（JS 里的 undefined）
 // 在 JSON 中不出现，用 Optional 表示；明确返回 null 的字段用 Nullable 表示。
 
 import { Type, type TSchema } from 'typebox';
-import { canonicalJson, schemaHash } from '../kernel/common/canonical-json.ts';
+import { canonicalJson, schemaHash } from './canonical-json.ts';
 
 export const PROTOCOL_API_VERSION = 1;
 
@@ -30,7 +33,7 @@ const Ok = Type.Object({ ok: Bool });
 const Empty = Type.Object({});
 
 // ---------------------------------------------------------------------------
-// 共用的数据形状（与 src/kernel/hub/store.ts、src/kernel/domain/event.ts、科研包 exec 的存储一致）
+// 共用的数据形状（与引擎的 src/kernel/hub/store.ts、src/kernel/domain/event.ts、科研包 exec 的存储一致）
 
 export const Severity = Lits(['info', 'warn', 'error', 'approval'] as const);
 export const Presence = Lits(['present', 'away'] as const);
@@ -509,7 +512,7 @@ export const AgentStream = Type.Object({
 
 const Batch = Type.Object({ batchId: Str, events: Type.Array(AoEvent) });
 
-// 产出（V3；与 ao-desk packages/artifacts/src/types.ts 字段一致）
+// 产出（V3；与 ao-desk-app 的 packages/artifacts/src/types.ts 字段一致）
 export const ArtifactType = Lits(['table', 'doc', 'chart', 'html', 'code', 'file'] as const);
 /** ws_artifact create 的类型：存储类型加上 Office 生成器（docx / xlsx / pptx，存为 file，D43）。 */
 const ArtifactInputType = Lits(['table', 'doc', 'chart', 'html', 'code', 'file', 'docx', 'xlsx', 'pptx'] as const);
@@ -750,7 +753,7 @@ const WsAction = Type.Union([
     column: Opt(Str),
     groupBy: Opt(Str),
   }),
-  // 平台通用工具：参数表、两表对比、对标、敏感性、情景（args 按 op，见 src/kernel/hub/platform.ts）
+  // 平台通用工具：参数表、两表对比、对标、敏感性、情景（args 按 op，见引擎 src/kernel/hub/platform.ts）
   Type.Object({ kind: Type.Literal('platform'), op: Lits(['params_table', 'compare', 'benchmark', 'sensitivity', 'scenarios'] as const), args: OpenObject }),
 ]);
 /** 工作区 agent 的模型（D46）。 */

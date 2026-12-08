@@ -1,12 +1,7 @@
-// 从 ao-desk 复制（packages/relay-protocol/src/crypto.ts），线上格式必须与 ao-desk 的中继和手机 App 保持逐字节兼容：
-// 修改请先改 ao-desk 再同步过来，不要只改这里。复制自 ao-desk 8036201。
-// 引擎侧唯一的改动：tsconfig 的 lib 不含 DOM，CryptoKey 类型取自 node:crypto（仅类型，不影响线上格式）。
-
-import type { webcrypto } from 'node:crypto';
-export type CryptoKey = webcrypto.CryptoKey;
-
+// vendored from always-on f3839002812e (packages/relay-protocol/src/crypto.ts); edit in the SDK, then re-sync.
+// 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 /**
- * End-to-end crypto shared by the hub (engine), the phone app and tests. WebCrypto only, so the same
+ * End-to-end crypto shared by the hub (engine), client apps and tests. WebCrypto only, so the same
  * code runs in Node ≥ 22 and in iOS/Android WebViews.
  *
  * - Identity: ECDSA P-256. id = first 16 bytes of SHA-256(SPKI), hex.
@@ -17,9 +12,19 @@ export type CryptoKey = webcrypto.CryptoKey;
  */
 
 const subtle = globalThis.crypto.subtle;
+
+/**
+ * WebCrypto key type, taken from `crypto.subtle` itself so the package compiles both with the DOM lib (apps) and
+ * with Node's types alone (the engine has no DOM lib, where the global `CryptoKey` type does not exist).
+ */
+export type CryptoKey = Awaited<ReturnType<typeof subtle.importKey>>;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
+/**
+ * Domain-separation label inside every signature, key derivation and AAD. It is part of the wire format: changing it
+ * breaks every existing pairing, so it keeps its historical value even though the framework is no longer called ao-desk.
+ */
 export const PROTOCOL = 'aodesk-relay-v1';
 
 // ---------------------------------------------------------------------------

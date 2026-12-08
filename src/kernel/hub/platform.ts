@@ -11,7 +11,7 @@
 
 import { DatasetError, type DatasetStore } from '../datasets/store.ts';
 import { parseCsv } from '../datasets/schema.ts';
-import { canonicalJson } from '../common/canonical-json.ts';
+import { canonicalJson } from '../../sdk/canonical-json.ts';
 import { PluginError, type ModelInput, type ModelOutput, type ToolModel } from '../plugins/manifest.ts';
 import type { PluginStore } from '../plugins/store.ts';
 import type { ToolRunResult } from '../plugins/runtime.ts';

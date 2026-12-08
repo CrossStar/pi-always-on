@@ -1,4 +1,4 @@
-// coop 包的接口 schema（骨架）。内置包把 schema 写进 src/protocol/v1.ts 的 METHODS（随引擎发布、生成客户端类型、
+// coop 包的接口 schema（骨架）。内置包把 schema 写进协议定义（always-on SDK 的 @always-on/protocol，引擎用 vendor 副本）的 METHODS（随引擎发布、生成客户端类型、
 // 契约测试逐个覆盖）；这个示例放在 examples/ 里，不进正式协议，所以 schema 单独放在这里，由 tests/example-pack.test.ts 校验。
 // 写法与 v1.ts 相同：每个方法一对 { params, result }。
 

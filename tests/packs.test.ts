@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_PACKS, DEFAULT_WORKSPACE_DIR_NAME, loadConfig } from '../src/kernel/common/config.ts';
 import { connectLocal, RpcError, RpcErrorCode, socketAddress } from '../src/kernel/rpc/peer.ts';
 import type { GatewayInfoFile } from '../src/kernel/gateway/server.ts';
-import { METHODS } from '../src/protocol/v1.ts';
+import { METHODS } from '../src/sdk/protocol.ts';
 import { BUILTIN_PACKS, selectPacks } from '../src/packs/registry.ts';
 import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import { agentOps } from '../src/runtime/agent-hub-api.ts';

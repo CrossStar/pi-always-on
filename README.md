@@ -735,6 +735,7 @@ npm run build        # dist/runtime/{cli,ao-exec}.mjs
 | `src/agent-host/` | 后台 agent（pi-durable），唯一引用 pi-durable 的目录 |
 | `src/adapter/pi/` | pi 扩展、`/ao` 面板 |
 | `src/runtime/` | daemon、CLI、ao-exec |
+| `vendor/always-on/` | always-on SDK 协议层的固定副本（网关协议 schema、中继线上协议、命名），只经 `src/sdk/*.ts` 引用。**不要直接改**：先改 SDK → 在 SDK 里运行 `scripts/vendor-into-engine.mjs <本仓库>` → 提交 vendor 更新；`tests/vendor-sdk.test.ts` 检查没有本地改动 |
 | `lib/` | ao_log.py / ao_log.sh |
 
 ## 实现状态

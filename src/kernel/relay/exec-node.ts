@@ -10,9 +10,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../common/atomic-file.ts';
 import { RpcPeer, type Handler } from '../rpc/peer.ts';
-import { createIdentity, deriveSession, importSessionKey, loadIdentity, unb64, type Identity, type StoredIdentity } from './protocol/crypto.ts';
-import { parseInvite, sealJoin, SecureChannel, type JoinRequest, type RelayToClient } from './protocol/messages.ts';
-import { RelayConnection, type SocketLike } from './protocol/connection.ts';
+import { createIdentity, deriveSession, type Identity, importSessionKey, type JoinRequest, loadIdentity, parseInvite, RelayConnection, type RelayToClient, sealJoin, SecureChannel, type SocketLike, type StoredIdentity, unb64 } from '../../sdk/relay-protocol.ts';
 import { RELAY_DIR } from './identity.ts';
 import { EXEC_INVITE_PARAM, EXEC_INVITE_VALUE, FrameStream, isExecFrame, newSessionId, type ExecFrame } from './exec-link.ts';
 

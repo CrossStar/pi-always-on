@@ -3,11 +3,12 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { DEFAULT_WORKSPACE_DIR_NAME } from '../../sdk/naming.ts';
 
 export type Role = 'hub' | 'exec' | 'agent';
 
-/** 工作区默认文件夹的父目录名（<用户目录>/<名字>/<标题>）的默认值：沿用 ao-desk，已有安装的文件夹位置不变。 */
-export const DEFAULT_WORKSPACE_DIR_NAME = 'ao-desk';
+/** 工作区默认文件夹的父目录名（<用户目录>/<名字>/<标题>）的默认值：沿用 ao-desk，已有安装的文件夹位置不变（定义在 SDK 的 naming.ts）。 */
+export { DEFAULT_WORKSPACE_DIR_NAME };
 
 /** 内置领域包的默认启用列表（config.json 的 packs 省略时）：与以前的行为相同。 */
 export const DEFAULT_PACKS: readonly string[] = ['research', 'docs'];

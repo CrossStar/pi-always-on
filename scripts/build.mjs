@@ -131,9 +131,9 @@ try {
     banner: { js: `#!/usr/bin/env node\n${common.banner.js}` },
   });
   log('cli.mjs, ao-exec.mjs, ao-batch.mjs (+ chunks)');
-  // 网关协议 schema（gateway.md §5.2）：把 src/protocol/v1.ts 打成临时模块，导出为一份 JSON 文档供客户端生成类型
+  // 网关协议 schema（gateway.md §5.2）：把 src/sdk/protocol.ts（vendor/always-on/protocol 的再导出）打成临时模块，导出为一份 JSON 文档供客户端生成类型
   const gen = join(staging, '.protocol-gen.mjs');
-  await build({ ...common, entryPoints: [join(root, 'src/protocol/v1.ts')], outfile: gen });
+  await build({ ...common, entryPoints: [join(root, 'src/sdk/protocol.ts')], outfile: gen });
   const protocol = await import(pathToFileURL(gen).href);
   rmSync(gen, { force: true });
   const doc = protocol.protocolDocument();

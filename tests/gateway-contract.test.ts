@@ -1,4 +1,4 @@
-// G3 契约测试（gateway.md §5.2、§10）：经网关驱动一段真实流程，用 src/protocol/v1.ts 的 schema
+// G3 契约测试（gateway.md §5.2、§10）：经网关驱动一段真实流程，用 src/sdk/protocol.ts（vendor 的 always-on 协议）的 schema
 // 校验每个方法的真实返回值和收到的每条通知；另外检查网关的方法表与 schema 一一对应。
 // 需要 dist/（ao-exec.mjs 与导出的 schema JSON），测试开始时自动构建。
 //
@@ -22,12 +22,10 @@ import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import type { GatewayInfoFile } from '../src/kernel/gateway/server.ts';
 import { LogFollower } from '../src/kernel/hub/client-feed.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
-import { METHODS, NOTIFICATIONS, protocolDocument } from '../src/protocol/v1.ts';
+import { METHODS, NOTIFICATIONS, protocolDocument } from '../src/sdk/protocol.ts';
 import { docx, ESSAY_SCHEMA, FakeLlm } from './fixtures/fake-llm.ts';
 import { FakeRelay } from './fixtures/fake-relay.ts';
-import { createIdentity } from '../src/kernel/relay/protocol/crypto.ts';
-import { parseInvite, sealJoin } from '../src/kernel/relay/protocol/messages.ts';
-import { RelayConnection } from '../src/kernel/relay/protocol/connection.ts';
+import { createIdentity, parseInvite, RelayConnection, sealJoin } from '../src/sdk/relay-protocol.ts';
 import { fakeHome as fakeHomeDir } from './fixtures/tools.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -194,7 +192,7 @@ test('the gateway handler map and the protocol schemas name exactly the same met
   const schemas = new Set(Object.keys(METHODS));
   const withoutSchema = [...exposed].filter((x) => !schemas.has(x));
   const withoutHandler = [...schemas].filter((x) => !exposed.has(x));
-  assert.deepEqual(withoutSchema, [], `handlers without a schema in src/protocol/v1.ts: ${withoutSchema.join(', ')}`);
+  assert.deepEqual(withoutSchema, [], `handlers without a schema in the protocol (vendor/always-on/protocol, edit in the always-on SDK): ${withoutSchema.join(', ')}`);
   assert.deepEqual(withoutHandler, [], `schemas for methods the gateway does not expose: ${withoutHandler.join(', ')}`);
   const doc = protocolDocument();
   assert.equal(d.schemaHash, doc.schemaHash);

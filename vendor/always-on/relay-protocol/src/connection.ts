@@ -1,6 +1,5 @@
-// 从 ao-desk 复制（packages/relay-protocol/src/connection.ts），线上格式必须与 ao-desk 的中继和手机 App 保持逐字节兼容：
-// 修改请先改 ao-desk 再同步过来，不要只改这里。复制自 ao-desk 8036201（未改动）。
-
+// vendored from always-on f3839002812e (packages/relay-protocol/src/connection.ts); edit in the SDK, then re-sync.
+// 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 /**
  * One authenticated connection to the relay, usable from Node (global WebSocket, Node ≥ 22),
  * browsers and mobile WebViews. Handles the challenge/hello handshake; everything else is up to the caller.

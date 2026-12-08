@@ -1,0 +1,27 @@
+{
+  "source": "CrossStar/always-on",
+  "sdkCommit": "f3839002812e",
+  "packages": {
+    "@always-on/protocol": {
+      "dir": "protocol",
+      "version": "0.1.0",
+      "dependencies": {
+        "typebox": "^1.3.27"
+      }
+    },
+    "@always-on/relay-protocol": {
+      "dir": "relay-protocol",
+      "version": "0.1.0",
+      "dependencies": {}
+    }
+  },
+  "files": {
+    "protocol/src/index.ts": "bd8560bd68a4d3b27ae78eb339af5cc20b6d9c04385299372ad842b32d196517",
+    "protocol/src/v1.ts": "a11b5369139a9ddbbe4874e5ff310ecb23b5cbdc0ededd930c157bd61bdb9800",
+    "protocol/src/canonical-json.ts": "ad7272a54539617fc11ef7b5a13165f024b3d030610ae01c2b4997bdd2b61171",
+    "relay-protocol/src/crypto.ts": "f7f4a168497467aeb455039468aea932a0ed5178006c24ef47b39703ecec2963",
+    "relay-protocol/src/messages.ts": "9bf647665d40a9d37d8ca0d6c2f80ea0927de4568c1dcf349913d5b6c283001a",
+    "relay-protocol/src/connection.ts": "236b234432aca5e0b8ca50b31f0722cc633c63b52bb9d92ab0e6c9c0af13ef45",
+    "relay-protocol/src/naming.ts": "faafe7195b9ef40a9d59210b0a2913b87e2ef1ceb36f9e88cf20b4b1822edfee"
+  }
+}

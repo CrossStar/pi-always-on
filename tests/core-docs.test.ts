@@ -18,7 +18,7 @@ import { inProcessOpener } from '../src/kernel/hub/peers.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 import { PluginRuntime } from '../src/kernel/plugins/runtime.ts';
 import { validateTable } from '../src/kernel/hub/artifacts.ts';
-import { TableData } from '../src/protocol/v1.ts';
+import { TableData } from '../src/sdk/protocol.ts';
 import { findUv, runPluginTool } from '../src/packs/docs/pytool.ts';
 import { readItem, runBatch, VISION_REQUIRED, type BatchManifest } from '../src/packs/docs/batch.ts';
 import { readZipEntry } from '../src/packs/docs/extract.ts';

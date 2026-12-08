@@ -8,7 +8,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { Socket } from 'node:net';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../common/atomic-file.ts';
-import { schemaHash } from '../common/canonical-json.ts';
+import { schemaHash } from '../../sdk/canonical-json.ts';
 import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { DEMO_PAGE } from './demo-page.ts';
 import { availableMethods } from '../hub/packs.ts';
@@ -48,7 +48,7 @@ export interface GatewayOptions {
   /** auth.hello 返回给客户端的 hub 信息。 */
   hubInfo?: () => Record<string, unknown>;
   /**
-   * 协议 schema（gateway.md §5.2，由组装层注入 src/protocol/v1.ts 的 PROTOCOL_V1；内核不依赖具体方法清单）。
+   * 协议 schema（gateway.md §5.2，由组装层注入 src/sdk/protocol.ts 的 PROTOCOL_V1；内核不依赖具体方法清单）。
    * api.describe 的 schemaHash 由它的规范 JSON 计算；省略时退回按方法名计算。
    */
   protocol?: ProtocolDescription;

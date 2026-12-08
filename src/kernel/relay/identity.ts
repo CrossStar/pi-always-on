@@ -4,7 +4,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeFileAtomic } from '../common/atomic-file.ts';
-import { createIdentity, loadIdentity, type Identity, type StoredIdentity } from './protocol/crypto.ts';
+import { createIdentity, loadIdentity, type Identity, type StoredIdentity } from '../../sdk/relay-protocol.ts';
 
 export const RELAY_DIR = 'relay';
 export const IDENTITY_FILE = 'identity.json';

@@ -28,7 +28,7 @@ import { findUv, PluginRuntime } from '../src/kernel/plugins/runtime.ts';
 import { agentToolHandlers } from '../src/kernel/exec/agent-tools.ts';
 import { buildParamsTable, compareTables, fieldsFromSchema, ModelRunner, sensitivity } from '../src/kernel/hub/platform.ts';
 import { convertUnit, parseQuantity } from '../src/kernel/hub/units.ts';
-import { TableData } from '../src/protocol/v1.ts';
+import { TableData } from '../src/sdk/protocol.ts';
 import { createAgentHost, type AgentHost } from '../src/agent-host/host.ts';
 import { inProcessAgentHubApi } from '../src/runtime/agent-hub-api.ts';
 import type { Artifact } from '../src/kernel/hub/artifacts.ts';

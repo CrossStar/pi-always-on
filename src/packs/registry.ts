@@ -47,7 +47,7 @@ export interface PackDef {
   title: string;
   description: string;
   /**
-   * 包的网关方法名。内置包的方法写在 src/protocol/v1.ts，可以省略（按前缀从 schema 取）；
+   * 包的网关方法名。内置包的方法写在协议定义（src/sdk/protocol.ts，来自 always-on SDK），可以省略（按前缀从 schema 取）；
    * schema 之外的包（内嵌、测试）列在这里，包没加载时这些方法同样返回 -32004。
    */
   methods?: readonly string[];

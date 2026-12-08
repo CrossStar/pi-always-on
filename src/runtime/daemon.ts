@@ -19,7 +19,7 @@ import { EXEC_OFFLINE_MESSAGE } from '../kernel/hub/exec-queue.ts';
 import { fetchVia, parseProxy, redactProxy, resolveProxy, testProxy, webSocketVia } from '../kernel/net/proxy.ts';
 import { RelayChannel } from '../kernel/relay/channel.ts';
 import { resolveId } from '../kernel/common/ids.ts';
-import { METHODS, PROTOCOL_V1 } from '../protocol/v1.ts';
+import { METHODS, PROTOCOL_V1 } from '../sdk/protocol.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type ExecKind, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
 // 作业执行（run.submit、jobs.*）是内核能力；实现历史上放在 research 包的目录里，不随 research 包的开关变化

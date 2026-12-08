@@ -1,5 +1,5 @@
 // `pi-always-on devices pair [--owner] [--yes-code CODE] [--auto [--json]] | pair --exec NAME | list | revoke <id>`（T1、T3、T5，gateway.md §9.4–§9.5）：
-// 无界面的值守机器上，第一台主设备从这里配对：打印配对链接（目前写 aodesk://pair?…，见 relay/protocol/naming.ts），等设备扫码，显示确认码，终端里 y/N 确认。
+// 无界面的值守机器上，第一台主设备从这里配对：打印配对链接（目前写 aodesk://pair?…，见 vendor/always-on/relay-protocol/src/naming.ts），等设备扫码，显示确认码，终端里 y/N 确认。
 // --auto：免确认的配对码（托管开通用），打印后立即退出。
 // 走本机 hub socket（pi 级调用方）；依赖全部经参数注入，便于单元测试。
 

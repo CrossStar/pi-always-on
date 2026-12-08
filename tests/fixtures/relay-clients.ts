@@ -1,9 +1,7 @@
 // 中继测试用的客户端（T1）：本机图形客户端（local-ui，经本机网关）与经中继接入的设备（只用引擎复制的协议代码，
 // 与 ao-desk 的客户端一样）。
 
-import { createIdentity, deriveSession, unb64, type CryptoKey, type Identity } from '../../src/kernel/relay/protocol/crypto.ts';
-import { parseInvite, sealJoin, SecureChannel, type ClientToRelay, type PairInvite, type RelayToClient } from '../../src/kernel/relay/protocol/messages.ts';
-import { RelayConnection } from '../../src/kernel/relay/protocol/connection.ts';
+import { type ClientToRelay, createIdentity, type CryptoKey, deriveSession, type Identity, type PairInvite, parseInvite, RelayConnection, type RelayToClient, sealJoin, SecureChannel, unb64 } from '../../src/sdk/relay-protocol.ts';
 import type { GatewayInfoFile } from '../../src/kernel/gateway/server.ts';
 
 export const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));

@@ -6,8 +6,8 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 import type { Socket } from 'node:net';
 import { handshakeResponse, rejectUpgrade, WebSocketConnection } from '../../src/kernel/gateway/websocket.ts';
-import { helloMessage, idOf, verify, type Sealed } from '../../src/kernel/relay/protocol/crypto.ts';
-import type { ClientToRelay, RelayToClient, Role } from '../../src/kernel/relay/protocol/messages.ts';
+import { helloMessage, idOf, verify, type Sealed } from '../../src/sdk/relay-protocol.ts';
+import type { ClientToRelay, RelayToClient, Role } from '../../src/sdk/relay-protocol.ts';
 
 interface Conn {
   ws: WebSocketConnection;
