@@ -378,6 +378,8 @@ export interface SubagentItem {
   tokens?: number;
   /** 失败原因的第一行。 */
   error?: string;
+  /** 最近一次有动静（开始、模型消息的用量上报、结束）的时间。 */
+  lastActivityAt?: number;
 }
 
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */

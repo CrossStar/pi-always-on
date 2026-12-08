@@ -1118,6 +1118,8 @@ export class HubService implements WorkspaceHub {
   }
 
   async #tick(now: number): Promise<void> {
+    // 子 agent 状态板的滚动刷新
+    this.#refreshSubagents(now);
     // agent 宿主离线提醒（§16.4）；提醒后交给 agent 的事件改进摘要
     this.agentDuty.tick(now);
     const agentRoutable = this.config.agentEnabled === true && !this.agentDuty.digestMode;
@@ -2542,8 +2544,33 @@ export class HubService implements WorkspaceHub {
    * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
    * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
    */
-  /** 每个任务的子 agent 状态板（session.subagent）。只在内存里：daemon 重启后从下一个事件重新开始。 */
+  /** 每个任务的子 agent 状态板（session.subagent）；运行中每 30 秒重画（#refreshSubagents）。只在内存里：daemon 重启后从下一个事件重新开始。 */
   readonly #subagents = new Map<string, Map<string, SubagentItem>>();
+
+  /** 把任务的子 agent 状态板交给渠道（结束超过 2 小时的去掉，最多 12 个，运行中的在前）。 */
+  #pushSubagents(owner: string, now: number): void {
+    const board = this.#subagents.get(owner);
+    if (board === undefined) return;
+    for (const [k, v] of board) if (v.endedAt !== undefined && now - v.endedAt > 2 * 3_600_000) board.delete(k);
+    if (board.size === 0) {
+      this.#subagents.delete(owner);
+      this.#subagentsPushedAt.delete(owner);
+      return;
+    }
+    this.#subagentsPushedAt.set(owner, now);
+    const items = [...board.values()].sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || b.startedAt - a.startedAt).slice(0, 12);
+    for (const c of this.#channels) void c.subagents?.(owner, items).catch((error: unknown) => this.#log(`[channel] ${c.name} subagents failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** 有子 agent 在运行的任务：每 SUBAGENT_REFRESH_MS 重画一次（用时、token、多久没动静随之更新）。 */
+  #refreshSubagents(now: number): void {
+    for (const [owner, board] of this.#subagents) {
+      if (![...board.values()].some((x) => x.state === 'running')) continue;
+      if (now - (this.#subagentsPushedAt.get(owner) ?? 0) >= SUBAGENT_REFRESH_MS) this.#pushSubagents(owner, now);
+    }
+  }
+
+  readonly #subagentsPushedAt = new Map<string, number>();
 
   /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
   #audience(task: string | undefined): { audience?: string } {
@@ -3152,24 +3179,28 @@ export class HubService implements WorkspaceHub {
       const board = this.#subagents.get(owner) ?? new Map<string, SubagentItem>();
       this.#subagents.set(owner, board);
       const prev = board.get(sid);
+      // 已结束的不再被迟到的进展上报改回运行中
+      if (prev !== undefined && prev.state !== 'running' && state === 'running') return { ok: true };
       const num = (k: string): number | undefined => (typeof q[k] === 'number' && Number.isFinite(q[k]) ? Math.max(0, Math.round(q[k] as number)) : undefined);
+      const tokens = num('tokens') ?? prev?.tokens;
+      const toolUses = num('toolUses') ?? prev?.toolUses;
       const item: SubagentItem = {
         id: sid,
         state,
         description: String(q['description'] ?? prev?.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 120) || '子 agent',
         startedAt: prev?.startedAt ?? now,
+        lastActivityAt: now,
         ...(typeof q['type'] === 'string' ? { type: q['type'].slice(0, 40) } : prev?.type === undefined ? {} : { type: prev.type }),
         ...(state === 'running' ? {} : { endedAt: now }),
         ...(num('durationMs') === undefined ? {} : { durationMs: num('durationMs')! }),
-        ...(num('toolUses') === undefined ? {} : { toolUses: num('toolUses')! }),
-        ...(num('tokens') === undefined ? {} : { tokens: num('tokens')! }),
+        ...(toolUses === undefined ? {} : { toolUses }),
+        ...(tokens === undefined ? {} : { tokens }),
         ...(state === 'failed' && typeof q['error'] === 'string' && q['error'].trim() !== '' ? { error: q['error'].trim().split('\n')[0]!.slice(0, 200) } : {}),
       };
       board.set(sid, item);
-      // 只留最近的：结束超过 2 小时的去掉，最多 12 个（运行中的优先）
-      for (const [k, v] of board) if (v.endedAt !== undefined && now - v.endedAt > 2 * 3_600_000) board.delete(k);
-      const items = [...board.values()].sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || b.startedAt - a.startedAt).slice(0, 12);
-      for (const c of this.#channels) void c.subagents?.(owner, items).catch((error: unknown) => this.#log(`[channel] ${c.name} subagents failed: ${error instanceof Error ? error.message : String(error)}`));
+      // 只是进展（运行中 → 运行中）：交给定时刷新合并显示，不每条都改卡片
+      if (prev?.state === 'running' && state === 'running') return { ok: true };
+      this.#pushSubagents(owner, now);
       return { ok: true };
     });
     h.set('session.progress', (p, { peer }) => {
@@ -4369,3 +4400,6 @@ export function splitPrivate(text: string): { public: string; private?: string }
   const priv = text.slice(m.index + m[0].length).trim();
   return { public: text.slice(0, m.index).trim(), ...(priv.length === 0 ? {} : { private: priv }) };
 }
+
+/** 子 agent 状态板运行中时多久重画一次。 */
+const SUBAGENT_REFRESH_MS = 30_000;

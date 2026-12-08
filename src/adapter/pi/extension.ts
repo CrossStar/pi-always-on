@@ -334,6 +334,31 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       })
       .catch(() => undefined); // hub 还不认识 session.subagent（协议未同步）时静默
   };
+  // 进展：每条模型消息的用量（subagents:usage）累计成 token，每个子 agent 至少隔 15 秒报一次（状态板据此显示 token 和多久没动静）
+  const liveTokens = new Map<string, { tokens: number; reportedAt: number }>();
+  const reportUsage = (data: unknown): void => {
+    if (client?.state !== 'connected') return;
+    const d = (data ?? {}) as { id?: unknown; usage?: { input?: unknown; output?: unknown }; parentAgentId?: unknown; workflowId?: unknown };
+    // 只看顶层子 agent（嵌套的和工作流里的由它们的上级汇报）
+    if (typeof d.id !== 'string' || d.parentAgentId !== undefined || d.workflowId !== undefined) return;
+    const cur = liveTokens.get(d.id);
+    if (cur === undefined) return; // 没见过它开始（例如别的会话的），不报
+    const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    cur.tokens += n(d.usage?.input) + n(d.usage?.output);
+    const now = Date.now();
+    if (now - cur.reportedAt < 15_000) return;
+    cur.reportedAt = now;
+    void client.call('session.subagent', { id: d.id, state: 'running', tokens: Math.round(cur.tokens) }).catch(() => undefined);
+  };
+  bus?.on('subagents:started', (data: unknown) => {
+    const d = (data ?? {}) as { id?: unknown };
+    if (typeof d.id === 'string') liveTokens.set(d.id, { tokens: 0, reportedAt: Date.now() });
+    if (liveTokens.size > 200) liveTokens.delete(liveTokens.keys().next().value as string);
+  });
+  const forget = (data: unknown): void => void liveTokens.delete(String((data as { id?: unknown } | undefined)?.id ?? ''));
+  bus?.on('subagents:completed', forget);
+  bus?.on('subagents:failed', forget);
+  bus?.on('subagents:usage', reportUsage);
   // 用上面的事件总线（旧版 pi、测试替身没有时为 undefined，就不报）
   bus?.on('subagents:started', reportSubagent('running'));
   bus?.on('subagents:completed', reportSubagent('completed'));
