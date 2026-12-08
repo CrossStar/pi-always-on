@@ -128,3 +128,16 @@ test('topic group: a new task gets its topic right away', async () => {
     await hub.close();
   }
 });
+
+test('@ rules: the owner needs no @ in the private topic group or single chat; shared groups still need it', async () => {
+  const got: string[] = [];
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'group', groupChatId: 'oc_private' }, { api: { sendMessage: async () => 'om', replyMessage: async () => 'om', patchMessage: async () => undefined, urgentApp: async () => undefined, startWs: async () => undefined, close: async () => undefined } as never, log: () => undefined });
+  ch.onMessage(async (_u, text) => void got.push(text));
+  ch.store.set('chattask:oc_team', 't_x');
+  const msg = (chatId: string, chatType: string, sender: string, text: string) => ch.handleMessage({ senderOpenId: sender, messageId: `m${Math.random()}`, chatId, chatType, messageType: 'text', text, rootId: undefined, threadId: undefined, mentionedIds: [], senderType: 'user' } as never);
+  await msg('oc_p2p', 'p2p', 'ou_me', '单聊不用 @');
+  await msg('oc_private', 'group', 'ou_me', '话题群不用 @');
+  await msg('oc_team', 'group', 'ou_me', '项目群没 @ 不处理');
+  await msg('oc_private', 'group', 'ou_other', '别人在私人话题群里没 @ 不处理');
+  assert.deepEqual(got, ['单聊不用 @', '话题群不用 @']);
+});

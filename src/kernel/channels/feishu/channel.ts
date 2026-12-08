@@ -617,7 +617,9 @@ export class FeishuChannel implements Channel {
     // 绑定群里的成员：记下他属于哪些任务（机器人菜单里的“状态”只给他看这些任务）
     if (!owner && boundTask !== undefined) this.#noteMemberTask(evt.senderOpenId, boundTask);
     // 群里没有 @ 机器人的消息：只记下来（已绑定任务的群、私人话题群），不触发
-    if (evt.chatType === 'group' && !this.#mentionsUs(evt)) {
+    // 你自己的话题群（配置的 groupChatId，只有你和机器人）：你发的消息不用 @ 也处理；共享的项目群里必须 @
+    const privateGroup = evt.chatId === this.config.groupChatId && owner;
+    if (evt.chatType === 'group' && !privateGroup && !this.#mentionsUs(evt)) {
       if ((boundTask !== undefined || evt.chatId === this.config.groupChatId) && !this.#seenMessages.has(evt.messageId)) {
         this.#seenMessages.add(evt.messageId);
         this.#remember(evt);
