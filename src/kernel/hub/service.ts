@@ -3308,6 +3308,9 @@ export class HubService implements WorkspaceHub {
       const task = this.store.createTask({ title: title.trim(), project: folder, exec, worktree: worktree === true, branch, user: state.user, driver: id });
       const bound = this.#bind(id, task, true);
       this.feed.changed('task', task.id);
+      // 飞书话题群：马上开好这个任务的话题，不必等第一条通知
+      const body = [`项目：${folder}${exec === undefined ? '' : `（${exec}）`}`, `驱动会话：${this.label(id)}`, '在这个话题里 @我 说话，就是和驱动这个任务的 pi 对话；作业通知、审批和日报也都发到这里。'].join('\n');
+      for (const c of this.#channels) void c.taskCreated?.(task.id, task.title, body).catch((error: unknown) => this.#log(`[channel] ${c.name} taskCreated failed: ${error instanceof Error ? error.message : String(error)}`));
       return bound;
     });
     h.set('tasks.use', (p, { peer }) => {

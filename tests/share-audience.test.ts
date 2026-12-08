@@ -90,12 +90,40 @@ test('shared group: pi is told the audience; 仅自己可见 goes to the owner p
     // 没有绑定群的任务：不分割，整段发到任务话题
     const t2 = (await h.get('tasks.create')!({ title: '私人', project: '/tmp' }, { peer: pi.peer })) as { id: string };
     void t2;
+    await new Promise((r) => setTimeout(r, 1_200)); // 新任务的话题卡（渠道每秒限速）
     calls.length = 0;
     const r2 = (await h.get('session.reply')!({ text: '结论\n仅自己可见：细节' }, { peer: pi.peer })) as { private?: boolean };
     assert.equal(r2.private, undefined);
     await hub.tick(Date.now());
     assert.equal(calls.filter((c) => c.op !== 'upload').length, 1);
     assert.ok(calls[0]!.content.includes('细节'));
+  } finally {
+    await hub.close();
+  }
+});
+
+test('topic group: a new task gets its topic right away', async () => {
+  const sends: { to: string; content: string }[] = [];
+  const api = {
+    sendMessage: async (_t: string, to: string, _m: string, content: string) => (sends.push({ to, content }), `om_${sends.length}`),
+    replyMessage: async () => 'om_r',
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'group', groupChatId: 'oc_topics' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-newtopic-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '新实验', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0]!.to, 'oc_topics');
+    assert.match(sends[0]!.content, /新实验/);
+    assert.equal(ch.store.get(`topic:${t.id}`), 'om_1', 'the card is the topic root');
   } finally {
     await hub.close();
   }

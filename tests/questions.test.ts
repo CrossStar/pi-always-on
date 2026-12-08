@@ -181,6 +181,9 @@ test('shared group: owner binds a task; members can ask status/logs, their other
     await hub.start();
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
     const t = (await h.get('tasks.create')!({ title: 'GRPO 消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(calls.length, 1, 'the new task opens its topic in the topic group');
+    calls.length = 0;
     // 绑定前：群成员的消息被忽略
     await msg('ou_alice', '状态');
     await flush();

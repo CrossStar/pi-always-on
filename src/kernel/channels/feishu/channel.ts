@@ -413,6 +413,12 @@ export class FeishuChannel implements Channel {
     return this.#call(() => this.api.sendMessage(type, id, msgType, content));
   }
 
+  /** 新任务：话题群模式下马上发一张卡片开出这个任务的话题（已经有话题或绑定了群时不发）。 */
+  async taskCreated(task: string, title: string, body: string): Promise<void> {
+    if (this.#topicMode() !== 'group' || this.store.get(`topic:${task}`) !== undefined || this.store.get(`taskchat:${task}`) !== undefined) return;
+    await this.send({ severity: 'info', title: `[${title}] 新任务`, body, taskKey: task });
+  }
+
   /** 任务绑定了共享群时，描述谁能看到发给这个任务的回复（见 Channel.audience）。 */
   audience(task: string): string | undefined {
     if (this.store.get(`taskchat:${task}`) === undefined) return undefined;
