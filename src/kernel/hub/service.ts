@@ -3249,6 +3249,8 @@ export class HubService implements WorkspaceHub {
       for (const a of answers) this.#replyTargets.delete(a);
       // “仅自己可见：”之后的部分：任务绑定了共享群时单独发给主人（单聊），群里只发前面的部分
       const split = splitPrivate(text);
+      // 自动审阅（自动合并 pi）的回复里有“修改意见：”：交给成员的 agent 在他的工作树里改（改完再交回 pi 审）
+      if (isTaskId(owner) && q.aborted !== true) void this.memberCollab.onPiReply(owner, split.public).catch((error: unknown) => this.#log(`[collab] auto review feedback failed: ${error instanceof Error ? error.message : String(error)}`));
       const shared = isTaskId(owner) && this.#audience(owner).audience !== undefined;
       const title = q.aborted === true ? 'pi：已中断' : 'pi 的回复';
       if (shared && split.private !== undefined) {

@@ -143,6 +143,29 @@ export class MemberCollab {
     if (c !== undefined) void this.#autoAfter(mw).catch((error: unknown) => this.#d.log(`[collab] auto merge failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 
+  /** 自动审阅进行到第几轮（成员工作区 ID → 轮次）；pi 合并或主人处理后清零。 */
+  readonly #autoRounds = new Map<string, number>();
+  /** 每个任务正在等 pi 回复的自动审阅。 */
+  readonly #pendingAutoReview = new Map<string, { mw: MemberWorkspace; round: number; at: number }>();
+
+  /**
+   * 驱动任务的 pi 回复了（session.reply）：如果有等着的自动审阅、回复里有“修改意见：”一段，把它交给成员的开发 agent 去改；
+   * 没有这一段则视为通过（pi 已合并或不需要改），轮次清零。只看自动审阅发出后 2 小时内的第一条回复。
+   */
+  async onPiReply(task: string, text: string): Promise<void> {
+    const p = this.#pendingAutoReview.get(task);
+    if (p === undefined) return;
+    this.#pendingAutoReview.delete(task);
+    if (Date.now() - p.at > 2 * 3_600_000) return;
+    const feedback = reviewFeedback(text);
+    if (feedback === undefined) {
+      this.#autoRounds.delete(p.mw.id);
+      return;
+    }
+    this.#d.notify({ severity: 'info', title: `pi 的修改意见已交给 ${p.mw.name} 的 agent`, body: `第 ${p.round} 轮：它会在 ${p.mw.branch} 上照着改，改完再交回 pi 审阅（最多 ${AUTO_REVIEW_ROUNDS} 轮）。`, dedupeKey: `status:autoreview-fix:${p.mw.id}:${p.round}:${Date.now()}`, owner: task });
+    await this.#d.instructMember(task, p.mw.member, p.mw.name, `【pi 的审阅意见（第 ${p.round} 轮），请照着修改】\n${feedback}`);
+  }
+
   /** 这个任务的自动合并模式：群里“自动合并”设置的优先，其次 hub.members.autoMerge，默认 off。 */
   autoMergeMode(task: string): AutoMergeMode {
     const v = this.#d.store.kvGet('member-automerge', task) as AutoMergeMode | undefined;
@@ -170,12 +193,22 @@ export class MemberCollab {
       }
       const base = d.ownerBranch ?? '当前分支';
       const audience = this.#d.channels().map((c) => c.audience?.(mw.task)).find((x) => x !== undefined);
+      const round = (this.#autoRounds.get(mw.id) ?? 0) + 1;
+      if (round > AUTO_REVIEW_ROUNDS) {
+        // 来回太多轮：停下来请主人看
+        this.#autoRounds.delete(mw.id);
+        this.#d.notify({ severity: 'warn', title: `自动审阅未通过：${mw.name}`, body: `${mw.name} 的改动（${mw.branch}）和 pi 来回 ${AUTO_REVIEW_ROUNDS} 轮还没通过，已停止自动修改，请你看一下。`, dedupeKey: `status:autoreview-stop:${mw.id}:${d.head}`, owner: mw.task, privateToOwner: true, force: true });
+        await this.requestReview(mw.task, mw, 'member');
+        return;
+      }
+      this.#autoRounds.set(mw.id, round);
+      this.#pendingAutoReview.set(mw.task, { mw, round, at: Date.now() });
       const text = [
         `【自动审阅】${mw.name} 在分支 ${mw.branch} 上完成了一次修改（比 ${base} 多 ${d.ahead} 个提交，改动 ${d.files} 个文件），按任务主人的设置交给你审阅。`,
         `改动的文件：${files.slice(0, 30).join('、')}${files.length > 30 ? ` 等 ${files.length} 个` : ''}`,
         `请在项目里查看：git log --oneline ${base}..${mw.branch}；git diff ${base}...${mw.branch}。必要时跑相关的检查。`,
         `- 没问题：git merge --no-ff ${mw.branch} -m "合并 ${mw.name} 的改动（${mw.branch}）"，然后用一两句话告诉群里合并了什么。`,
-        `- 有问题：不要合并，在回复里写给 ${mw.name} 的具体修改意见（哪里、为什么、怎么改），他会让他的 agent 去改。`,
+        `- 有问题：不要合并，在回复里单独写一段，以一行“修改意见：”开头，写给 ${mw.name} 的 agent 的具体修改意见（哪里、为什么、怎么改，能直接照着做）。这一段会自动交给他的 agent 在他的工作树里改，改完会再交给你审（这是第 ${round} 轮，最多 ${AUTO_REVIEW_ROUNDS} 轮）。`,
         `不要运行成员分支里新增的脚本、钩子或依赖安装；看不准、或者涉及方向性的决定时，不合并，在“仅自己可见：”里问任务主人。工作目录有你自己未提交的改动时先不要合并，说明情况。`,
       ].join('\n');
       this.#d.emit({
@@ -739,4 +772,17 @@ export function reviewDoc(mw: MemberWorkspace, d: BranchDiff): string {
     ...(d.truncated ? ['', `（diff 超过 ${Math.round(REVIEW_DIFF_MAX / 1000)} KB，后面的已截断；完整内容在项目里用 git diff ${base}...${mw.branch} 查看）`] : []),
     '',
   ].join('\n');
+}
+
+/** 自动审阅最多来回几轮。 */
+const AUTO_REVIEW_ROUNDS = 3;
+
+/** pi 回复里“修改意见：”开头的一段（到“仅自己可见：”或结尾为止）；没有时 undefined。 */
+export function reviewFeedback(text: string): string | undefined {
+  const m = /^[ \t>*_#-]*修改意见[ \t*_]*[：:][ \t*_]*/m.exec(text);
+  if (m === null) return undefined;
+  const rest = text.slice(m.index + m[0].length);
+  const end = /^[ \t>*_#-]*仅自己可见[ \t*_]*[：:]/m.exec(rest);
+  const body = (end === null ? rest : rest.slice(0, end.index)).trim();
+  return body.length === 0 ? undefined : body.slice(0, 6_000);
 }
