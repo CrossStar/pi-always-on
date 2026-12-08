@@ -40,7 +40,6 @@ import { MemberCollab } from './member-collab.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
-import { METHODS } from '../../sdk/protocol.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
 
 export interface HubConfig {
@@ -3141,8 +3140,7 @@ export class HubService implements WorkspaceHub {
     });
     // pi 正在处理渠道消息时的最新一步（扩展按工具调用上报，至少隔 3 秒）：渠道配置了进度卡时显示
     // pi 会话里子 agent 的状态（扩展监听 pi-subagents 的事件后上报）：在任务的话题或绑定群里显示一张原地更新的卡片
-    // 协议里有 session.subagent 时才注册（always-on SDK 加上 schema 之后；见 design/patches/session-subagent.patch）
-    if ('session.subagent' in METHODS) h.set('session.subagent', (p, { peer }) => {
+    h.set('session.subagent', (p, { peer }) => {
       const { id } = this.#session(peer);
       const owner = this.ownerFor(id);
       if (!isTaskId(owner)) return { ok: false };

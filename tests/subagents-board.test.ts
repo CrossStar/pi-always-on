@@ -6,7 +6,6 @@ import test from 'node:test';
 import { FeishuChannel, subagentCard } from '../src/kernel/channels/feishu/channel.ts';
 import { HubService } from '../src/kernel/hub/service.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
-import { METHODS } from '../src/sdk/protocol.ts';
 
 test('subagent card: running first, durations, tool uses, tokens, failure reason', () => {
   const now = 1_000_000;
@@ -42,7 +41,7 @@ test('feishu subagent board: one card per task, updated in place; off disables i
   assert.deepEqual(calls, []);
 });
 
-test('hub session.subagent: only for a session on a task; feeds the channel board', { skip: 'session.subagent' in METHODS ? false : 'waiting for the always-on SDK to add session.subagent (design/patches/session-subagent.patch)' }, async () => {
+test('hub session.subagent: only for a session on a task; feeds the channel board', async () => {
   const boards: { task: string; items: { id: string; state: string }[] }[] = [];
   const channel = { name: 'feishu', remote: true, send: async () => undefined, subagents: async (task: string, items: { id: string; state: string }[]) => void boards.push({ task, items: [...items] }) };
   const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-sub-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel as never], packs: [], reports: { daily: null, weekly: null } });

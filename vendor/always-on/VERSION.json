@@ -1,6 +1,6 @@
 {
   "source": "CrossStar/always-on",
-  "sdkCommit": "47ec8b6715a4",
+  "sdkCommit": "3e8e6ea13753",
   "packages": {
     "@always-on/protocol": {
       "dir": "protocol",
@@ -16,12 +16,12 @@
     }
   },
   "files": {
-    "protocol/src/index.ts": "14bd71649520141dfd65d9cad4b172898a628ca702e0871a48d16d0767787baa",
-    "protocol/src/v1.ts": "9f7a2dcc8914178872e985b5d41073df95d9abf78d10fa072beaae7e70542abb",
-    "protocol/src/canonical-json.ts": "6aa03f01664a68122a814884f012db25af955b7ef5b6ee9d1c3183acded95d60",
-    "relay-protocol/src/crypto.ts": "8000ee7f2dd0c5cea53c29c4d27793236e0a6e2e856b1e1c63b0679b2b214ac3",
-    "relay-protocol/src/messages.ts": "31b07fe7d50549c9ddd56ff8c83d1b6e5a464199478810956454f4ce53bcb369",
-    "relay-protocol/src/connection.ts": "176b01375120a1d5640118a0ea3bace766b3640c1505036e6368f9b5aed22f4d",
-    "relay-protocol/src/naming.ts": "e5d6bad273046a2efaf86b0b5295ab216726fc7bef998e1daf2585fec44b8369"
+    "protocol/src/index.ts": "8740cc3f0fbe7790324bb70891e1dab59f4515c8948b57400162b8c2ad9f023f",
+    "protocol/src/v1.ts": "c3db25c6028d9ee5d8e360d0ad7062f49307821da4df90b02ad371077da0fb98",
+    "protocol/src/canonical-json.ts": "fcbfdd571d203ad72c25682c34266be3cdf7d18a8ac3f3d7982656f959db366a",
+    "relay-protocol/src/crypto.ts": "03107719d15a9367083d703fc5fd6dccebe6b96a16093f5f95bda4fdaf4a96f2",
+    "relay-protocol/src/messages.ts": "54e8e87c326153609ee04b37b835a0d152ece03fc989c6d6d265263a06554743",
+    "relay-protocol/src/connection.ts": "037afe50000d96e6c9c0995ba2c3da43aa2de3623a9340d547d31e68677bc68a",
+    "relay-protocol/src/naming.ts": "404e96e8c0358c94cf91cdd080c99c10e27a5c30bd243ef7abcfeac8cf817c63"
   }
 }
