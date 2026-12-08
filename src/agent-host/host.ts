@@ -1479,6 +1479,21 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     cb({ input: d('input'), output: d('output'), cacheRead: d('cacheRead'), cacheWrite: d('cacheWrite'), tokens: d('tokens'), costUsd: d('costUsd') });
   }
 
+  /**
+   * 已有的问答 / 成员 / 后台问答对话：模型和 thinking 跟上当前配置（agent.model.set 换了模型后，旧对话不再停在原来的模型上，
+   * 例如原来的厂商余额用完了）。同一条对话、同一配置只核对一次。
+   */
+  const modelSynced = new Map<number, string>();
+  async function syncModel(conv: Conversation, id: number): Promise<Conversation> {
+    const choice = roleChoice('chat');
+    const thinking = thinkingOf(choice);
+    const sig = JSON.stringify([choice.model, thinking ?? null]);
+    if (modelSynced.get(id) === sig) return conv;
+    await conv.configure({ model: parseModel(choice.model), thinkingLevel: thinking ?? null }, ctx);
+    modelSynced.set(id, sig);
+    return conv;
+  }
+
   /** 共享群“问答”成员用的只读对话：每个任务一条，只有 ao_inspect / ao_read，锁定在这个任务。 */
   async function ensureGuestConversation(task: string): Promise<Conversation> {
     const snap = await h().snapshot(OwnersDoc, ctx);
@@ -1487,7 +1502,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       const c = await h().conversation(existing as unknown as ConversationId, ctx);
       if (c !== undefined) {
         guestConv.set(existing, task);
-        return c;
+        return syncModel(c, existing as unknown as number);
       }
     }
     const choice = roleChoice('chat');
@@ -1521,7 +1536,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         const rec = { ...info, conversationId: known.conversationId };
         memberRecs.set(id, rec);
         memberConv.set(rec.conversationId, id);
-        return c;
+        return syncModel(c, rec.conversationId);
       }
     }
     const choice = roleChoice('chat');
@@ -1555,7 +1570,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     const snap = await h().snapshot(OwnersDoc, ctx);
     if (snap?.chat !== undefined) {
       const c = await h().conversation(snap.chat as unknown as ConversationId, ctx);
-      if (c !== undefined) return c;
+      if (c !== undefined) return syncModel(c, snap.chat as unknown as number);
     }
     const choice = roleChoice('chat');
     return h().createConversation(
