@@ -10,7 +10,7 @@ import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
-import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
+import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
 import { renderTerminalText } from './term-render.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
@@ -342,7 +342,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     const events = details?.events ?? [];
     const bad = events.some((e) => e.severity === 'error' || e.severity === 'approval');
     let out = theme.fg(bad ? 'warning' : 'accent', eventOneLiner(events));
-    if (options.expanded) out += `\n${theme.fg('dim', typeof message.content === 'string' ? message.content : '')}`;
+    // 展开时给人看整理过的内容；模型收到的仍是 <ao-events> 原文
+    if (options.expanded) out += `\n${theme.fg('dim', eventDetailText(events))}`;
     return new Text(out, 0, 0);
   });
   pi.registerMessageRenderer(DIGEST_TYPE, (message, _options, theme) => new Text(theme.fg('accent', typeof message.content === 'string' ? message.content : ''), 0, 0));

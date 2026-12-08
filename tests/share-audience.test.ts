@@ -141,3 +141,11 @@ test('@ rules: the owner needs no @ in the private topic group or single chat; s
   await msg('oc_private', 'group', 'ou_other', '别人在私人话题群里没 @ 不处理');
   assert.deepEqual(got, ['单聊不用 @', '话题群不用 @']);
 });
+
+test('expanded event view is readable text, not the XML the model gets', async () => {
+  const { eventDetailText } = await import('../src/adapter/pi/format.ts');
+  const ev = { id: 'e1', type: 'kernel.user.message', severity: 'info', payload: { text: '把 metrics 画成一张图', via: 'feishu', discussion: [{ name: '小王', text: '看下 reward', at: Date.parse('2026-12-08T03:00:00Z') }] } } as never;
+  const t = eventDetailText([ev]);
+  assert.doesNotMatch(t, /<ao-events|<message/);
+  assert.match(t, /群里之前的讨论：\n {2}\d\d:\d\d 小王：看下 reward\n你（飞书）：把 metrics 画成一张图/);
+});

@@ -228,7 +228,8 @@ test('message renderers produce one-liners', () => {
   assert.ok(r);
   const lines = r({ content: 'body', details: { events: [ev] } }, { expanded: true }, plainTheme).render(80);
   assert.match(lines.join('\n'), /后台事件 ×1/);
-  assert.match(lines.join('\n'), /body/);
+  assert.doesNotMatch(lines.join('\n'), /body/, 'expanded view shows readable details, not the raw content');
+  assert.match(lines.join('\n'), /bad/);
   const d = h.renderers.get('ao-digest');
   assert.ok(d);
   assert.match(d({ content: '<ao-digest>x</ao-digest>' }, { expanded: false }, plainTheme).render(80).join('\n'), /ao-digest/);

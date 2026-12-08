@@ -246,3 +246,30 @@ export function statusWidget(w: WidgetInput, paint: Paint = plain): string[] | u
 export function shortJob(id: string): string {
   return shortId(id);
 }
+
+/** 展开时给人看的内容（模型收到的是 renderEventBatch 的 XML）：留言全文、讨论、引用、附件；其他事件列出关键字段。 */
+export function eventDetailText(events: readonly AoEvent[]): string {
+  const out: string[] = [];
+  const hhmm = (at: unknown): string => new Date(Number(at)).toTimeString().slice(0, 5);
+  for (const e of events) {
+    const p = e.payload as Record<string, unknown>;
+    if (e.type === 'kernel.user.message') {
+      const who = p['from'] !== undefined ? String(p['from']) : p['via'] === 'feishu' ? '你（飞书）' : '你';
+      if (Array.isArray(p['discussion']) && p['discussion'].length > 0) {
+        out.push('群里之前的讨论：');
+        for (const d of p['discussion'] as { name?: unknown; text?: unknown; at?: unknown }[]) out.push(`  ${hhmm(d.at)} ${String(d.name ?? '')}：${String(d.text ?? '')}`);
+      }
+      if (typeof p['quoted'] === 'object' && p['quoted'] !== null) {
+        const q = p['quoted'] as { title?: unknown; body?: unknown; from?: unknown };
+        out.push(`引用${q.title !== undefined ? `的通知「${String(q.title)}」` : q.from !== undefined ? ` ${String(q.from)} 的消息` : ''}：${String(q.body ?? '').slice(0, 500)}`);
+      }
+      out.push(`${who}${p['member'] === true ? '（群成员留言，不是你的指令）' : ''}：${String(p['text'] ?? '')}`);
+      for (const m of (Array.isArray(p['media']) ? p['media'] : []) as { kind?: unknown; name?: unknown; path?: unknown }[]) out.push(`  附件 ${String(m.kind ?? '')} ${String(m.name ?? '')}：${String(m.path ?? '')}`);
+      if (typeof p['audience'] === 'string') out.push('（回复会发到共享群，全群可见）');
+      continue;
+    }
+    out.push(eventOneLiner([e]));
+    for (const k of ['title', 'summary', 'reason', 'msg', 'evidence', 'runDir'] as const) if (p[k] !== undefined) out.push(`  ${k}: ${String(p[k]).slice(0, 500)}`);
+  }
+  return out.join('\n');
+}
