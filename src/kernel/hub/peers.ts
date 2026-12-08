@@ -86,6 +86,8 @@ export interface PeerLinkOptions {
    * 设置了它的连接不在 call 里重试打开（对方上线时由组装层调用 start）。
    */
   offlineError?: () => Error;
+  /** 时钟（测试注入）。 */
+  now?: () => number;
 }
 
 /** 维持一条到 peer 的长连接；断线按指数退避重连，并从游标续传。 */
@@ -97,11 +99,15 @@ export class PeerLink {
   #backoff: number;
   #timer: NodeJS.Timeout | undefined;
   #connecting: Promise<void> | undefined;
+  /** 连接失败后，下一次允许重试的时间（按需调用在这之前直接报错，不另起连接）。 */
+  #retryAt = 0;
+  readonly #now: () => number;
 
   constructor(opts: PeerLinkOptions) {
     this.name = opts.name;
     this.#opts = opts;
     this.#backoff = opts.minBackoffMs ?? 1_000;
+    this.#now = opts.now ?? Date.now;
   }
 
   /** 最近一次断开或连接失败的原因。 */
@@ -144,6 +150,7 @@ export class PeerLink {
       });
       await peer.call('events.subscribe', { sinceSeq: applied }, { timeoutMs: 30_000 });
       this.#backoff = this.#opts.minBackoffMs ?? 1_000;
+      this.#retryAt = 0;
       this.lastError = undefined;
       this.#opts.onState('connected');
     } catch (error) {
@@ -160,7 +167,8 @@ export class PeerLink {
     if (this.#opts.offlineError !== undefined) return;
     if (this.#closed || this.#timer !== undefined) return;
     const delay = this.#backoff;
-    this.#backoff = Math.min(this.#backoff * 2, this.#opts.maxBackoffMs ?? 30_000);
+    this.#backoff = Math.min(this.#backoff * 2, this.#opts.maxBackoffMs ?? 300_000);
+    this.#retryAt = this.#now() + delay;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       void this.start();
@@ -171,6 +179,9 @@ export class PeerLink {
   async call<T = unknown>(method: string, params?: unknown, timeoutMs = 60_000): Promise<T> {
     if (!this.connected) {
       if (this.#opts.offlineError !== undefined) throw this.#opts.offlineError();
+      // 刚连失败、还在退避：直接报上一次的错，不另起连接（否则每次查询都重连一次，对方故障时成了连接风暴）
+      const wait = this.#retryAt - this.#now();
+      if (wait > 0) throw new Error(`peer ${this.name} is not connected (next retry in ${Math.ceil(wait / 1000)}s)${this.lastError === undefined ? '' : `: ${this.lastError}`}`);
       await this.start();
     }
     const peer = this.#peer;

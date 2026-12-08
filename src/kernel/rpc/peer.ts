@@ -8,7 +8,8 @@ import { EventEmitter } from 'node:events';
 import type { Duplex } from 'node:stream';
 
 export const PROTOCOL_VERSION = 1;
-const MAX_LINE_BYTES = 16 * 1024 * 1024;
+/** 单条消息的上限：要容纳 ao_share 的 20 MB 文件（base64 后约 27 MB）加 JSON。 */
+const MAX_LINE_BYTES = 40 * 1024 * 1024;
 
 export class RpcError extends Error {
   readonly code: number;
@@ -101,6 +102,9 @@ export class RpcPeer extends EventEmitter {
   call<T = unknown>(method: string, params?: unknown, options: { timeoutMs?: number } = {}): Promise<T> {
     if (this.#closed) return Promise.reject(new RpcError(RpcErrorCode.closed, `connection ${this.name} closed`));
     const id = this.#nextId++;
+    // 超过单条消息上限的请求不发出去（对方会断开连接）：直接报清楚的错
+    const line = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+    if (line.length > MAX_LINE_BYTES) return Promise.reject(new RpcError(RpcErrorCode.invalidParams, `${method}: message too large (${(line.length / 1_048_576).toFixed(1)} MB; at most ${MAX_LINE_BYTES / 1_048_576} MB per message)`));
     return new Promise<T>((resolve, reject) => {
       const timeoutMs = options.timeoutMs ?? 60_000;
       const timer =
@@ -112,7 +116,7 @@ export class RpcPeer extends EventEmitter {
           : undefined;
       timer?.unref();
       this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
-      this.#send({ jsonrpc: '2.0', id, method, params });
+      this.#writeLine(line);
     });
   }
 
@@ -142,8 +146,12 @@ export class RpcPeer extends EventEmitter {
   }
 
   #send(message: Message): void {
+    this.#writeLine(`${JSON.stringify(message)}\n`);
+  }
+
+  #writeLine(line: string): void {
     try {
-      this.#stream.write(`${JSON.stringify(message)}\n`);
+      this.#stream.write(line);
     } catch (error) {
       this.emit('transportError', error);
     }
@@ -152,7 +160,7 @@ export class RpcPeer extends EventEmitter {
   #onData(chunk: string): void {
     this.#buffer += chunk;
     if (this.#buffer.length > MAX_LINE_BYTES && !this.#buffer.includes('\n')) {
-      this.emit('transportError', new Error('rpc line too long'));
+      this.emit('transportError', new Error(`rpc message too large (over ${MAX_LINE_BYTES / 1_048_576} MB); connection closed`));
       this.close();
       return;
     }
