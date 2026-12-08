@@ -491,3 +491,12 @@ test('auto merge: 自动合并 文档 merges docs-only member changes into the o
   assert.ok(sent.some((s) => titleOf(s).includes('审阅：Alice')), 'code change → review card');
   assert.equal(existsSync(join(repo, 'eval.py')) && readFileSync(join(repo, 'eval.py'), 'utf8').includes('seed = 2'), false, 'code not merged');
 });
+
+test('member progress text: mentions dropped, cut with an ellipsis, commands without the cd <worktree> prefix', async () => {
+  const { memberStepText, excerpt } = await import('../src/kernel/hub/service.ts');
+  const f = '/home/u/Projects/ao-collab-member-m-3f388fca05';
+  assert.equal(memberStepText({ kind: 'tool', tool: 'bash', summary: `cd ${f} && git status --short`, status: 'started' }, f), '运行命令：git status --short');
+  assert.equal(memberStepText({ kind: 'tool', tool: 'bash', summary: `ls ${f}/design/web-v1`, status: 'started' }, f), '运行命令：ls design/web-v1');
+  assert.equal(excerpt('这是我在电商运营场景的一个详细设想。请你补充完善，然后绘制相应流程图，替换场景四。首先运营在群里提出一个上新想法', 20), '这是我在电商运营场景的一个详细设想。请…');
+  assert.equal(excerpt('短句', 20), '短句');
+});

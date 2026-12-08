@@ -2874,7 +2874,7 @@ export class HubService implements WorkspaceHub {
     this.memberControls.toolUsed(mw, e);
     // 群里的进度卡：这一步做了什么
     const p = this.#memberProgress.get(mw.id);
-    const step = memberStepText(e);
+    const step = memberStepText(e, mw.folder);
     if (p !== undefined && step !== undefined) {
       p.steps += 1;
       p.last = step;
@@ -2891,7 +2891,7 @@ export class HubService implements WorkspaceHub {
   #startMemberProgress(key: string, inbound: Inbound, name: string, request: string): () => void {
     const channel = inbound.channel;
     if (channel?.progress === undefined || inbound.messageId === undefined) return () => undefined;
-    const p = { key, channel, messageId: inbound.messageId, name, request: request.replace(/\s+/g, ' ').trim().slice(0, 60), startedAt: Date.now(), steps: 0 } as { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout };
+    const p = { key, channel, messageId: inbound.messageId, name, request: excerpt(request.replace(/@\s?\S+/g, ''), 48), startedAt: Date.now(), steps: 0 } as { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout };
     this.#memberProgress.set(key, p);
     this.#pushMemberProgress(p);
     p.timer = setInterval(() => this.#pushMemberProgress(p), 30_000);
@@ -4524,8 +4524,14 @@ export function splitPrivate(text: string): { public: string; private?: string }
 const SUBAGENT_REFRESH_MS = 30_000;
 
 /** 成员 agent 的一次工具调用 → 进度卡上的一句话；不值得显示的（命令结束、范围记录）返回 undefined。 */
-export function memberStepText(e: { kind: string; tool: string; summary: string; status: string }): string | undefined {
-  const what = e.summary.replace(/\s+/g, ' ').trim().slice(0, 80);
+export function memberStepText(e: { kind: string; tool: string; summary: string; status: string }, folder?: string): string | undefined {
+  let raw = e.summary.replace(/\s+/g, ' ').trim();
+  if (e.tool === 'bash') {
+    // 命令：去掉开头的 cd <工作目录> &&，工作目录的绝对路径改成相对路径
+    if (folder !== undefined) raw = raw.split(`${folder}/`).join('').split(folder).join('.');
+    raw = raw.replace(/^cd\s+(?:\.|"\."|'\.')?\s*(?:&&|;)\s*/, '');
+  }
+  const what = excerpt(raw, 60);
   if (e.kind === 'egress') return `下载依赖：${what.split(' ')[0]}`;
   if (e.kind !== 'tool') return undefined;
   switch (e.tool) {
@@ -4552,4 +4558,10 @@ export function memberStepText(e: { kind: string; tool: string; summary: string;
     default:
       return `${e.tool} ${what}`;
   }
+}
+
+/** 按完整的字截断（不切开代理对），超出时加省略号。 */
+export function excerpt(text: string, max: number): string {
+  const chars = [...text.replace(/\s+/g, ' ').trim()];
+  return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
 }
