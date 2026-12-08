@@ -72,7 +72,7 @@ export interface AoConfig {
      */
     sandbox?: { readOnlyPaths?: string[]; packageMirror?: boolean; allowHosts?: string[]; pipIndexUrl?: string };
     /** 群成员的控制：每天的额度（0 为不限）与审计记录保留天数。 */
-    members?: { quota?: { tokensPerDay?: number; requestsPerDay?: number }; auditDays?: number; autoMerge?: 'off' | 'review' | 'docs' | 'all' };
+    members?: { quota?: { tokensPerDay?: number; requestsPerDay?: number }; auditDays?: number; autoMerge?: 'off' | 'review' | 'docs' | 'all' | 'pi' };
     /**
      * 运维审批的自动批准规则（所有任务）：stop.own = 停止的是同一任务 / 会话自己提交的作业；retry.infra = 基础设施失败后原样重跑；
      * resume.checkpoint = 从 checkpoint 续跑。研究类决定从不自动批准。
@@ -240,7 +240,7 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   }
   if (hubRaw.members !== undefined) {
     const m = hubRaw.members as { quota?: { tokensPerDay?: unknown; requestsPerDay?: unknown }; auditDays?: unknown; autoMerge?: unknown };
-    if (m.autoMerge !== undefined && !['off', 'review', 'docs', 'all'].includes(m.autoMerge as string)) throw new Error('config.json: hub.members.autoMerge must be "off", "review", "docs" or "all"');
+    if (m.autoMerge !== undefined && !['off', 'review', 'docs', 'all', 'pi'].includes(m.autoMerge as string)) throw new Error('config.json: hub.members.autoMerge must be "off", "review", "docs", "all" or "pi"');
     const nonNeg = (v: unknown): boolean => v === undefined || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
     if (!nonNeg(m.quota?.tokensPerDay) || !nonNeg(m.quota?.requestsPerDay)) throw new Error('config.json: hub.members.quota.tokensPerDay / requestsPerDay must be numbers >= 0 (0 = unlimited)');
     if (m.auditDays !== undefined && !(typeof m.auditDays === 'number' && m.auditDays >= 1)) throw new Error('config.json: hub.members.auditDays must be a number >= 1');

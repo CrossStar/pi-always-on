@@ -40,12 +40,20 @@ export interface MemberCollabDeps {
   log: (line: string) => void;
   /** 自动合并的默认模式（hub.members.autoMerge）；任务没有单独设置时用。 */
   autoMergeDefault?: () => AutoMergeMode | undefined;
+  /** 驱动这个任务的 pi 会话是否在线（pi 模式：不在线时改发审阅卡）。 */
+  driverOnline?: (task: string) => boolean;
 }
 
 /** 成员改动的自动合并：off 不自动；review 每次做完自动发审阅卡；docs 只改了文档类文件时直接合并（否则发审阅卡）；all 没有冲突就直接合并。 */
-export type AutoMergeMode = 'off' | 'review' | 'docs' | 'all';
-const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = { off: '关', review: '每次做完自动发审阅卡', docs: '只改文档时自动合并，改到代码发审阅卡', all: '没有冲突就自动合并' };
-const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'off', off: 'off', 审阅: 'review', review: 'review', 文档: 'docs', docs: 'docs', 全部: 'all', all: 'all' };
+export type AutoMergeMode = 'off' | 'review' | 'docs' | 'all' | 'pi';
+const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = {
+  off: '关',
+  review: '每次做完自动发审阅卡',
+  docs: '只改文档时自动合并，改到代码发审阅卡',
+  all: '没有冲突就自动合并',
+  pi: '每次做完交给驱动任务的 pi 审阅：没问题它就合并，有问题在群里给出修改意见（pi 不在线时改发审阅卡给你）',
+};
+const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'off', off: 'off', 审阅: 'review', review: 'review', 文档: 'docs', docs: 'docs', 全部: 'all', all: 'all', pi: 'pi', pi审阅: 'pi', 交给pi: 'pi' };
 /** 文档类文件（docs 模式下可以不经审阅直接合并）。 */
 const DOC_PATH_RE = /(^|\/)(design|docs?)\/|\.(md|markdown|txt|rst|png|jpe?g|gif|webp|svg|pdf)$/i;
 const AUTO_MERGE_CMD = /^自动合并(?:\s+(\S+))?$/;
@@ -154,6 +162,34 @@ export class MemberCollab {
     const d = await this.#d.callExec<BranchDiff>(mw.exec, 'exec.member.diff', { project: tk.project, branch: mw.branch, maxBytes: REVIEW_DIFF_MAX }, 120_000);
     if (d.ahead === 0) return;
     const files = [...d.diff.matchAll(/^diff --git a\/(.+?) b\//gm)].map((x) => x[1]!);
+    if (mode === 'pi') {
+      // 驱动任务的 pi 不在线：不交给后台 agent（它没有合并的权限），改发审阅卡
+      if (this.#d.driverOnline?.(mw.task) !== true) {
+        await this.requestReview(mw.task, mw, 'member');
+        return;
+      }
+      const base = d.ownerBranch ?? '当前分支';
+      const audience = this.#d.channels().map((c) => c.audience?.(mw.task)).find((x) => x !== undefined);
+      const text = [
+        `【自动审阅】${mw.name} 在分支 ${mw.branch} 上完成了一次修改（比 ${base} 多 ${d.ahead} 个提交，改动 ${d.files} 个文件），按任务主人的设置交给你审阅。`,
+        `改动的文件：${files.slice(0, 30).join('、')}${files.length > 30 ? ` 等 ${files.length} 个` : ''}`,
+        `请在项目里查看：git log --oneline ${base}..${mw.branch}；git diff ${base}...${mw.branch}。必要时跑相关的检查。`,
+        `- 没问题：git merge --no-ff ${mw.branch} -m "合并 ${mw.name} 的改动（${mw.branch}）"，然后用一两句话告诉群里合并了什么。`,
+        `- 有问题：不要合并，在回复里写给 ${mw.name} 的具体修改意见（哪里、为什么、怎么改），他会让他的 agent 去改。`,
+        `不要运行成员分支里新增的脚本、钩子或依赖安装；看不准、或者涉及方向性的决定时，不合并，在“仅自己可见：”里问任务主人。工作目录有你自己未提交的改动时先不要合并，说明情况。`,
+      ].join('\n');
+      this.#d.emit({
+        type: EventTypes.userMessage,
+        severity: 'info',
+        dedupeKey: `member-autoreview:${mw.id}:${d.head}`,
+        subject: {},
+        payload: { text, via: 'feishu', from: '自动审阅', branch: mw.branch, ...(audience === undefined ? {} : { audience }) },
+        owner: mw.task,
+        user: mw.member,
+      });
+      this.#d.notify({ severity: 'info', title: '已交给 pi 审阅', body: `${mw.name} 的改动（${d.ahead} 个提交、${d.files} 个文件）已交给任务主人的 pi 审阅，结论会发到群里。`, dedupeKey: `status:autoreview:${mw.id}:${d.head}`, owner: mw.task });
+      return;
+    }
     const code = files.filter((f) => !DOC_PATH_RE.test(f));
     if (mode === 'docs' && (code.length > 0 || d.truncated)) {
       await this.requestReview(mw.task, mw, 'member');
@@ -189,12 +225,12 @@ export class MemberCollab {
       const word = am[1];
       if (word === undefined) {
         const mode = this.autoMergeMode(m.task);
-        say('自动合并', `现在：${AUTO_MERGE_LABEL[mode]}。\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部`);
+        say('自动合并', `现在：${AUTO_MERGE_LABEL[mode]}。\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi`);
         return true;
       }
       const mode = AUTO_MERGE_WORDS[word.toLowerCase()];
       if (mode === undefined) {
-        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部');
+        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi');
         return true;
       }
       this.#d.store.kvSet('member-automerge', m.task, mode);

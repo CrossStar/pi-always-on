@@ -21,7 +21,7 @@ export interface MemberControlsConfig {
   quota?: MemberQuotaConfig;
   auditDays?: number;
   /** 成员改动的自动合并（默认 off；每个任务可用群里的“自动合并”命令单独设置）。 */
-  autoMerge?: 'off' | 'review' | 'docs' | 'all';
+  autoMerge?: 'off' | 'review' | 'docs' | 'all' | 'pi';
 }
 
 /** hub 提供给这里的能力（HubService 实现）。 */

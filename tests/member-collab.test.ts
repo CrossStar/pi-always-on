@@ -15,7 +15,7 @@ import { memberBranchStatus, mergeMemberBranch } from '../src/kernel/exec/member
 import { HubService } from '../src/kernel/hub/service.ts';
 import { inProcessOpener } from '../src/kernel/hub/peers.ts';
 import { openAssignments } from '../src/kernel/hub/assignments.ts';
-import { wantsWake } from '../src/kernel/domain/event.ts';
+import { wantsWake, type AoEvent } from '../src/kernel/domain/event.ts';
 import { eventOneLiner, renderEventBatch } from '../src/adapter/pi/format.ts';
 import type { MemberAsk } from '../src/kernel/hub/interfaces.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
@@ -499,4 +499,37 @@ test('member progress text: mentions dropped, cut with an ellipsis, commands wit
   assert.equal(memberStepText({ kind: 'tool', tool: 'bash', summary: `ls ${f}/design/web-v1`, status: 'started' }, f), '运行命令：ls design/web-v1');
   assert.equal(excerpt('这是我在电商运营场景的一个详细设想。请你补充完善，然后绘制相应流程图，替换场景四。首先运营在群里提出一个上新想法', 20), '这是我在电商运营场景的一个详细设想。请…');
   assert.equal(excerpt('短句', 20), '短句');
+});
+
+test('auto merge pi: a finished member request wakes the owner pi to review (merge or give feedback); the group is told', { skip: SKIP }, async () => {
+  const { hub, sent, msg, flush, call } = await setupHub();
+  const repo = gitRepo();
+  const t = await call<{ id: string }>('tasks.create', { title: '派审', project: repo });
+  hub.agent = {
+    status: () => ({}),
+    ask: async (_owner, _q, opts) => {
+      if (opts?.member !== undefined) writeFileSync(join(opts.member.workspace.folder, 'eval.py'), 'seed = 3\n');
+      return '改好了。';
+    },
+  };
+  await msg('ou_owner', '绑定 派审', 'oc_team');
+  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', '自动合并 pi', 'oc_team');
+  await flush();
+  assert.equal(hub.memberCollab.autoMergeMode(t.id), 'pi');
+  sent.length = 0;
+  await msg('ou_dev', '改一下 seed', 'oc_team');
+  await flush();
+  let ev: AoEvent | undefined;
+  for (let i = 0; i < 200 && ev === undefined; i++) {
+    ev = hub.store.eventsForOwner(t.id, 0, 200).find((e) => e.type === 'kernel.user.message' && e.payload['from'] === '自动审阅');
+    if (ev === undefined) await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(ev !== undefined, 'the owner pi gets a review request');
+  assert.equal(wantsWake(ev), true);
+  assert.equal(ev.payload['via'], 'feishu', 'its answer goes back to the group');
+  assert.match(String(ev.payload["text"]), /eval\.py[\s\S]*git merge --no-ff member\/alice/);
+  await flush();
+  assert.ok(sent.some((s) => titleOf(s).includes('已交给 pi 审阅')));
+  assert.equal(existsSync(join(repo, 'eval.py')) && readFileSync(join(repo, 'eval.py'), 'utf8').includes('seed = 3'), false, 'hub itself does not merge in pi mode');
 });

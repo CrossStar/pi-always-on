@@ -218,6 +218,10 @@ export class HubService implements WorkspaceHub {
       agentEnabled: () => this.agent !== undefined,
       log: (line) => this.#log(line),
       autoMergeDefault: () => this.config.memberControls?.()?.autoMerge,
+      driverOnline: (task) => {
+        const d = this.store.task(task)?.driver;
+        return d !== undefined && this.#sessions.has(d);
+      },
     });
     this.memberControls = new MemberControls(
       {
