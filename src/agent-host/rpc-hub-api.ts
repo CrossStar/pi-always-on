@@ -248,7 +248,7 @@ export class RpcHubApi implements DutyHubApi {
   wsWeb(params: WsWebParams): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsWeb', params as unknown as Record<string, unknown>, 90_000);
   }
-  /** 群成员的 share_file：hub 要有 agent.wsShare（SDK 加上 schema 之后才注册；见 design/patches/always-on-member-controls.patch）。 */
+  /** 群成员的 share_file（agent.wsShare）。 */
   wsShare(params: WsShareParams): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsShare', params as unknown as Record<string, unknown>, 120_000);
   }

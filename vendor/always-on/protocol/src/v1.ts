@@ -1,4 +1,4 @@
-// vendored from always-on fd37d244acde (packages/protocol/src/v1.ts); edit in the SDK, then re-sync.
+// vendored from always-on 47ec8b6715a4 (packages/protocol/src/v1.ts); edit in the SDK, then re-sync.
 // 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 // 网关协议 v1 的机器可读定义（gateway.md §5、§5.2，里程碑 G3）。
 // 每个暴露给 local-ui 客户端的方法都有 params / result 的 TypeBox schema，网关推送的通知也有。
@@ -844,6 +844,20 @@ export const DeferredWork = Type.Object({ deferred: Type.Literal(true), queued: 
 /** exec 的连接方式：local 同进程、ssh、socket（本机另一个 home）、relay（用户电脑经中继主动连出，T3）。 */
 export const ExecKind = Lits(['local', 'ssh', 'socket', 'relay'] as const);
 
+/** 群成员的分工（members.*）。 */
+const MemberAssignment = Type.Object({
+  task: Str,
+  no: Int,
+  assignee: Str,
+  assigneeName: Str,
+  text: Str,
+  by: Str,
+  status: Type.Union([Type.Literal('open'), Type.Literal('done')]),
+  createdAt: Int,
+  doneAt: Opt(Int),
+  doneBy: Opt(Str),
+});
+
 const m = (params: TSchema, result: TSchema, description?: string): MethodSchema => (description === undefined ? { params, result } : { params, result, description });
 
 /** 方法名 → { params, result }。params 全部字段可选时，客户端也可以不传 params。 */
@@ -894,6 +908,46 @@ export const METHODS = {
     'pi 分享文件（ao_share）：发到这个会话任务的话题或绑定群；as=doc 时做成飞书云文档（文字文件）；最大 20 MB。images（可选，只用于 as=doc）：Markdown 里引用的本地图片，ref 是 Markdown 里写的路径原文，data 为 base64，渠道上传后替换文档里对应的图片块',
   ),
   'media.read': m(Type.Object({ id: Str }), Type.Object({ data: Str, mime: Str, size: Int }), '读取飞书发来的图片 / 文件（base64，只限本会话任务的，最大 8 MB）'),
+  // 群成员协作（引擎 docs/feishu.md §6.6“汇总、审阅与分工”）：本会话任务的开发成员工作树、成员动态、审阅、分工。task 省略时用本会话绑定的任务
+  'members.list': m(
+    Type.Object({ task: Opt(Str) }),
+    Type.Object({
+      task: Str,
+      ownerBranch: Opt(Str),
+      members: Type.Array(
+        Type.Object({
+          member: Str,
+          name: Str,
+          role: Opt(Str),
+          branch: Str,
+          folder: Str,
+          ahead: Opt(Int),
+          behind: Opt(Int),
+          files: Opt(Int),
+          lastCommitAt: Opt(Int),
+          lastActivity: Int,
+          lastRequest: Opt(Str),
+          review: Opt(Type.Object({ id: Str, status: Str })),
+          error: Opt(Str),
+        }),
+      ),
+      assignments: Type.Array(MemberAssignment),
+    }),
+    '每个开发成员的工作树：权限、分支 member/<slug>、相对主人当前分支的超前 / 落后提交数、改动文件数、最近活动、进行中的审阅；以及这个任务的分工',
+  ),
+  'members.digest': m(Type.Object({ task: Opt(Str) }), Type.Object({ title: Str, text: Str, since: Int }), '成员动态（主人完整版，含待处理的审阅与冲突）；不推进定时日报的游标'),
+  'members.review': m(
+    Type.Object({ task: Opt(Str), name: Str }),
+    Type.Object({ ok: Bool, message: Str, review: Opt(Str) }),
+    '把某个成员（名字或分支）的改动做成审阅卡私下发给主人（【合并】【退回】），群里发一句已提交审阅；没有新提交时 ok = false',
+  ),
+  'members.assign': m(Type.Object({ task: Opt(Str), name: Str, text: Str }), MemberAssignment, '分工：name 是授权过或有工作树的成员的名字；群里也会收到'),
+  'members.done': m(Type.Object({ task: Opt(Str), no: Int }), MemberAssignment, '把编号为 no 的分工标记完成'),
+  'members.log': m(
+    Type.Object({ member: Opt(Str), limit: Opt(Int) }),
+    Type.Object({ name: Opt(Str), member: Opt(Str), entries: Type.Array(OpenObject), text: Str }),
+    '本会话任务的群成员审计记录（/ao member log [名字]）：请求、工具调用、分享、提交、合并主线、沙箱出站请求、额度拒绝；member 为名字或渠道 ID 前缀，省略时整个任务；保留 30 天',
+  ),
   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
   'settings.set': m(
     Type.Object({ notifyLevel: Opt(Str), notifyWhenPresent: Opt(Bool), idleAwayMinutes: Opt(Int) }),
@@ -1231,6 +1285,11 @@ export const METHODS = {
     Type.Object({ token: Opt(Int), task: Str, op: Lits(['search', 'fetch'] as const), query: Opt(Str), count: Opt(Int), url: Opt(Str), maxChars: Opt(Int) }),
     OpenObject,
     'search：{ ok, provider, results: [{ title, url, snippet }] }；fetch：{ ok, url, status, contentType, title, text, truncated }；失败 { ok: false, message }（含 SSRF 拒绝）',
+  ),
+  'agent.wsShare': m(
+    Type.Object({ token: Opt(Int), task: Str, path: Str, as: Opt(Lits(['file', 'doc'] as const)), caption: Opt(Str) }),
+    OpenObject,
+    '群成员开发对话的 share_file：task 是成员工作区 ID（mw_…）；hub 按成员工作区记录核对路径（工作树内、非密钥、≤ 20 MB）、自己读文件，只发到任务绑定的群；{ ok: true, name } | { ok: false, message }',
   ),
   'agent.wsSkill': m(
     Type.Object({ token: Opt(Int), task: Str, plugin: Str, file: Str }),

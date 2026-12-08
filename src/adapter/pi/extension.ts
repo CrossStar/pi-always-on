@@ -810,7 +810,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
               r = await c.call<{ name?: string; text: string }>('members.log', { ...(who === '' ? {} : { member: who }) });
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
-              if (/not found|unknown method|-32601/i.test(msg)) throw new Error('这个 hub 还没有 members.log（要等 always-on SDK 同步它的 schema）；可以先在飞书群里发“@机器人 审计 @某人”');
+              if (/not found|unknown method|-32601/i.test(msg)) throw new Error('这个 hub 版本较旧，还没有 members.log（升级 pi-always-on 后可用）；可以先在飞书群里发“@机器人 审计 @某人”');
               throw e;
             }
             ctx.ui.notify(`成员审计：${r.name ?? (who === '' ? '所有成员' : who)}\n${r.text}`, 'info');

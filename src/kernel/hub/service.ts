@@ -41,7 +41,6 @@ import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage } from './interfaces.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
-import { METHODS } from '../../sdk/protocol.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -3108,16 +3107,14 @@ export class HubService implements WorkspaceHub {
       this.notify({ severity: 'info', title, ...longText(split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
       return { ok: true };
     });
-    // 群成员的审计记录（/ao member log <名字>）：只看本会话任务的；网关协议里有它的 schema 时才注册（见 design/patches/always-on-member-controls.patch）
-    if ('members.log' in METHODS) {
-      h.set('members.log', (p, { peer }) => {
-        const { id } = this.#session(peer);
-        const owner = this.ownerFor(id);
-        if (!isTaskId(owner)) throw new RpcError(RpcErrorCode.invalidParams, 'this session is not on a task (/ao task use <id>)');
-        const q = (p ?? {}) as { member?: unknown; limit?: unknown };
-        return this.memberControls.log(owner, typeof q.member === 'string' ? q.member : undefined, typeof q.limit === 'number' ? Math.min(2_000, q.limit) : 200);
-      });
-    }
+    // 群成员的审计记录（/ao member log <名字>）：只看本会话任务的
+    h.set('members.log', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const owner = this.ownerFor(id);
+      if (!isTaskId(owner)) throw new RpcError(RpcErrorCode.invalidParams, 'this session is not on a task (/ao task use <id>)');
+      const q = (p ?? {}) as { member?: unknown; limit?: unknown };
+      return this.memberControls.log(owner, typeof q.member === 'string' ? q.member : undefined, typeof q.limit === 'number' ? Math.min(2_000, q.limit) : 200);
+    });
     // pi 分享文件（ao_share）：发到这个任务的话题或绑定群；文字文件可以做成云文档。路径限制在扩展里（会话的项目目录内）
     h.set('session.share', (p, { peer }) => {
       const { id } = this.#session(peer);

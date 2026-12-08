@@ -104,7 +104,7 @@ export interface AgentHubApi {
   wsWeb(params: WsWebParams): Promise<Record<string, unknown>>;
   /**
    * 群成员开发对话的 share_file：把他工作树里的文件发到任务绑定的群（hub 按成员工作区记录核对路径、自己读文件）。
-   * 可选：异机宿主要等 SDK 加上 agent.wsShare 的 schema（design/patches/always-on-member-controls.patch）。
+   * 可选：旧版 hub 没有 agent.wsShare。
    */
   wsShare?(params: WsShareParams): Promise<Record<string, unknown>>;
 }

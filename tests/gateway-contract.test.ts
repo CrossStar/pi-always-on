@@ -536,8 +536,8 @@ test('agent: session side and host side (agent.* host RPC), approval answers rea
   const refused = await host.call<{ ok: boolean; message: string }>('agent.wsWeb', { token, task: taskId, op: 'fetch', url: 'http://127.0.0.1:9/' });
   assert.equal(refused.ok, false);
   assert.match(refused.message, /private|loopback/);
-  // 群成员的 share_file（SDK 加上 agent.wsShare 的 schema 后才有；design/patches/always-on-member-controls.patch）：只认成员工作区
-  if ('agent.wsShare' in METHODS) await host.callError('agent.wsShare', { token, task: taskId, path: 'notes.txt' }, /only for member workspaces/);
+  // 群成员的 share_file：只认成员工作区
+  await host.callError('agent.wsShare', { token, task: taskId, path: 'notes.txt' }, /only for member workspaces/);
   // 批次结果（V2）：只能读本工作区的批次
   await host.callError('agent.wsBatch', { token, task: taskId, batch: 'b_missing' }, /unknown batch/);
   const wrote = await host.call<{ status: string }>('agent.wsAct', { token, task: taskId, action: { kind: 'file.write', path: '输出/契约.md', content: '# 契约\n' } });
@@ -818,8 +818,13 @@ test('questions: an agent question opened by a session, answered on a channel, d
   const shared = (await ui.call('session.share', { name: 'a.md', data: Buffer.from('# a').toString('base64') })) as { ok: boolean; place: string };
   assert.equal(shared.ok, true);
   await ui.callError('session.share', { name: '', data: '' }, /name and data are required/);
-  // 群成员审计（/ao member log；SDK 加上 members.log 的 schema 后才有）：会话没有任务时报错
-  if ('members.log' in METHODS) await ui.callError('members.log', {}, /not on a task/);
+  // 群成员审计（/ao member log）与成员协作（/ao members）：会话没有绑定任务时报错
+  await ui.callError('members.log', {}, /not on a task/);
+  await ui.callError('members.list', {}, /not bound to a task/);
+  await ui.callError('members.digest', {}, /not bound to a task/);
+  await ui.callError('members.review', { name: 'alice' }, /not bound to a task/);
+  await ui.callError('members.assign', { name: 'alice', text: '补测试' }, /not bound to a task/);
+  await ui.callError('members.done', { no: 1 }, /not bound to a task/);
   ui.close();
 });
 
