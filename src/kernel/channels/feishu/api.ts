@@ -155,6 +155,10 @@ export interface FeishuApi {
   setDocPublic?(documentId: string, mode: 'tenant' | 'anyone'): Promise<void>;
   /** 给云文档加协作者（用户或群）。 */
   grantDoc?(documentId: string, memberType: DocMemberType, memberId: string, perm: 'view' | 'edit' | 'full_access'): Promise<void>;
+  /** 把群里的一条消息设为群置顶（需要“更新群信息”类权限）。 */
+  putTopNotice?(chatId: string, messageId: string): Promise<void>;
+  /** Pin 一条消息（群置顶不可用时退而求其次）。 */
+  pinMessage?(messageId: string): Promise<void>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
   botOpenId?(): Promise<string | undefined>;
   /** 下载消息里的资源（需要“获取与上传图片或文件资源”权限 im:resource）。超过 maxBytes 抛 ResourceTooLargeError。 */
@@ -363,6 +367,14 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
     async patchMessage(messageId, content) {
       const c = await ready();
       await call(() => c.im.v1.message.patch({ path: { message_id: messageId }, data: { content } }));
+    },
+    async putTopNotice(chatId, messageId) {
+      const c = await ready();
+      await call(() => c.im.v1.chatTopNotice.putTopNotice({ path: { chat_id: chatId }, data: { chat_top_notice: [{ action_type: '1', message_id: messageId }] } }));
+    },
+    async pinMessage(messageId) {
+      const c = await ready();
+      await call(() => c.im.v1.pin.create({ data: { message_id: messageId } }));
     },
     async urgentApp(messageId, userOpenIds) {
       const c = await ready();

@@ -42,6 +42,8 @@ export interface MemberCollabDeps {
   autoMergeDefault?: () => AutoMergeMode | undefined;
   /** 驱动这个任务的 pi 会话是否在线（pi 模式：不在线时改发审阅卡）。 */
   driverOnline?: (task: string) => boolean;
+  /** 成员状态有变化（审阅、自动审阅、请求完成）：hub 更新群里的成员状态板；renew 为重新发一张并置顶。 */
+  changed?: (task: string, renew?: boolean) => void;
 }
 
 /** 成员改动的自动合并：off 不自动；review 每次做完自动发审阅卡；docs 只改了文档类文件时直接合并（否则发审阅卡）；all 没有冲突就直接合并。 */
@@ -57,6 +59,7 @@ const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'o
 /** 文档类文件（docs 模式下可以不经审阅直接合并）。 */
 const DOC_PATH_RE = /(^|\/)(design|docs?)\/|\.(md|markdown|txt|rst|png|jpe?g|gif|webp|svg|pdf)$/i;
 const AUTO_MERGE_CMD = /^自动合并(?:\s+(\S+))?$/;
+const BOARD_CMD = /^(成员面板|成员状态|状态面板)$/;
 
 /** 群消息的上下文（由 service.ts 传入）。 */
 export interface CollabMessage {
@@ -140,6 +143,7 @@ export class MemberCollab {
       owner: mw.task,
       user: mw.member,
     });
+    this.#d.changed?.(mw.task);
     if (c !== undefined) void this.#autoAfter(mw).catch((error: unknown) => this.#d.log(`[collab] auto merge failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 
@@ -152,10 +156,18 @@ export class MemberCollab {
    * 驱动任务的 pi 回复了（session.reply）：如果有等着的自动审阅、回复里有“修改意见：”一段，把它交给成员的开发 agent 去改；
    * 没有这一段则视为通过（pi 已合并或不需要改），轮次清零。只看自动审阅发出后 2 小时内的第一条回复。
    */
+  /** 状态板用：这个成员工作区的自动审阅进行到第几轮、是否在等 pi 回复。 */
+  autoReviewState(mwId: string, task: string): { round: number; waitingPi: boolean } | undefined {
+    const round = this.#autoRounds.get(mwId);
+    if (round === undefined) return undefined;
+    return { round, waitingPi: this.#pendingAutoReview.get(task)?.mw.id === mwId };
+  }
+
   async onPiReply(task: string, text: string): Promise<void> {
     const p = this.#pendingAutoReview.get(task);
     if (p === undefined) return;
     this.#pendingAutoReview.delete(task);
+    this.#d.changed?.(task);
     if (Date.now() - p.at > 2 * 3_600_000) return;
     const feedback = reviewFeedback(text);
     if (feedback === undefined) {
@@ -203,6 +215,7 @@ export class MemberCollab {
       }
       this.#autoRounds.set(mw.id, round);
       this.#pendingAutoReview.set(mw.task, { mw, round, at: Date.now() });
+      this.#d.changed?.(mw.task);
       const text = [
         `【自动审阅】${mw.name} 在分支 ${mw.branch} 上完成了一次修改（比 ${base} 多 ${d.ahead} 个提交，改动 ${d.files} 个文件），按任务主人的设置交给你审阅。`,
         `改动的文件：${files.slice(0, 30).join('、')}${files.length > 30 ? ` 等 ${files.length} 个` : ''}`,
@@ -249,6 +262,10 @@ export class MemberCollab {
     const t = m.text.trim();
     const say = (title: string, body: string): void => this.#d.notify({ severity: 'info', title, body, dedupeKey: `status:collab:${Date.now()}:${Math.random()}`, owner: m.task });
     const manager = m.owner || m.role === 'full';
+    if (BOARD_CMD.test(t)) {
+      this.#d.changed?.(m.task, true);
+      return true;
+    }
     const am = AUTO_MERGE_CMD.exec(t);
     if (am !== null) {
       if (!m.owner) {
@@ -469,6 +486,7 @@ export class MemberCollab {
       dedupeKey: `status:review:${r.id}`,
       owner: task,
     });
+    this.#d.changed?.(task);
     return { ok: true, message: `已把 ${mw.name} 的审阅卡发给任务主人（${d.ahead} 个提交、${d.files} 个文件）`, review: r.id };
   }
 
@@ -523,6 +541,7 @@ export class MemberCollab {
     if (res.ok) {
       const note = `${res.ownerBranch} ← ${r.branch}，提交 ${res.sha}，${res.files} 个文件`;
       this.reviews.update(r.id, { status: 'merged', note, error: null });
+      this.#d.changed?.(r.task);
       void this.#d.refreshCards(`review:${r.id}`);
       this.#d.notify({ severity: 'info', title: opts.auto === true ? '已自动合并' : '已合并', body: `${opts.auto === true ? '按任务主人设置的自动合并，' : '任务主人'}合并了 ${r.name} 的改动（${r.branch} → ${res.ownerBranch}，${res.files} 个文件）。`, dedupeKey: `status:merged:${r.id}`, owner: r.task });
       this.#d.emit({

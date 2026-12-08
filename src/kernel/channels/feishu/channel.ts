@@ -928,6 +928,72 @@ export class FeishuChannel implements Channel {
 
   readonly #boards = new Map<string, { pending: readonly SubagentItem[] | undefined; busy: boolean; at: number }>();
 
+  /**
+   * 成员 agent 状态板：绑定群里一张卡片，第一次发出时设为群置顶（不行就 Pin），之后原地更新；renew 时重新发一张并置顶。
+   * 同一张卡至少隔 3 秒更新一次（期间的变化合并到下一次）。
+   */
+  async memberBoard(task: string, card: Card, opts: { renew?: boolean } = {}): Promise<void> {
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined) return;
+    const st = this.#memberBoards.get(task) ?? { pending: undefined as Card | undefined, renew: false, busy: false, at: 0 };
+    this.#memberBoards.set(task, st);
+    st.pending = card;
+    if (opts.renew === true) st.renew = true;
+    if (st.busy) return;
+    st.busy = true;
+    try {
+      while (st.pending !== undefined) {
+        const wait = PROGRESS_INTERVAL_MS - (this.#now() - st.at);
+        if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+        const c = st.pending;
+        const renew = st.renew;
+        st.pending = undefined;
+        st.renew = false;
+        st.at = this.#now();
+        const key = `memberboard:${task}`;
+        const prev = JSON.parse(this.store.get(key) ?? 'null') as { ref: string; chat: string } | null;
+        try {
+          if (prev !== null && prev.chat === chat && !renew) {
+            const ref = (await this.update(prev.ref, c)) ?? prev.ref;
+            if (ref !== prev.ref) {
+              this.store.set(key, JSON.stringify({ ref, chat }));
+              await this.#pinBoard(chat, ref); // 超过更新期限换了新消息：重新置顶
+            }
+          } else {
+            const ref = await this.send({ ...c, taskKey: task });
+            if (ref !== undefined) {
+              this.store.set(key, JSON.stringify({ ref, chat }));
+              await this.#pinBoard(chat, ref);
+            }
+          }
+        } catch (error) {
+          this.#log(`[feishu] member board failed: ${errText(error)}`);
+        }
+      }
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  readonly #memberBoards = new Map<string, { pending: Card | undefined; renew: boolean; busy: boolean; at: number }>();
+
+  /** 群置顶；不行就 Pin；都不行记日志（缺权限时写明）。 */
+  async #pinBoard(chat: string, ref: string): Promise<void> {
+    try {
+      if (this.api.putTopNotice === undefined) throw new Error('this API cannot set a top notice');
+      await this.#call(() => this.api.putTopNotice!(chat, ref));
+      return;
+    } catch (error) {
+      this.#log(`[feishu] member board: group top notice failed (needs a chat-update scope such as im:chat, and the group may restrict pinning to owners/admins): ${errText(error)}`);
+    }
+    try {
+      if (this.api.pinMessage === undefined) return;
+      await this.#call(() => this.api.pinMessage!(ref));
+    } catch (error) {
+      this.#log(`[feishu] member board: pin failed (needs im:message.pins:write_only or im:message): ${errText(error)}`);
+    }
+  }
+
   async progress(messageId: string, text: string, opts: { force?: boolean; title?: string } = {}): Promise<void> {
     // 主人的 pi：配置了进度卡才显示；群成员的后台 agent：总是显示（force）
     if (this.config.progress !== 'card' && opts.force !== true) return;

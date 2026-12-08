@@ -37,6 +37,7 @@ import { RULE_ACCEPT } from './interfaces.ts';
 import { PlatformTools, type PlatformConfig } from './platform.ts';
 import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
 import { MemberCollab } from './member-collab.ts';
+import { memberUsage } from './member-quota.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
@@ -218,6 +219,7 @@ export class HubService implements WorkspaceHub {
       agentEnabled: () => this.agent !== undefined,
       log: (line) => this.#log(line),
       autoMergeDefault: () => this.config.memberControls?.()?.autoMerge,
+      changed: (task, renew) => this.#memberBoardChanged(task, renew === true),
       driverOnline: (task) => {
         const d = this.store.task(task)?.driver;
         return d !== undefined && this.#sessions.has(d);
@@ -2772,7 +2774,7 @@ export class HubService implements WorkspaceHub {
       ack();
       try {
         const shared = this.memberControls.contextFor(task, user);
-        const stopProgress = this.#startMemberProgress(`guest:${task}:${user}`, inbound, name, t);
+        const stopProgress = this.#startMemberProgress(`guest:${task}:${user}`, task, inbound, name, t);
         let answer: string;
         try {
           answer = await this.agent.ask(task, `${shared === '' ? '' : `${shared}\n`}${withInbound(withDiscussion(t, context.history), inbound, 'qa')}`, { guest: name, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
@@ -2809,7 +2811,7 @@ export class HubService implements WorkspaceHub {
         const shared = this.memberControls.contextFor(task, user);
         // 他名下未完成的分工（带编号，做完可以说“完成 N”）跟在问题后面（member-collab.ts）
         const q = [shared, sync.agentNote, this.memberCollab.withAssignments(task, user, withInbound(withDiscussion(t, context.history), copied, 'dev'))].filter((x) => x !== '').join('\n');
-        const stopProgress = this.#startMemberProgress(mw.id, inbound, name, t);
+        const stopProgress = this.#startMemberProgress(mw.id, task, inbound, name, t);
         let answer: string;
         try {
           answer = await this.agent.ask(task, q, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } }, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
@@ -2883,6 +2885,7 @@ export class HubService implements WorkspaceHub {
       p.steps += 1;
       p.last = step;
       this.#pushMemberProgress(p);
+      this.#memberBoardChanged(mw.task);
     }
   }
 
@@ -2890,23 +2893,54 @@ export class HubService implements WorkspaceHub {
    * 群成员的请求正在由后台 agent 处理：在群里显示一张进度卡（已用时间、第几步、最近在做什么），每 30 秒或有新动作时更新；
    * 回答发出时这张卡直接变成回答（answers）。key：开发成员为工作区 ID，问答成员为 guest:<任务>:<成员>。
    */
-  readonly #memberProgress = new Map<string, { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout }>();
+  readonly #memberProgress = new Map<string, MemberProgress>();
 
-  #startMemberProgress(key: string, inbound: Inbound, name: string, request: string): () => void {
+  #startMemberProgress(key: string, task: string, inbound: Inbound, name: string, request: string): () => void {
     const channel = inbound.channel;
     if (channel?.progress === undefined || inbound.messageId === undefined) return () => undefined;
-    const p = { key, channel, messageId: inbound.messageId, name, request: excerpt(request.replace(/@\s?\S+/g, ''), 48), startedAt: Date.now(), steps: 0 } as { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout };
+    const p: MemberProgress = { key, task, channel, messageId: inbound.messageId, name, request: excerpt(request.replace(/@\s?\S+/g, ''), 48), startedAt: Date.now(), steps: 0 };
     this.#memberProgress.set(key, p);
     this.#pushMemberProgress(p);
-    p.timer = setInterval(() => this.#pushMemberProgress(p), 30_000);
+    this.#memberBoardChanged(task);
+    p.timer = setInterval(() => {
+      this.#pushMemberProgress(p);
+      this.#memberBoardChanged(task);
+    }, 30_000);
     p.timer.unref?.();
     return () => {
       if (p.timer !== undefined) clearInterval(p.timer);
       if (this.#memberProgress.get(key) === p) this.#memberProgress.delete(key);
+      this.#memberBoardChanged(task);
     };
   }
 
-  #pushMemberProgress(p: { channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string }): void {
+  /** 群里置顶的成员 agent 状态板：每个有工作树的成员一行（处理中 / 自动审阅 / 等审阅 / 空闲），加上正在处理的问答成员。 */
+  #memberBoardChanged(task: string, renew = false): void {
+    if (!this.#channels.some((c) => c.memberBoard !== undefined)) return;
+    const workspaces = this.memberWorkspaces.list(task);
+    const active = [...this.#memberProgress.values()].filter((p) => p.task === task);
+    if (workspaces.length === 0 && active.length === 0 && !renew) return;
+    const card = memberBoardCard(task, {
+      now: Date.now(),
+      rows: [
+        ...workspaces.map((mw) => {
+          const last = this.memberCollab.requests.last(task, mw.member);
+          return {
+            name: mw.name,
+            progress: this.#memberProgress.get(mw.id),
+            auto: this.memberCollab.autoReviewState(mw.id, task),
+            reviewing: this.memberCollab.reviews.list(task, ['open']).some((r) => r.member === mw.member),
+            today: memberUsage(this.store.db, task, mw.member).requests,
+            ...(last === undefined ? {} : { last: { at: last.at, text: last.text } }),
+          };
+        }),
+        ...active.filter((p) => p.key.startsWith('guest:')).map((p) => ({ name: `${p.name}（问答）`, progress: p, reviewing: false, today: 0 })),
+      ],
+    });
+    for (const c of this.#channels) void c.memberBoard?.(task, card, { renew }).catch((error: unknown) => this.#log(`[channel] ${c.name} member board failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  #pushMemberProgress(p: MemberProgress): void {
     const secs = Math.round((Date.now() - p.startedAt) / 1000);
     const took = secs < 60 ? `${secs} 秒` : `${Math.floor(secs / 60)} 分 ${secs % 60} 秒`;
     const lines = [`「${p.request}」`, `已用 ${took}${p.steps > 0 ? ` · 第 ${p.steps} 步` : ''}`, p.last === undefined ? '正在思考…' : `最近：${p.last}`];
@@ -4570,4 +4604,51 @@ export function memberStepText(e: { kind: string; tool: string; summary: string;
 export function excerpt(text: string, max: number): string {
   const chars = [...text.replace(/\s+/g, ' ').trim()];
   return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('').trimEnd()}…`;
+}
+
+/** 一条正在处理的群成员请求（进度卡、状态板用）。 */
+interface MemberProgress {
+  key: string;
+  task: string;
+  channel: Channel;
+  messageId: string;
+  name: string;
+  request: string;
+  startedAt: number;
+  steps: number;
+  last?: string;
+  timer?: NodeJS.Timeout;
+}
+
+/** 成员 agent 状态板的卡片。 */
+export function memberBoardCard(
+  task: string,
+  b: {
+    now: number;
+    rows: { name: string; progress?: { request: string; startedAt: number; steps: number; last?: string | undefined } | undefined; auto?: { round: number; waitingPi: boolean } | undefined; reviewing: boolean; today: number; last?: { at: number; text: string } }[];
+  },
+): Card {
+  const dur = (ms: number): string => {
+    const s = Math.max(0, Math.round(ms / 1000));
+    return s < 60 ? `${s} 秒` : s < 3_600 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${Math.floor(s / 3_600)} 小时 ${Math.floor((s % 3_600) / 60)} 分`;
+  };
+  const hhmm = (at: number): string => new Date(at).toTimeString().slice(0, 5);
+  const lines = b.rows.map((r) => {
+    if (r.progress !== undefined) {
+      const p = r.progress;
+      return `🟢 **${r.name}** 处理中：「${p.request}」\n　已用 ${dur(b.now - p.startedAt)}${p.steps > 0 ? ` · 第 ${p.steps} 步` : ''} · ${p.last ?? '正在思考…'}`;
+    }
+    if (r.auto?.waitingPi === true) return `🔁 **${r.name}** 自动审阅第 ${r.auto.round} 轮：等 pi 审阅`;
+    if (r.reviewing) return `📝 **${r.name}** 等任务主人审阅`;
+    const last = r.last === undefined ? '' : ` · 最近 ${hhmm(r.last.at)}「${excerpt(r.last.text, 24)}」`;
+    return `⚪ **${r.name}** 空闲 · 今天 ${r.today} 次请求${last}`;
+  });
+  const busy = b.rows.filter((r) => r.progress !== undefined).length;
+  const footer = `更新于 ${new Date(b.now).toTimeString().slice(0, 8)}${busy > 0 ? '（处理中每 30 秒刷新）' : ''} · @我 成员面板 可重新置顶`;
+  return {
+    severity: 'info',
+    title: busy > 0 ? `成员 agent 状态：${busy} 个处理中` : '成员 agent 状态：都空闲',
+    body: `${lines.join('\n\n') || '还没有成员用过机器人干活。'}\n\n${footer}`,
+    taskKey: task,
+  };
 }

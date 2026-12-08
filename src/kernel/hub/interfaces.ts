@@ -424,6 +424,8 @@ export interface Channel {
   acknowledge?(messageId: string): Promise<void>;
   /** pi 正在处理这条消息时的最新一步（渠道配置了进度卡时显示，否则忽略）。 */
   progress?(messageId: string, text: string, opts?: { force?: boolean; title?: string }): Promise<void>;
+  /** 共享群里各成员 agent 的状态板：一张置顶、原地更新的卡片（渠道不支持时忽略）。 */
+  memberBoard?(task: string, card: Card, opts?: { renew?: boolean }): Promise<void>;
   /** 驱动这个任务的 pi 会话里子 agent 的状态（一张原地更新的卡片；渠道不支持时忽略）。 */
   subagents?(task: string, items: readonly SubagentItem[]): Promise<void>;
   /**

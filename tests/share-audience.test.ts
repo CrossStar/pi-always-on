@@ -210,3 +210,50 @@ test('docImages: SVG uses a same-name PNG when present, otherwise converts to PN
   assert.deepEqual(none.images.map((i) => i.ref), ['ui/a.svg']);
   assert.match(none.warnings[0]!, /ui\/b\.svg skipped: rsvg-convert is not installed/);
 });
+
+test('member board: one row per member (working / auto review / waiting for review / idle); pinned as the group top notice, then updated in place; falls back to pin', async () => {
+  const { memberBoardCard } = await import('../src/kernel/hub/service.ts');
+  const now = Date.parse('2026-12-08T14:00:00Z');
+  const card = memberBoardCard('t_x', {
+    now,
+    rows: [
+      { name: '林雨生', progress: { request: '补充电商场景', startedAt: now - 125_000, steps: 3, last: '修改 design/INTRODUCTION.md' }, reviewing: false, today: 4 },
+      { name: '顾晨曦', auto: { round: 2, waitingPi: true }, reviewing: false, today: 2 },
+      { name: '用户709105', reviewing: true, today: 1 },
+      { name: '张三', reviewing: false, today: 0, last: { at: now - 3_600_000, text: '把架构图改成两张' } },
+    ],
+  });
+  assert.equal(card.title, '成员 agent 状态：1 个处理中');
+  assert.match(card.body, /🟢 \*\*林雨生\*\* 处理中：「补充电商场景」\n　已用 2 分 5 秒 · 第 3 步 · 修改 design\/INTRODUCTION\.md/);
+  assert.match(card.body, /🔁 \*\*顾晨曦\*\* 自动审阅第 2 轮：等 pi 审阅/);
+  assert.match(card.body, /📝 \*\*用户709105\*\* 等任务主人审阅/);
+  assert.match(card.body, /⚪ \*\*张三\*\* 空闲 · 今天 0 次请求 · 最近 \d\d:\d\d「把架构图改成两张」/);
+
+  const calls: string[] = [];
+  let topOk = false;
+  let ids = 0;
+  const api = {
+    sendMessage: async (_t: string, to: string) => (calls.push(`send:${to}`), `om_${++ids}`),
+    replyMessage: async () => 'om_r',
+    patchMessage: async (id: string) => void calls.push(`patch:${id}`),
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    putTopNotice: async (chat: string, id: string) => {
+      calls.push(`top:${chat}:${id}`);
+      if (!topOk) throw new Error('99991672 no permission');
+    },
+    pinMessage: async (id: string) => void calls.push(`pin:${id}`),
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
+  ch.store.set('taskchat:t_x', 'oc_team');
+  await ch.memberBoard('t_x', card);
+  assert.deepEqual(calls, ['send:oc_team', 'top:oc_team:om_1', 'pin:om_1'], 'top notice refused → pinned instead');
+  calls.length = 0;
+  await ch.memberBoard('t_x', { ...card, title: '成员 agent 状态：都空闲' });
+  assert.deepEqual(calls, ['patch:om_1'], 'later changes update the same card');
+  calls.length = 0;
+  topOk = true;
+  await ch.memberBoard('t_x', card, { renew: true });
+  assert.deepEqual(calls, ['send:oc_team', 'top:oc_team:om_2'], 'renew posts a new card and sets it as the top notice');
+});
