@@ -2265,7 +2265,7 @@ export class HubService implements WorkspaceHub {
       const driver = this.store.task(task)?.driver;
       if (driver !== undefined && this.#sessions.has(driver)) {
         this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }) }, owner: task, user });
-        reply('info', '已送到 pi', `已送到正在驱动这个任务的 pi 会话「${this.label(driver)}」，agent 会在那里处理；结果在 pi 里看。`, 'status');
+        // 不发“已送到”的确认：这一轮结束后 pi 会把回复直接发回来（session.reply）
         return;
       }
     }

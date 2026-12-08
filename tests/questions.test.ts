@@ -146,7 +146,7 @@ test('a message in a task topic goes to the pi session driving the task (when on
     assert.match(renderEventBatch('b', [ev]), /<message via="feishu">训练到哪了？<\/message>/);
     assert.match(eventOneLiner([ev]), /💬 飞书留言：训练到哪了？/);
     await hub.tick(Date.now());
-    assert.ok(sent.some((c) => c.title.includes('已送到 pi')));
+    assert.ok(!sent.some((c) => c.title.includes('已送到 pi')), 'no acknowledgement card; the reply comes back when the turn ends');
   } finally {
     await hub.close();
   }
