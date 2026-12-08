@@ -45,6 +45,7 @@ import {
   type OfficeKind,
 } from './artifacts.ts';
 import { notEnabledError, REMOTE_COMPUTE } from './extensions.ts';
+import { packNotEnabledError } from './packs.ts';
 import { failureLines, type DeliverResult } from './gates.ts';
 import type { AgentPluginView, PluginStore } from '../plugins/store.ts';
 import type { DatasetStore } from '../datasets/store.ts';
@@ -224,6 +225,8 @@ export interface WorkspaceHub {
   /** 数据集（C9）。 */
   readonly datasets: DatasetStore;
   workspaceExec(task: string): string;
+  /** 某个领域包是否启用（config.json 的 packs）。 */
+  hasPack(name: string): boolean;
   /** exec 名是否指本机（V4）。 */
   isLocalExec(name: string): boolean;
   /** 用户自己的机器：本机或经中继主动连出的电脑（T3），不属于“远程计算”扩展。 */
@@ -547,6 +550,8 @@ export class WorkspaceActions {
     const ws = t.id;
     const exec = this.#hub.workspaceExec(t.id);
     const userTexts = (): string[] => this.#hub.conversation.userTexts(t.id);
+    // 批量处理属于 docs 包：没启用时直接说明（agent 的工具集里本来也没有 ws_batch，旧宿主仍可能调用）
+    if ((a.kind === 'batch.create' || a.kind === 'batch.resume') && !this.#hub.hasPack('docs')) throw packNotEnabledError('docs', '批量处理');
     switch (a.kind) {
       case 'batch.create': {
         const name = str(a.name, 'name', 80);

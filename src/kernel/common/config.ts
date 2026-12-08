@@ -6,6 +6,12 @@ import { isAbsolute, join, resolve } from 'node:path';
 
 export type Role = 'hub' | 'exec' | 'agent';
 
+/** 工作区默认文件夹的父目录名（<用户目录>/<名字>/<标题>）的默认值：沿用 ao-desk，已有安装的文件夹位置不变。 */
+export const DEFAULT_WORKSPACE_DIR_NAME = 'ao-desk';
+
+/** 内置领域包的默认启用列表（config.json 的 packs 省略时）：与以前的行为相同。 */
+export const DEFAULT_PACKS: readonly string[] = ['research', 'docs'];
+
 /** 命令模板 launcher（与科研包的 TemplateConfig 结构相同；内核不依赖包）。 */
 export interface LauncherTemplate {
   argv: string[];
@@ -41,9 +47,16 @@ export interface AoConfig {
     /** exit 记录出现后等待最终日志落盘的时间（毫秒）。 */
     settleMs: number;
   };
+  /**
+   * 启用的领域包（packs 注册表里的名字，例如 research、docs）。省略时为 DEFAULT_PACKS；[] 表示只有内核。
+   * 产品按需选择；未启用的包不加载，它的方法返回 -32004，也不出现在 api.describe 里，agent 不会拿到它的工具。
+   */
+  packs: string[];
   hub: {
     defaultExec: string;
     peers: Record<string, PeerConfig>;
+    /** 工作区默认文件夹的父目录名（产品设置）：<用户目录>/<workspaceDirName>/<标题>；默认 DEFAULT_WORKSPACE_DIR_NAME。 */
+    workspaceDirName: string;
     agentEnabled: boolean;
     quietHours?: { start: string; end: string };
     /** 多少分钟没有输入视为离开；0 表示不自动离开。 */
@@ -146,6 +159,7 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
     hub: {
       defaultExec: hubRaw.defaultExec ?? origin,
       peers: hubRaw.peers ?? {},
+      workspaceDirName: DEFAULT_WORKSPACE_DIR_NAME,
       agentEnabled: hubRaw.agentEnabled ?? false,
       idleAwayMinutes: hubRaw.idleAwayMinutes ?? 30,
       handoffGraceMinutes: hubRaw.handoffGraceMinutes ?? 10,
@@ -154,7 +168,20 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
     client: raw.client ?? {},
     gateway: { enabled: raw.gateway?.enabled ?? false },
     extensions: {},
+    packs: [...DEFAULT_PACKS],
   };
+  const packsRaw = (raw as { packs?: unknown }).packs;
+  if (packsRaw !== undefined && packsRaw !== null) {
+    if (!Array.isArray(packsRaw) || packsRaw.some((p) => typeof p !== 'string' || !/^[a-z][a-z0-9-]{0,30}$/.test(p))) throw new Error('config.json: packs must be a list of pack names, e.g. ["research", "docs"] ([] = kernel only)');
+    cfg.packs = [...new Set(packsRaw as string[])];
+  }
+  const dirRaw = (hubRaw as { workspaceDirName?: unknown }).workspaceDirName;
+  if (dirRaw !== undefined && dirRaw !== null) {
+    if (typeof dirRaw !== 'string' || !/^[^\\/:*?"<>|\x00-\x1f]{1,64}$/.test(dirRaw) || dirRaw.trim() !== dirRaw || dirRaw === '.' || dirRaw === '..') {
+      throw new Error(`config.json: hub.workspaceDirName must be a single folder name (no slashes), got ${JSON.stringify(dirRaw)}`);
+    }
+    cfg.hub.workspaceDirName = dirRaw;
+  }
   const extRaw = (raw as { extensions?: unknown }).extensions;
   if (extRaw !== undefined && extRaw !== null) {
     if (typeof extRaw !== 'object' || Array.isArray(extRaw)) throw new Error('config.json: extensions must be an object { "<id>": { "enabled": true|false } }');

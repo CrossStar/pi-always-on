@@ -437,12 +437,18 @@ test('tasks.create without a project: the client gets <home>/ao-desk/<title> on 
   const restoreHome = fakeHome(home);
   let a: { id: string };
   let b: { id: string };
+  let c: { id: string };
   try {
     a = await call<{ id: string }>(ui, 'tasks.create', { title: '新 项目/一期' });
     b = await call<{ id: string }>(ui, 'tasks.create', { title: '新 项目/一期' });
+    // 产品设置 hub.workspaceDirName：换父目录名（默认 ao-desk）
+    hub.config.workspaceDirName = 'My Product';
+    c = await call<{ id: string }>(ui, 'tasks.create', { title: '另一个' });
   } finally {
+    delete hub.config.workspaceDirName;
     restoreHome();
   }
+  assert.equal(hub.store.task(c.id)?.project, join(home, 'My Product', '另一个'));
   assert.equal(hub.store.task(a.id)?.project, join(home, 'ao-desk', '新 项目_一期'));
   assert.equal(hub.store.task(b.id)?.project, join(home, 'ao-desk', '新 项目_一期 (2)'));
   assert.ok(existsSync(join(home, 'ao-desk', '新 项目_一期 (2)')));

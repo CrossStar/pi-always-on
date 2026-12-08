@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { docxText, extractText, readZipEntry, truncate, UnsupportedFormatError, wordXmlToText } from '../src/packs/docs/extract.ts';
 import { checkSchema, validate } from '../src/packs/docs/schema.ts';
 import { processItem, readItem, resetFailed, runBatch, writeItem, type BatchManifest } from '../src/packs/docs/batch.ts';
-import { classifyHttp, LlmError } from '../src/packs/docs/llm.ts';
+import { classifyHttp, LlmError } from '../src/kernel/models/llm.ts';
 import { loadSecrets, saveSecret } from '../src/runtime/secrets.ts';
 import { docx, ESSAY_SCHEMA, FakeLlm, zip } from './fixtures/fake-llm.ts';
 

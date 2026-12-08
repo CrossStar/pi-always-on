@@ -11,6 +11,7 @@ import { writeFileAtomic } from '../common/atomic-file.ts';
 import { schemaHash } from '../common/canonical-json.ts';
 import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { DEMO_PAGE } from './demo-page.ts';
+import { availableMethods } from '../hub/packs.ts';
 import { CloseCode, handshakeResponse, rejectUpgrade, WebSocketConnection, WsLineDuplex, type WebSocketOptions } from './websocket.ts';
 
 export const GATEWAY_API_VERSION = 1;
@@ -113,7 +114,8 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
 
   const fullHandlers = (): Map<string, Handler> => {
     const m = new Map(options.handlers);
-    m.set('api.describe', () => describeApi([...m.keys(), 'auth.hello'], options.protocol));
+    // 没启用的包的占位方法（返回 -32004）不列出
+    m.set('api.describe', () => describeApi([...availableMethods(m), 'auth.hello'], options.protocol));
     return m;
   };
 

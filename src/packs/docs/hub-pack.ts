@@ -8,8 +8,8 @@ import { newId } from '../../kernel/common/ids.ts';
 import type { AgentNotice, CallerInfo, EventLine, GrantMapping, HubPack, PackContext, PackHandler, ResultTable, WatchItem } from '../../kernel/hub/interfaces.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
-import { describeKind, keyEnvFor, type ErrorKind } from './llm.ts';
-import { ModelSettings, type ModelChoice } from './models.ts';
+import { describeKind, keyEnvFor, type ErrorKind } from '../../kernel/models/llm.ts';
+import { ModelSettings, type ModelChoice } from '../../kernel/models/settings.ts';
 import type { SourceRef } from './sources.ts';
 import { checkSchema, type JsonSchema } from './schema.ts';
 import type { BatchModel, ItemResult } from './batch.ts';
@@ -24,6 +24,8 @@ export interface DocsHubConfig {
   fetchImpl?: typeof fetch;
   /** 工作区 agent 单独选的厂商与模型（批量处理跟随 agent 时用）。 */
   agentModel?: () => { provider?: string | undefined; model?: string | undefined } | undefined;
+  /** 内核的模型设置（daemon 传入同一个实例：docs.models.* 由内核提供，见 kernel/models/handlers.ts）；省略时按上面的字段自建一个。 */
+  models?: ModelSettings;
 }
 
 export type ReviewStatus = 'pending' | 'accepted' | 'edited' | 'rejected';
@@ -144,7 +146,7 @@ export class DocsHubPack implements HubPack {
 
   constructor(cfg: DocsHubConfig) {
     this.#env = cfg.env;
-    this.#models = new ModelSettings({
+    this.#models = cfg.models ?? new ModelSettings({
       home: cfg.home,
       env: cfg.env,
       saveSecret: (k, v) => cfg.saveSecret(k, v),
@@ -200,7 +202,7 @@ export class DocsHubPack implements HubPack {
   }
 
   // -------------------------------------------------------------------------
-  // 模型设置（models.ts，D45）
+  // 模型设置（内核的 kernel/models/settings.ts，D45；这里只是批量处理用的便捷入口）
 
   get models(): ModelSettings {
     return this.#models;
@@ -641,13 +643,7 @@ export class DocsHubPack implements HubPack {
       return deferred ?? this.resumeBatch(String(q.id ?? ''), q.onlyFailed === true, ctx);
     });
     h.set('docs.review.set', (p) => this.setReview((p ?? {}) as Record<string, unknown>));
-    h.set('docs.models.providers', () => this.#models.providers());
-    h.set('docs.models.providers.save', (p) => this.#models.saveProvider((p ?? {}) as Record<string, unknown>));
-    h.set('docs.models.providers.key', (p) => this.#models.setKey((p ?? {}) as { id?: unknown; apiKey?: unknown }));
-    h.set('docs.models.providers.remove', (p) => this.#models.removeProvider((p ?? {}) as { id?: unknown }));
-    h.set('docs.models.get', () => this.modelInfo());
-    h.set('docs.models.set', (p) => this.setModel((p ?? {}) as Record<string, unknown>));
-    h.set('docs.models.test', (p) => this.testModel((p ?? {}) as { provider?: string; model?: string; baseUrl?: string; apiKey?: string }));
+    // docs.models.* 不在这里：模型设置属于内核（kernel/models/handlers.ts），docs 包关闭时也可用
     return h;
   }
 }

@@ -12,6 +12,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { describeApi, GATEWAY_API_VERSION, type ProtocolDescription } from '../gateway/server.ts';
 import { callerClass, isOwnerLevel, viaOf } from '../common/caller.ts';
 import { FEED_SUBSCRIPTIONS } from '../hub/client-feed.ts';
+import { availableMethods } from '../hub/packs.ts';
 import { RpcError, RpcErrorCode, RpcPeer, type Handler } from '../rpc/peer.ts';
 import { b64, deriveSession, idOf, importSessionKey, open, PROTOCOL, randomBytes, seal, type CryptoKey, type Identity, type Sealed, type Session } from './protocol/crypto.ts';
 import { inviteUri, openJoin, SecureChannel, type ClientToRelay, type JoinRequest, type RelayToClient } from './protocol/messages.ts';
@@ -549,7 +550,7 @@ export class RelayHub {
       }
     }
     handlers.set('auth.hello', () => this.#authHello(linkOf()));
-    handlers.set('api.describe', () => describeApi([...handlers.keys()].filter((m) => !(owner && ownerLocalOnly(m))), this.#opts.protocol));
+    handlers.set('api.describe', () => describeApi(availableMethods(handlers).filter((m) => !(owner && ownerLocalOnly(m))), this.#opts.protocol));
     handlers.set('approvals.answer', (p, ctx) => this.#deviceAnswer(linkOf(), ctx.peer, p));
     const stream = new EnvelopeStream((message) => this.#sealTo(linkOf(), message));
     const peer = new RpcPeer(stream, handlers, `device:${record.id.slice(0, 8)}`);

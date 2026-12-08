@@ -1,4 +1,6 @@
-// 模型设置（docs.models.*，D45）：厂商决定接口格式（api）与是否能看图（vision）。
+// 模型设置（docs.models.*，D45）。属于内核（agent 也用它选模型），不随 docs 包的开关消失；方法名与 config.json 里的
+// docs.model / docs.customProviders 沿用 docs 前缀，保持与已有客户端和配置兼容。
+// 厂商决定接口格式（api）与是否能看图（vision）。
 // 内置厂商预设的 api 固定；用户可以自定义厂商（config.json 的 docs.customProviders），key 只在 secrets.env（AO_LLM_API_KEY_<ID>）。
 // 选中的模型存 config.json 的 docs.model { provider, model }（另存一份解析结果 baseUrl/api/vision 便于人读，读取时以厂商为准）。
 // 旧版的 provider 'custom'（自带 baseUrl）在读取时迁成一个 id 为 custom 的自定义厂商。
@@ -8,8 +10,8 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
-import { RpcError, RpcErrorCode } from '../../kernel/rpc/peer.ts';
+import { writeFileAtomic } from '../common/atomic-file.ts';
+import { RpcError, RpcErrorCode } from '../rpc/peer.ts';
 import { chatJson, describeKind, guessVision, isModelApi, keyEnvFor, LlmError, MODEL_APIS, PROVIDERS, type ErrorKind, type ModelApi } from './llm.ts';
 
 export interface ModelSettingsConfig {

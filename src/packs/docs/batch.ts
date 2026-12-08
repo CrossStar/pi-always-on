@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:f
 import { basename, extname, isAbsolute, join } from 'node:path';
 import { writeFileAtomic } from '../../kernel/common/atomic-file.ts';
 import { truncate, UnsupportedFormatError } from './extract.ts';
-import { chatJson, describeKind, isModelApi, LlmError, parseJsonObject, type ChatMessage, type ContentPart, type ErrorKind, type ModelApi, type Usage } from './llm.ts';
+import { chatJson, describeKind, isModelApi, LlmError, parseJsonObject, type ChatMessage, type ContentPart, type ErrorKind, type ModelApi, type Usage } from '../../kernel/models/llm.ts';
 import { PluginToolError } from './pytool.ts';
 import { imageData, readDocument, type DocContent } from './reader.ts';
 import { checkSchema, validate, type JsonSchema } from './schema.ts';

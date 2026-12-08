@@ -184,6 +184,8 @@ export interface AgentHostConfig {
   runTimeoutMs?: number;
   /** 工作区 agent 的工具集（D46）：'pi'（默认）或 'classic'。 */
   tools?: 'pi' | 'classic';
+  /** 不给工作区 agent 的工具（没启用的领域包的工具，例如 docs 关闭时的 ws_batch）；旧宿主忽略这个字段。 */
+  hiddenTools?: string[];
 }
 
 /** 系统其余部分看到的后台 agent（design.md §12.1）。 */

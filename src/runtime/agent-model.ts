@@ -6,7 +6,7 @@
 import type { AoConfig } from '../kernel/common/config.ts';
 import { isReasoningModelId, THINKING_LEVELS, thinkingFormatFor, type ThinkingLevel } from '../kernel/common/models.ts';
 import { RpcError, RpcErrorCode } from '../kernel/rpc/peer.ts';
-import { guessVision, keyEnvFor, PROVIDERS } from '../packs/docs/llm.ts';
+import { guessVision, keyEnvFor, PROVIDERS } from '../kernel/models/llm.ts';
 
 type AgentCfg = AoConfig['hub']['agent'];
 type ProviderEntry = NonNullable<NonNullable<AgentCfg>['providers']>[number];

@@ -8,8 +8,8 @@ import type { AddressInfo } from 'node:net';
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chatJson, guessVision, LlmError, parseJsonObject, type ChatMessage, type ModelApi } from '../src/packs/docs/llm.ts';
-import { ModelSettings } from '../src/packs/docs/models.ts';
+import { chatJson, guessVision, LlmError, parseJsonObject, type ChatMessage, type ModelApi } from '../src/kernel/models/llm.ts';
+import { ModelSettings } from '../src/kernel/models/settings.ts';
 
 interface Seen {
   url: string;

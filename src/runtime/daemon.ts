@@ -1,5 +1,5 @@
 // daemon：在一个进程里按配置启用 hub / exec 角色（design.md §3、§16）。
-// 这是组装层，可以同时引用内核与领域包。
+// 这是组装层，可以同时引用内核与领域包；领域包只经 packs/registry.ts 接入（config.json 的 packs 选择加载哪些）。
 
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { writeFileAtomic } from '../kernel/common/atomic-file.ts';
@@ -19,15 +19,17 @@ import { EXEC_OFFLINE_MESSAGE } from '../kernel/hub/exec-queue.ts';
 import { fetchVia, parseProxy, redactProxy, resolveProxy, testProxy, webSocketVia } from '../kernel/net/proxy.ts';
 import { RelayChannel } from '../kernel/relay/channel.ts';
 import { resolveId } from '../kernel/common/ids.ts';
-import { PROTOCOL_V1 } from '../protocol/v1.ts';
+import { METHODS, PROTOCOL_V1 } from '../protocol/v1.ts';
 import { inProcessOpener, localSocketOpener, sshOpener, type ExecKind, type PeerOpener } from '../kernel/hub/peers.ts';
 import type { Channel } from '../kernel/hub/interfaces.ts';
+// 作业执行（run.submit、jobs.*）是内核能力；实现历史上放在 research 包的目录里，不随 research 包的开关变化
 import { ExecService } from '../packs/research/exec/service.ts';
 import { createMonitor } from '../packs/research/exec/monitor.ts';
-import { ResearchHubPack } from '../packs/research/hub-pack.ts';
+import { packExecHandlers, selectPacks, type PackDef } from '../packs/registry.ts';
 import { PluginRuntime } from '../kernel/plugins/runtime.ts';
-import { DocsExec } from '../packs/docs/exec.ts';
-import { DocsHubPack } from '../packs/docs/hub-pack.ts';
+import { ModelSettings, type ModelChoice } from '../kernel/models/settings.ts';
+import { modelHandlers } from '../kernel/models/handlers.ts';
+import { notEnabledHandler } from '../kernel/hub/packs.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
 import { currentBundleSha, runtimePaths } from './paths.ts';
 import { loadSecrets, saveSecret } from './secrets.ts';
@@ -83,8 +85,15 @@ export interface Daemon {
   shutdown(reason: string): Promise<void>;
 }
 
-export async function startDaemon(home: string, log: (line: string) => void = makeLogger()): Promise<Daemon> {
+export interface DaemonOptions {
+  /** 额外注册的领域包（内嵌使用与测试；内置包见 packs/registry.ts）。是否加载仍由 config.json 的 packs 决定。 */
+  extraPacks?: readonly PackDef[];
+}
+
+export async function startDaemon(home: string, log: (line: string) => void = makeLogger(), options: DaemonOptions = {}): Promise<Daemon> {
   const config = loadConfig(home);
+  const extraPacks = options.extraPacks ?? [];
+  const packSel = selectPacks(config.packs, extraPacks);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const locks: InstanceLock[] = [];
   const servers: RpcServer[] = [];
@@ -127,13 +136,13 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       if (config.exec.maxActiveSchedulerJobs !== undefined) execConfig.maxActiveSchedulerJobs = config.exec.maxActiveSchedulerJobs;
       exec = new ExecService(execConfig);
-      // docs 包的 exec 方法（批次目录、文件预览）与科研包的方法合在一张表里
-      const docs = new DocsExec({ home, node: config.exec.execNode, script: paths.aoBatch, env: process.env, pluginsDir: paths.pluginsDir });
+      // 各领域包的执行端方法（例如 docs 的批次目录、文件预览）与作业方法合在一张表里；执行端总是注册全部包的方法
+      const packExec = packExecHandlers({ home, env: process.env, node: config.exec.execNode, paths: { aoBatch: paths.aoBatch, pluginsDir: paths.pluginsDir }, log }, extraPacks);
       // 插件工具运行时（D44）：插件文件按哈希同步到 <home>/plugins/<id>/<hash>/，Python 工具用 uv、Node 工具用 execNode
       const pluginRuntime = new PluginRuntime({ home, node: config.exec.execNode, log });
       // 工作区 agent 的文件与命令原语（D46）也在这张表里：hub 核对策略后经同一条 exec RPC 调用
       agentShells = new AgentShells();
-      execHandlers = new Map([...exec.handlers(), ...docs.handlers(), ...pluginRuntime.handlers(), ...agentToolHandlers(agentShells)]);
+      execHandlers = new Map([...exec.handlers(), ...packExec, ...pluginRuntime.handlers(), ...agentToolHandlers(agentShells)]);
       const handlers = new Map([...common('exec'), ...execHandlers]);
       servers.push(await listen(socketAddress(home, 'exec'), handlers));
       exec.start();
@@ -222,21 +231,29 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         if (raw['extensions'] === undefined && hubRef !== undefined) raw['extensions'] = hubRef.extensions.snapshot();
         writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
       };
-      const docsPack = new DocsHubPack({
+      // 模型设置（服务商、key、选中的模型；docs.models.*）属于内核：agent 也用它，不随 docs 包的开关消失
+      // 批量处理跟随 agent 时读 hub.agent.model（运行中 agent.model.set 改的是 config.hub.agent）
+      const agentModelChoice = (): { provider?: string | undefined; model?: string | undefined } | undefined => (config.hub.agent?.models === undefined ? config.hub.agent?.model : undefined);
+      const models = new ModelSettings({
         home,
         env: process.env,
         saveSecret: (key, value) => saveSecret(home, key, value),
         fetchImpl: fetchVia(() => proxySetting),
-        // 批量处理跟随 agent 时读 hub.agent.model（运行中 agent.model.set 改的是 config.hub.agent）
-        agentModel: () => (config.hub.agent?.models === undefined ? config.hub.agent?.model : undefined),
+        agentModel: agentModelChoice,
       });
+      // 领域包（config.json 的 packs；默认 research、docs）
+      const packs = packSel.enabled.flatMap((d) => (d.hub === undefined ? [] : [d.hub({ home, env: process.env, models, saveSecret: (key, value) => saveSecret(home, key, value), fetchImpl: fetchVia(() => proxySetting), agentModel: agentModelChoice, log })]));
+      log(`[hub] packs ${packSel.enabled.map((d) => d.name).join(',') || '(none)'}${packSel.disabled.length > 0 ? ` (not loaded: ${packSel.disabled.map((d) => d.name).join(',')})` : ''}`);
+      /** 没加载的包的 agent 工具：不给工作区 agent。 */
+      const hiddenTools = packSel.disabled.flatMap((d) => [...(d.agentTools ?? [])]);
       const hubConfig: ConstructorParameters<typeof HubService>[0] = {
         dbPath: join(home, 'hub.db'),
         execs,
         execKinds,
         defaultExec: config.hub.defaultExec,
+        workspaceDirName: config.hub.workspaceDirName,
         ...(exec === undefined ? {} : { localExec: config.origin }),
-        packs: [new ResearchHubPack(), docsPack],
+        packs,
         // 插件（D44）：内置插件随 bundle 发布（dist/plugins，开发时为仓库的 plugins/），安装的在 <home>/plugins
         // 清单写了 "x-platform": true 的内置插件（core-docs：读资料、按模板填写、取数）是平台能力：每个工作区都启用、不能停用、
         // 不列在插件里；领域插件（例如 ao-desk/examples/plugins/power-econ）由用户自己安装，默认不启用
@@ -266,10 +283,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       hubConfig.webFetch = fetchVia(() => proxySetting);
       hubConfig.webProxied = (url) => resolveProxy(url, proxySetting) !== undefined;
-      // agent 单独选的 docs 厂商（D46）：预设与用户自定义的都由 docs 包解析（接口格式、能否看图、请求头）
+      // agent 单独选的厂商（D46）：预设与用户自定义的都由模型设置解析（接口格式、能否看图、请求头）
       const docsChoice: DocsChoice = (provider, model, baseUrl) => {
         try {
-          return docsPack.resolveModel({ provider, ...(model === undefined ? {} : { model }), ...(baseUrl === undefined ? {} : { baseUrl }) });
+          return models.resolve({ provider, ...(model === undefined ? {} : { model }), ...(baseUrl === undefined ? {} : { baseUrl }) });
         } catch (error) {
           if (/unknown provider/.test(error instanceof Error ? error.message : String(error))) return undefined;
           throw error;
@@ -277,13 +294,15 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       // 每次接任时重算：没有 hub.agent.models 时用 docs.models.set 设的模型（运行中改了也生效）
       hubConfig.agentHostConfigFn = () => {
-        let docsModel: ReturnType<DocsHubPack['configuredModel']>;
+        let docsModel: ModelChoice | undefined;
         try {
-          docsModel = docsPack.configuredModel();
+          docsModel = models.configured();
         } catch {
           docsModel = undefined;
         }
-        return hubAgentHostConfig(config.hub.agent, docsModel, docsChoice);
+        const hostConfig = hubAgentHostConfig(config.hub.agent, docsModel, docsChoice);
+        if (hostConfig !== undefined && hiddenTools.length > 0) hostConfig['hiddenTools'] = hiddenTools;
+        return hostConfig;
       };
       if (config.hub.agent?.requestWindowMinutes !== undefined) hubConfig.agentRequestWindowMs = config.hub.agent.requestWindowMinutes * 60_000;
       if (config.hub.agent?.maxAutoWakes !== undefined) hubConfig.agentAutoWakeCap = config.hub.agent.maxAutoWakes;
@@ -399,9 +418,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       };
       // 网络代理设置（local-ui / pi；手机不可用）：读取、保存（写 config.json 并立即生效）、测试
       // 工作区 agent 的模型（D46，本人级；手机不能调用）：hub.agent.model 写进 config.json，在线的宿主用新配置重启
-      const docsModelNow = (): ReturnType<DocsHubPack['configuredModel']> => {
+      const docsModelNow = (): ModelChoice | undefined => {
         try {
-          return docsPack.configuredModel();
+          return models.configured();
         } catch {
           return undefined;
         }
@@ -416,7 +435,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         const q = (p ?? {}) as Record<string, unknown>;
         const next = nextAgentModel(config.hub.agent?.model, q);
         // 批量处理跟随 agent 时，agent 不能再沿用批量处理的模型（互相跟随）
-        if ((next?.provider === undefined || next.provider === '') && docsPack.models.followsAgent()) {
+        if ((next?.provider === undefined || next.provider === '') && models.followsAgent()) {
           throw new RpcError(RpcErrorCode.conflict, 'batch processing follows the agent model; give batch processing its own model (docs.models.set) before letting the agent follow it');
         }
         const trial = { ...(config.hub.agent ?? {}), ...(next === undefined ? {} : { model: next }) };
@@ -511,6 +530,11 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         return hubForPeers.settings();
       };
       const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['settings.set', settingsSet] as const, ['setup.proxy.get', proxyGet] as const, ['agent.model.get', agentModelGet] as const, ['agent.model.set', agentModelSet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
+      for (const [m, h] of modelHandlers(models)) hubHandlers.set(m, h);
+      // 没加载的包：schema 里属于它的方法（以及外部包声明的 methods）返回 -32004，api.describe 不列出
+      for (const d of packSel.disabled) {
+        for (const m of [...Object.keys(METHODS), ...(d.methods ?? [])]) if (m.startsWith(`${d.name}.`) && !hubHandlers.has(m)) hubHandlers.set(m, notEnabledHandler(d.name, d.title));
+      }
       hubHandlersRef = hubHandlers;
       const hubServer = await listen(socketAddress(home, 'hub'), hubHandlers);
       hubServerRef = hubServer;

@@ -3,7 +3,7 @@
 // - responses：OpenAI Responses（POST {baseUrl}/responses；instructions + input 里的 input_text / input_image，text.format 结构化输出）；
 // - anthropic-messages：Anthropic Messages（POST {baseUrl}/messages；x-api-key + anthropic-version，system 在顶层，图片为 base64 块，
 //   没有 JSON 模式：靠指令要求只输出 JSON，再从回复里稳健地取出对象）。
-// 不引入 SDK；key 只在内存里，不写日志、不出现在错误信息里。
+// 属于内核（模型设置与 agent 共用；docs 包的批量处理也用它）。不引入 SDK；key 只在内存里，不写日志、不出现在错误信息里。
 
 export type ErrorKind = 'format' | 'auth' | 'quota' | 'rate' | 'network' | 'model' | 'unsupported' | 'missing' | 'vision';
 

@@ -14,6 +14,7 @@ import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Questions, answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type AnswerEntry, type QuestionItem, type QuestionRow } from './questions.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
+import { DEFAULT_WORKSPACE_DIR_NAME } from '../common/config.ts';
 import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, InboundMedia, MemberRole, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
@@ -49,6 +50,11 @@ export interface HubConfig {
   /** hub 所在机器上的 exec 名（同进程 exec）。exec 名 "local" 是它的别名。 */
   localExec?: string;
   packs?: HubPack[];
+  /**
+   * 没给文件夹时在 exec 上建的工作区默认文件夹的父目录名：<用户目录>/<workspaceDirName>/<标题>。
+   * 产品设置（config.json 的 hub.workspaceDirName）；默认 DEFAULT_WORKSPACE_DIR_NAME（ao-desk，已有安装沿用）。
+   */
+  workspaceDirName?: string;
   channels?: Channel[];
   /**
    * 扩展开关（V4）：扩展 ID → 是否启用；值为 undefined 表示配置里没写，启动时按包的 inUse 推断，推断不出则关闭。
@@ -376,6 +382,11 @@ export class HubService implements WorkspaceHub {
   /** 扩展是否启用（V4）。 */
   extensionEnabled(id: string): boolean {
     return this.extensions.enabled(id);
+  }
+
+  /** 某个领域包是否加载（config.json 的 packs；内核只按名字判断，不引用包）。 */
+  hasPack(name: string): boolean {
+    return this.#packs.some((p) => p.name === name);
   }
 
   /** 扩展未启用时抛 -32004。 */
@@ -1750,7 +1761,7 @@ export class HubService implements WorkspaceHub {
   }
 
   /**
-   * 工作区的默认文件夹：在 exec（工作区所在的机器）上建 <用户目录>/ao-desk/<标题>（标题去掉文件名里不能用的字符；
+   * 工作区的默认文件夹：在 exec（工作区所在的机器）上建 <用户目录>/<workspaceDirName>/<标题>（标题去掉文件名里不能用的字符；
    * 已存在时加 (2)、(3)…）。本地、ssh 与中继拨出的电脑都经 exec.agent.home / fs.stat / fs.mkdir。
    */
   async #defaultFolder(exec: string, title: string): Promise<string> {
@@ -1767,7 +1778,7 @@ export class HubService implements WorkspaceHub {
     const home = h.home;
     const sep = h.sep === '\\' ? '\\' : '/';
     const name = folderName(title);
-    const base = [home.replace(/[\\/]+$/, ''), 'ao-desk'].join(sep);
+    const base = [home.replace(/[\\/]+$/, ''), this.config.workspaceDirName ?? DEFAULT_WORKSPACE_DIR_NAME].join(sep);
     for (let i = 1; i <= 200; i += 1) {
       const path = `${base}${sep}${i === 1 ? name : `${name} (${i})`}`;
       const st = await this.callExec<Record<string, unknown>>(exec, 'exec.agent.fs.stat', { path, roots: [home] });
@@ -3300,7 +3311,7 @@ export class HubService implements WorkspaceHub {
       if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
       const exec = execIn === undefined ? undefined : this.resolveExec(execIn);
       if (exec !== undefined && !this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${execIn}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
-      // 没给文件夹：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器上建 <home>/ao-desk/<标题>
+      // 没给文件夹：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器上建 <home>/<workspaceDirName>/<标题>
       let folder = typeof project === 'string' && project.trim() !== '' ? project.trim() : state.ui ? undefined : state.cwd;
       // 文件夹在工作区所在的机器上（可能与 hub 不是同一种系统）：只要求是绝对路径（任一写法），是否存在由执行端读写时核对
       if (folder !== undefined && !isAbsAny(folder)) throw new RpcError(RpcErrorCode.invalidParams, `project must be an absolute folder path on the workspace machine (got ${folder})`);
@@ -3358,7 +3369,7 @@ export class HubService implements WorkspaceHub {
       const tid = typeof raw === 'string' ? (resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw) : '';
       const t = this.store.task(tid);
       if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown task ${String(raw)}`);
-      if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, `工作区「${t.title}」没有文件夹，不能列出或添加文件：新建工作区时选一个文件夹（不选会自动在工作区所在的机器上建 ~/ao-desk/<标题>），或在终端里用 pi 进入一个目录后再建`);
+      if (t.project === undefined) throw new RpcError(RpcErrorCode.invalidParams, `工作区「${t.title}」没有文件夹，不能列出或添加文件：新建工作区时选一个文件夹（不选会自动在工作区所在的机器上建 ~/${this.config.workspaceDirName ?? DEFAULT_WORKSPACE_DIR_NAME}/<标题>），或在终端里用 pi 进入一个目录后再建`);
       return { task: t.id, exec: this.workspaceExec(t.id), project: t.project };
     };
     const relPath = (raw: unknown): string[] => {

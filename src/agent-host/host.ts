@@ -1164,7 +1164,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   const wsClassicTools: ToolRegistration[] = [wsFiles as unknown as ToolRegistration, ...wsDomainTools.slice(0, 3), wsWrite as unknown as ToolRegistration, ...wsDomainTools.slice(3)];
   /** 扩展里登记两种模式的全部工具；每个对话用 tools 过滤出本模式的（classic 去掉 pi 工具，pi 去掉 ws_files / ws_write）。 */
   const wsOwnTools: ToolRegistration[] = [...wsClassicTools, ...piTools];
-  const wsTools: ToolRegistration[] = piMode ? [aoInspect as unknown as ToolRegistration, ...piTools, ...wsDomainTools] : [aoInspect as unknown as ToolRegistration, ...wsClassicTools];
+  /** 没启用的领域包的工具（hub 按 config.packs 下发 hiddenTools）：不出现在工作区对话的工具集里（扩展里仍登记，旧对话能回放）。 */
+  const hiddenTools = new Set(config.hiddenTools ?? []);
+  const wsTools: ToolRegistration[] = (piMode ? [aoInspect as unknown as ToolRegistration, ...piTools, ...wsDomainTools] : [aoInspect as unknown as ToolRegistration, ...wsClassicTools]).filter((t) => !hiddenTools.has(t.name));
+  const hiddenNote = hiddenTools.size === 0 ? '' : `\n\n这个部署没有启用以下工具，忽略上文对它们的说明：${[...hiddenTools].sort().join('、')}。`;
 
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
   const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
@@ -1172,7 +1175,7 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   /** 成员开发对话的工具：pi 工具集去掉 web_search / web_fetch。 */
   const memberTools: ToolRegistration[] = piTools.filter((t) => t.name !== 'web_search' && t.name !== 'web_fetch');
   const MemberExt = defineExtension({ name: 'ao-member', tools: memberTools, sections: [section('ao-member', () => MEMBER_SYSTEM_PROMPT)] });
-  const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => (piMode ? WORKSPACE_PI_SYSTEM_PROMPT : WORKSPACE_SYSTEM_PROMPT))] });
+  const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => (piMode ? WORKSPACE_PI_SYSTEM_PROMPT : WORKSPACE_SYSTEM_PROMPT) + hiddenNote)] });
 
   // -------------------------------------------------------------------------------------------
   // 插件工具（D44）：所有工作区见过的插件工具都登记在同一个扩展 ao-plugins 里（名字全局唯一：<插件>__<工具>），

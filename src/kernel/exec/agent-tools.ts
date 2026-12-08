@@ -711,7 +711,7 @@ export class AgentShells {
 /** exec 的 RPC 方法表（daemon 把它与科研包、docs 包的方法合在一起）。 */
 export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<string, Handler> {
   const h = new Map<string, Handler>();
-  // 这台机器的用户目录（hub 在这里建工作区的默认文件夹 <home>/ao-desk/<标题>）
+  // 这台机器的用户目录（hub 在这里建工作区的默认文件夹 <home>/<hub.workspaceDirName>/<标题>）
   h.set('exec.agent.home', () => {
     const sh = shells.shell();
     return { ok: true, home: homedir(), sep, platform: process.platform, shell: { kind: sh.kind, label: sh.label, file: sh.file } };
