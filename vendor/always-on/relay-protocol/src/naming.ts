@@ -1,4 +1,4 @@
-// vendored from always-on f3839002812e (packages/relay-protocol/src/naming.ts); edit in the SDK, then re-sync.
+// vendored from always-on fd37d244acde (packages/relay-protocol/src/naming.ts); edit in the SDK, then re-sync.
 // 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 /**
  * Framework naming and product defaults in one place (provisional: rename here, and in the package names listed in design/cloud-agent-framework.md §4.1).
