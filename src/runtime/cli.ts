@@ -243,7 +243,7 @@ async function main(argv: string[]): Promise<number> {
           '  agent install --hub <ssh>       configure the agent role (mode B) and register a user service',
           '  devices pair [--owner] [--exec NAME [--default]]  (hub) pair a device or, with --exec, a computer as exec node NAME',
           '  devices list | revoke ID | role ID owner|member   (hub) paired devices and exec nodes',
-          "  exec join '<aodesk://pair?...>' [--name NAME]  (computer) pair this computer as an exec node and start it",
+          "  exec join '<alwayson://pair?...>' [--name NAME]  (computer) pair this computer as an exec node and start it",
           '  exec status                              (computer) show the exec node pairing',
           '',
         ].join('\n'),
@@ -325,7 +325,7 @@ async function execCommand(sub: string | undefined, args: string[], flags: Recor
     return 0;
   }
   if (sub !== 'join' || args[0] === undefined) {
-    process.stdout.write("usage: exec join '<aodesk://pair?...>' [--name NAME] | exec status\n");
+    process.stdout.write("usage: exec join '<alwayson://pair?...>' [--name NAME] | exec status\n");
     return 2;
   }
   const name = flags['name'] !== undefined && flags['name'] !== 'true' ? flags['name'] : (hostname().split('.')[0] ?? 'pc');

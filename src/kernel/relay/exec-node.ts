@@ -1,5 +1,5 @@
 // 执行节点（T3）的电脑端：用户电脑上的 exec 主动连出到中继，与配对的 hub 之间跑一条密封的帧链路（exec-link.ts）。
-// - `exec join '<aodesk://pair?…&x=exec>'`：扫码配对（与手机同一流程，join 里带 kind = 'exec'），显示确认码，等 hub 确认；
+// - `exec join '<alwayson://pair?…&x=exec>'`（旧的 aodesk:// 同样接受）：扫码配对（与手机同一流程，join 里带 kind = 'exec'），显示确认码，等 hub 确认；
 //   成功后把本机身份、hub 公钥、会话密钥与序号写进 <home>/relay/exec-node.json（权限 600）。
 // - daemon（exec 角色）发现该文件就启动 ExecNode：保持到中继的出站连接（断线指数退避重连），每次连上换一个新会话号并 hello；
 //   hub 的 JSON-RPC 请求按 exec 的 handler 表处理（与 ssh bridge 暴露的相同，去掉 daemon.shutdown）。
@@ -86,7 +86,7 @@ export async function joinHub(o: JoinOptions): Promise<ExecNodeState> {
   try {
     url = new URL(o.uri);
   } catch {
-    throw new Error('not an ao-desk pairing code (expected aodesk://pair?…)');
+    throw new Error('not a pairing code (expected alwayson://pair?… or aodesk://pair?…)');
   }
   const invite = parseInvite(o.uri);
   if (url.searchParams.get(EXEC_INVITE_PARAM) !== EXEC_INVITE_VALUE) {

@@ -120,7 +120,9 @@ test('pairing an exec node end to end: confirmation code, kind exec, pairing fil
   const code = (await client.call('setup.devices.pair', { kind: 'exec', name: 'pc' })) as { uri: string; slot: string; name: string };
   assert.equal(code.name, 'pc');
   let shown = '';
-  const joined = joinHub({ home: pcHome, uri: code.uri, name: 'laptop', onCode: (c) => (shown = c) });
+  // 新链接仍写 aodesk://；执行节点也接受框架自己的 alwayson://（两种写法等价）
+  assert.match(code.uri, /^aodesk:\/\/pair\?/);
+  const joined = joinHub({ home: pcHome, uri: code.uri.replace(/^aodesk:/, 'alwayson:'), name: 'laptop', onCode: (c) => (shown = c) });
   const req = await until(() => notes.find((n) => n.params['slot'] === code.slot), 'devices.pairing on the hub socket');
   assert.equal(req.params['kind'], 'exec');
   assert.equal(req.params['name'], 'pc', 'the hub-side name wins');

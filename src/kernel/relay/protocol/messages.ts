@@ -1,5 +1,5 @@
-// 从 ao-desk 复制（packages/relay-protocol/src/messages.ts），线上格式必须与 ao-desk 的中继和手机 App 保持逐字节兼容：
-// 修改请先改 ao-desk 再同步过来，不要只改这里。复制自 ao-desk 8036201。
+// 从 ao-desk 仓库 main 分支复制（packages/relay-protocol/src/messages.ts，@always-on/relay-protocol），线上格式必须与中继和
+// 已安装的客户端保持逐字节兼容：修改请先改那边再同步过来，不要只改这里。复制自 cb1102c（配对链接接受 alwayson:// 与 aodesk://）。
 // 引擎侧唯一的改动：CryptoKey 类型从 ./crypto.ts 导入（tsconfig 的 lib 不含 DOM）。
 
 /**
@@ -7,7 +7,8 @@
  * The relay sees only the envelope header (to, from, seq) and opaque sealed bodies.
  */
 
-import { envelopeAad, keyFromSecret, open, seal, unb64, type CryptoKey, type Sealed } from './crypto.ts';
+import { envelopeAad, keyFromSecret, open, PROTOCOL, seal, unb64, type CryptoKey, type Sealed } from './crypto.ts';
+import { EMIT_PAIR_SCHEME, PAIR_SCHEMES } from './naming.ts';
 
 export type Role = 'hub' | 'device';
 
@@ -52,14 +53,28 @@ export interface PairInvite {
   secret: string;
 }
 
-export function inviteUri(i: PairInvite): string {
+/** Pairing link `<scheme>://pair?…`; `scheme` defaults to EMIT_PAIR_SCHEME (see naming.ts). */
+export function inviteUri(i: PairInvite, scheme: string = EMIT_PAIR_SCHEME): string {
   const q = new URLSearchParams({ r: i.relay, h: i.hub, s: i.slot, k: i.secret, sp: i.hubSignPub, dp: i.hubDhPub });
-  return `aodesk://pair?${q.toString()}`;
+  return `${scheme}://pair?${q.toString()}`;
 }
 
-export function parseInvite(uri: string): PairInvite {
-  const u = new URL(uri);
-  if (u.protocol !== 'aodesk:' || (u.host !== 'pair' && u.pathname.replace(/^\/+/, '') !== 'pair')) throw new Error('not an ao-desk pairing code');
+/** Whether `uri` looks like a pairing link (any accepted scheme, or `extraSchemes`); does not validate the fields. */
+export function isPairingUri(uri: string, extraSchemes: readonly string[] = []): boolean {
+  let u: URL;
+  try {
+    u = new URL(uri.trim());
+  } catch {
+    return false;
+  }
+  const scheme = u.protocol.replace(/:$/, '');
+  return [...PAIR_SCHEMES, ...extraSchemes].includes(scheme) && (u.host === 'pair' || u.pathname.replace(/^\/+/, '') === 'pair');
+}
+
+/** Parse a pairing link. Accepts every scheme in PAIR_SCHEMES (`alwayson://`, legacy `aodesk://`) plus `extraSchemes`. */
+export function parseInvite(uri: string, extraSchemes: readonly string[] = []): PairInvite {
+  if (!isPairingUri(uri, extraSchemes)) throw new Error(`not a pairing code (expected ${[...PAIR_SCHEMES, ...extraSchemes].map((s) => `${s}://pair?…`).join(' or ')})`);
+  const u = new URL(uri.trim());
   const g = (k: string) => {
     const v = u.searchParams.get(k);
     if (v === null || v.length === 0) throw new Error(`pairing code is missing ${k}`);
@@ -81,11 +96,11 @@ export interface JoinRequest {
 }
 
 export async function sealJoin(secret: string, slot: string, join: JoinRequest): Promise<Sealed> {
-  return seal(await keyFromSecret(unb64(secret)), JSON.stringify(join), `aodesk-relay-v1|join|${slot}`);
+  return seal(await keyFromSecret(unb64(secret)), JSON.stringify(join), `${PROTOCOL}|join|${slot}`);
 }
 
 export async function openJoin(secret: Uint8Array<ArrayBuffer>, slot: string, body: Sealed): Promise<JoinRequest> {
-  return JSON.parse(await open(await keyFromSecret(secret), body, `aodesk-relay-v1|join|${slot}`)) as JoinRequest;
+  return JSON.parse(await open(await keyFromSecret(secret), body, `${PROTOCOL}|join|${slot}`)) as JoinRequest;
 }
 
 // ---------------------------------------------------------------------------
