@@ -73,6 +73,8 @@ export interface FeishuApi {
   patchMessage(messageId: string, content: string): Promise<void>;
   /** 应用内加急。 */
   urgentApp(messageId: string, userOpenIds: string[]): Promise<void>;
+  /** 上传文件（需要“获取与上传图片或文件资源”权限），返回 file_key。 */
+  uploadFile?(name: string, data: Buffer): Promise<string>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
   botOpenId?(): Promise<string | undefined>;
   /** 群成员的名字（需要“获取群成员信息”权限）：open_id → 名字。 */
@@ -216,6 +218,13 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
     async urgentApp(messageId, userOpenIds) {
       const c = await ready();
       await call(() => c.im.v1.message.urgentApp({ path: { message_id: messageId }, params: { user_id_type: 'open_id' }, data: { user_id_list: userOpenIds } }));
+    },
+    async uploadFile(name, data) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.file.create({ data: { file_type: 'stream', file_name: name, file: data } }))) as Loose;
+      const key = r?.file_key ?? r?.data?.file_key;
+      if (typeof key !== 'string') throw new Error(`upload returned no file_key: ${JSON.stringify(r).slice(0, 200)}`);
+      return key;
     },
     async botOpenId() {
       const c = await ready();

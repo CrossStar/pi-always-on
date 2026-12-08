@@ -237,6 +237,7 @@ export class FeishuChannel implements Channel {
     this.#putMeta(id, meta);
     if (kind === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending')) this.#cards.set(id, card);
     await this.#maybeUrgent(kind, card, id);
+    if (card.attachment !== undefined) await this.#sendAttachment(card);
     return id;
   }
 
@@ -297,34 +298,50 @@ export class FeishuChannel implements Channel {
   }
 
   /** 投递到话题（taskKey）或话题外。 */
-  async #deliver(taskKey: string | undefined, content: string): Promise<string> {
+  async #deliver(taskKey: string | undefined, content: string, msgType = 'interactive'): Promise<string> {
     // 绑定了群的任务：直接发到那个群（群里只有这一个任务，不再开话题）
     const shared = taskKey === undefined ? undefined : this.store.get(`taskchat:${taskKey}`);
-    if (shared !== undefined) return this.#sendTo('chat_id', shared, content);
+    if (shared !== undefined) return this.#sendTo('chat_id', shared, content, msgType);
     const mode = this.#topicMode();
-    if (taskKey === undefined || mode === 'off') return this.#sendTo('open_id', this.config.userOpenId, content);
+    if (taskKey === undefined || mode === 'off') return this.#sendTo('open_id', this.config.userOpenId, content, msgType);
     const key = `topic:${taskKey}`;
     const root = this.store.get(key);
     if (root === undefined) {
-      const id = mode === 'group' ? await this.#sendTo('chat_id', this.config.groupChatId ?? '', content) : await this.#sendTo('open_id', this.config.userOpenId, content);
+      const id = mode === 'group' ? await this.#sendTo('chat_id', this.config.groupChatId ?? '', content, msgType) : await this.#sendTo('open_id', this.config.userOpenId, content, msgType);
       this.store.set(key, id);
       this.store.set(`topicroot:${id}`, taskKey); // 反查：话题内的回复 → 任务
       return id;
     }
     try {
-      return await this.#call(() => this.api.replyMessage(root, 'interactive', content, true));
+      return await this.#call(() => this.api.replyMessage(root, msgType, content, true));
     } catch (error) {
       if (error instanceof FeishuApiError && error.code === FeishuCodes.threadUnsupported) {
         this.store.set('topics:unsupported', '1');
         this.#log(`[feishu] chat does not support topic replies (230071); falling back to plain messages. Consider hub.channels.feishu.topics = "group"`);
-        return this.#sendTo('open_id', this.config.userOpenId, content);
+        return this.#sendTo('open_id', this.config.userOpenId, content, msgType);
       }
       throw error;
     }
   }
 
-  #sendTo(type: ReceiveIdType, id: string, content: string): Promise<string> {
-    return this.#call(() => this.api.sendMessage(type, id, 'interactive', content));
+  #sendTo(type: ReceiveIdType, id: string, content: string, msgType = 'interactive'): Promise<string> {
+    return this.#call(() => this.api.sendMessage(type, id, msgType, content));
+  }
+
+  /** 附件：上传成文件，发到卡片所在的地方（同一话题 / 群 / 单聊）。没有上传权限时发一张提示卡。 */
+  async #sendAttachment(card: Card): Promise<void> {
+    const a = card.attachment;
+    if (a === undefined) return;
+    const target = async (content: string, msgType: string): Promise<string> =>
+      card.replyTo !== undefined ? this.#call(() => this.api.replyMessage(card.replyTo!, msgType, content, true)) : this.#deliver(card.taskKey, content, msgType);
+    try {
+      if (this.api.uploadFile === undefined) throw new Error('this API cannot upload files');
+      const key = await this.#call(() => this.api.uploadFile!(a.name, Buffer.from(a.text, 'utf8')));
+      await target(JSON.stringify({ file_key: key }), 'file');
+    } catch (error) {
+      this.#log(`[feishu] attachment upload failed (grant "获取与上传图片或文件资源" im:resource): ${errText(error)}`);
+      await target(JSON.stringify(buildCard({ severity: 'info', title: '完整内容没能作为文件发出', body: '需要给应用开通“获取与上传图片或文件资源”权限；完整内容请在 pi 里看。' })), 'interactive').catch(() => undefined);
+    }
   }
 
   /** 节流（每用户每秒最多 rateLimitPerSecond 次）并在 230020 时退避重试。 */

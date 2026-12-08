@@ -205,6 +205,8 @@ export interface NoticeExtra {
   details?: { title: string; text: string };
   /** 渠道里要回复到的消息（例如你在飞书话题群里自己开的话题的根消息）。 */
   replyTo?: string;
+  /** 附件（例如超长回复的全文），渠道能发文件时作为文件随卡片发出。 */
+  attachment?: { name: string; text: string };
 }
 
 /**
@@ -253,6 +255,8 @@ export interface Card {
   details?: { title: string; text: string };
   /** 回复到渠道里的这条消息（话题里），而不是另发一条。 */
   replyTo?: string;
+  /** 附件：渠道能发文件时随卡片发出（全文）。 */
+  attachment?: { name: string; text: string };
   /** agent 的提问（rpiv ask_user_question）：渠道把它渲染成选项按钮或表单。 */
   question?: {
     id: string;

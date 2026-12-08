@@ -298,7 +298,9 @@ test('session.reply: the agent\'s answer to a Feishu message is posted back to t
     assert.equal(sent[0]!.taskKey, t.id, 'goes to the task topic / bound group');
     assert.match(sent[0]!.title, /pi 的回复/);
     assert.equal(sent[0]!.body, '训练在第 812 步，loss 0.41。');
-    assert.match(sent[1]!.body, /完整回复在 pi 里看/);
+    assert.match(sent[1]!.body, /完整内容见下方文件/);
+    assert.equal(sent[1]!.attachment?.text, long, 'full text travels as an attachment');
+    assert.match(sent[1]!.attachment!.name, /^pi-回复-\d{12}\.md$/);
     assert.doesNotMatch(sent[1]!.body, /<font/);
   } finally {
     await hub.close();
@@ -423,4 +425,33 @@ test('group discussion: un-mentioned messages are only recorded; an @ carries th
   } finally {
     await hub.close();
   }
+});
+
+test('feishu attachment: uploaded as a file and posted to the same place after the card; without permission a hint card', async () => {
+  const { FeishuChannel } = await import('../src/kernel/channels/feishu/channel.ts');
+  const calls: { op: string; type?: string; content: string }[] = [];
+  let canUpload = true;
+  const api = {
+    sendMessage: async (_t: string, _to: string, msgType: string, content: string) => (calls.push({ op: 'send', type: msgType, content }), `om_${calls.length}`),
+    replyMessage: async (_id: string, msgType: string, content: string) => (calls.push({ op: 'reply', type: msgType, content }), `om_${calls.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    uploadFile: async (name: string, data: Buffer) => {
+      if (!canUpload) throw new Error('99991672 no permission');
+      calls.push({ op: 'upload', content: `${name}:${data.toString('utf8').length}` });
+      return 'file_v3_abc';
+    },
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
+  const card = { severity: 'info' as const, title: 'pi 的回复', body: '开头……', attachment: { name: 'pi-回复.md', text: 'x'.repeat(5000) } };
+  await ch.send(card);
+  assert.deepEqual(calls.map((c) => `${c.op}:${c.type ?? ''}`), ['send:interactive', 'upload:', 'send:file']);
+  assert.equal(JSON.parse(calls[2]!.content).file_key, 'file_v3_abc');
+  calls.length = 0;
+  canUpload = false;
+  await ch.send(card);
+  assert.deepEqual(calls.map((c) => `${c.op}:${c.type ?? ''}`), ['send:interactive', 'send:interactive']);
+  assert.match(calls[1]!.content, /获取与上传图片或文件资源/);
 });

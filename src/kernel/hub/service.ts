@@ -958,6 +958,7 @@ export class HubService implements WorkspaceHub {
     if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
     if (m.details !== undefined) extra.details = m.details;
     if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
+    if (m.attachment !== undefined) extra.attachment = m.attachment;
     const always = m.force === true || userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
     const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
     const settings = this.notifySettings();
@@ -1105,6 +1106,7 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.fields !== undefined) card.fields = m.extra.fields;
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
+    if (m.extra?.attachment !== undefined) card.attachment = m.extra.attachment;
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     if (m.dedupeKey.startsWith('question:')) {
@@ -2221,7 +2223,7 @@ export class HubService implements WorkspaceHub {
     const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
     const owner = task ?? 'system';
     const reply = (severity: Severity, title: string, body: string, key: string): void =>
-      this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
+      this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
     if (t === '帮助' || t === 'help') {
       reply('info', '可用指令', ['状态：待审批与进行中的任务（在任务话题里发送则只看该任务）', '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）', '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理'].join('\n'), 'status');
       return;
@@ -2275,7 +2277,7 @@ export class HubService implements WorkspaceHub {
       try {
         const answer = await this.agent.ask(task ?? `channel:${user}`, withDiscussion(from === undefined ? t : `（${from} 说）${t}`, history));
         if (task !== undefined) this.say(task, 'agent', answer);
-        reply('info', '回答', answer.slice(0, 3_000), 'answer');
+        reply('info', '回答', answer, 'answer');
       } catch (error) {
         reply('warn', '后台 agent 无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
       }
@@ -2296,7 +2298,7 @@ export class HubService implements WorkspaceHub {
     const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', dev: '（开发）', full: '（完全权限）' };
     const name = context.senderName ?? `群成员 ${user.slice(0, 10)}…`;
     const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
-    const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
+    const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
     if (t === '帮助' || t === 'help') {
       reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
       return;
@@ -2316,14 +2318,14 @@ export class HubService implements WorkspaceHub {
     }
     // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
     if (context.role === 'full') {
-      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who, context.history);
+      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who, context.history);
     }
     // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
     if (context.role === 'qa' && this.agent !== undefined) {
       this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
       try {
         const answer = await this.agent.ask(task, withDiscussion(t, context.history), { guest: name });
-        reply('回答', answer.slice(0, 3_000), 'answer');
+        reply('回答', answer, 'answer');
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
       }
@@ -2342,7 +2344,7 @@ export class HubService implements WorkspaceHub {
       try {
         const answer = await this.agent.ask(task, withDiscussion(t, context.history), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
-        reply('回答', `${answer.slice(0, 3_000)}${committed === '' ? '' : `\n\n${committed}`}`, 'answer');
+        reply('回答', `${committed === '' ? '' : `${committed}\n\n`}${answer}`, 'answer');
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
       }
@@ -2648,10 +2650,7 @@ export class HubService implements WorkspaceHub {
       const text = String(q.text ?? '').trim();
       if (text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
       const owner = this.ownerFor(id);
-      const lines = text.split('\n');
-      const short = lines.length > 30 || text.length > 2_500;
-      const body = short ? `${lines.slice(0, 30).join('\n').slice(0, 2_500)}\n\n……（完整回复在 pi 里看）` : text;
-      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', body, dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner });
+      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', ...longText(text, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner });
       return { ok: true };
     });
     // agent 的提问：pi 扩展在 rpiv 发出提问事件时调用；关闭（终端里回答或取消）；外部回答的结论
@@ -3684,4 +3683,13 @@ function withDiscussion(text: string, history: MessageContext['history']): strin
   if (history === undefined || history.length === 0) return text;
   const hhmm = (at: number): string => new Date(at).toTimeString().slice(0, 5);
   return `[群里之前的讨论]\n${history.map((h) => `${hhmm(h.at)} ${h.name}：${h.text}`).join('\n')}\n[讨论结束]\n\n${text}`;
+}
+
+/** 超长文字（>30 行或 >2500 字）：卡片只放开头，全文作为 .md 附件（渠道能发文件时随卡片发出）。 */
+export function longText(text: string, prefix = '回答'): { body: string; attachment?: { name: string; text: string } } {
+  const lines = text.split('\n');
+  if (lines.length <= 30 && text.length <= 2_500) return { body: text };
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const head = lines.slice(0, 15).join('\n').slice(0, 1_500);
+  return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，完整内容见下方文件）`, attachment: { name: `${prefix}-${stamp}.md`, text } };
 }
