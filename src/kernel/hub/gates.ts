@@ -14,7 +14,7 @@
 // 内核模块：不依赖领域包。
 
 import { extname } from 'node:path';
-import type { ApprovalRequest } from './interfaces.ts';
+import type { ApprovalRequest, NoticeExtra } from './interfaces.ts';
 import type { Grant } from './grants.ts';
 import type { Approval, HubStore } from './store.ts';
 import type { MessageRole } from './conversation.ts';
@@ -35,7 +35,7 @@ export interface GatesHub {
   workspaceExec(task: string): string;
   userPresent(task: string): boolean;
   say(task: string, role: MessageRole, text: string, card?: Record<string, unknown>): unknown;
-  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void;
+  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string } & NoticeExtra): void;
   requestOps(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> };
   /** 模型检查：一次性补全（agent 的模型，经宿主）；没有可用的模型时抛错。 */
   complete?(req: { system: string; user: string }): Promise<string>;
@@ -264,6 +264,18 @@ export class DeliveryGates {
       if (overridden) d.overridden = true;
       if (tags.length > 0) d.tags = tags;
       this.#hub.artifacts.setDelivered(row.id, row.version, d);
+      // 交付了一张图（png / jpg / gif / webp 文件）：发一条带图的通知（飞书里直接看到图；其他渠道只有文字）
+      const file = row.payload.file;
+      if (row.type === 'file' && file !== undefined && /^image\/(png|jpeg|gif|webp)$/.test(file.mime)) {
+        this.#hub.notify({
+          severity: 'info',
+          title: `产出：${row.title}`,
+          body: `${file.name}（v${row.version}）`,
+          dedupeKey: `artifact:${row.id}:${row.version}`,
+          owner: task,
+          images: [{ name: file.name, artifact: { id: row.id, version: row.version } }],
+        });
+      }
     }
     const result: DeliverResult = { ...head, delivered, passed, gates, blocking: blocking.map((g) => g.title), ...(overridden ? { overridden: true } : {}) };
 

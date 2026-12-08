@@ -3,7 +3,7 @@
 
 import type { AoEvent } from '../../kernel/domain/event.ts';
 import { EventTypes } from '../../kernel/domain/event.ts';
-import type { NoticeContent, NoticeTier, PackContext, ReportInput } from '../../kernel/hub/interfaces.ts';
+import type { CardChart, NoticeContent, NoticeTier, PackContext, ReportInput } from '../../kernel/hub/interfaces.ts';
 import { CATEGORY_LABEL, FAILURE_ADVICE, STATE_VIEW, VERDICT_LABEL, formatDuration, formatMetric, jobNote, stateText } from './domain/labels.ts';
 
 export interface TargetSpec {
@@ -28,6 +28,26 @@ function pickMetrics(metrics: Record<string, number>, targets: readonly TargetSp
   const entries = Object.entries(metrics).filter(([, v]) => typeof v === 'number');
   entries.sort(([a], [b]) => Number(want.has(b)) - Number(want.has(a)) || a.localeCompare(b));
   return entries.slice(0, 6);
+}
+
+/**
+ * 作业终止事件里的训练曲线（exec 读出的 series）→ 折线图：每个指标一张（量级不同的指标不挤在一起），
+ * 目标里提到的指标在前，最多 max 张。
+ */
+export function seriesCharts(payload: Record<string, unknown>, opts: { targets?: readonly TargetSpec[]; max?: number; prefix?: string } = {}): CardChart[] {
+  const raw = payload['series'];
+  if (!Array.isArray(raw)) return [];
+  const want = new Set((opts.targets ?? []).map((t) => t.metric));
+  const list = raw
+    .filter((s): s is { name: string; x?: string; points: [number, number][] } => typeof s === 'object' && s !== null && typeof (s as { name?: unknown }).name === 'string' && Array.isArray((s as { points?: unknown }).points))
+    .map((s) => ({ ...s, points: s.points.filter((p) => Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number') }))
+    .filter((s) => s.points.length >= 2);
+  list.sort((a, b) => Number(want.has(b.name)) - Number(want.has(a.name)));
+  return list.slice(0, opts.max ?? 2).map((s) => ({
+    title: `${opts.prefix ?? ''}${s.name}`,
+    series: [{ name: s.name, points: s.points }],
+    ...(s.x === undefined || s.x === 'index' ? {} : { xLabel: s.x }),
+  }));
 }
 
 export function formatJobNotice(event: AoEvent, opts: { targets?: readonly TargetSpec[]; next?: NextStep } = {}): NoticeContent | undefined {
@@ -89,6 +109,8 @@ export function formatJobNotice(event: AoEvent, opts: { targets?: readonly Targe
   const tail = Array.isArray(p['logTail']) ? (p['logTail'] as unknown[]).map(String) : [];
   const out: NoticeContent = { title, body: body.join('\n'), fields };
   if (tail.length > 0) out.details = { title: `最后 ${tail.length} 行日志（${String(p['logSource'] ?? 'stdout')}）`, text: tail.join('\n') };
+  const charts = seriesCharts(p, { targets });
+  if (charts.length > 0) out.charts = charts;
   return out;
 }
 
@@ -176,7 +198,7 @@ export async function researchReport(input: ReportInput, ctx: Pick<PackContext, 
   for (const exec of input.execs) {
     try {
       const jobs = await ctx.call<RunningJob[]>(exec, 'exec.jobs', { active: true, limit: 50 });
-      for (const j of jobs) running.push({ ...j, exec });
+      for (const j of jobs) if (input.owner === undefined || j.owner === input.owner) running.push({ ...j, exec });
     } catch {
       offline.push(exec);
     }
@@ -239,5 +261,12 @@ export async function researchReport(input: ReportInput, ctx: Pick<PackContext, 
   if (offline.length > 0) lines.push(`\n未能连上：${offline.join('、')}（这些机器上的作业未统计）`);
   const alerts = input.events.filter((e) => e.type === EventTypes.jobAlert && e.payload['cleared'] !== true);
   if (alerts.length > 0) lines.push(`\n**监控告警** ${alerts.length} 条：${[...new Set(alerts.map((e) => String(e.payload['rule'] ?? e.payload['msg'] ?? '')))].slice(0, 5).join('、')}`);
-  return { title, body: lines.join('\n'), fields };
+  // 训练曲线：有逐步指标的作业各取主要指标一张（正式实验在前），最多 3 张
+  const charts: CardChart[] = [];
+  const withSeries = [...terminal].filter((e) => Array.isArray(e.payload['series'])).sort((a, b) => Number(b.payload['category'] === 'formal') - Number(a.payload['category'] === 'formal'));
+  for (const e of withSeries) {
+    if (charts.length >= 3) break;
+    charts.push(...seriesCharts(e.payload, { max: 1, prefix: `${String(e.payload['name'] ?? e.subject.job)} · ` }));
+  }
+  return { title, body: lines.join('\n'), fields, ...(charts.length > 0 ? { charts } : {}) };
 }

@@ -31,6 +31,7 @@ import type { ExecMonitor } from './monitor-api.ts';
 import { checkGate, matrixNameFromCommand, projectCapabilities, retryCellsCommand } from './projects.ts';
 import { appendLedger, readProjectFile, readProjectFileBase64 } from './files.ts';
 import { ExecStore, type StoredJob } from './store.ts';
+import { readMetricSeries } from './series.ts';
 
 export interface ExecConfig {
   /** 本 exec 在系统中的名字（事件的 origin）。 */
@@ -654,6 +655,7 @@ export class ExecService {
         durationMs: now - (job.startedAt ?? job.createdAt),
         ...this.#noticeTail(job, result.state),
         metrics: metrics?.metrics,
+        series: this.#series(job),
         schedulerState: t?.evidence.finalState,
         resumedFrom: spec.resumedFrom,
       }),
@@ -688,6 +690,17 @@ export class ExecService {
     if (job.brief !== undefined) subject.brief = job.brief;
     if (job.matrix !== undefined) subject.matrix = job.matrix.id;
     return { type, severity, dedupeKey, subject, payload: dropUndefined(payload), owner: job.owner, user: job.user };
+  }
+
+  /** 训练曲线（通知卡片与早报画图用）：运行目录与程序声明的目录里的逐步指标；没有时为 undefined。 */
+  #series(job: StoredJob): ReturnType<typeof readMetricSeries> | undefined {
+    try {
+      const dirs = [...(job.runDir === undefined ? [] : [job.runDir]), ...this.store.sources(job.id).filter((s) => s.kind === 'dir').map((s) => s.path)];
+      const s = readMetricSeries([...new Set(dirs)]);
+      return s.length > 0 ? s : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

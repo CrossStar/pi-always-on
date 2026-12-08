@@ -222,7 +222,8 @@ export function renderWorkspaceInput(params: { view: WorkspaceView; lines: reado
     for (const m of params.lines) {
       const card = m.card === undefined ? '' : ` card="${esc(String(m.card['type'] ?? ''), 40)}"`;
       const files = m.attachments === undefined || m.attachments.length === 0 ? '' : ` attachments="${esc(m.attachments.map((a) => a.path).join(' | ').replace(/"/g, "'"), 800)}"`;
-      out.push(`  <m id="${m.id}" role="${m.role}" at="${hm(m.at)}"${card}${files}>${esc(m.text, m.role === 'user' ? 4000 : 600)}</m>`);
+      // 群里“记下来”的结论（decision 卡片）和用户消息一样给全文，其他卡片与系统行只给摘要
+      out.push(`  <m id="${m.id}" role="${m.role}" at="${hm(m.at)}"${card}${files}>${esc(m.text, m.role === 'user' || m.card?.['type'] === 'decision' ? 4000 : 600)}</m>`);
     }
     out.push('</ao-conversation>');
   }
