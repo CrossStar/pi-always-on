@@ -9,6 +9,7 @@ import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
+import { shareablePath } from '../../kernel/common/shareable.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
@@ -1048,20 +1049,5 @@ export function docImages(cwd: string, mdFile: string, markdown: string): { imag
   return { images, warnings };
 }
 
-/** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件。 */
-export function shareablePath(cwd: string, path: string): string {
-  const root = realpathSync(cwd);
-  let file: string;
-  try {
-    file = realpathSync(isAbsolute(path) ? path : resolve(cwd, path));
-  } catch {
-    throw new Error(`no such file: ${path}`);
-  }
-  const rel = relative(root, file);
-  if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) throw new Error(`only files inside the working directory (${root}) can be shared`);
-  if (/(^|[\\/])(\.env[^\\/]*|\.ssh|\.git|\.aws|\.gnupg|\.npmrc|\.netrc|\.pypirc|secrets?\.[^\\/]*|credentials?[^\\/]*|id_(rsa|ed25519|ecdsa|dsa)[^\\/]*|[^\\/]*\.(pem|key|p12|pfx))([\\/]|$)/i.test(rel)) throw new Error(`refusing to share ${rel}: it looks like a secret or private config`);
-  const st = statSync(file);
-  if (!st.isFile()) throw new Error(`${rel} is not a regular file`);
-  if (st.size > 20 * 1024 * 1024) throw new Error(`${rel} is ${st.size} bytes; at most 20 MB can be shared`);
-  return file;
-}
+/** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件（规则在 kernel/common/shareable.ts，群成员的 share_file 共用）。 */
+export { shareablePath };
