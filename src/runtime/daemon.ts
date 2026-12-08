@@ -216,6 +216,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
               store: {
                 get: (key) => hubRef?.store.kvGet('feishu', key),
                 set: (key, value) => hubRef?.store.kvSet('feishu', key, value),
+                entries: (prefix) => hubRef?.store.kvEntries('feishu', prefix) ?? [],
               },
             }),
           );

@@ -509,6 +509,12 @@ export class HubStore {
     return r?.value;
   }
 
+  /** 键以 prefix 开头的条目。 */
+  kvEntries(channel: string, prefix: string): [string, string][] {
+    const rows = this.#st.get('SELECT key, value FROM channel_kv WHERE channel = ? AND substr(key, 1, ?) = ?').all(channel, prefix.length, prefix) as { key: string; value: string }[];
+    return rows.map((r) => [r.key, r.value]);
+  }
+
   kvSet(channel: string, key: string, value: string | undefined): void {
     if (value === undefined) this.#st.get('DELETE FROM channel_kv WHERE channel = ? AND key = ?').run(channel, key);
     else this.#st.get('INSERT INTO channel_kv(channel, key, value, updated_at) VALUES(?,?,?,?) ON CONFLICT(channel, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at').run(channel, key, value, Date.now());

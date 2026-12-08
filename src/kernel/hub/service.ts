@@ -347,6 +347,14 @@ export class HubService implements WorkspaceHub {
     for (const ch of this.#channels) {
       ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
       ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context, ch));
+      // 有人在渠道里改了名字：成员工作区记录里的名字跟着改，状态板刷新
+      ch.onNamesChanged?.((changes) => {
+        for (const c of changes) {
+          if (this.memberWorkspaces.rename(c.id, c.name) === 0) continue;
+          const tasks = new Set(this.store.tasks('active').map((t) => t.id).filter((t) => this.memberWorkspaces.find(t, c.id) !== undefined));
+          for (const t of tasks) this.#memberBoardChanged(t);
+        }
+      });
     }
   }
 

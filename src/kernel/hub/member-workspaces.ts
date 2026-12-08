@@ -80,6 +80,11 @@ export class MemberWorkspaces {
     this.#db.prepare('UPDATE member_workspaces SET base = ? WHERE id = ?').run(base, id);
   }
 
+  /** 成员改了名字：他所有工作区记录里的名字跟着改（状态板、进度卡、审阅卡、提交作者用它）。返回改了几条。 */
+  rename(member: string, name: string): number {
+    return Number(this.#db.prepare('UPDATE member_workspaces SET name = ? WHERE member = ? AND name <> ?').run(name, member, name).changes);
+  }
+
   get(id: string): MemberWorkspace | undefined {
     const r = this.#db.prepare('SELECT * FROM member_workspaces WHERE id = ?').get(id) as Row | undefined;
     return r === undefined ? undefined : toRow(r);

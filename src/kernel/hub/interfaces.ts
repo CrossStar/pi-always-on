@@ -407,6 +407,8 @@ export interface Channel {
   onAction?(cb: (value: Record<string, unknown>, user: string) => Promise<string | undefined>): void;
   /** context.task：消息发在某个任务的话题里（渠道支持话题时）。 */
   onMessage?(cb: (user: string, text: string, context?: MessageContext) => Promise<void>): void;
+  /** 有人在渠道里改了名字（定期刷新群成员名单时发现）：hub 更新成员工作区等记录里的名字。 */
+  onNamesChanged?(cb: (changes: { id: string; name: string }[]) => void): void;
   /** 把任务绑定到渠道里的一个群（共享给群成员查看）；chat 为渠道自己的群 ID。 */
   bindChat?(task: string, chat: string): void;
   /** 解除绑定，返回原来的群。 */

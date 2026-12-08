@@ -17,6 +17,8 @@ import { defaultTranscode, extForMime, fmtSize, MAX_MEDIA_BYTES, safeFileName, s
 export interface FeishuStore {
   get(key: string): string | undefined;
   set(key: string, value: string | undefined): void;
+  /** 键以 prefix 开头的所有条目（没有实现时，按前缀找的功能不可用）。 */
+  entries?(prefix: string): [string, string][];
 }
 
 export class MemoryFeishuStore implements FeishuStore {
@@ -27,6 +29,9 @@ export class MemoryFeishuStore implements FeishuStore {
   set(key: string, value: string | undefined): void {
     if (value === undefined) this.map.delete(key);
     else this.map.set(key, value);
+  }
+  entries(prefix: string): [string, string][] {
+    return [...this.map.entries()].filter(([k]) => k.startsWith(prefix));
   }
 }
 
@@ -197,6 +202,10 @@ export class FeishuChannel implements Channel {
     await this.api.startWs({ onCardAction: (evt) => this.handleCardAction(evt), onMessage: (evt) => this.handleMessage(evt), onMenu: (evt) => this.handleMenu(evt) });
     // 机器人自己的 open_id：群里读到所有消息时（开通了“获取群组中所有消息”），只有 @ 了它才触发
     this.#botId = await this.api.botOpenId?.().catch(() => undefined);
+    // 群成员名字：启动时刷新一次，之后每 30 分钟
+    void this.refreshNames().catch(() => undefined);
+    this.#namesTimer = setInterval(() => void this.refreshNames().catch(() => undefined), 30 * 60_000);
+    this.#namesTimer.unref?.();
     this.#log(`[feishu] connected (topics=${this.#topicMode()}${this.#botId === undefined ? '' : `, bot ${this.#botId.slice(0, 10)}…`})`);
   }
 
@@ -251,20 +260,61 @@ export class FeishuChannel implements Channel {
   }
 
   /** 群成员名字（需要“获取群成员信息”权限）：每个群 6 小时最多取一次。 */
-  async #fetchNames(chat: string): Promise<void> {
+  async #fetchNames(chat: string, minIntervalMs = 6 * 3_600_000): Promise<void> {
     if (this.api.chatMemberNames === undefined) return;
     const key = `memberfetch:${chat}`;
-    if (this.#now() - Number(this.store.get(key) ?? 0) < 6 * 3_600_000) return;
+    if (this.#now() - Number(this.store.get(key) ?? 0) < minIntervalMs) return;
     this.store.set(key, String(this.#now()));
     try {
       const names = await this.api.chatMemberNames(chat);
-      for (const [id, name] of Object.entries(names)) if (name.length > 0) this.store.set(`name:${id}`, name);
+      for (const [id, name] of Object.entries(names)) this.#rememberName(id, name);
     } catch (error) {
       this.#log(`[feishu] chat members not readable (grant "获取群成员信息" to show names): ${errText(error)}`);
     }
   }
 
+  /** 记下（或更新）一个人的名字；和原来不同时更新任务成员表里的名字，并告诉 hub。 */
+  #rememberName(id: string, name: string): void {
+    if (name.length === 0) return;
+    const prev = this.store.get(`name:${id}`);
+    if (prev === name) return;
+    this.store.set(`name:${id}`, name);
+    if (prev === undefined) return;
+    // 任务成员表（授权记录）里的名字
+    for (const [task] of this.#boundTasks()) {
+      const raw = this.store.get(`member:${task}`);
+      if (raw === undefined) continue;
+      const members = JSON.parse(raw) as Record<string, { name?: string }>;
+      if (members[id] !== undefined && members[id]!.name !== name) {
+        members[id]!.name = name;
+        this.store.set(`member:${task}`, JSON.stringify(members));
+      }
+    }
+    this.#log(`[feishu] ${id.slice(0, 12)}… renamed: ${prev} → ${name}`);
+    this.#namesCb?.([{ id, name }]);
+  }
+
+  #namesCb: ((changes: { id: string; name: string }[]) => void) | undefined;
+
+  onNamesChanged(cb: (changes: { id: string; name: string }[]) => void): void {
+    this.#namesCb = cb;
+  }
+
+  /** 绑定了群的任务：[任务, 群]。 */
+  *#boundTasks(): Generator<[string, string]> {
+    for (const [k, v] of this.store.entries?.('taskchat:') ?? []) yield [k.slice('taskchat:'.length), v];
+  }
+
+  /** 定期（每 30 分钟）刷新绑定群和你的话题群的成员名字：有人在飞书里改了名，机器人这边跟着改。 */
+  async refreshNames(): Promise<void> {
+    const chats = new Set<string>([...[...this.#boundTasks()].map(([, chat]) => chat), ...(this.config.groupChatId === undefined ? [] : [this.config.groupChatId])]);
+    for (const chat of chats) await this.#fetchNames(chat, 25 * 60_000);
+  }
+
+  #namesTimer: NodeJS.Timeout | undefined;
+
   async close(): Promise<void> {
+    if (this.#namesTimer !== undefined) clearInterval(this.#namesTimer);
     await this.api.close();
   }
 
@@ -689,7 +739,7 @@ export class FeishuChannel implements Channel {
     // 每条消息记一行：排查“发了没反应”时能看出卡在哪一步
     this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}${owner ? '' : ` from member ${evt.senderOpenId.slice(0, 12)}`}: ${evt.text === undefined ? (resources.length === 0 ? 'no text, ignored' : resources.map((r) => r.kind).join('+')) : `${evt.text.length} chars${resources.length === 0 ? '' : ` + ${resources.map((r) => r.kind).join('+')}`}`}`);
     // 记下见过的名字（@ 提及里带名字），以后显示名字而不是 ID
-    for (const m of evt.mentions ?? []) if (m.name.length > 0) this.store.set(`name:${m.openId}`, m.name);
+    for (const m of evt.mentions ?? []) this.#rememberName(m.openId, m.name);
     if ((evt.text === undefined || evt.text.trim().length === 0) && resources.length === 0) return;
     const context: MessageContext = {};
     if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));

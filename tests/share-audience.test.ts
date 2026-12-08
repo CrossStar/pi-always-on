@@ -257,3 +257,43 @@ test('member board: one row per member (working / auto review / waiting for revi
   await ch.memberBoard('t_x', card, { renew: true });
   assert.deepEqual(calls, ['send:oc_team', 'top:oc_team:om_2'], 'renew posts a new card and sets it as the top notice');
 });
+
+test('names refresh: members renamed in Feishu are picked up (name table, member roles, hub member workspaces)', async () => {
+  let names: Record<string, string> = { ou_a: '用户709105', ou_b: '林雨生' };
+  let clock = 1_000_000_000_000;
+  const api = {
+    sendMessage: async () => 'om_1',
+    replyMessage: async () => 'om_r',
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    chatMemberNames: async () => names,
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'group', groupChatId: 'oc_topics' }, { api: api as never, log: () => undefined, now: () => clock });
+  ch.store.set('taskchat:t_x', 'oc_team');
+  ch.store.set('member:t_x', JSON.stringify({ ou_a: { id: 'ou_a', name: '用户709105', role: 'dev', addedAt: 1 } }));
+  const changes: { id: string; name: string }[] = [];
+  ch.onNamesChanged((c) => changes.push(...c));
+  await ch.refreshNames();
+  assert.equal(ch.store.get('name:ou_a'), '用户709105');
+  assert.deepEqual(changes, [], 'first sight is not a rename');
+  names = { ou_a: '王小明', ou_b: '林雨生' };
+  clock += 10 * 60_000;
+  await ch.refreshNames();
+  assert.equal(ch.store.get('name:ou_a'), '用户709105', 'not more often than every ~25 minutes');
+  clock += 30 * 60_000;
+  await ch.refreshNames();
+  assert.equal(ch.store.get('name:ou_a'), '王小明');
+  assert.deepEqual(changes, [{ id: 'ou_a', name: '王小明' }]);
+  assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '王小明');
+  // hub：成员工作区记录里的名字跟着改
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-rename-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [], packs: [], reports: { daily: null, weekly: null } });
+  try {
+    const mw = hub.memberWorkspaces.create({ task: 't_x', member: 'ou_a', name: '用户709105', exec: 'local', folder: '/tmp/x', branch: 'member/709105', gitDir: '/tmp/x/.git' });
+    assert.equal(hub.memberWorkspaces.rename('ou_a', '王小明'), 1);
+    assert.equal(hub.memberWorkspaces.get(mw.id)?.name, '王小明');
+  } finally {
+    await hub.close();
+  }
+});
