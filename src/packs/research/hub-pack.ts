@@ -8,7 +8,7 @@ import { grantSummary } from '../../kernel/hub/workspace.ts';
 import { MatrixScheduler, type CellDef, type StageDef } from './matrix.ts';
 import { Autonomy, type AutonomyProfile } from './autonomy.ts';
 import { expandWatch, type WatchRule } from './domain/watch.ts';
-import { autoRetryAllowed, type FailureClass, type JobCategory, type RunSpec } from './domain/job.ts';
+import { autoRetryAllowed, TERMINAL, type FailureClass, type JobCategory, type JobState, type RunSpec } from './domain/job.ts';
 import { inferCategory } from './exec/adapters.ts';
 import { formatJobNotice, formatOtherNotice, noticeTier, researchReport, type NextStep } from './notices.ts';
 
@@ -132,6 +132,30 @@ export class ResearchHubPack implements HubPack {
     await this.autonomy.tick(ctx, now);
     this.matrices.advance(ctx);
     await this.matrices.tick(ctx, now);
+    await this.#sweepStopApprovals(ctx, now);
+  }
+
+  #lastStopSweep = 0;
+
+  /**
+   * 补扫（每 5 分钟）：待审批的“停止作业”里，作业其实已经结束的（例如在别处 scancel 了、结束事件在审批之前就到了）撤回。
+   * 结束事件到达时 onEvent 会立即撤回；这里兜底。查不到作业（exec 离线）的不动。
+   */
+  async #sweepStopApprovals(ctx: PackContext, now: number): Promise<void> {
+    if (ctx.withdrawApprovals === undefined || now - this.#lastStopSweep < 5 * 60_000) return;
+    this.#lastStopSweep = now;
+    for (const a of ctx.store.approvals('pending')) {
+      const act = (typeof a.action === 'string' ? JSON.parse(a.action) : a.action) as Record<string, unknown> | undefined;
+      if (act?.['type'] !== 'stop' || typeof act['jobId'] !== 'string' || typeof act['exec'] !== 'string') continue;
+      let state: string | undefined;
+      try {
+        state = (await ctx.call<{ job?: { state?: string } }>(act['exec'], 'exec.job', { id: act['jobId'] })).job?.state;
+      } catch {
+        continue;
+      }
+      if (state === undefined || !TERMINAL.has(state as JobState)) continue;
+      ctx.withdrawApprovals((x) => x.id === a.id, `作业 ${act['jobId']} 已经结束（${state}），不再需要停止`);
+    }
   }
 
   handlers(ctx: PackContext): Map<string, PackHandler> {
@@ -225,6 +249,15 @@ export class ResearchHubPack implements HubPack {
       return;
     }
     if (event.type !== EventTypes.jobTerminal || event.origin === 'hub') return;
+    // 作业已经结束：要停止它的待审批没有意义了，撤回（否则会一直挂着提醒）
+    const ended = event.subject.job;
+    if (ended !== undefined) {
+      const n = ctx.withdrawApprovals?.((a) => {
+        const act = (typeof a.action === 'string' ? JSON.parse(a.action) : a.action) as Record<string, unknown> | undefined;
+        return act?.['type'] === 'stop' && act['jobId'] === ended && (act['exec'] === undefined || act['exec'] === event.origin);
+      }, `作业 ${String(event.payload['name'] ?? ended)} 已经结束（${String(event.payload['state'] ?? '')}），不再需要停止`);
+      if (n !== undefined && n > 0) ctx.log(`[research] withdrew ${n} stop approval(s) for ended job ${ended}`);
+    }
     let plan = await this.#refinePlan(this.#retryPlan(event, ctx), event, ctx);
     const name = String(event.payload['name'] ?? plan?.jobId ?? '');
     // 常设授权（W2）：要问或只凭授权的计划，先找适用的有效授权；找到就用掉一次并改为自动

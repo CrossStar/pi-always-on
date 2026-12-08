@@ -822,8 +822,29 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             ctx.ui.notify('已移除', 'info');
             return;
           case 'approvals': {
-            const list = await c.call<{ id: string; kind: string; title: string; evidence: string[] }[]>('approvals.list', { status: 'pending' });
-            ctx.ui.notify(list.length === 0 ? '没有待审批事项' : list.map((a) => `${a.id} [${a.kind === 'research' ? '研究' : '运维'}] ${a.title}\n    ${a.evidence.join(' · ')}`).join('\n'), 'info');
+            const list = await c.call<{ id: string; kind: string; title: string; evidence: string[]; action?: unknown; ownerLabel?: string }[]>('approvals.list', { status: 'pending' });
+            const text = list.map((a) => `${a.id} [${a.kind === 'research' ? '研究' : '运维'}] ${a.title}${a.ownerLabel === undefined ? '' : `（${a.ownerLabel}）`}\n    ${a.evidence.join(' · ')}`).join('\n');
+            // 没有界面（打印模式）或没有待审批：只列出来；/ao approve <id> 或 /ao deny <id> 处理
+            if (list.length === 0 || !ctx.hasUI) {
+              ctx.ui.notify(list.length === 0 ? '没有待审批事项' : `${text}\n\n处理：/ao approve <id> 或 /ao deny <id>`, 'info');
+              return;
+            }
+            // 有界面：先选一项，再选怎么处理
+            const labels = list.map((a) => `[${a.kind === 'research' ? '研究' : '运维'}] ${a.title}${a.ownerLabel === undefined ? '' : `（${a.ownerLabel}）`}`);
+            const picked = await ctx.ui.select(`待审批 ${list.length} 项：选一项处理`, [...labels, '取消']);
+            const idx = picked === undefined ? -1 : labels.indexOf(picked);
+            if (idx < 0) return;
+            const a = list[idx]!;
+            const act = (typeof a.action === 'string' ? JSON.parse(a.action) : a.action) as { type?: string } | undefined;
+            const choices: [string, string][] =
+              act?.type === 'retry-or-resume'
+                ? [['续跑（从断点继续）', 'approved:resume'], ['重跑（从头开始）', 'approved:restart'], ['拒绝', 'denied']]
+                : [['批准', 'approved'], ['拒绝', 'denied']];
+            const how = await ctx.ui.select(`${a.title}\n${a.evidence.join(' · ')}`, [...choices.map((x) => x[0]), '先不处理']);
+            const decision = choices.find((x) => x[0] === how)?.[1];
+            if (decision === undefined) return;
+            const r = await c.call<{ status: string }>('approvals.answer', { id: a.id, decision });
+            ctx.ui.notify(`${a.title}：${r.status === 'approved' ? '已批准' : r.status === 'denied' ? '已拒绝' : r.status}`, 'info');
             return;
           }
           case 'approve':

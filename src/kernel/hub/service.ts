@@ -1526,6 +1526,27 @@ export class HubService implements WorkspaceHub {
     void this.#refreshApprovalCards(a.id);
   }
 
+  /** 撤回已经不需要的待审批：标为 expired（via obsolete），时间线记一条，卡片更新。 */
+  withdrawApprovals(match: (a: Approval) => boolean, reason: string): number {
+    let n = 0;
+    for (const a of this.store.approvals('pending')) {
+      let hit = false;
+      try {
+        hit = match(a);
+      } catch {
+        hit = false;
+      }
+      if (!hit || !this.store.answerApproval(a.id, 'expired', 'obsolete')) continue;
+      n += 1;
+      this.signals.emit('approval.answered', { id: a.id, status: 'expired' });
+      this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${a.id}:withdrawn`, subject: { approval: a.id }, payload: { title: a.title, status: 'expired', reason }, owner: a.owner, user: a.user });
+      void this.#refreshApprovalCards(a.id);
+      this.feed.changed('approval', a.id);
+      this.#log(`[approval] ${a.id} withdrawn: ${reason}`);
+    }
+    return n;
+  }
+
   // -------------------------------------------------------------------------
   // 常设授权（W2）
 
@@ -2925,6 +2946,7 @@ export class HubService implements WorkspaceHub {
       defaultExec: this.config.defaultExec,
       call: (exec, method, params) => this.callExec(exec, method, params),
       requestApproval: (req) => this.requestApproval(req),
+      withdrawApprovals: (match, reason) => this.withdrawApprovals(match, reason),
       emit: (e) => this.emit(e),
       notify: (m) => this.notify(m),
       presenceOf: (owner) => this.presenceOf(owner),

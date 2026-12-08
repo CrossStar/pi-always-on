@@ -434,3 +434,30 @@ test('tasks.away: presence away → events → present; the summary covers what 
     await s.hub.close();
   }
 });
+
+test('stop approvals are withdrawn when the job ends: at once on the terminal event, and by the sweep for ones that ended earlier', async () => {
+  const s = await setup();
+  try {
+    const ask = (job: string) => s.hub.requestApproval({ kind: 'ops', risk: 'irreversible', title: `停止 ${job}`, evidence: ['launcher sbatch'], action: { type: 'stop', exec: 'fake', jobId: job }, owner: s.task, user: 'u', requestedBy: 'session:s_pi' });
+    const a1 = ask('j_live');
+    const other = ask('j_other');
+    // 结束事件到达：只撤回停止这个作业的
+    await s.hub.ingest('fake', [s.terminal('j_live', { state: 'killed' })]);
+    const status = (id: string) => s.hub.store.approvals().find((a) => a.id === id)?.status;
+    assert.equal(status(a1.id), 'expired');
+    assert.equal(status(other.id), 'pending');
+    const ans = s.events(EventTypes.approvalAnswer).find((e) => e.subject.approval === a1.id);
+    assert.match(String(ans?.payload['reason']), /已经结束/);
+    // 补扫：作业在 exec 上已经结束（结束事件早于审批）
+    s.jobs.set('j_other', { id: 'j_other', state: 'killed', owner: s.task });
+    await s.hub.tick(Date.now() + 6 * 60_000);
+    assert.equal(status(other.id), 'expired');
+    // 还在运行的不动
+    s.jobs.set('j_run', { id: 'j_run', state: 'running', owner: s.task });
+    const a3 = ask('j_run');
+    await s.hub.tick(Date.now() + 20 * 60_000);
+    assert.equal(status(a3.id), 'pending');
+  } finally {
+    await s.hub.close();
+  }
+});

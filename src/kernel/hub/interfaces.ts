@@ -70,6 +70,8 @@ export interface PackContext {
   /** 调用某个 exec peer。 */
   call<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
   requestApproval(req: ApprovalRequest): Approval;
+  /** 撤回已经不需要的待审批（例如要停止的作业已经结束）：标为 expired，飞书卡片随之更新。返回撤回的条数。 */
+  withdrawApprovals?(match: (a: Approval) => boolean, reason: string): number;
   /** 记录一条 hub 本地事件并路由。 */
   emit(e: Omit<AoEvent, 'seq' | 'id' | 'origin' | 'createdAt'>): AoEvent | undefined;
   notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string }): void;

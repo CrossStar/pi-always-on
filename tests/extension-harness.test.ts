@@ -102,12 +102,16 @@ interface FakeCtx {
   entries: unknown[];
   idle: boolean;
   pendingMessages: boolean;
+  /** ui.select 被问到的（标题、选项）。 */
+  selects: { title: string; options: string[] }[];
+  /** ui.select 依次返回的答案（选项文字的一部分；没有时返回 undefined）。 */
+  pick: string[];
 }
 
 const plainTheme = { fg: (_c: string, t: string): string => t, bold: (t: string): string => t };
 
 function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => Promise<unknown>): FakeCtx {
-  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false };
+  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false, selects: [], pick: [] };
   const ctx = {
     cwd,
     mode: 'tui',
@@ -122,6 +126,11 @@ function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => 
       },
       setWidget: () => undefined,
       confirm: async () => false,
+      select: async (title: string, options: string[]) => {
+        state.selects.push({ title, options });
+        const want = state.pick.shift();
+        return want === undefined ? undefined : options.find((o) => o.includes(want));
+      },
       custom: custom ?? (async () => undefined),
       theme: plainTheme,
     },
@@ -349,6 +358,13 @@ test('/ao command: task new/show, sessions, list, approvals, help', async () => 
   assert.match(await run('list'), /No jobs\./); // 新任务下还没有作业
   assert.match(await run('list all'), /harness-bad/);
   assert.match(await run('approvals'), /没有待审批事项/);
+  // 有待审批时：先选一项，再选批准 / 拒绝
+  const ap = daemon.hub!.requestApproval({ kind: 'ops', risk: 'irreversible', title: '停止 harness 测试', evidence: ['launcher sbatch'], action: { type: 'noop' }, owner: 'harness-session', user: 'u', requestedBy: 'session:harness-session' });
+  fc.pick.push('停止 harness 测试', '拒绝');
+  assert.match(await run('approvals'), /停止 harness 测试：已拒绝/);
+  assert.equal(fc.selects.at(-2)?.options.at(-1), '取消');
+  assert.deepEqual(fc.selects.at(-1)?.options, ['批准', '拒绝', '先不处理']);
+  assert.equal(daemon.hub!.store.approvals().find((x) => x.id === ap.id)?.status, 'denied');
   const help = await run('no-such-subcommand');
   assert.match(help, /^\/ao \[list/);
   assert.match(help, /\/ao task \[new/);
