@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import type { Severity } from '../kernel/domain/event.ts';
 import { AGENT_PROTOCOL, type AttachResult } from '../kernel/hub/agent-duty.ts';
 import { RpcError, RpcErrorCode, type Handler, type RpcPeer } from '../kernel/rpc/peer.ts';
-import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite, WsFsParams, WsShellParams, WsStreamParams, WsThinking, WsWebParams } from './api.ts';
+import type { AgentClaim, Artifact, ApprovalAnswer, DutyHubApi, HelloResult, HostHandler, WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite, WsFsParams, WsShareParams, WsShellParams, WsStreamParams, WsThinking, WsWebParams } from './api.ts';
 
 export interface RpcHubApiOptions {
   /** 本宿主在系统中的名字。 */
@@ -247,6 +247,10 @@ export class RpcHubApi implements DutyHubApi {
   }
   wsWeb(params: WsWebParams): Promise<Record<string, unknown>> {
     return this.#guarded('agent.wsWeb', params as unknown as Record<string, unknown>, 90_000);
+  }
+  /** 群成员的 share_file：hub 要有 agent.wsShare（SDK 加上 schema 之后才注册；见 design/patches/always-on-member-controls.patch）。 */
+  wsShare(params: WsShareParams): Promise<Record<string, unknown>> {
+    return this.#guarded('agent.wsShare', params as unknown as Record<string, unknown>, 120_000);
   }
 
   close(): void {

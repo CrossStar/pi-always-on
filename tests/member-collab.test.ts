@@ -322,12 +322,13 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   const stale = await ch.handleCardAction({ operatorOpenId: 'ou_owner', messageId: card.id, chatId: undefined, value: retry });
   assert.match(String(stale.toast?.content), /按钮已失效/);
 
-  // B2 冲突：两边都改了 README → 放弃合并、工作目录干净；叫醒主人的 pi
-  writeFileSync(join(repo, 'README.md'), '# 项目\n主人改的\n');
-  gitIn(repo, 'commit', '-q', '-am', 'owner edit');
+  // B2 冲突：成员改完 README 之后，主人也改了同一处 → 放弃合并、工作目录干净；叫醒主人的 pi
+  // （主人先改的话，成员下一次请求前会先把主线合进他的分支，冲突在那时就处理掉了）
   edit = (f) => writeFileSync(join(f, 'README.md'), '# 项目\n成员改的\n');
   await msg('ou_dev', '改一下 README', 'oc_team');
   await flush();
+  writeFileSync(join(repo, 'README.md'), '# 项目\n主人改的\n');
+  gitIn(repo, 'commit', '-q', '-am', 'owner edit');
   sent.length = 0;
   await msg('ou_owner', '审阅', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();

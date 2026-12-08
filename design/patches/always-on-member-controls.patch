@@ -1,0 +1,32 @@
+always-on SDK 的协议补丁（群成员控制）：给网关协议 v1 加 members.log（/ao member log）与 agent.wsShare（成员 share_file，异机宿主用）。
+在 SDK（CrossStar/always-on）的 packages/protocol/src/v1.ts 应用后按 vendor/always-on/README.md 同步进引擎；引擎这边的 handler 在 METHODS 里有它们时自动注册。
+本地验证：git apply 本补丁 + npm run build 后 tests/gateway-contract.test.ts 21/21 通过（验证后已撤回 vendor/ 的改动）。
+
+diff --git a/vendor/always-on/protocol/src/v1.ts b/vendor/always-on/protocol/src/v1.ts
+index 5a11c48..c9933da 100644
+--- a/vendor/always-on/protocol/src/v1.ts
++++ b/vendor/always-on/protocol/src/v1.ts
+@@ -893,6 +893,11 @@ export const METHODS = {
+     Type.Object({ ok: Bool, place: Str }),
+     'pi 分享文件（ao_share）：发到这个会话任务的话题或绑定群；as=doc 时做成飞书云文档（文字文件）；最大 20 MB。images（可选，只用于 as=doc）：Markdown 里引用的本地图片，ref 是 Markdown 里写的路径原文，data 为 base64，渠道上传后替换文档里对应的图片块',
+   ),
++  'members.log': m(
++    Type.Object({ member: Opt(Str), limit: Opt(Int) }),
++    Type.Object({ name: Opt(Str), member: Opt(Str), entries: Type.Array(OpenObject), text: Str }),
++    '本会话任务的群成员审计记录（/ao member log [名字]）：请求、工具调用、分享、提交、合并主线、沙箱出站请求、额度拒绝；member 为名字或渠道 ID 前缀，省略时整个任务；保留 30 天',
++  ),
+   'media.read': m(Type.Object({ id: Str }), Type.Object({ data: Str, mime: Str, size: Int }), '读取飞书发来的图片 / 文件（base64，只限本会话任务的，最大 8 MB）'),
+   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
+   'settings.set': m(
+@@ -1232,6 +1237,11 @@ export const METHODS = {
+     OpenObject,
+     'search：{ ok, provider, results: [{ title, url, snippet }] }；fetch：{ ok, url, status, contentType, title, text, truncated }；失败 { ok: false, message }（含 SSRF 拒绝）',
+   ),
++  'agent.wsShare': m(
++    Type.Object({ token: Opt(Int), task: Str, path: Str, as: Opt(Lits(['file', 'doc'] as const)), caption: Opt(Str) }),
++    OpenObject,
++    '群成员开发对话的 share_file：task 是成员工作区 ID（mw_…）；hub 按成员工作区记录核对路径（工作树内、非密钥、≤ 20 MB）、自己读文件，只发到任务绑定的群；{ ok: true, name } | { ok: false, message }',
++  ),
+   'agent.wsSkill': m(
+     Type.Object({ token: Opt(Int), task: Str, plugin: Str, file: Str }),
+     Type.Object({ plugin: Str, file: Str, title: Str, text: Str, truncated: Bool }),

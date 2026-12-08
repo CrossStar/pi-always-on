@@ -34,10 +34,12 @@ import {
   type ToolExecutionApi,
   type ToolPark,
   type ToolRegistration,
+  UsageDoc,
 } from '@earendil-works/pi-durable';
 import { defineTool } from './define-tool.ts';
 import { arr, bool, int, map, num, obj, oneOf, opt, str, union, unknown } from '@earendil-works/pi-schema';
 
+import type { AskUsage } from '../kernel/hub/interfaces.ts';
 import { EventTypes, type AoEvent, type Severity, wantsWake } from '../kernel/domain/event.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, BackgroundAgent, DutyHubApi, ModelChoice, WsAction, WsActResult, WsCite } from './api.ts';
 import { CHAT_SYSTEM_PROMPT, DUTY_SYSTEM_PROMPT, MEMBER_SYSTEM_PROMPT, type DutyInfo, renderArtifacts, renderBatchResult, renderDataset, renderPlatform, renderDutyInput, renderWorkspaceInput, type PostAttachment, type TaskInfo, WORKSPACE_PI_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT, type WorkspacePost } from './format.ts';
@@ -1172,8 +1174,31 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
   const ToolsExt = defineExtension({ name: 'ao-tools', tools: dutyTools });
   const DutyExt = defineExtension({ name: 'ao-duty', sections: [section('ao-duty', () => DUTY_SYSTEM_PROMPT)] });
   const ChatExt = defineExtension({ name: 'ao-chat', sections: [section('ao-chat', () => CHAT_SYSTEM_PROMPT)] });
-  /** 成员开发对话的工具：pi 工具集去掉 web_search / web_fetch。 */
-  const memberTools: ToolRegistration[] = piTools.filter((t) => t.name !== 'web_search' && t.name !== 'web_fetch');
+  /** 成员开发对话的工具：pi 工具集去掉 web_search / web_fetch，加上 share_file（把工作树里的文件发到任务绑定的群）。 */
+  const ShareParams = obj({
+    path: str({ minLength: 1, maxLength: 1000, description: 'File path inside the member worktree (relative or absolute)' }),
+    as: opt(oneOf(['file', 'doc'])),
+    caption: opt(str({ maxLength: 2000, description: 'One or two sentences shown with the file' })),
+  });
+  const shareFile = defineTool({
+    name: 'share_file',
+    description:
+      'Post a file from this member worktree to the task\'s shared Feishu group (everyone there sees it), attributed to the member. as="doc" turns a Markdown/text file into a Feishu cloud doc. At most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.',
+    parameters: ShareParams,
+    async execute(args, api) {
+      const task = piTaskOf(api);
+      if (task === undefined || memberConv.get(Number(api.conversationId)) === undefined) return text('share_file 只在群成员的开发对话里可用。', true);
+      if (hub.wsShare === undefined) return text('这个 hub 还不支持 share_file。', true);
+      try {
+        const r = await hub.wsShare({ task, path: args.path, ...(args.as === undefined ? {} : { as: args.as }), ...(args.caption === undefined ? {} : { caption: args.caption }) });
+        if (r['ok'] !== true) return text(String(r['message'] ?? '没能分享'), true);
+        return text(`已发到群里：${String(r['name'] ?? args.path)}${args.as === 'doc' ? '（云文档）' : ''}`);
+      } catch (e) {
+        return text(e instanceof Error ? e.message : String(e), true);
+      }
+    },
+  });
+  const memberTools: ToolRegistration[] = [...piTools.filter((t) => t.name !== 'web_search' && t.name !== 'web_fetch'), shareFile as unknown as ToolRegistration];
   const MemberExt = defineExtension({ name: 'ao-member', tools: memberTools, sections: [section('ao-member', () => MEMBER_SYSTEM_PROMPT)] });
   const WsExt = defineExtension({ name: 'ao-workspace', tools: wsOwnTools, sections: [section('ao-workspace', () => (piMode ? WORKSPACE_PI_SYSTEM_PROMPT : WORKSPACE_SYSTEM_PROMPT) + hiddenNote)] });
 
@@ -1424,6 +1449,34 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     wsRecs.set(task, rec);
     wsConv.set(rec.conversationId, task);
     return conv;
+  }
+
+  /** 一条对话自己的累计用量（pi.usage）：群成员的每日额度按本轮前后的差算。 */
+  async function convUsage(conv: Conversation): Promise<AskUsage> {
+    const sum: AskUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, tokens: 0, costUsd: 0 };
+    try {
+      const u = await h().snapshot(UsageDoc, conv.id, ctx);
+      const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+      for (const [key, raw] of Object.entries(u?.models ?? {})) {
+        const x = raw as unknown as UsageLike & { totalTokens?: number };
+        sum.input += n(x.input);
+        sum.output += n(x.output);
+        sum.cacheRead += n(x.cacheRead);
+        sum.cacheWrite += n(x.cacheWrite);
+        sum.tokens += n(x.totalTokens) > 0 ? n(x.totalTokens) : n(x.input) + n(x.output) + n(x.cacheRead) + n(x.cacheWrite);
+        sum.costUsd += usageCost(key, x);
+      }
+    } catch {
+      // 读不到用量：只按请求数计
+    }
+    return sum;
+  }
+
+  async function reportUsage(conv: Conversation, before: AskUsage, cb: ((u: AskUsage) => void) | undefined): Promise<void> {
+    if (cb === undefined) return;
+    const after = await convUsage(conv);
+    const d = (k: keyof AskUsage): number => Math.max(0, after[k] - before[k]);
+    cb({ input: d('input'), output: d('output'), cacheRead: d('cacheRead'), cacheWrite: d('cacheWrite'), tokens: d('tokens'), costUsd: d('costUsd') });
   }
 
   /** 共享群“问答”成员用的只读对话：每个任务一条，只有 ao_inspect / ao_read，锁定在这个任务。 */
@@ -2101,9 +2154,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         // 共享群里“开发”成员：在他自己的工作树里改文件、在沙箱里运行命令；独立对话
         const m = opts.member;
         const mconv = await ensureMemberConversation(m.workspace.id, { task: owner, name: m.name, folder: m.workspace.folder, branch: m.workspace.branch, exec: m.workspace.exec });
+        const before = await convUsage(mconv);
         const head = `[共享群成员「${m.name}」的请求。你只代表他在工作树 ${m.workspace.folder}（分支 ${m.workspace.branch}）里工作：文件工具只能用这个文件夹里的路径，bash 在沙箱里运行（没有网络），不能提交作业；不要 git commit（系统会在回答后提交）。用中文，第一行先给一句结论。]`;
         const msub = await mconv.submit({ type: 'input', content: `${head}\n${question}` }, ctx);
         const mset = await msub.wait(ctx);
+        await reportUsage(mconv, before, opts.onUsage);
         if (mset.status !== 'done' || mset.type !== 'input') return `（未回答：${mset.reason ?? mset.status}）`;
         const mentry = await mconv.commit((tx) => tx.entry(mset.answer), ctx);
         return assistantText(mentry);
@@ -2113,9 +2168,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
         const info = await hub.wsInfo(owner);
         guestInfo.set(owner, { exec: info.exec, title: info.title, ...(info.project === undefined ? {} : { project: info.project }) });
         const gconv = await ensureGuestConversation(owner);
+        const gbefore = await convUsage(gconv);
         const head = `[共享群成员「${opts.guest}」的提问。你只能回答关于任务「${info.title}」的问题，只能用只读工具查看这个任务的作业、日志和项目文件；不要提及或推测其他任务、其他人的信息；不能执行任何操作，需要操作时请对方找任务主人。用中文，先给一句结论，少用内部 ID 和工具名。]`;
         const gsub = await gconv.submit({ type: 'input', content: `${head}\n${question}` }, ctx);
         const gset = await gsub.wait(ctx);
+        await reportUsage(gconv, gbefore, opts.onUsage);
         if (gset.status !== 'done' || gset.type !== 'input') return `（未回答：${gset.reason ?? gset.status}）`;
         const gentry = await gconv.commit((tx) => tx.entry(gset.answer), ctx);
         return assistantText(gentry);

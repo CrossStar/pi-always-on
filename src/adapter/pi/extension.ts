@@ -1,7 +1,7 @@
 // pi 扩展：ao_* 工具、/ao 命令、事件投递、状态栏与小部件（design.md §11.3、§18）。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir, hostname, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
@@ -9,6 +9,7 @@ import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
+import { shareablePath } from '../../kernel/common/shareable.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
@@ -636,7 +637,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
+    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -798,6 +799,21 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             }
             const m = await c.call<{ name: string; status: string; pausedReason?: string; cells: { key: string; state: string; attempts: number; jobId?: string }[] }>('research.matrix.get', { id: rest[0] });
             ctx.ui.notify(`${m.name} · ${m.status}${m.pausedReason === undefined ? '' : `（${m.pausedReason}）`}\n${m.cells.map((x) => `  ${x.key.padEnd(16)} ${x.state}${x.attempts > 1 ? ` · 第 ${x.attempts} 次` : ''}${x.jobId === undefined ? '' : ` · ${x.jobId}`}`).join('\n')}`, 'info');
+            return;
+          }
+          case 'member': {
+            // /ao member log [名字]：本任务群成员的审计记录（请求、工具调用、分享、提交、合并主线、沙箱出站）
+            if (rest[0] !== 'log') throw new Error('用法：/ao member log [名字]');
+            const who = rest.slice(1).join(' ').trim();
+            let r: { name?: string; text: string };
+            try {
+              r = await c.call<{ name?: string; text: string }>('members.log', { ...(who === '' ? {} : { member: who }) });
+            } catch (e) {
+              const msg = e instanceof Error ? e.message : String(e);
+              if (/not found|unknown method|-32601/i.test(msg)) throw new Error('这个 hub 还没有 members.log（要等 always-on SDK 同步它的 schema）；可以先在飞书群里发“@机器人 审计 @某人”');
+              throw e;
+            }
+            ctx.ui.notify(`成员审计：${r.name ?? (who === '' ? '所有成员' : who)}\n${r.text}`, 'info');
             return;
           }
           case 'agent': {
@@ -1052,20 +1068,5 @@ export function docImages(cwd: string, mdFile: string, markdown: string): { imag
   return { images, warnings };
 }
 
-/** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件。 */
-export function shareablePath(cwd: string, path: string): string {
-  const root = realpathSync(cwd);
-  let file: string;
-  try {
-    file = realpathSync(isAbsolute(path) ? path : resolve(cwd, path));
-  } catch {
-    throw new Error(`no such file: ${path}`);
-  }
-  const rel = relative(root, file);
-  if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) throw new Error(`only files inside the working directory (${root}) can be shared`);
-  if (/(^|[\\/])(\.env[^\\/]*|\.ssh|\.git|\.aws|\.gnupg|\.npmrc|\.netrc|\.pypirc|secrets?\.[^\\/]*|credentials?[^\\/]*|id_(rsa|ed25519|ecdsa|dsa)[^\\/]*|[^\\/]*\.(pem|key|p12|pfx))([\\/]|$)/i.test(rel)) throw new Error(`refusing to share ${rel}: it looks like a secret or private config`);
-  const st = statSync(file);
-  if (!st.isFile()) throw new Error(`${rel} is not a regular file`);
-  if (st.size > 20 * 1024 * 1024) throw new Error(`${rel} is ${st.size} bytes; at most 20 MB can be shared`);
-  return file;
-}
+/** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件（规则在 kernel/common/shareable.ts，群成员的 share_file 共用）。 */
+export { shareablePath };

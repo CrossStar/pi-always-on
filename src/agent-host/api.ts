@@ -6,7 +6,7 @@ import type { AoEvent, Severity } from '../kernel/domain/event.ts';
 import type { AttachResult } from '../kernel/hub/agent-duty.ts';
 import type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
 import type { Artifact } from '../kernel/hub/artifacts.ts';
-import type { MemberAsk } from '../kernel/hub/interfaces.ts';
+import type { AskUsage, MemberAsk } from '../kernel/hub/interfaces.ts';
 
 export type { AttachResult } from '../kernel/hub/agent-duty.ts';
 export type { WorkspaceInfo, WorkspaceMessage, WsAction, WsActResult, WsCite } from '../kernel/hub/agent-actions.ts';
@@ -102,10 +102,16 @@ export interface AgentHubApi {
   wsShell(params: WsShellParams): Promise<Record<string, unknown>>;
   /** web：op = search | fetch（在 hub 上执行，走出站代理）。 */
   wsWeb(params: WsWebParams): Promise<Record<string, unknown>>;
+  /**
+   * 群成员开发对话的 share_file：把他工作树里的文件发到任务绑定的群（hub 按成员工作区记录核对路径、自己读文件）。
+   * 可选：异机宿主要等 SDK 加上 agent.wsShare 的 schema（design/patches/always-on-member-controls.patch）。
+   */
+  wsShare?(params: WsShareParams): Promise<Record<string, unknown>>;
 }
 
 export type WsFsParams = { task: string; op: 'stat' | 'read' | 'write' | 'mkdir' | 'list' | 'find' | 'grep'; path?: string; tool?: 'write' | 'edit' } & Record<string, unknown>;
 export type WsShellParams = { task: string; op: 'start' | 'poll' | 'kill'; command?: string; timeout?: number; approval?: string; id?: string; waitMs?: number };
+export type WsShareParams = { task: string; path: string; as?: 'file' | 'doc'; caption?: string };
 export type WsWebParams = { task: string; op: 'search' | 'fetch'; query?: string; count?: number; url?: string; maxChars?: number };
 
 /** hub → 宿主请求的处理函数。 */
@@ -197,7 +203,7 @@ export interface BackgroundAgent {
    * guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答。
    * member：“开发”成员；给出时用这个成员工作区独立的对话（pi 文件与命令工具，锁定在他的工作树，命令在沙箱里，没有 web）。
    */
-  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk }): Promise<string>;
+  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk; onUsage?: (u: AskUsage) => void }): Promise<string>;
   status(): Record<string, unknown>;
   close(): Promise<void>;
 }

@@ -17,6 +17,8 @@ export interface MemberWorkspace {
   exec: string;
   /** git 仓库的公共目录（沙箱里只读挂进来；提交时用它找工作树的私有 git 目录）。 */
   gitDir: string | undefined;
+  /** 主线分支：建工作树时主人项目检出的分支；每次开发请求前把它合并进成员分支（member-controls.ts）。 */
+  base?: string | undefined;
   createdAt: number;
 }
 
@@ -43,6 +45,7 @@ const toRow = (r: Row): MemberWorkspace => ({
   branch: String(r['branch']),
   exec: String(r['exec']),
   gitDir: r['git_dir'] === null || r['git_dir'] === undefined ? undefined : String(r['git_dir']),
+  base: r['base'] === null || r['base'] === undefined ? undefined : String(r['base']),
   createdAt: Number(r['created_at']),
 });
 
@@ -67,6 +70,14 @@ export class MemberWorkspaces {
   constructor(store: HubStore) {
     this.#db = store.db;
     this.#db.exec(MIGRATION);
+    // 旧表没有 base 列（主线分支）：补上
+    const cols = (this.#db.prepare('PRAGMA table_info(member_workspaces)').all() as { name: string }[]).map((c) => c.name);
+    if (!cols.includes('base')) this.#db.exec('ALTER TABLE member_workspaces ADD COLUMN base TEXT');
+  }
+
+  /** 记下主线分支（旧记录没有时补记）。 */
+  setBase(id: string, base: string): void {
+    this.#db.prepare('UPDATE member_workspaces SET base = ? WHERE id = ?').run(base, id);
   }
 
   get(id: string): MemberWorkspace | undefined {
@@ -91,8 +102,8 @@ export class MemberWorkspaces {
   create(w: Omit<MemberWorkspace, 'id' | 'createdAt'>, now = Date.now()): MemberWorkspace {
     const id = newId('mw');
     this.#db
-      .prepare('INSERT INTO member_workspaces(id, task, member, name, folder, branch, exec, created_at, git_dir) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(id, w.task, w.member, w.name, w.folder, w.branch, w.exec, now, w.gitDir ?? null);
+      .prepare('INSERT INTO member_workspaces(id, task, member, name, folder, branch, exec, created_at, git_dir, base) VALUES(?,?,?,?,?,?,?,?,?,?)')
+      .run(id, w.task, w.member, w.name, w.folder, w.branch, w.exec, now, w.gitDir ?? null, w.base ?? null);
     return this.get(id)!;
   }
 }

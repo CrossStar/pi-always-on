@@ -14,7 +14,7 @@ import { MEMBER_WS_DENIED } from '../kernel/hub/agent-tools.ts';
 const AGENT = 'agent';
 
 /** 宿主可调用的 hub 操作（不含回调注册）。 */
-export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'> & Required<Pick<AgentHubApi, 'wsStream'>>;
+export type AgentOps = Omit<AgentHubApi, 'onAvailable' | 'onApprovalAnswered'> & Required<Pick<AgentHubApi, 'wsStream' | 'wsShare'>>;
 
 export function agentOps(hub: HubService): AgentOps {
   // 群成员的开发工作区（mw_…）只能用 pi 的文件与命令工具（agent.wsFs / wsShell，策略在 hub.tools）；其余工作区操作一律拒绝
@@ -150,6 +150,8 @@ export function agentOps(hub: HubService): AgentOps {
     wsFs: async ({ task, ...req }) => hub.tools.fs(task, req),
     wsShell: async ({ task, ...req }) => hub.tools.shell(task, req as Record<string, unknown>),
     wsWeb: async ({ task, ...req }) => hub.tools.web(task, req as Record<string, unknown>),
+    // 群成员开发对话的 share_file：只认成员工作区（mw_…），hub 自己核对路径、读文件，发到任务绑定的群
+    wsShare: async ({ task, path, as, caption }) => hub.memberShare(task, { path, ...(as === undefined ? {} : { as }), ...(caption === undefined ? {} : { caption }) }),
   };
 }
 
@@ -240,6 +242,7 @@ export function inProcessAgentHubApi(hub: HubService, opts: { host?: string } = 
     wsFs: g(ops.wsFs),
     wsShell: g(ops.wsShell),
     wsWeb: g(ops.wsWeb),
+    wsShare: g(ops.wsShare),
     onAvailable: (cb) => on('agent.available', () => cb()),
     onApprovalAnswered: (cb) => on('agent.approvalAnswered', (a) => cb(a as ApprovalAnswer)),
     onRevoked: (cb) => on('agent.revoked', (p) => cb(p as { token: number; host: string })),

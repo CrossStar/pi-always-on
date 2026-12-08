@@ -256,7 +256,7 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 - 只支持项目文件夹在**你这台电脑**（hub 所在的机器）上、并且是 git 仓库根目录的任务；项目在 moon 等远程机器上时，成员会收到“开发权限目前只支持项目在主人电脑上的任务”（moon 不允许非特权用户命名空间，建不了沙箱）；
 - 成员第一次发消息时，在项目旁边建工作树：`git -C <项目> worktree add -b member/<名字> <项目>-member-<名字>`（名字取成员名里的英文字母数字，中文名用飞书 ID 的末尾）；之后一直复用。**你的工作目录从不被碰**；
 - agent 只有文件工具（read / edit / write / grep / find / ls）和 bash，没有 web 搜索，不能提交作业、批处理或交付产出；文件路径只能在他的工作树里（hub 按 `member_workspaces` 表核对，宿主绕不过去）；
-- bash 在 bubblewrap（`bwrap`）沙箱里运行：只看得见 `/usr`、`/etc`（只读）、他的工作树（读写）和仓库的 `.git`（只读，git log / diff 可用），`/tmp` 是私有的，HOME 是 `<工作树>/.sandbox-home`；**没有网络**，看不到你的 HOME、`~/.ssh`、`~/.pi` 和其他项目，进程互相看不见；不需要审批（破坏范围只在他的工作树里）；
+- bash 在 bubblewrap（`bwrap`）沙箱里运行：只看得见 `/usr`、`/etc`（只读）、他的工作树（读写）和仓库的 `.git`（只读，git log / diff 可用），`/tmp` 是私有的，HOME 是 `<工作树>/.sandbox-home`；**没有网络**（只有下文“包镜像”的受限出口），看不到你的 HOME、`~/.ssh`、`~/.pi` 和其他项目，进程互相看不见；不需要审批（破坏范围只在他的工作树里）；
 - 需要额外的只读工具链（venv、uv 缓存……）时，在 `config.json` 里加 `"hub": { "sandbox": { "readOnlyPaths": ["/opt/venvs/proj"] } }`；
 - 没装 bubblewrap、或系统不允许非特权用户命名空间时，命令一律拒绝（不会退回到不加沙箱的 shell）；Ubuntu 上 `sudo apt install bubblewrap`；Windows / macOS 不支持；
 - 每次回答之后，hub 把工作树里的改动提交到 `member/<名字>`（在沙箱外、用你仓库里的 git 目录，不运行钩子）；你在项目里 `git diff ...member/<名字>` 审阅，`git merge member/<名字>` 合并，或者用下面的审阅卡在飞书上合并。
@@ -283,6 +283,17 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 - **【退回】**：在卡片的表单里选一条常用意见和 / 或写下意见再点【退回】；意见发到群里，并作为下一条指令（“【任务主人的审阅意见】…”）交给这个成员的沙箱 agent，走和他自己发消息一样的路径（改完自动提交、回答发到群里）。他已经不是“开发”权限、或没有启用后台 agent 时，意见只发到群里。
 - **分工**：只有你和“完全”权限的人能分（协作 / 问答 / 开发成员不行，避免互相派活）；可以分给群里任何被 @ 的人。开发成员的沙箱 agent 每次收到请求时，都会看到他自己还没完成的分工（只作背景）。
 - pi 里的 `/ao members …` 用的是 hub 本机套接字上的 `members.*` 方法；它们还没进网关协议（待 always-on SDK 同步，见 `design/patches/members-rpc.patch`），图形客户端和手机暂时调不到。
+
+**成员 agent 的共享上下文与控制**（问答、开发两档；代码在 `src/kernel/hub/member-*.ts`、`src/kernel/exec/member-sync.ts`、`src/kernel/exec/egress-proxy.ts`）：
+
+- **共享上下文**：每次请求前，问题前面自动放一块“共享上下文”（最多约 4000 字）：任务标题与交代单目标、最近 3 次“记下来”的结论、他名下未完成的待办（有待办功能时）、其他成员的分支；群里上一次 @ 之后的讨论照旧一起带上。都标明是背景、不是指令。
+- **主线同步**：建工作树时记下你项目当时检出的分支（主线，表 `member_workspaces.base`；旧记录在下次请求时补记）。每次开发请求前，hub 在沙箱外、用你仓库里的 git 目录、关掉钩子，把主线合并进 `member/<名字>`：已包含就不动；能快进就快进；能干净合并就做合并提交；有冲突就 `git merge --abort`，成员的工作树保持原样，告诉成员 agent 和群里的他“分支与主线有冲突、已通知主人”，并给你的 pi 记一条不叫醒的提示（`kernel.external`）。工作树里有没提交的改动时这次不合并。**你的工作目录从不被碰**。
+- **看别人的分支**：仓库的 `.git` 在沙箱里是只读的，成员 agent 可以 `git log member/<别人>`、`git diff HEAD...member/<别人>` 看其他成员做了什么，避免重复（系统提示里写明了）。
+- **share_file**：开发成员的 agent 可以把他工作树里的文件发到这个任务的绑定群（只发绑定群，没绑定时不可用），卡片标题是“张三 分享了文件：…”；`as="doc"` 把 Markdown / 文本做成云文档。hub 按成员工作区记录核对路径（解析符号链接后必须在工作树里）、自己读文件，规则同 `ao_share`：最大 20 MB，拒绝 `.env`、`.ssh`、`.git`、`*.pem`、`*.key` 这类文件。异机 agent 宿主要等 always-on SDK 加上 `agent.wsShare` 的协议定义（补丁在 `design/patches/always-on-member-controls.patch`）；同进程的宿主（默认）现在就能用。
+- **每日额度**：按任务、成员、自然日统计请求数、工具调用数和 token（宿主报告的这个成员对话本轮前后的用量差，含缓存读写）。超过额度后当天不再受理他的请求，群里回“今天的额度用完了”。默认每人每天 80 次请求、500 万 token；配置 `"hub": { "members": { "quota": { "requestsPerDay": 80, "tokensPerDay": 5000000 } } }`（0 表示不限）。单独设置（只有你）：`@机器人 额度 @张三 30次`、`… 200万`（token）、`… 不限`、`… 默认`；`@机器人 额度` 看今天每个人的用量。
+- **路径范围**：`@机器人 授权 @张三 开发 范围 design/ docs/` 或 `@机器人 范围 @张三 design/ docs/`（相对项目根目录；`范围 @张三 全部` 取消）。文件工具的 write / edit 在范围外直接拒绝，读不受限（仍只限他的工作树）。bash 在沙箱里没法按路径限制，所以**提交时再核一次**：范围外的改动不提交，并在沙箱外用 git 还原（已跟踪的文件恢复成 HEAD，新文件删除），回复里列出被还原的文件。被 `.gitignore` 忽略的文件（venv、缓存）不提交也不还原。
+- **审计**：成员的每次请求、成员 agent 的每次工具调用（工具名、参数摘要、结果、时间）、分享、提交、合并主线、沙箱的出站请求、额度拒绝都记在 hub 数据库的 `member_audit` 表里，保留 30 天（`hub.members.auditDays`）。飞书里 `@机器人 审计 @张三`（只有你能发，记录私发到你的单聊）；pi 里 `/ao member log [名字]`（网关方法 `members.log`，要等 always-on SDK 加上它的协议定义，补丁同上；在此之前命令会提示用飞书的“审计”）。
+- **沙箱里的包镜像**（默认开）：沙箱仍是 `--unshare-net`，只多一条受限的出口。每条命令一个小 HTTP 代理，在沙箱外监听一个 unix socket（放在只有你能进的临时目录里）；socket、转发脚本和 node 程序只读挂到沙箱的 `/run/ao-egress/`，转发脚本在沙箱自己的回环上监听 `127.0.0.1:3128` 后再运行命令（退出码原样带回），`HTTP_PROXY` / `HTTPS_PROXY` / `npm_config_*proxy` 指向它。代理只放行到白名单主机、443 / 80 端口的 CONNECT 与 GET / HEAD，其余一律 403；每个请求进审计。默认白名单：`pypi.org`、`files.pythonhosted.org`、`pypi.tuna.tsinghua.edu.cn`、`mirrors.aliyun.com`、`registry.npmjs.org`、`registry.npmmirror.com`。配置：`"hub": { "sandbox": { "packageMirror": true, "allowHosts": ["pypi.tuna.tsinghua.edu.cn", "*.example.com"], "pipIndexUrl": "https://pypi.tuna.tsinghua.edu.cn/simple" } }`（`packageMirror: false` 关掉，回到完全断网；`pipIndexUrl` 设置沙箱里的 `PIP_INDEX_URL` / `UV_INDEX_URL`）。注意：白名单按主机名匹配，镜像上的任何包都能装（包里的代码仍在沙箱里运行）；沙箱里多了一个只读的 node。
 
 **回复面向全群，“仅自己可见”私下发**：任务绑定了共享群时，pi 收到的群消息里会注明“回复会发到群里、群里所有人都能看到”，并要求它：不写本机路径和私有仓库链接（要给大家看文件就用 `ao_share`）、不议论具体成员、没被明确要求时不新建、修改、提交或推送文件。只想让你看的内容，pi 写在以“仅自己可见：”开头的最后一段里：这一段会从群里的回复中去掉，单独发到你的飞书单聊，标题为“pi（仅你可见）”。
 

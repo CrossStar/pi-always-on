@@ -9,7 +9,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, rena
 import { join } from 'node:path';
 import { RpcError, RpcErrorCode, type RpcPeer } from '../rpc/peer.ts';
 import type { Severity } from '../domain/event.ts';
-import type { AgentPort } from './interfaces.ts';
+import type { AgentPort, AskUsage } from './interfaces.ts';
 import type { Approval } from './store.ts';
 
 /** agent 宿主与 hub 之间的协议版本；不一致的宿主被拒绝（§16.4）。 */
@@ -380,7 +380,9 @@ export class AgentDuty {
       ask: async (owner, question, opts) => {
         const c = this.#attachedLive();
         if (c === undefined) throw new Error(`background agent host ${this.row().host ?? '(none)'} is offline`);
-        return (await c.call<{ answer: string }>('host.ask', { owner, question, ...(opts?.guest === undefined ? {} : { guest: opts.guest }), ...(opts?.member === undefined ? {} : { member: opts.member }) }, 600_000)).answer;
+        const r = await c.call<{ answer: string; usage?: AskUsage }>('host.ask', { owner, question, ...(opts?.guest === undefined ? {} : { guest: opts.guest }), ...(opts?.member === undefined ? {} : { member: opts.member }) }, 600_000);
+        if (r.usage !== undefined && typeof r.usage === 'object') opts?.onUsage?.(r.usage);
+        return r.answer;
       },
       complete: async (req) => {
         const c = this.#attachedLive();

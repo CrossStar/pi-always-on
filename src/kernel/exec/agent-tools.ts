@@ -5,7 +5,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { chmodSync, closeSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import * as nodePath from 'node:path';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -14,8 +14,10 @@ import { RpcError, RpcErrorCode, type Handler } from '../rpc/peer.ts';
 import { globMatcher, IgnoreRules } from '../common/glob.ts';
 import { resolveUnder, type PathMod, type ResolveResult } from '../common/exec-path.ts';
 import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts';
-import { bwrapArgs, checkSandboxRoot, commitMemberWorktree, defaultSandboxProbe, prepareMemberWorktree, sandboxEnv, sandboxShell, SandboxError, SANDBOX_HOME_DIR, type SandboxProbe, type SandboxProbeResult } from './sandbox.ts';
+import { bwrapArgs, checkSandboxRoot, defaultSandboxProbe, prepareMemberWorktree, sandboxEnv, sandboxShell, SandboxError, SANDBOX_HOME_DIR, type SandboxProbe, type SandboxProbeResult } from './sandbox.ts';
 import { memberGitHandlers } from './member-git.ts';
+import { commitMemberChanges, syncMemberWorktree } from './member-sync.ts';
+import { EGRESS_DIR, EGRESS_PORT, EgressProxy, egressEnv, FORWARDER_SCRIPT, type EgressRecord } from './egress-proxy.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
 export const AGENT_READ_CHUNK_MAX = 4 * 1024 * 1024;
@@ -505,6 +507,8 @@ interface ShellSession {
   endedAt: number | undefined;
   waiters: (() => void)[];
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** 包镜像出口的请求记录（poll 时交给 hub 记审计）。 */
+  egress: EgressRecord[];
 }
 
 function killTree(child: ChildProcess): void {
@@ -531,10 +535,17 @@ export class AgentShells {
   #shell: ShellProgram | undefined;
   readonly #probe: SandboxProbe;
   #probed: { at: number; result: SandboxProbeResult } | undefined;
+  readonly #node: string;
+  readonly #egressPorts: readonly number[] | undefined;
 
-  /** sandboxProbe：沙箱能否使用的探测（默认真的跑一次 bwrap；测试注入假的）。 */
-  constructor(opts: { sandboxProbe?: SandboxProbe } = {}) {
+  /**
+   * sandboxProbe：沙箱能否使用的探测（默认真的跑一次 bwrap；测试注入假的）。
+   * node：沙箱里跑出口转发脚本的 node（默认当前进程的 node）；egressPorts：出口允许的端口（默认 443、80；测试注入）。
+   */
+  constructor(opts: { sandboxProbe?: SandboxProbe; node?: string; egressPorts?: readonly number[] } = {}) {
     this.#probe = opts.sandboxProbe ?? defaultSandboxProbe;
+    this.#node = opts.node ?? process.execPath;
+    this.#egressPorts = opts.egressPorts;
   }
 
   /** 沙箱探测结果（成功的缓存 10 分钟；失败的每次重探，装上 bwrap 后不用重启）。 */
@@ -555,10 +566,10 @@ export class AgentShells {
   start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown; sandbox?: unknown }): Record<string, unknown> | FsFail {
     if (typeof p.command !== 'string' || p.command.trim().length === 0) return fsFail('invalid', 'command is required');
     // 沙箱（群成员的开发权限）：只有 bwrap 可用时才运行，绝不退回到不加沙箱的 shell
-    let box: { root: string; readOnlyPaths: string[]; bwrap: string } | undefined;
+    let box: { root: string; readOnlyPaths: string[]; bwrap: string; egress?: { allowHosts?: string[]; env: Record<string, string> } } | undefined;
     let roots = p.roots;
     if (p.sandbox !== undefined) {
-      const s = p.sandbox as { root?: unknown; readOnlyPaths?: unknown } | null;
+      const s = p.sandbox as { root?: unknown; readOnlyPaths?: unknown; egress?: unknown } | null;
       if (typeof s !== 'object' || s === null || typeof s.root !== 'string') return fsFail('invalid', 'sandbox.root is required');
       const bad = checkSandboxRoot(s.root);
       if (bad !== undefined) return fsFail('permission_denied', bad);
@@ -566,6 +577,13 @@ export class AgentShells {
       if (!probe.ok) return fsFail('sandbox_unavailable', probe.reason);
       const ro = Array.isArray(s.readOnlyPaths) ? s.readOnlyPaths.filter((x): x is string => typeof x === 'string' && isAbsolute(x)) : [];
       box = { root: s.root, readOnlyPaths: ro, bwrap: probe.bwrap };
+      // 包镜像出口：{ allowHosts?, env? }（见 egress-proxy.ts）
+      if (typeof s.egress === 'object' && s.egress !== null) {
+        const e = s.egress as { allowHosts?: unknown; env?: unknown };
+        const env: Record<string, string> = {};
+        if (typeof e.env === 'object' && e.env !== null) for (const [k, v] of Object.entries(e.env)) if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) env[k] = v;
+        box.egress = { env, ...(Array.isArray(e.allowHosts) ? { allowHosts: e.allowHosts.filter((x): x is string => typeof x === 'string') } : {}) };
+      }
       // 命令的工作目录必须在沙箱里
       roots = [s.root];
     }
@@ -586,12 +604,34 @@ export class AgentShells {
         writeFileSync(script, `\uFEFF${command}`, 'utf8');
       }
       let child: ChildProcess;
+      const egressLog: EgressRecord[] = [];
+      let egressStop: (() => void) | undefined;
       if (box !== undefined) {
         const home = join(box.root, SANDBOX_HOME_DIR);
         mkdirSync(home, { recursive: true });
-        child = spawn(box.bwrap, [...bwrapArgs({ root: box.root, cwd, home, readOnlyPaths: box.readOnlyPaths }), '--', sandboxShell(), '-c', command], {
+        let argv = [sandboxShell(), '-c', command];
+        let env = sandboxEnv(home, extra);
+        const binds: [string, string][] = [];
+        if (box.egress !== undefined) {
+          // 每条命令一个代理：socket 与转发脚本放在只有本用户能进的临时目录里，只读挂进沙箱
+          const dir = mkdtempSync(join(tmpdir(), 'ao-eg-'));
+          chmodSync(dir, 0o700);
+          const sock = join(dir, 'p.sock');
+          const script = join(dir, 'fwd.mjs');
+          writeFileSync(script, FORWARDER_SCRIPT, { mode: 0o444 });
+          const proxy = new EgressProxy({ ...(box.egress.allowHosts === undefined ? {} : { allowHosts: box.egress.allowHosts }), ...(this.#egressPorts === undefined ? {} : { allowPorts: this.#egressPorts }), onRequest: (r) => egressLog.push(r) });
+          // unix socket 的绑定在调用时同步完成；失败时命令照常运行（只是没有出口）
+          proxy.listen(sock).catch(() => undefined);
+          egressStop = () => {
+            void proxy.close().finally(() => rmSync(dir, { recursive: true, force: true }));
+          };
+          binds.push([this.#node, `${EGRESS_DIR}/node`], [script, `${EGRESS_DIR}/fwd.mjs`], [sock, `${EGRESS_DIR}/proxy.sock`]);
+          argv = [`${EGRESS_DIR}/node`, `${EGRESS_DIR}/fwd.mjs`, `${EGRESS_DIR}/proxy.sock`, String(EGRESS_PORT), '--', ...argv];
+          env = { ...egressEnv(box.egress.env), ...env };
+        }
+        child = spawn(box.bwrap, [...bwrapArgs({ root: box.root, cwd, home, readOnlyPaths: box.readOnlyPaths, binds }), '--', ...argv], {
           cwd,
-          env: sandboxEnv(home, extra),
+          env,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: true,
         });
@@ -604,7 +644,7 @@ export class AgentShells {
           windowsHide: true,
         });
       }
-      const s: ShellSession = { id, child, pending: '', skippedChars: 0, skippedNewlines: 0, done: false, exitCode: undefined, error: undefined, startedAt: Date.now(), endedAt: undefined, waiters: [], timer: undefined };
+      const s: ShellSession = { id, child, pending: '', skippedChars: 0, skippedNewlines: 0, done: false, exitCode: undefined, error: undefined, startedAt: Date.now(), endedAt: undefined, waiters: [], timer: undefined, egress: egressLog };
       this.#sessions.set(id, s);
       const wake = (): void => {
         const w = s.waiters.splice(0);
@@ -629,6 +669,7 @@ export class AgentShells {
       const finish = (code: number | undefined): void => {
         if (s.done) return;
         if (script !== undefined) rmSync(script, { force: true });
+        egressStop?.();
         push(decOut.end());
         push(decErr.end());
         s.done = true;
@@ -674,6 +715,7 @@ export class AgentShells {
     const text = s.pending.slice(0, maxChars);
     s.pending = s.pending.slice(text.length);
     const out: Record<string, unknown> = { id: s.id, text, done: s.done && s.pending.length === 0 };
+    if (s.egress.length > 0) out['egress'] = s.egress.splice(0, 200);
     if (s.skippedChars > 0) {
       out['skipped'] = { chars: s.skippedChars, newlines: s.skippedNewlines };
       s.skippedChars = 0;
@@ -740,7 +782,9 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
   };
   h.set('exec.sandbox.probe', () => shells.sandbox());
   h.set('exec.sandbox.prepare', (p) => sandboxCall(() => prepareMemberWorktree((p ?? {}) as Record<string, unknown>)));
-  h.set('exec.sandbox.commit', (p) => sandboxCall(() => commitMemberWorktree((p ?? {}) as Record<string, unknown>)));
+  h.set('exec.sandbox.commit', (p) => sandboxCall(() => commitMemberChanges((p ?? {}) as Record<string, unknown>)));
+  // 每次开发请求前把主人的主线合并进成员分支（冲突时中止、工作树保持原样）
+  h.set('exec.sandbox.sync', (p) => sandboxCall(() => syncMemberWorktree((p ?? {}) as Record<string, unknown>)));
   // 成员分支的状态、差异与合并（member-git.ts）
   for (const [k, v] of memberGitHandlers()) h.set(k, v);
   return h;

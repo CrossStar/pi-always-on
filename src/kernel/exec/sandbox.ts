@@ -60,7 +60,7 @@ export function checkSandboxRoot(root: string): string | undefined {
 }
 
 /** bwrap 的参数（不含 bwrap 本身与要运行的程序）。 */
-export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnlyPaths?: string[] }): string[] {
+export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnlyPaths?: string[]; binds?: [string, string][] }): string[] {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr'];
   // /bin /sbin /lib /lib64 与本机一样：合并 /usr 的系统上是符号链接，否则只读挂进来
   for (const d of ['/bin', '/sbin', '/lib', '/lib64', '/lib32', '/libx32']) {
@@ -80,6 +80,8 @@ export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnly
     if (p === o.root || p.startsWith(o.root + sep) || o.root.startsWith(p + sep)) continue;
     args.push('--ro-bind', p, p);
   }
+  // 只读挂到指定位置的文件（包镜像出口：node、转发脚本、代理的 unix socket；见 egress-proxy.ts）
+  for (const [src, dest] of o.binds ?? []) args.push('--ro-bind', src, dest);
   args.push('--bind', o.root, o.root, '--setenv', 'HOME', o.home, '--chdir', o.cwd);
   return args;
 }
@@ -110,7 +112,7 @@ export class SandboxError extends Error {}
 
 const SLUG_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 
-function git(args: string[], opts: { cwd?: string; env?: Record<string, string> } = {}): { status: number; out: string; err: string } {
+export function git(args: string[], opts: { cwd?: string; env?: Record<string, string> } = {}): { status: number; out: string; err: string } {
   const r = spawnSync('git', args, {
     ...(opts.cwd === undefined ? {} : { cwd: opts.cwd }),
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', ...opts.env },
@@ -128,6 +130,8 @@ export interface MemberWorktree {
   /** git 仓库的公共目录（<项目>/.git）：沙箱里只读挂进来，git log / diff / status 可用。 */
   gitDir: string;
   created: boolean;
+  /** 主人项目此刻检出的分支（建工作树时记为主线，之后每次请求前把它合并进成员分支）；分离的 HEAD 时没有。 */
+  base?: string;
 }
 
 /** 建（或复用）成员的工作树 <项目>-member-<slug>，分支 member/<slug>。项目必须是 git 仓库的根目录。 */
@@ -148,19 +152,21 @@ export function prepareMemberWorktree(p: { project?: unknown; slug?: unknown }):
   const gitDir = realpathSync(resolve(project, common.out));
   const folder = `${project}-member-${p.slug}`;
   const branch = `member/${p.slug}`;
+  const cur = git(['-C', project, 'symbolic-ref', '-q', '--short', 'HEAD']);
+  const base = cur.status === 0 && cur.out !== '' && !cur.out.startsWith('member/') ? { base: cur.out } : {};
   if (existsSync(folder)) {
     const wt = worktreeGitDir(gitDir, folder);
     if (wt === undefined) throw new SandboxError(`${folder} 已经存在，但不是这个仓库的工作树；请主人处理后再试`);
     const head = git(['symbolic-ref', '-q', 'HEAD'], { env: { GIT_DIR: wt, GIT_WORK_TREE: folder } });
     if (head.out !== `refs/heads/${branch}`) throw new SandboxError(`${folder} 现在不在分支 ${branch} 上（${head.out || '分离的 HEAD'}）；请主人处理后再试`);
-    return { folder, branch, gitDir, created: false };
+    return { folder, branch, gitDir, created: false, ...base };
   }
   const has = git(['-C', project, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).status === 0;
   const add = git(['-C', project, 'worktree', 'add', ...(has ? [folder, branch] : ['-b', branch, folder])]);
   if (add.status !== 0) throw new SandboxError(`建工作树失败：${add.err.slice(0, 500)}`);
   mkdirSync(join(folder, SANDBOX_HOME_DIR), { recursive: true });
   excludeSandboxHome(gitDir);
-  return { folder, branch, gitDir, created: true };
+  return { folder, branch, gitDir, created: true, ...base };
 }
 
 /** 把 .sandbox-home/ 加进仓库的 info/exclude（git status 里不显示；主人的工作目录里没有这个目录，不受影响）。 */

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { readChunk } from '../kernel/hub/agent-duty.ts';
 import { RpcErrorCode } from '../kernel/rpc/peer.ts';
 import type { AgentHostConfig, AgentHubApi, ApprovalAnswer, AttachResult, DutyHubApi } from './api.ts';
-import type { MemberAsk } from '../kernel/hub/interfaces.ts';
+import type { AskUsage, MemberAsk } from '../kernel/hub/interfaces.ts';
 import { createAgentHost, type AgentHost, type AgentHostDeps } from './host.ts';
 import { installedDurableVersion, runDoctor, type DoctorProbes } from './doctor.ts';
 import { installSnapshot, moveDatabaseAside, snapshotStorage } from './snapshot.ts';
@@ -103,6 +103,7 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
     wsFs: (p) => api.wsFs(p),
     wsShell: (p) => api.wsShell(p),
     wsWeb: (p) => api.wsWeb(p),
+    ...(api.wsShare === undefined ? {} : { wsShare: (p: Parameters<NonNullable<typeof api.wsShare>>[0]) => api.wsShare!(p) }),
   };
 
   function serial(fn: () => Promise<void>): Promise<void> {
@@ -254,7 +255,10 @@ export function createAgentRunner(o: AgentRunnerOptions): AgentRunner {
         ? m
         : undefined;
     const opts = member !== undefined ? { member } : typeof q.guest === 'string' ? { guest: q.guest } : undefined;
-    return { answer: await host.ask(String(q.owner ?? 'agent'), String(q.question ?? ''), opts) };
+    // 成员对话的用量随回答一起带回 hub（群成员的每日额度）
+    let usage: AskUsage | undefined;
+    const answer = await host.ask(String(q.owner ?? 'agent'), String(q.question ?? ''), opts === undefined ? undefined : { ...opts, onUsage: (u) => void (usage = u) });
+    return usage === undefined ? { answer } : { answer, usage };
   });
   // 交付关卡的清单检查（P3 C6）：用 agent 的模型做一次性补全
   api.serve('host.complete', async (p) => {
