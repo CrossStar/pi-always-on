@@ -591,6 +591,7 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 /ao away [--autonomy] · back
 /ao agent [status | ask <问题> | move <机器> [--fresh]]
 /ao autonomy [status | confirm | off]
+/ao members [digest | review <名字> | assign <名字> <内容> | done <编号>]   群成员：工作树、成员动态、审阅、分工（docs/feishu.md §6.6）
 ```
 
 面板按键：`Tab` 切换范围或日志源，`Enter` 详情，`l` 日志，`a` 审批，`r` 刷新，`?` 调试信息；审批视图里 `y` 同意、`n` 拒绝、`1`–`9` 选择第 N 个选项（如“续跑 / 从头重跑”）。

@@ -536,7 +536,14 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         for (const m of [...Object.keys(METHODS), ...(d.methods ?? [])]) if (m.startsWith(`${d.name}.`) && !hubHandlers.has(m)) hubHandlers.set(m, notEnabledHandler(d.name, d.title));
       }
       hubHandlersRef = hubHandlers;
-      const hubServer = await listen(socketAddress(home, 'hub'), hubHandlers);
+      // 成员协作的 members.*（member-collab.ts）：协议里已声明的方法挂到网关与本机套接字；尚未声明的（等 always-on SDK 同步，
+      // 见 design/patches/members-rpc.patch）只挂在本机套接字上给 pi 用，网关的方法表仍与协议一一对应
+      const socketHandlers = new Map(hubHandlers);
+      for (const [m, h] of hubForPeers.memberCollab.handlers((peer) => hubForPeers.sessionOwner(peer))) {
+        if (m in METHODS) hubHandlers.set(m, h);
+        socketHandlers.set(m, h);
+      }
+      const hubServer = await listen(socketAddress(home, 'hub'), socketHandlers);
       hubServerRef = hubServer;
       servers.push(hubServer);
       await hub.start();

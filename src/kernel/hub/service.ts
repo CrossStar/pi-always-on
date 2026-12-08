@@ -36,6 +36,7 @@ import { TriggerEngine, TriggerError, type TriggerConfig } from './triggers.ts';
 import { RULE_ACCEPT } from './interfaces.ts';
 import { PlatformTools, type PlatformConfig } from './platform.ts';
 import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
+import { MemberCollab } from './member-collab.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage } from './interfaces.ts';
@@ -147,6 +148,8 @@ export class HubService implements WorkspaceHub {
   readonly questions: Questions;
   /** 群成员“开发”权限的工作区（每个任务、每个成员一个 git 工作树）。 */
   readonly memberWorkspaces: MemberWorkspaces;
+  /** 群成员协作：成员动态、审阅与合并、分工（member-collab.ts）。 */
+  readonly memberCollab: MemberCollab;
   /** 常设授权（W2）。 */
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
@@ -194,6 +197,20 @@ export class HubService implements WorkspaceHub {
     this.timers = new Timers(this.store);
     this.questions = new Questions(this.store);
     this.memberWorkspaces = new MemberWorkspaces(this.store);
+    this.memberCollab = new MemberCollab({
+      store: this.store,
+      workspaces: this.memberWorkspaces,
+      channels: () => this.#channels,
+      notify: (m) => this.notify(m),
+      emit: (e) => this.emit(e),
+      say: (task, role, text, card) => this.say(task, role, text, card),
+      label: (owner) => this.label(owner),
+      callExec: (exec, method, params, timeoutMs) => this.callExec(exec, method, params, timeoutMs),
+      refreshCards: (key) => this.refreshCards(key),
+      instructMember: (task, member, name, text) => this.instructMember(task, member, name, text),
+      agentEnabled: () => this.agent !== undefined,
+      log: (line) => this.#log(line),
+    });
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -532,6 +549,8 @@ export class HubService implements WorkspaceHub {
     const r = await this.#buildReport(kind, since, now);
     this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system', ...reportExtra(r, kind === 'weekly' ? '周报' : '早报') });
     if (kind === 'daily' && dedupeKey.startsWith('report:') && !dedupeKey.startsWith('report:menu:')) await this.#sendGroupDigests(since, now);
+    // 成员动态（主人私下一份、绑定群一份）：只随定时早报
+    if (kind === 'daily' && dedupeKey.startsWith('report:') && !dedupeKey.startsWith('report:menu:')) await this.memberCollab.daily(now);
   }
 
   /** 报告内容：owner 给出时只看这个任务（群日报）。 */
@@ -1210,6 +1229,12 @@ export class HubService implements WorkspaceHub {
     }
     if (isTaskId(m.owner) && m.extra?.privateToOwner !== true) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
+    // 成员改动的审阅卡：带上审阅状态（open 时渠道显示【合并】【退回】）
+    if (m.dedupeKey.startsWith('review:')) {
+      const review = this.memberCollab.reviewCard(m.dedupeKey.slice('review:'.length));
+      if (review !== undefined) card.review = review;
+      return card;
+    }
     if (m.dedupeKey.startsWith('question:')) {
       const q = this.questions.get(m.dedupeKey.slice('question:'.length));
       if (q !== undefined) {
@@ -2258,6 +2283,7 @@ export class HubService implements WorkspaceHub {
 
   async #onChannelAction(value: Record<string, unknown>, _user: string): Promise<string | undefined> {
     if (typeof value['question'] === 'string') return this.answerQuestion(value['question'], value, String(value['via'] ?? 'feishu'));
+    if (typeof value['review'] === 'string') return this.memberCollab.onAction(value);
     const id = value['approval'];
     const decision = value['decision'];
     if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
@@ -2286,6 +2312,8 @@ export class HubService implements WorkspaceHub {
     // 主人在绑定群里管理协作者：授权 @张三 [协作|查看] [N天]；取消授权 @张三；成员
     if (context?.task !== undefined && context.chat !== undefined && ch?.boundChat?.(context.task) === context.chat && ch.setMember !== undefined) {
       const task = context.task;
+      // 成员动态、审阅、分工（member-collab.ts）
+      if (await this.memberCollab.onGroupMessage({ task, user, owner: true, name: context.senderName ?? '任务主人', text: t, mentions: context.mentions ?? [] })) return;
       const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:members:${Date.now()}:${Math.random()}`, owner: task });
       const grant = /^授权\b|^授权/.test(t);
       const revoke = /^(取消授权|撤销授权|收回授权)/.test(t);
@@ -2592,6 +2620,8 @@ export class HubService implements WorkspaceHub {
       await this.#sendGroupDigest(ch, task, context.chat, now - 86_400_000, now, false, `status:digest:${task}:${now}`);
       return;
     }
+    // 成员动态、提交审阅、分工（member-collab.ts；放在“成员”管理命令之前，“成员动态”不算管理）
+    if (await this.memberCollab.onGroupMessage({ task, user, owner: false, ...(context.role === undefined ? {} : { role: context.role }), name, text: t, mentions: context.mentions ?? [] })) return;
     // 管理这个群（绑定、授权……）只属于主人
     if (/^(绑定|解绑|取消绑定|授权|取消授权|撤销授权|收回授权|成员|协作者)/.test(t)) {
       reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
@@ -2633,9 +2663,10 @@ export class HubService implements WorkspaceHub {
         // 发来的图片 / 文件复制进成员的工作树（.sandbox-home/inbox，不会被提交），问题里写相对路径
         const copied = inbound.media === undefined ? inbound : { ...inbound, media: copyIntoTree(mw.folder, inbound.media) };
         ack();
-        const answer = await this.agent.ask(task, withInbound(withDiscussion(t, context.history), copied, 'dev'), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
+        const answer = await this.agent.ask(task, this.memberCollab.withAssignments(task, user, withInbound(withDiscussion(t, context.history), copied, 'dev')), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
         reply('回答', `${committed === '' ? '' : `${committed}\n\n`}${answer}`, 'answer', answers);
+        this.memberCollab.requestDone(mw, t);
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
       }
@@ -2686,6 +2717,37 @@ export class HubService implements WorkspaceHub {
   }
 
   /**
+   * 以成员的身份把一条指令交给他的开发 agent（审阅退回的意见用，见 member-collab.ts）：走与群里成员消息相同的路径
+   * （工作树、沙箱、回答后提交、回答发到群里）。他现在不是“开发”权限或没有后台 agent 时什么都不做。
+   */
+  async instructMember(task: string, member: string, name: string, text: string): Promise<void> {
+    if (this.agent === undefined || this.memberCollab.roleOf(task, member) !== 'dev') return;
+    const ch = this.#channels.find((c) => c.boundChat?.(task) !== undefined);
+    const chat = ch?.boundChat?.(task);
+    await this.#onMemberMessage(member, text, { task, member: true, role: 'dev', senderName: name, ...(chat === undefined ? {} : { chat }) }, ch);
+  }
+
+  /** 按 dedupeKey 重新生成已发出的卡片并原地更新（成员审阅卡等）。 */
+  async refreshCards(dedupeKey: string): Promise<void> {
+    for (const ch of this.#channels) {
+      if (ch.update === undefined) continue;
+      try {
+        const m = this.store.outbox('sent', ch.name).find((o) => o.dedupeKey === dedupeKey && o.ref !== undefined);
+        if (m?.ref === undefined) continue;
+        const ref = await ch.update(m.ref, this.#cardFor(m));
+        if (typeof ref === 'string' && ref !== m.ref) this.store.markOutgoing(m.id, 'sent', ref);
+      } catch (error) {
+        this.#log(`[outbox] ${ch.name} update of ${dedupeKey} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  /** 调用方会话的 owner（绑定任务且是主驾驶时为任务 ID）；没有 session.hello 时报错。 */
+  sessionOwner(peer: RpcPeer): string {
+    return this.ownerFor(this.#session(peer).id);
+  }
+
+  /**
    * 成员的工作区：第一次用时在主人电脑上建 git 工作树（<项目>-member-<slug>，分支 member/<slug>），之后复用（每次核对一遍还在）。
    * 只支持项目在 hub 所在电脑上的任务。
    */
@@ -2713,6 +2775,7 @@ export class HubService implements WorkspaceHub {
     if (mw.gitDir === undefined) return '';
     try {
       const c = await this.callExec<{ committed: boolean; sha?: string; files?: number }>(mw.exec, 'exec.sandbox.commit', { gitDir: mw.gitDir, folder: mw.folder, branch: mw.branch, message, author: mw.name });
+      this.memberCollab.noteCommit(mw, c);
       return c.committed ? `改动已提交到分支 ${mw.branch}（${c.sha ?? '?'}，${c.files ?? 0} 个文件），等任务主人审阅合并。` : '';
     } catch (error) {
       return `（改动没能自动提交：${error instanceof Error ? error.message : String(error)}）`;

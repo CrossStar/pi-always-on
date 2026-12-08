@@ -15,6 +15,7 @@ import { globMatcher, IgnoreRules } from '../common/glob.ts';
 import { resolveUnder, type PathMod, type ResolveResult } from '../common/exec-path.ts';
 import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts';
 import { bwrapArgs, checkSandboxRoot, commitMemberWorktree, defaultSandboxProbe, prepareMemberWorktree, sandboxEnv, sandboxShell, SandboxError, SANDBOX_HOME_DIR, type SandboxProbe, type SandboxProbeResult } from './sandbox.ts';
+import { memberGitHandlers } from './member-git.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
 export const AGENT_READ_CHUNK_MAX = 4 * 1024 * 1024;
@@ -740,5 +741,7 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
   h.set('exec.sandbox.probe', () => shells.sandbox());
   h.set('exec.sandbox.prepare', (p) => sandboxCall(() => prepareMemberWorktree((p ?? {}) as Record<string, unknown>)));
   h.set('exec.sandbox.commit', (p) => sandboxCall(() => commitMemberWorktree((p ?? {}) as Record<string, unknown>)));
+  // 成员分支的状态、差异与合并（member-git.ts）
+  for (const [k, v] of memberGitHandlers()) h.set(k, v);
   return h;
 }

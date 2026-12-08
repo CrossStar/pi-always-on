@@ -91,6 +91,10 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
       }
     }
     if (p['runDir'] !== undefined) body.push(`    <run-dir>${esc(p['runDir'], 500)}</run-dir>`);
+    // 合并成员分支有冲突：主人在飞书上点了【合并】，要 pi 去合并并解决冲突（member-collab.ts）
+    if (e.type === 'kernel.member.merge-conflict' && typeof p['text'] === 'string') {
+      body.push(`    <instruction from="the user (pressed 合并 on a review card in Feishu)">${esc(p['text'], 3_000)}</instruction>`);
+    }
     if (body.length === 0) lines.push(`${head}/>`);
     else lines.push(`${head}>`, ...body, '  </event>');
   }
@@ -120,6 +124,7 @@ export function eventOneLiner(events: readonly AoEvent[]): string {
     if (e.type === 'kernel.approval.request') return `⚠ 待审批：${String(p['title'])}`;
     if (e.type === 'kernel.approval.answer') return `审批 ${String(p['status'])}：${String(p['title'])}`;
     if (e.type === 'research.job.started') return `▶ ${String(p['name'])} 已开始`;
+    if (e.type.startsWith('kernel.member.')) return `${e.type === 'kernel.member.merge-conflict' ? '⚠' : '🔧'} ${String(p['msg'] ?? '').replace(/\s+/g, ' ').slice(0, 90)}`;
     if (e.type === 'kernel.user.message') return `💬 ${p['member'] === true ? `${String(p['from'] ?? '群成员')}留言` : p['from'] !== undefined ? String(p['from']) : '飞书留言'}：${String(p['text'] ?? '').replace(/\s+/g, ' ').slice(0, 60)}${Array.isArray(p['discussion']) && p['discussion'].length > 0 ? `（附 ${p['discussion'].length} 条讨论）` : ''}${Array.isArray(p['media']) && p['media'].length > 0 ? `（附 ${p['media'].length} 个图片/文件）` : ''}`;
     return e.type;
   });

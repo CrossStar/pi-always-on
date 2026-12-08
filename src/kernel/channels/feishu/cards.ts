@@ -223,6 +223,43 @@ function questionElements(q: NonNullable<Card['question']>, token: string | unde
   return out;
 }
 
+/**
+ * 成员改动的审阅卡：状态行；待处理时【合并】按钮，和一个表单（预设意见下拉框 + 文字输入 +【退回】提交按钮）。
+ * 处理后（已合并 / 已退回 / 有冲突）只显示结果。
+ */
+function reviewElements(r: NonNullable<Card['review']>, token: string | undefined): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const withToken = (v: Record<string, unknown>): Record<string, unknown> => (token === undefined ? v : { ...v, token });
+  if (r.status !== 'open') {
+    out.push(md(`**${escapeMd(r.line ?? r.status)}**`));
+    return out;
+  }
+  if (r.line !== undefined) out.push(md(`<font color='red'>${escapeMd(r.line)}</font>`));
+  if (token === undefined) return out;
+  out.push(button('合并', withToken({ review: r.id, decision: 'merge' }), true));
+  const form: Record<string, unknown>[] = [md('**退回**：选一项或写下意见，会交给这个成员的 agent 去改')];
+  if ((r.presets?.length ?? 0) > 0) {
+    form.push({
+      tag: 'select_static',
+      name: 'preset',
+      placeholder: { tag: 'plain_text', content: '常用意见（可选）' },
+      options: r.presets!.slice(0, 10).map((p, i) => ({ text: { tag: 'plain_text', content: p.slice(0, 60) }, value: String(i) })),
+      width: 'fill',
+    });
+  }
+  form.push({ tag: 'input', name: 'feedback', placeholder: { tag: 'plain_text', content: '退回意见' }, width: 'fill' });
+  form.push({
+    tag: 'button',
+    name: 'return',
+    text: { tag: 'plain_text', content: '退回' },
+    type: 'danger',
+    form_action_type: 'submit',
+    behaviors: [{ type: 'callback', value: withToken({ review: r.id, decision: 'return', form: true }) }],
+  });
+  out.push({ tag: 'form', name: `form_${r.id}`, elements: form });
+  return out;
+}
+
 function button(label: string, value: Record<string, unknown>, primary: boolean): Record<string, unknown> {
   return {
     tag: 'button',
@@ -320,9 +357,10 @@ export function linkCard(title: string, body: string, label: string, url: string
   };
 }
 
-/** 按钮是否应出现：只有运维审批、且仍待处理、且有按钮定义。 */
+/** 按钮是否应出现：只有运维审批、且仍待处理、且有按钮定义；提问与成员审阅卡按各自的状态。 */
 export function wantsButtons(card: Card): boolean {
   if (card.question !== undefined) return card.question.status === 'open' && card.question.pending !== true;
+  if (card.review !== undefined) return card.review.status === 'open';
   return cardKind(card) === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending') && (card.actions?.length ?? 0) > 0;
 }
 
@@ -344,7 +382,8 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   if (kind === 'research-approval') elements.push(md('研究类决定只能在 pi 终端中批准，飞书仅作通知。'));
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));
-  if (opts.migrated !== true && wantsButtons(card)) {
+  if (card.review !== undefined) elements.push(...reviewElements(card.review, opts.migrated === true ? undefined : opts.token));
+  if (opts.migrated !== true && wantsButtons(card) && card.review === undefined) {
     const actions = (card.actions ?? []).slice(0, 6);
     elements.push({
       tag: 'column_set',

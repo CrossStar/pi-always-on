@@ -1,0 +1,77 @@
+成员协作的 members.* 方法（src/kernel/hub/member-collab.ts）在网关协议里的 schema。
+
+这是 always-on SDK（CrossStar/always-on）@always-on/protocol 的改动，不在引擎里直接应用：vendor/always-on/ 是只读副本
+（tests/vendor-sdk.test.ts 检查 sha256）。做法：在 SDK 里应用这个补丁 → 运行 node scripts/vendor-into-engine.mjs <引擎目录>
+→ 引擎提交 vendor/ 的更新与 dist 里重新导出的 gateway.v1.schema.json。
+
+同步之前：daemon 只把 members.* 挂在本机套接字（pi 用）上，网关不暴露（src/runtime/daemon.ts，按 `m in METHODS` 判断），
+网关方法表与协议仍一一对应。同步之后：这些方法自动出现在网关上；tests/gateway-contract.test.ts 的覆盖检查会要求
+为 members.list / digest / review / assign / done 各走一次（成功或错误路径），届时补上。
+
+路径相对 SDK 的 protocol 包（与 vendor/always-on/protocol/src/v1.ts 同一份文件，基于 SDK fd37d244acde）。
+
+--- a/protocol/src/v1.ts
++++ b/protocol/src/v1.ts
+@@ -844,6 +844,20 @@
+ /** exec 的连接方式：local 同进程、ssh、socket（本机另一个 home）、relay（用户电脑经中继主动连出，T3）。 */
+ export const ExecKind = Lits(['local', 'ssh', 'socket', 'relay'] as const);
+ 
++/** 群成员的分工（members.*）。 */
++const MemberAssignment = Type.Object({
++  task: Str,
++  no: Int,
++  assignee: Str,
++  assigneeName: Str,
++  text: Str,
++  by: Str,
++  status: Type.Union([Type.Literal('open'), Type.Literal('done')]),
++  createdAt: Int,
++  doneAt: Opt(Int),
++  doneBy: Opt(Str),
++});
++
+ const m = (params: TSchema, result: TSchema, description?: string): MethodSchema => (description === undefined ? { params, result } : { params, result, description });
+ 
+ /** 方法名 → { params, result }。params 全部字段可选时，客户端也可以不传 params。 */
+@@ -894,6 +908,41 @@
+     'pi 分享文件（ao_share）：发到这个会话任务的话题或绑定群；as=doc 时做成飞书云文档（文字文件）；最大 20 MB。images（可选，只用于 as=doc）：Markdown 里引用的本地图片，ref 是 Markdown 里写的路径原文，data 为 base64，渠道上传后替换文档里对应的图片块',
+   ),
+   'media.read': m(Type.Object({ id: Str }), Type.Object({ data: Str, mime: Str, size: Int }), '读取飞书发来的图片 / 文件（base64，只限本会话任务的，最大 8 MB）'),
++  // 群成员协作（引擎 docs/feishu.md §6.6“汇总、审阅与分工”）：本会话任务的开发成员工作树、成员动态、审阅、分工。task 省略时用本会话绑定的任务
++  'members.list': m(
++    Type.Object({ task: Opt(Str) }),
++    Type.Object({
++      task: Str,
++      ownerBranch: Opt(Str),
++      members: Type.Array(
++        Type.Object({
++          member: Str,
++          name: Str,
++          role: Opt(Str),
++          branch: Str,
++          folder: Str,
++          ahead: Opt(Int),
++          behind: Opt(Int),
++          files: Opt(Int),
++          lastCommitAt: Opt(Int),
++          lastActivity: Int,
++          lastRequest: Opt(Str),
++          review: Opt(Type.Object({ id: Str, status: Str })),
++          error: Opt(Str),
++        }),
++      ),
++      assignments: Type.Array(MemberAssignment),
++    }),
++    '每个开发成员的工作树：权限、分支 member/<slug>、相对主人当前分支的超前 / 落后提交数、改动文件数、最近活动、进行中的审阅；以及这个任务的分工',
++  ),
++  'members.digest': m(Type.Object({ task: Opt(Str) }), Type.Object({ title: Str, text: Str, since: Int }), '成员动态（主人完整版，含待处理的审阅与冲突）；不推进定时日报的游标'),
++  'members.review': m(
++    Type.Object({ task: Opt(Str), name: Str }),
++    Type.Object({ ok: Bool, message: Str, review: Opt(Str) }),
++    '把某个成员（名字或分支）的改动做成审阅卡私下发给主人（【合并】【退回】），群里发一句已提交审阅；没有新提交时 ok = false',
++  ),
++  'members.assign': m(Type.Object({ task: Opt(Str), name: Str, text: Str }), MemberAssignment, '分工：name 是授权过或有工作树的成员的名字；群里也会收到'),
++  'members.done': m(Type.Object({ task: Opt(Str), no: Int }), MemberAssignment, '把编号为 no 的分工标记完成'),
+   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
+   'settings.set': m(
+     Type.Object({ notifyLevel: Opt(Str), notifyWhenPresent: Opt(Bool), idleAwayMinutes: Opt(Int) }),

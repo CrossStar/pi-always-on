@@ -56,6 +56,12 @@ export const EventTypes = {
   /** 用户在工作区对话里发给后台 agent 的消息（或 agent 设的定时器到点）：只交给 agent 的工作区对话（W3）。 */
   agentPost: 'kernel.agent.post',
   external: 'kernel.external',
+  /** 开发成员的一次请求做完（回答并提交到 member/<slug>）：只告诉主人的 pi，不叫醒（member-collab.ts）。 */
+  memberDone: 'kernel.member.done',
+  /** 主人在飞书上合并了成员的分支：告诉 pi（工作目录的 HEAD 变了），不叫醒。 */
+  memberMerged: 'kernel.member.merged',
+  /** 合并成员分支有冲突（已放弃合并）：叫醒主人的 pi 去合并并解决冲突。 */
+  memberMergeConflict: 'kernel.member.merge-conflict',
 } as const;
 
 /** 哪些事件需要唤醒一个 LLM 消费者（其余只进摘要）。 */
@@ -72,6 +78,7 @@ export function wantsWake(event: Pick<AoEvent, 'type' | 'severity' | 'payload'>)
     case EventTypes.timerDue:
     case EventTypes.approvalAnswer:
     case EventTypes.agentPost:
+    case EventTypes.memberMergeConflict:
       return true;
     case EventTypes.jobAlert:
       return event.severity === 'warn';

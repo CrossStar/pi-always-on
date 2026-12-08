@@ -313,6 +313,11 @@ export interface Card {
     /** 回答已发往 pi，等待确认。 */
     pending?: boolean;
   };
+  /**
+   * 成员改动的审阅卡（member-collab.ts）：status = open 时渠道显示【合并】按钮和带意见输入框的【退回】；
+   * 按钮的值是 { review: id, decision: 'merge' | 'return' }（退回时表单里的 feedback / preset）。line 是处理结果或上次失败的原因。
+   */
+  review?: { id: string; status: string; line?: string; presets?: string[] };
 }
 
 /** 渠道收到的消息的上下文。 */

@@ -585,7 +585,7 @@ export class FeishuChannel implements Channel {
     }
     const { token, ...value } = evt.value;
     const entry = typeof token === 'string' ? this.#token(token) : undefined;
-    const ref = value['approval'] ?? value['question'];
+    const ref = value['approval'] ?? value['question'] ?? value['review'];
     if (typeof token !== 'string' || entry === undefined || entry.expiresAt < this.#now() || (entry.approval.length > 0 && entry.approval !== ref)) {
       return { toast: { type: 'warning', content: '按钮已失效，请在 pi 中处理' } };
     }
@@ -614,6 +614,8 @@ export class FeishuChannel implements Channel {
       if (status === 'question:closed') return { toast: { type: 'info', content: '这个问题已经回答过了' } };
       if (status === 'question:expired') return { toast: { type: 'warning', content: 'pi 会话已关闭，提问已失效' } };
       if (status?.startsWith('question:invalid:') === true) return { toast: { type: 'warning', content: status.slice('question:invalid:'.length) } };
+      // 成员审阅卡：hub 返回 review:<给人看的结果>
+      if (status?.startsWith('review:') === true) return { toast: { type: 'info', content: status.slice('review:'.length).slice(0, 100) } };
       return { toast: { type: 'info', content: status === undefined ? '无法处理此按钮' : `已处理（${status}）` } };
     } catch (error) {
       this.#log(`[feishu] action failed: ${errText(error)}`);
@@ -1144,7 +1146,7 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
 
 /** 按钮令牌绑定的对象：审批 ID 或问卷 ID。 */
 function tokenRef(card: Card): string {
-  return card.approval?.id ?? card.question?.id ?? String(card.actions?.[0]?.value['approval'] ?? '');
+  return card.approval?.id ?? card.question?.id ?? card.review?.id ?? String(card.actions?.[0]?.value['approval'] ?? '');
 }
 
 const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };
