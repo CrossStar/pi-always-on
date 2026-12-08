@@ -241,7 +241,9 @@ test('message renderers produce one-liners', () => {
   assert.match(lines.join('\n'), /bad/);
   const d = h.renderers.get('ao-digest');
   assert.ok(d);
-  assert.match(d({ content: '<ao-digest>x</ao-digest>' }, { expanded: false }, plainTheme).render(80).join('\n'), /ao-digest/);
+  const shown = d({ content: '<ao-digest>\n需要你决定：停止 x\n</ao-digest>' }, { expanded: false }, plainTheme).render(80).join('\n');
+  assert.match(shown, /◆ 离开期间 {2}需要你决定：停止 x/);
+  assert.doesNotMatch(shown, /ao-digest/);
 });
 
 test('session_start connects and says hello', async () => {

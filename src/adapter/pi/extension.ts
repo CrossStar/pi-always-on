@@ -19,6 +19,8 @@ import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
+/** 已在离开期间摘要里提过的待审批（按进程记；见 hello 处理）。 */
+const digestedApprovals = new Set<string>();
 const RECEIPT_TIMEOUT_MS = 120_000;
 /** 进度上报的最小间隔。 */
 const PROGRESS_INTERVAL_MS = 3_000;
@@ -221,7 +223,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       }
       const d = result.digest;
       if (d === undefined) return;
-      const approvals = (d['pendingApprovals'] as { title: string }[] | undefined) ?? [];
+      // 同一个 pi 进程里，同一条待审批只在摘要里提一次（daemon 重启、重连时不再重复；之后仍可 /ao approvals 查看）
+      const approvals = ((d['pendingApprovals'] as { id?: string; title: string }[] | undefined) ?? []).filter((a) => a.id === undefined || !digestedApprovals.has(a.id));
+      for (const a of approvals) if (a.id !== undefined) digestedApprovals.add(a.id);
       const failures = (d['failures'] as { name: string; failure?: string }[] | undefined) ?? [];
       const counts = (d['terminalCounts'] as Record<string, number> | undefined) ?? {};
       if (approvals.length === 0 && failures.length === 0 && Object.keys(counts).length === 0) return;
@@ -397,7 +401,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     if (options.expanded) out += `\n${theme.fg('dim', eventDetailText(events))}`;
     return new Text(out, 0, 0);
   });
-  pi.registerMessageRenderer(DIGEST_TYPE, (message, _options, theme) => new Text(theme.fg('accent', typeof message.content === 'string' ? message.content : ''), 0, 0));
+  // 离开期间摘要：显示成人看的格式（模型收到的仍是 <ao-digest> 原文）
+  pi.registerMessageRenderer(DIGEST_TYPE, (message, _options, theme) => {
+    const body = (typeof message.content === 'string' ? message.content : '').replace(/<\/?ao-digest>/g, '').trim();
+    return new Text(`${theme.fg('accent', '◆ 离开期间')}  ${theme.fg('text', body.split('\n').join('\n  '))}`, 0, 0);
+  });
 
   // ---------------------------------------------------------------------------
   // 工具
