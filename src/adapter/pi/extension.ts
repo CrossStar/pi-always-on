@@ -612,7 +612,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     name: 'ao_share',
     label: 'ao share',
     description:
-      "Send a file from this project to the user's Feishu: the task topic, or the shared project group if the task is bound to one (everyone there sees it). Use it whenever people in Feishu should read a file — they cannot open paths on this computer or private repository links. as=\"doc\" turns a Markdown/text file into a Feishu cloud doc (readable and commentable on phones); local images it references (![](path) or <img src>, relative to the Markdown file, inside the working directory) are embedded; default sends the file itself. Only files inside the session's working directory, at most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.",
+      "Send a file from this project to the user's Feishu: the task topic, or the shared project group if the task is bound to one (everyone there sees it). Use it whenever people in Feishu should read a file — they cannot open paths on this computer or private repository links. as=\"doc\" turns a Markdown/text file into a Feishu cloud doc (readable and commentable on phones); local images it references (![](path) or <img src>, relative to the Markdown file, inside the working directory) are embedded; default sends the file itself (png, jpg, gif and webp images up to 10 MB are sent as image messages, shown inline). Only files inside the session's working directory, at most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.",
     promptSnippet: 'Share a project file to Feishu (task topic or the shared project group)',
     parameters: Type.Object({
       path: Type.String({ description: 'File path, relative to the working directory or absolute inside it' }),

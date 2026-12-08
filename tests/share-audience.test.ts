@@ -162,3 +162,32 @@ test('a terminal pi session cannot create a second active task with the same tit
     await hub.close();
   }
 });
+
+test('feishu: a shared image is sent as an image message (shown inline); falls back to a file when the image upload fails', async () => {
+  const calls: string[] = [];
+  let imageOk = true;
+  const api = {
+    sendMessage: async (_t: string, _to: string, msgType: string, content: string) => (calls.push(`${msgType}:${content.slice(0, 40)}`), `om_${calls.length}`),
+    replyMessage: async () => 'om_r',
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    uploadFile: async () => 'file_k',
+    uploadImage: async () => {
+      if (!imageOk) throw new Error('234001 bad image');
+      return 'img_k';
+    },
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
+  const card = { severity: 'info' as const, title: 'pi 分享了文件：arch.png', body: '', attachment: { name: 'arch.png', text: '', data: Buffer.from('89504e47', 'hex').toString('base64'), as: 'file' as const } };
+  await ch.send(card);
+  assert.deepEqual(calls.slice(1), ['image:{"image_key":"img_k"}']);
+  calls.length = 0;
+  imageOk = false;
+  await ch.send(card);
+  assert.deepEqual(calls.slice(1), ['file:{"file_key":"file_k"}']);
+  calls.length = 0;
+  await ch.send({ ...card, attachment: { ...card.attachment, name: 'data.csv' } });
+  assert.deepEqual(calls.slice(1), ['file:{"file_key":"file_k"}'], 'non-images stay files');
+});

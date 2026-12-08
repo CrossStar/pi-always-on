@@ -110,6 +110,8 @@ const MAX_RESOURCES_PER_MESSAGE = 6;
 const MAX_DISCUSSION_MEDIA = 3;
 /** 进度卡至少隔多久更新一次。 */
 const PROGRESS_INTERVAL_MS = 3_000;
+/** 作为图片消息直接显示的附件（飞书图片接口支持的格式）。 */
+const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp)$/i;
 const RESOURCE_PERMISSION_HINT = '需要给应用开通“获取与上传图片或文件资源”权限（im:resource），发布新版本后生效。';
 
 /** 讨论记录里一条消息带的资源（@ 时再下载）。 */
@@ -440,6 +442,19 @@ export class FeishuChannel implements Channel {
       card.replyTo !== undefined ? this.#call(() => this.api.replyMessage(card.replyTo!, msgType, content, true)) : this.#deliver(card.taskKey, content, msgType);
     const asDoc = a.data === undefined && (a.as === 'doc' || (a.as === undefined && this.config.longAs === 'doc'));
     if (asDoc && (await this.#sendAsDoc(card, a, target))) return;
+    // 图片（png / jpg / gif / webp，≤ 10 MB）：作为图片消息发，聊天里直接显示；上传失败时再按文件发
+    if (a.data !== undefined && IMAGE_NAME_RE.test(a.name) && this.api.uploadImage !== undefined) {
+      const bytes = Buffer.from(a.data, 'base64');
+      if (bytes.byteLength > 0 && bytes.byteLength <= 10 * 1024 * 1024) {
+        try {
+          const key = await this.#call(() => this.api.uploadImage!(a.name, bytes));
+          await target(JSON.stringify({ image_key: key }), 'image');
+          return;
+        } catch (error) {
+          this.#log(`[feishu] image message failed, sending ${a.name} as a file instead: ${errText(error)}`);
+        }
+      }
+    }
     try {
       if (this.api.uploadFile === undefined) throw new Error('this API cannot upload files');
       const bytes = a.data === undefined ? Buffer.from(a.text, 'utf8') : Buffer.from(a.data, 'base64');
