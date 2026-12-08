@@ -382,8 +382,16 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
 
   // C4：share_file 发到绑定群，署名成员；工作树外与密钥类文件拒绝
   out.length = 0;
+  // 云文档带上 Markdown 引用的本地图片（只在他的工作树里找；工作树外的跳过并说明）
+  mkdirSync(join(mw.folder, 'docs', 'img'), { recursive: true });
+  writeFileSync(join(mw.folder, 'docs', 'img', 'fig.png'), Buffer.from('89504e470d0a1a0a', 'hex'));
+  writeFileSync(join(mw.folder, 'docs', 'plan.md'), `# 计划\n![图](img/fig.png)\n<img src="../../outside.png">\n`);
   const shared = await hub.memberShare(mw.id, { path: 'docs/plan.md', as: 'doc' });
   assert.equal(shared['ok'], true);
+  assert.equal(shared['images'], 1);
+  assert.match(String((shared['warnings'] as string[] | undefined)?.[0]), /outside\.png skipped/);
+  const att = hub.store.outbox('pending').concat(hub.store.outbox('sent')).map((o) => o.extra?.attachment).find((x) => x?.name === 'plan.md');
+  assert.deepEqual(att?.images?.map((i) => [i.ref, i.name]), [['img/fig.png', 'fig.png']]);
   await flush();
   assert.ok(out.some((c) => c.includes('Alice 分享了文档')), out.join('\n'));
   writeFileSync(join(mw.folder, '.env'), 'KEY=1\n');

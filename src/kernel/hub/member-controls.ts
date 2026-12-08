@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs';
 import { basename, relative } from 'node:path';
 import { EventTypes } from '../domain/event.ts';
-import { shareablePath } from '../common/shareable.ts';
+import { docImages, shareablePath } from '../common/shareable.ts';
 import type { Attachment, AskUsage, MessageContext, NoticeExtra } from './interfaces.ts';
 import type { Severity } from '../domain/event.ts';
 import type { HubStore } from './store.ts';
@@ -171,7 +171,7 @@ export class MemberControls {
   // C4 分享
 
   /** share_file：mw 是成员工作区 ID；只发到任务绑定的群，署名为成员。路径由 hub 按工作区记录核对，文件由 hub 自己读。 */
-  share(mwId: string, p: { path: string; as?: 'file' | 'doc'; caption?: string }): { ok: true; name: string } | { ok: false; message: string } {
+  share(mwId: string, p: { path: string; as?: 'file' | 'doc'; caption?: string }): { ok: true; name: string; images?: number; warnings?: string[] } | { ok: false; message: string } {
     const mw = this.#hub.memberWorkspaces.get(mwId);
     if (mw === undefined || this.#hub.store.task(mw.task) === undefined) return { ok: false, message: `unknown member workspace ${mwId}` };
     const fail = (message: string): { ok: false; message: string } => {
@@ -189,11 +189,15 @@ export class MemberControls {
     if (asDoc && !DOC_RE.test(file)) return fail('as="doc" 只用于 Markdown 或文本文件');
     const bytes = readFileSync(file);
     const name = basename(file);
-    const attachment: Attachment = asDoc ? { name, text: bytes.toString('utf8'), as: 'doc' } : { name, text: '', data: bytes.toString('base64'), as: 'file' };
+    // 云文档：和 pi 的 ao_share 一样，把 Markdown 引用的本地图片一起交给渠道嵌进文档（只在他的工作树里找）
+    const imgs = asDoc ? docImages(mw.folder, file, bytes.toString('utf8')) : { images: [], warnings: [] };
+    const attachment: Attachment = asDoc
+      ? { name, text: bytes.toString('utf8'), as: 'doc', ...(imgs.images.length === 0 ? {} : { images: imgs.images.map((i) => ({ ref: i.ref, name: i.name, data: i.data.toString('base64') })) }) }
+      : { name, text: '', data: bytes.toString('base64'), as: 'file' };
     const caption = (p.caption ?? '').trim().slice(0, 2_000);
     this.#hub.notify({ severity: 'info', title: `${mw.name} 分享了${asDoc ? '文档' : '文件'}：${name}`, body: caption, dedupeKey: `answer:member-share:${Date.now()}:${Math.random()}`, owner: mw.task, attachment });
     this.audit.record({ task: mw.task, member: mw.member, name: mw.name, kind: 'share', tool: 'share_file', summary: `${relative(mw.folder, file)}${asDoc ? '（云文档）' : ''}`, status: 'ok' });
-    return { ok: true, name };
+    return { ok: true, name, ...(imgs.images.length === 0 ? {} : { images: imgs.images.length }), ...(imgs.warnings.length === 0 ? {} : { warnings: imgs.warnings }) };
   }
 
   // ---------------------------------------------------------------------------------------------

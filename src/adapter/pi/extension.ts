@@ -1,15 +1,15 @@
 // pi 扩展：ao_* 工具、/ao 命令、事件投递、状态栏与小部件（design.md §11.3、§18）。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir, hostname, userInfo } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, join, relative } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
-import { shareablePath } from '../../kernel/common/shareable.ts';
+import { docImages, shareablePath } from '../../kernel/common/shareable.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
@@ -1090,61 +1090,7 @@ export function formatSettings(st: Record<string, unknown>): string {
 }
 
 /** 云文档里能嵌入的图片：扩展名、单张上限、张数上限、合计上限（连同 Markdown 本身；本机 RPC 一行最多 16 MB，base64 后要放得下）。 */
-const DOC_IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
-const DOC_IMAGE_MAX = 10 * 1024 * 1024;
-const DOC_IMAGES_MAX = 50;
-const DOC_IMAGES_TOTAL = 11 * 1024 * 1024;
 
-/**
- * Markdown 里引用的本地图片（![alt](path)、<img src="path">；跳过 http/https/data 与代码块）：相对 Markdown 文件所在目录解析，
- * 规则同 ao_share（工作目录内、解析符号链接后再核对、不是密钥类文件），只收 png/jpg/jpeg/gif/webp，每张 ≤ 10 MB、最多 50 张、合计有上限。
- * ref 是 Markdown 里写的路径原文（飞书转换后按它对应图片块）；不合规的跳过并给出 warning。
- */
-export function docImages(cwd: string, mdFile: string, markdown: string): { images: { ref: string; name: string; data: Buffer }[]; warnings: string[] } {
-  const body = markdown.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '').replace(/`[^`\n]*`/g, '');
-  const refs: string[] = [];
-  for (const m of body.matchAll(/!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) refs.push(m[1]!.replace(/^<|>$/g, ''));
-  for (const m of body.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) refs.push((m[1] ?? m[2] ?? m[3])!);
-  const images: { ref: string; name: string; data: Buffer }[] = [];
-  const warnings: string[] = [];
-  let total = Buffer.byteLength(markdown);
-  for (const ref of [...new Set(refs)]) {
-    if (/^(https?:|data:|\/\/)/i.test(ref)) continue;
-    if (images.length >= DOC_IMAGES_MAX) {
-      warnings.push(`more than ${DOC_IMAGES_MAX} local images; ${ref} and later ones are not embedded`);
-      break;
-    }
-    let raw = ref.replace(/^file:\/\//i, '').replace(/[?#].*$/, '');
-    try {
-      raw = existsSync(resolve(dirname(mdFile), raw)) || isAbsolute(raw) && existsSync(raw) ? raw : decodeURI(raw);
-    } catch {
-      // 保留原文
-    }
-    let file: string;
-    try {
-      file = shareablePath(cwd, isAbsolute(raw) ? raw : resolve(dirname(mdFile), raw));
-    } catch (error) {
-      warnings.push(`image ${ref} skipped: ${error instanceof Error ? error.message : String(error)}`);
-      continue;
-    }
-    if (!DOC_IMAGE_EXT.test(file)) {
-      warnings.push(`image ${ref} skipped: only png, jpg, jpeg, gif and webp can be embedded`);
-      continue;
-    }
-    const size = statSync(file).size;
-    if (size > DOC_IMAGE_MAX) {
-      warnings.push(`image ${ref} skipped: ${size} bytes (at most ${DOC_IMAGE_MAX})`);
-      continue;
-    }
-    if (total + size > DOC_IMAGES_TOTAL) {
-      warnings.push(`image ${ref} skipped: images would exceed ${DOC_IMAGES_TOTAL} bytes in total`);
-      continue;
-    }
-    total += size;
-    images.push({ ref, name: basename(file), data: readFileSync(file) });
-  }
-  return { images, warnings };
-}
 
 /** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件（规则在 kernel/common/shareable.ts，群成员的 share_file 共用）。 */
-export { shareablePath };
+export { docImages, shareablePath };

@@ -1,8 +1,8 @@
 // 能分享出去的文件（pi 的 ao_share、群成员开发对话的 share_file 共用）：在某个根目录内（解析符号链接后再核对）、
 // 不超过 20 MB、不是密钥类文件。错误信息是英文（pi 扩展原样交给模型）。
 
-import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
 
 /** 分享文件的大小上限。 */
 export const SHAREABLE_MAX = 20 * 1024 * 1024;
@@ -26,4 +26,60 @@ export function shareablePath(cwd: string, path: string): string {
   if (!st.isFile()) throw new Error(`${rel} is not a regular file`);
   if (st.size > SHAREABLE_MAX) throw new Error(`${rel} is ${st.size} bytes; at most 20 MB can be shared`);
   return file;
+}
+
+const DOC_IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
+const DOC_IMAGE_MAX = 10 * 1024 * 1024;
+const DOC_IMAGES_MAX = 50;
+const DOC_IMAGES_TOTAL = 11 * 1024 * 1024;
+
+/**
+ * Markdown 里引用的本地图片（![alt](path)、<img src="path">；跳过 http/https/data 与代码块）：相对 Markdown 文件所在目录解析，
+ * 规则同 ao_share（工作目录内、解析符号链接后再核对、不是密钥类文件），只收 png/jpg/jpeg/gif/webp，每张 ≤ 10 MB、最多 50 张、合计有上限。
+ * ref 是 Markdown 里写的路径原文（飞书转换后按它对应图片块）；不合规的跳过并给出 warning。
+ */
+export function docImages(cwd: string, mdFile: string, markdown: string): { images: { ref: string; name: string; data: Buffer }[]; warnings: string[] } {
+  const body = markdown.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '').replace(/`[^`\n]*`/g, '');
+  const refs: string[] = [];
+  for (const m of body.matchAll(/!\[[^\]]*\]\(\s*(<[^>\n]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/g)) refs.push(m[1]!.replace(/^<|>$/g, ''));
+  for (const m of body.matchAll(/<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/gi)) refs.push((m[1] ?? m[2] ?? m[3])!);
+  const images: { ref: string; name: string; data: Buffer }[] = [];
+  const warnings: string[] = [];
+  let total = Buffer.byteLength(markdown);
+  for (const ref of [...new Set(refs)]) {
+    if (/^(https?:|data:|\/\/)/i.test(ref)) continue;
+    if (images.length >= DOC_IMAGES_MAX) {
+      warnings.push(`more than ${DOC_IMAGES_MAX} local images; ${ref} and later ones are not embedded`);
+      break;
+    }
+    let raw = ref.replace(/^file:\/\//i, '').replace(/[?#].*$/, '');
+    try {
+      raw = existsSync(resolve(dirname(mdFile), raw)) || isAbsolute(raw) && existsSync(raw) ? raw : decodeURI(raw);
+    } catch {
+      // 保留原文
+    }
+    let file: string;
+    try {
+      file = shareablePath(cwd, isAbsolute(raw) ? raw : resolve(dirname(mdFile), raw));
+    } catch (error) {
+      warnings.push(`image ${ref} skipped: ${error instanceof Error ? error.message : String(error)}`);
+      continue;
+    }
+    if (!DOC_IMAGE_EXT.test(file)) {
+      warnings.push(`image ${ref} skipped: only png, jpg, jpeg, gif and webp can be embedded`);
+      continue;
+    }
+    const size = statSync(file).size;
+    if (size > DOC_IMAGE_MAX) {
+      warnings.push(`image ${ref} skipped: ${size} bytes (at most ${DOC_IMAGE_MAX})`);
+      continue;
+    }
+    if (total + size > DOC_IMAGES_TOTAL) {
+      warnings.push(`image ${ref} skipped: images would exceed ${DOC_IMAGES_TOTAL} bytes in total`);
+      continue;
+    }
+    total += size;
+    images.push({ ref, name: basename(file), data: readFileSync(file) });
+  }
+  return { images, warnings };
 }
