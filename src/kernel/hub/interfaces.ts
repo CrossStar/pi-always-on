@@ -206,13 +206,23 @@ export interface NoticeExtra {
   /** 渠道里要回复到的消息（例如你在飞书话题群里自己开的话题的根消息）。 */
   replyTo?: string;
   /** 附件（例如超长回复的全文），渠道能发文件时作为文件随卡片发出。 */
-  attachment?: { name: string; text: string };
+  attachment?: Attachment;
+  /** 只发给主人本人（单聊），不发到任务的话题或绑定群；例如回复里“仅自己可见”的部分。 */
+  privateToOwner?: boolean;
   /** 这张卡回答了渠道里的哪些消息（渠道自己的消息 ID）：渠道据此把“处理中”标记换成“已完成”，或把进度卡更新成这张卡。 */
   answers?: string[];
   /** 折线图（例如训练曲线）：渠道能画图时放进卡片，否则忽略。 */
   charts?: CardChart[];
   /** 图片：发送时由 hub 读成字节（只读产出库，或任务项目文件夹内的本机文件），渠道能发图时随卡片发出。 */
   images?: NoticeImage[];
+}
+
+/** 附件：文字（text，例如超长回复的全文）或二进制文件（data，base64；例如 ao_share 分享的文件）。as：doc = 做成云文档，file = 文件；省略时按渠道配置。 */
+export interface Attachment {
+  name: string;
+  text: string;
+  data?: string;
+  as?: 'file' | 'doc';
 }
 
 /** 一张折线图：每条线是 [x, y] 点列（x 一般是步数）。渠道自行降采样。 */
@@ -281,7 +291,7 @@ export interface Card {
   /** 回复到渠道里的这条消息（话题里），而不是另发一条。 */
   replyTo?: string;
   /** 附件：渠道能发文件时随卡片发出（全文）。 */
-  attachment?: { name: string; text: string };
+  attachment?: Attachment;
   /** 这张卡回答的渠道消息（见 NoticeExtra.answers）。 */
   answers?: string[];
   /** 折线图（训练曲线等）；不支持的渠道忽略。 */
@@ -391,6 +401,8 @@ export interface Channel {
    * 群里记下的讨论（没有 @ 机器人的消息），从游标 cursor 上次推进处开始（“记下来”与群日报各用一个游标）。
    * root：只取这个话题里的；advance：取完把游标推进到最新。
    */
+  /** 任务的消息发到哪里、谁能看到：绑定了共享群时返回描述（pi 据此按“面向全群”写回复）；只有主人能看到时返回 undefined。 */
+  audience?(task: string): string | undefined;
   discussion?(chat: string, cursor: string, opts?: { root?: string; maxAgeMs?: number; advance?: boolean }): { name: string; text: string; at: number }[];
   start?(): Promise<void>;
   close?(): Promise<void>;

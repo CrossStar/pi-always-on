@@ -413,16 +413,26 @@ export class FeishuChannel implements Channel {
     return this.#call(() => this.api.sendMessage(type, id, msgType, content));
   }
 
+  /** 任务绑定了共享群时，描述谁能看到发给这个任务的回复（见 Channel.audience）。 */
+  audience(task: string): string | undefined {
+    if (this.store.get(`taskchat:${task}`) === undefined) return undefined;
+    const members = Object.keys(JSON.parse(this.store.get(`member:${task}`) ?? '{}') as Record<string, unknown>).length;
+    const everyone = this.store.get(`defaultrole:${task}`) !== undefined;
+    return `the shared Feishu project group (everyone in the group sees it${members > 0 ? `; ${members} members have roles` : ''}${everyone ? '; all members have a default role' : ''})`;
+  }
+
   /** 附件：上传成文件（longAs = doc 时先试云文档），发到卡片所在的地方（同一话题 / 群 / 单聊）。没有上传权限时发一张提示卡。 */
   async #sendAttachment(card: Card): Promise<void> {
     const a = card.attachment;
     if (a === undefined) return;
     const target = async (content: string, msgType: string): Promise<string> =>
       card.replyTo !== undefined ? this.#call(() => this.api.replyMessage(card.replyTo!, msgType, content, true)) : this.#deliver(card.taskKey, content, msgType);
-    if (this.config.longAs === 'doc' && (await this.#sendAsDoc(card, a, target))) return;
+    const asDoc = a.data === undefined && (a.as === 'doc' || (a.as === undefined && this.config.longAs === 'doc'));
+    if (asDoc && (await this.#sendAsDoc(card, a, target))) return;
     try {
       if (this.api.uploadFile === undefined) throw new Error('this API cannot upload files');
-      const key = await this.#call(() => this.api.uploadFile!(a.name, Buffer.from(a.text, 'utf8')));
+      const bytes = a.data === undefined ? Buffer.from(a.text, 'utf8') : Buffer.from(a.data, 'base64');
+      const key = await this.#call(() => this.api.uploadFile!(a.name, bytes));
       await target(JSON.stringify({ file_key: key }), 'file');
     } catch (error) {
       this.#log(`[feishu] attachment upload failed (grant "获取与上传图片或文件资源" im:resource): ${errText(error)}`);

@@ -78,6 +78,12 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
           : `    <message via="${esc(p['via'] ?? 'channel', 20)}">${esc(p['text'], 4_000)}</message>`,
       );
     }
+    // 回复会发到共享群：按面向全群的方式写；只给主人的内容放进“仅自己可见：”；不主动改动仓库
+    if (e.type === 'kernel.user.message' && typeof p['audience'] === 'string') {
+      body.push(
+        `    <reply-audience>${esc(p['audience'], 300)}</reply-audience>\n    <note>Your final reply to this message is posted to ${esc(p['audience'], 300)}, not only to the user. Write it for the group: no paths on this computer and no private repository links (they cannot open them — send files with ao_share, as="doc" for Markdown); no remarks about individual members, internal decisions or anything private. Put anything meant only for the user in a last section that starts with a line "仅自己可见：" — it is removed from the group reply and sent to the user privately. Do not create, modify, commit or push files unless this message explicitly asks for it; if unsure, ask the user in the 仅自己可见 section and stop.</note>`,
+      );
+    }
     // 随消息发来的图片、文件：已保存在 hub 所在机器上（图片另外作为图片内容附在这条消息里）
     if (e.type === 'kernel.user.message' && Array.isArray(p['media'])) {
       for (const m of (p['media'] as { kind?: unknown; name?: unknown; mime?: unknown; size?: unknown; path?: unknown; fromDiscussion?: unknown }[]).slice(0, 12)) {

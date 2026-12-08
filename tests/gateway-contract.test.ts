@@ -815,6 +815,9 @@ test('questions: an agent question opened by a session, answered on a channel, d
   assert.deepEqual(await ui.call('session.reply', { text: '回复' }), { ok: true });
   assert.deepEqual(await ui.call('session.progress', { text: '运行 ls', messages: ['om_unknown'] }), { ok: false });
   await ui.callError('media.read', { id: 'md_unknown' }, /unknown media/);
+  const shared = (await ui.call('session.share', { name: 'a.md', data: Buffer.from('# a').toString('base64') })) as { ok: boolean; place: string };
+  assert.equal(shared.ok, true);
+  await ui.callError('session.share', { name: '', data: '' }, /name and data are required/);
   ui.close();
 });
 

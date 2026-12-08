@@ -1,9 +1,9 @@
 // pi 扩展：ao_* 工具、/ao 命令、事件投递、状态栏与小部件（design.md §11.3、§18）。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, hostname, userInfo } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
@@ -549,6 +549,28 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   });
 
   pi.registerTool({
+    name: 'ao_share',
+    label: 'ao share',
+    description:
+      "Send a file from this project to the user's Feishu: the task topic, or the shared project group if the task is bound to one (everyone there sees it). Use it whenever people in Feishu should read a file — they cannot open paths on this computer or private repository links. as=\"doc\" turns a Markdown/text file into a Feishu cloud doc (readable and commentable on phones); default sends the file itself. Only files inside the session's working directory, at most 20 MB; secrets (.env, keys, .ssh, credentials) are refused.",
+    promptSnippet: 'Share a project file to Feishu (task topic or the shared project group)',
+    parameters: Type.Object({
+      path: Type.String({ description: 'File path, relative to the working directory or absolute inside it' }),
+      as: Type.Optional(lit(['file', 'doc'])),
+      caption: Type.Optional(Type.String({ description: 'One or two sentences shown with the file' })),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const p = params as { path: string; as?: 'file' | 'doc'; caption?: string };
+      const c = need();
+      const file = shareablePath(ctx.cwd, p.path);
+      if (p.as === 'doc' && !/\.(md|markdown|txt)$/i.test(file)) throw new Error('as="doc" is only for Markdown or text files');
+      const data = readFileSync(file).toString('base64');
+      const r = await c.call<{ ok: boolean; place: string }>('session.share', { name: basename(file), data, ...(p.as === undefined ? {} : { as: p.as }), ...(p.caption === undefined ? {} : { caption: p.caption }) });
+      return text(`Shared ${relative(ctx.cwd, file)} to ${r.place}${p.as === 'doc' ? ' as a cloud doc' : ''}.`);
+    },
+  });
+
+  pi.registerTool({
     name: 'ao_timer',
     label: 'ao timer',
     description:
@@ -956,4 +978,22 @@ export function formatSettings(st: Record<string, unknown>): string {
     `自动离开  ${idle === 0 ? '关闭（只有 /ao away 才算离开）' : `${idle} 分钟没有输入`}`,
     '修改：/ao notify critical|important|all · /ao notify --present on|off · /ao idle <分钟>',
   ].join('\n');
+}
+
+/** ao_share 能分享的文件：工作目录内（解析符号链接后再核对）、不超过 20 MB、不是密钥类文件。 */
+export function shareablePath(cwd: string, path: string): string {
+  const root = realpathSync(cwd);
+  let file: string;
+  try {
+    file = realpathSync(isAbsolute(path) ? path : resolve(cwd, path));
+  } catch {
+    throw new Error(`no such file: ${path}`);
+  }
+  const rel = relative(root, file);
+  if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) throw new Error(`only files inside the working directory (${root}) can be shared`);
+  if (/(^|[\\/])(\.env[^\\/]*|\.ssh|\.git|\.aws|\.gnupg|\.npmrc|\.netrc|\.pypirc|secrets?\.[^\\/]*|credentials?[^\\/]*|id_(rsa|ed25519|ecdsa|dsa)[^\\/]*|[^\\/]*\.(pem|key|p12|pfx))([\\/]|$)/i.test(rel)) throw new Error(`refusing to share ${rel}: it looks like a secret or private config`);
+  const st = statSync(file);
+  if (!st.isFile()) throw new Error(`${rel} is not a regular file`);
+  if (st.size > 20 * 1024 * 1024) throw new Error(`${rel} is ${st.size} bytes; at most 20 MB can be shared`);
+  return file;
 }

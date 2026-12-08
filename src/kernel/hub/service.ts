@@ -37,7 +37,7 @@ import { PlatformTools, type PlatformConfig } from './platform.ts';
 import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
-import type { NoticeImage } from './interfaces.ts';
+import type { Attachment, NoticeImage } from './interfaces.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -1034,6 +1034,7 @@ export class HubService implements WorkspaceHub {
     if (m.details !== undefined) extra.details = m.details;
     if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
     if (m.attachment !== undefined) extra.attachment = m.attachment;
+    if (m.privateToOwner === true) extra.privateToOwner = true;
     if (m.answers !== undefined && m.answers.length > 0) extra.answers = m.answers;
     if (m.charts !== undefined && m.charts.length > 0) extra.charts = m.charts;
     if (m.images !== undefined && m.images.length > 0) extra.images = m.images;
@@ -1196,7 +1197,7 @@ export class HubService implements WorkspaceHub {
       const images = this.#resolveImages(m.extra.images, m.owner);
       if (images.length > 0) card.images = images;
     }
-    if (isTaskId(m.owner)) card.taskKey = m.owner;
+    if (isTaskId(m.owner) && m.extra?.privateToOwner !== true) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     if (m.dedupeKey.startsWith('question:')) {
       const q = this.questions.get(m.dedupeKey.slice('question:'.length));
@@ -2268,7 +2269,7 @@ export class HubService implements WorkspaceHub {
         return;
       }
       ch.bindChat(tid, context.chat);
-      this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员可以 @我 问：状态、日志；其他话会转告任务的主人。审批和提问只有主人能处理。主人发“@我 解绑”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
+      this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员默认只能查看（@我 状态、日志）；主人用“@我 授权 @某人 协作 / 问答 / 开发 / 完全”给更多权限，“@我 成员”查看。只有 @我 的消息会被处理；开通相应权限后我会记下群里的讨论，@我 时一起带上。主人发“@我 解绑”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
       return;
     }
     // 主人在绑定群里管理协作者：授权 @张三 [协作|查看] [N天]；取消授权 @张三；成员
@@ -2483,6 +2484,16 @@ export class HubService implements WorkspaceHub {
    * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
    * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
    */
+  /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
+  #audience(task: string | undefined): { audience?: string } {
+    if (task === undefined) return {};
+    for (const c of this.#channels) {
+      const a = c.audience?.(task);
+      if (a !== undefined) return { audience: a };
+    }
+    return {};
+  }
+
   async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string, answers?: string[]) => void, from?: string, history?: MessageContext['history'], inbound: Inbound = {}): Promise<void> {
     const answers = inbound.messageId === undefined ? undefined : [inbound.messageId];
     const ack = (): void => {
@@ -2500,7 +2511,7 @@ export class HubService implements WorkspaceHub {
           this.#replyTargets.set(inbound.messageId, { owner: task, channel: inbound.channel.name });
           if (this.#replyTargets.size > 500) this.#replyTargets.delete(this.#replyTargets.keys().next().value as string);
         }
-        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }), ...extra }, owner: task, user });
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }), ...extra, ...this.#audience(task) }, owner: task, user });
         // 不发“已送到”的确认卡：只加表情；这一轮结束后 pi 会把回复直接发回来（session.reply）
         ack();
         return;
@@ -2957,8 +2968,36 @@ export class HubService implements WorkspaceHub {
       // 这一轮回答的渠道消息：渠道把它们的表情换成“完成”，有进度卡时把它更新成回复
       const answers = this.#answering(q.messages, owner).map((m) => m.id);
       for (const a of answers) this.#replyTargets.delete(a);
-      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', ...longText(text, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
+      // “仅自己可见：”之后的部分：任务绑定了共享群时单独发给主人（单聊），群里只发前面的部分
+      const split = splitPrivate(text);
+      const shared = isTaskId(owner) && this.#audience(owner).audience !== undefined;
+      const title = q.aborted === true ? 'pi：已中断' : 'pi 的回复';
+      if (shared && split.private !== undefined) {
+        const pub = split.public.length > 0 ? split.public : '（已回复，详细内容单独发给了任务主人）';
+        this.notify({ severity: 'info', title, ...longText(pub, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
+        this.notify({ severity: 'info', title: 'pi（仅你可见）', ...longText(split.private, 'pi-仅自己可见'), dedupeKey: `answer:pi-private:${Date.now()}:${Math.random()}`, owner, privateToOwner: true });
+        return { ok: true, private: true };
+      }
+      this.notify({ severity: 'info', title, ...longText(split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
       return { ok: true };
+    });
+    // pi 分享文件（ao_share）：发到这个任务的话题或绑定群；文字文件可以做成云文档。路径限制在扩展里（会话的项目目录内）
+    h.set('session.share', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const q = (p ?? {}) as { name?: unknown; data?: unknown; as?: unknown; caption?: unknown };
+      const name = String(q.name ?? '').split(/[\\/]/).pop()?.trim() ?? '';
+      const data = typeof q.data === 'string' ? q.data : '';
+      if (name.length === 0 || data.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'name and data are required');
+      const size = Math.floor((data.length * 3) / 4);
+      if (size > SHARE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `file is about ${size} bytes; at most ${SHARE_MAX} can be shared`);
+      const owner = this.ownerFor(id);
+      if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel (Feishu) is configured; nothing to share to');
+      const asDoc = q.as === 'doc';
+      const attachment: Attachment = asDoc ? { name, text: Buffer.from(data, 'base64').toString('utf8'), as: 'doc' } : { name, text: '', data, as: 'file' };
+      const caption = typeof q.caption === 'string' ? q.caption.trim().slice(0, 2_000) : '';
+      this.notify({ severity: 'info', title: `pi 分享了${asDoc ? '文档' : '文件'}：${name}`, body: caption, dedupeKey: `answer:share:${Date.now()}:${Math.random()}`, owner, attachment });
+      const aud = isTaskId(owner) ? this.#audience(owner).audience : undefined;
+      return { ok: true, place: aud ?? "the user's own Feishu chat / task topic" };
     });
     // pi 正在处理渠道消息时的最新一步（扩展按工具调用上报，至少隔 3 秒）：渠道配置了进度卡时显示
     h.set('session.progress', (p, { peer }) => {
@@ -4125,4 +4164,15 @@ function reportExtra(r: NoticeContent, prefix: string): NoticeExtra {
     out.attachment = { name: `${prefix}-${stamp}.md`, text: r.body };
   }
   return out;
+}
+
+/** ao_share 一次最多分享多少字节。 */
+const SHARE_MAX = 20 * 1024 * 1024;
+
+/** 回复里“仅自己可见：”开头的那一行起，到结尾，是只给主人看的部分。 */
+export function splitPrivate(text: string): { public: string; private?: string } {
+  const m = /^[ \t>*_#-]*仅自己可见[ \t*_]*[：:][ \t*_]*/m.exec(text);
+  if (m === null) return { public: text };
+  const priv = text.slice(m.index + m[0].length).trim();
+  return { public: text.slice(0, m.index).trim(), ...(priv.length === 0 ? {} : { private: priv }) };
 }

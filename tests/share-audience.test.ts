@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { shareablePath } from '../src/adapter/pi/extension.ts';
+import { renderEventBatch } from '../src/adapter/pi/format.ts';
+import { FeishuChannel } from '../src/kernel/channels/feishu/channel.ts';
+import { HubService, splitPrivate } from '../src/kernel/hub/service.ts';
+import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
+
+function fakePeer(): { peer: RpcPeer } {
+  const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+  return { peer };
+}
+
+test('splitPrivate: everything from a "仅自己可见：" line on is private', () => {
+  assert.deepEqual(splitPrivate('结论 A'), { public: '结论 A' });
+  assert.deepEqual(splitPrivate('结论 A\n\n**仅自己可见：**\n用户709105 要会议纪要，我没给'), { public: '结论 A', private: '用户709105 要会议纪要，我没给' });
+  assert.deepEqual(splitPrivate('## 仅自己可见:\n- 主推哪种用法？'), { public: '', private: '- 主推哪种用法？' });
+  assert.deepEqual(splitPrivate('提到“仅自己可见：”这种写法时不在行首'), { public: '提到“仅自己可见：”这种写法时不在行首' });
+});
+
+test('shareablePath: inside the working directory only, no secrets, no symlink escape', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ao-share-'));
+  const proj = join(root, 'proj');
+  mkdirSync(join(proj, 'design'), { recursive: true });
+  writeFileSync(join(proj, 'design', 'summary.md'), '# 总结');
+  writeFileSync(join(proj, '.env'), 'KEY=1');
+  writeFileSync(join(proj, 'server.pem'), 'x');
+  writeFileSync(join(root, 'outside.txt'), 'x');
+  symlinkSync(join(root, 'outside.txt'), join(proj, 'link.txt'));
+  assert.equal(shareablePath(proj, 'design/summary.md'), join(proj, 'design', 'summary.md'));
+  assert.throws(() => shareablePath(proj, '../outside.txt'), /inside the working directory/);
+  assert.throws(() => shareablePath(proj, 'link.txt'), /inside the working directory/);
+  assert.throws(() => shareablePath(proj, '.env'), /secret/);
+  assert.throws(() => shareablePath(proj, 'server.pem'), /secret/);
+  assert.throws(() => shareablePath(proj, 'nope.md'), /no such file/);
+  assert.throws(() => shareablePath(proj, 'design'), /not a regular file/);
+});
+
+test('shared group: pi is told the audience; 仅自己可见 goes to the owner privately; ao_share posts the file to the group', async () => {
+  const calls: { op: string; to?: string; type?: string; content: string }[] = [];
+  let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
+  const api = {
+    sendMessage: async (_t: string, to: string, msgType: string, content: string) => (calls.push({ op: 'send', to, type: msgType, content }), `om_${calls.length}`),
+    replyMessage: async (_id: string, msgType: string, content: string) => (calls.push({ op: 'reply', type: msgType, content }), `om_${calls.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+    botOpenId: async () => 'ou_bot',
+    uploadFile: async (name: string, data: Buffer) => (calls.push({ op: 'upload', content: `${name}:${data.toString('utf8')}` }), 'file_k'),
+  };
+  const ME = 'ou_owner';
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-aud-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '共享', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    const say = (text: string) => handlers!.onMessage({ senderOpenId: ME, messageId: `m${Math.random()}`, chatId: 'oc_team', chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, mentionedIds: ['ou_bot'], senderType: 'user', mentions: [] });
+    await say('绑定 共享');
+    await say('写一份阶段说明');
+    const ev = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
+    assert.match(String(ev.payload['audience']), /shared Feishu project group/);
+    const rendered = renderEventBatch('b', [ev]);
+    assert.match(rendered, /<reply-audience>/);
+    assert.match(rendered, /仅自己可见/);
+    assert.match(rendered, /ao_share/);
+    await hub.tick(Date.now());
+    calls.length = 0;
+    const r = (await h.get('session.reply')!({ text: '总结：A、B。\n\n仅自己可见：\n用户709105 要会议纪要，我没给。' }, { peer: pi.peer })) as { private?: boolean };
+    assert.equal(r.private, true);
+    await hub.tick(Date.now());
+    const sends = calls.filter((c) => c.op === 'send');
+    const group = sends.find((c) => c.to === 'oc_team')!;
+    const priv = sends.find((c) => c.to === ME)!;
+    assert.ok(group.content.includes('总结：A、B。') && !group.content.includes('709105'), 'group gets only the public part');
+    assert.ok(priv.content.includes('709105') && priv.content.includes('仅你可见'), 'owner gets the private part in the single chat');
+    // ao_share：文件发到群里
+    calls.length = 0;
+    const s = (await h.get('session.share')!({ name: 'summary.md', data: Buffer.from('# 总结').toString('base64'), caption: '阶段总结' }, { peer: pi.peer })) as { place: string };
+    assert.match(s.place, /shared Feishu project group/);
+    await hub.tick(Date.now());
+    assert.deepEqual(calls.map((c) => `${c.op}:${c.to ?? ''}:${c.type ?? ''}`), ['send:oc_team:interactive', 'upload::', 'send:oc_team:file']);
+    assert.equal(calls[1]!.content, 'summary.md:# 总结');
+    // 没有绑定群的任务：不分割，整段发到任务话题
+    const t2 = (await h.get('tasks.create')!({ title: '私人', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    void t2;
+    calls.length = 0;
+    const r2 = (await h.get('session.reply')!({ text: '结论\n仅自己可见：细节' }, { peer: pi.peer })) as { private?: boolean };
+    assert.equal(r2.private, undefined);
+    await hub.tick(Date.now());
+    assert.equal(calls.filter((c) => c.op !== 'upload').length, 1);
+    assert.ok(calls[0]!.content.includes('细节'));
+  } finally {
+    await hub.close();
+  }
+});

@@ -883,8 +883,9 @@ export const METHODS = {
     Type.Object({ ok: Bool }),
   ),
   // 通知层级、在场时是否推送、闲置多久算离开（/ao notify、/ao idle）；set 写回 config.json 并立即生效
-  'session.reply': m(Type.Object({ text: Str, aborted: Opt(Bool), messages: Opt(StrList) }), Type.Object({ ok: Bool }), '把 agent 对飞书消息的回复发回飞书（这个会话的任务话题或绑定群）；messages 是这一轮回答的飞书消息 ID（换“完成”表情、替换进度卡）'),
+  'session.reply': m(Type.Object({ text: Str, aborted: Opt(Bool), messages: Opt(StrList) }), Type.Object({ ok: Bool, private: Opt(Bool) }), '把 agent 对飞书消息的回复发回飞书（这个会话的任务话题或绑定群）；messages 是这一轮回答的飞书消息 ID（换“完成”表情、替换进度卡）'),
   'session.progress': m(Type.Object({ text: Str, messages: Opt(StrList) }), Type.Object({ ok: Bool }), 'pi 处理飞书消息时的最新一步（渠道配置了进度卡时显示）'),
+  'session.share': m(Type.Object({ name: Str, data: Str, as: Opt(Type.Union([Type.Literal('file'), Type.Literal('doc')])), caption: Opt(Str) }), Type.Object({ ok: Bool, place: Str }), 'pi 分享文件（ao_share）：发到这个会话任务的话题或绑定群；as=doc 时做成飞书云文档（文字文件）；最大 20 MB'),
   'media.read': m(Type.Object({ id: Str }), Type.Object({ data: Str, mime: Str, size: Int }), '读取飞书发来的图片 / 文件（base64，只限本会话任务的，最大 8 MB）'),
   'settings.get': m(Empty, Type.Object({ notifyLevel: Str, notifyWhenPresent: Bool, idleAwayMinutes: Int })),
   'settings.set': m(
