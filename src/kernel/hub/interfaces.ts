@@ -423,7 +423,7 @@ export interface Channel {
   /** 收到的消息已交给 pi 或 agent：加“处理中”标记（飞书：表情回复）。回答发出时（Card.answers）换成“已完成”。 */
   acknowledge?(messageId: string): Promise<void>;
   /** pi 正在处理这条消息时的最新一步（渠道配置了进度卡时显示，否则忽略）。 */
-  progress?(messageId: string, text: string): Promise<void>;
+  progress?(messageId: string, text: string, opts?: { force?: boolean; title?: string }): Promise<void>;
   /** 驱动这个任务的 pi 会话里子 agent 的状态（一张原地更新的卡片；渠道不支持时忽略）。 */
   subagents?(task: string, items: readonly SubagentItem[]): Promise<void>;
   /**

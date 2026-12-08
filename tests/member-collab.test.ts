@@ -405,3 +405,47 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   await flush();
   assert.equal(sent.filter((s) => s.to === 'oc_team' && titleOf(s).includes('成员动态')).length, 0);
 });
+
+test('member progress card: a dev member request shows a live card in the group (steps, latest action) that turns into the answer', { skip: SKIP }, async () => {
+  const { hub, sent, msg, flush, call } = await setupHub();
+  const repo = gitRepo();
+  const t = await call<{ id: string }>('tasks.create', { title: '进度', project: repo });
+  let release: (() => void) | undefined;
+  hub.agent = {
+    status: () => ({}),
+    ask: async (_owner, _q, opts) => {
+      const mw = hub.memberWorkspaces.list(t.id).find((w) => w.id === opts?.member?.workspace.id)!;
+      hub.memberToolUsed(mw, { kind: 'tool', tool: 'read', summary: 'design/INTRODUCTION.md', status: 'ok' });
+      await new Promise((r) => setTimeout(r, 3_200)); // 渠道每 3 秒最多更新一次
+      hub.memberToolUsed(mw, { kind: 'tool', tool: 'edit', summary: 'design/INTRODUCTION.md', status: 'ok' });
+      await new Promise<void>((r) => (release = r));
+      return '改好了：场景四、五已按意见调整。';
+    },
+  };
+  await msg('ou_owner', '绑定 进度', 'oc_team');
+  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await flush();
+  sent.length = 0;
+  const pending = msg('ou_dev', '把场景四和五的亮点放进过程里', 'oc_team');
+  // 进度卡：标题带成员名字，正文有请求、第几步、最近在做什么
+  let card: Sent | undefined;
+  for (let i = 0; i < 100 && card === undefined; i++) {
+    card = sent.find((s) => s.to !== 'patch' && titleOf(s).includes('Alice 的请求：处理中'));
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(card !== undefined, sent.map((s) => titleOf(s)).join(' | '));
+  let latest: Sent | undefined;
+  for (let i = 0; i < 300; i++) {
+    latest = sent.filter((s) => s.to === 'patch' && s.id === card!.id).at(-1);
+    if (latest !== undefined && latest.content.includes('修改 design/INTRODUCTION.md')) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.match(latest?.content ?? card.content, /「把场景四和五的亮点放进过程里」[\s\S]*第 2 步[\s\S]*最近：修改 design\/INTRODUCTION\.md/);
+  release!();
+  await pending;
+  await flush();
+  // 回答把进度卡原地替换（不另发一条）
+  const answer = await lastPatch(sent.filter((s) => s.content.includes('改好了')), card.id);
+  assert.ok(answer !== undefined && titleOf(answer).includes('回答'), 'the progress card became the answer');
+  assert.equal(sent.filter((s) => s.to !== 'patch' && s.content.includes('改好了')).length, 0);
+});

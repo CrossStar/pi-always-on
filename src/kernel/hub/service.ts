@@ -2718,7 +2718,13 @@ export class HubService implements WorkspaceHub {
       ack();
       try {
         const shared = this.memberControls.contextFor(task, user);
-        const answer = await this.agent.ask(task, `${shared === '' ? '' : `${shared}\n`}${withInbound(withDiscussion(t, context.history), inbound, 'qa')}`, { guest: name, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
+        const stopProgress = this.#startMemberProgress(`guest:${task}:${user}`, inbound, name, t);
+        let answer: string;
+        try {
+          answer = await this.agent.ask(task, `${shared === '' ? '' : `${shared}\n`}${withInbound(withDiscussion(t, context.history), inbound, 'qa')}`, { guest: name, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
+        } finally {
+          stopProgress();
+        }
         reply('回答', answer, 'answer', answers);
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
@@ -2749,7 +2755,13 @@ export class HubService implements WorkspaceHub {
         const shared = this.memberControls.contextFor(task, user);
         // 他名下未完成的分工（带编号，做完可以说“完成 N”）跟在问题后面（member-collab.ts）
         const q = [shared, sync.agentNote, this.memberCollab.withAssignments(task, user, withInbound(withDiscussion(t, context.history), copied, 'dev'))].filter((x) => x !== '').join('\n');
-        const answer = await this.agent.ask(task, q, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } }, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
+        const stopProgress = this.#startMemberProgress(mw.id, inbound, name, t);
+        let answer: string;
+        try {
+          answer = await this.agent.ask(task, q, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } }, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
+        } finally {
+          stopProgress();
+        }
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
         reply('回答', `${[sync.replyNote, committed].filter((x) => x !== '').map((x) => `${x}\n\n`).join('')}${answer}`, 'answer', answers);
         this.memberCollab.requestDone(mw, t);
@@ -2810,6 +2822,41 @@ export class HubService implements WorkspaceHub {
   /** 成员 agent 的工具调用与沙箱出站请求（WorkspaceTools 调用）：记审计、计入用量。 */
   memberToolUsed(mw: MemberWorkspace, e: { kind: 'tool' | 'egress' | 'scope'; tool: string; summary: string; status: string }): void {
     this.memberControls.toolUsed(mw, e);
+    // 群里的进度卡：这一步做了什么
+    const p = this.#memberProgress.get(mw.id);
+    const step = memberStepText(e);
+    if (p !== undefined && step !== undefined) {
+      p.steps += 1;
+      p.last = step;
+      this.#pushMemberProgress(p);
+    }
+  }
+
+  /**
+   * 群成员的请求正在由后台 agent 处理：在群里显示一张进度卡（已用时间、第几步、最近在做什么），每 30 秒或有新动作时更新；
+   * 回答发出时这张卡直接变成回答（answers）。key：开发成员为工作区 ID，问答成员为 guest:<任务>:<成员>。
+   */
+  readonly #memberProgress = new Map<string, { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout }>();
+
+  #startMemberProgress(key: string, inbound: Inbound, name: string, request: string): () => void {
+    const channel = inbound.channel;
+    if (channel?.progress === undefined || inbound.messageId === undefined) return () => undefined;
+    const p = { key, channel, messageId: inbound.messageId, name, request: request.replace(/\s+/g, ' ').trim().slice(0, 60), startedAt: Date.now(), steps: 0 } as { key: string; channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string; timer?: NodeJS.Timeout };
+    this.#memberProgress.set(key, p);
+    this.#pushMemberProgress(p);
+    p.timer = setInterval(() => this.#pushMemberProgress(p), 30_000);
+    p.timer.unref?.();
+    return () => {
+      if (p.timer !== undefined) clearInterval(p.timer);
+      if (this.#memberProgress.get(key) === p) this.#memberProgress.delete(key);
+    };
+  }
+
+  #pushMemberProgress(p: { channel: Channel; messageId: string; name: string; request: string; startedAt: number; steps: number; last?: string }): void {
+    const secs = Math.round((Date.now() - p.startedAt) / 1000);
+    const took = secs < 60 ? `${secs} 秒` : `${Math.floor(secs / 60)} 分 ${secs % 60} 秒`;
+    const lines = [`「${p.request}」`, `已用 ${took}${p.steps > 0 ? ` · 第 ${p.steps} 步` : ''}`, p.last === undefined ? '正在思考…' : `最近：${p.last}`];
+    void p.channel.progress?.(p.messageId, lines.join('\n'), { force: true, title: `${p.name} 的请求：处理中…` }).catch(() => undefined);
   }
 
   /** 群成员开发对话的 share_file（agent.wsShare）：只认成员工作区 ID。 */
@@ -4425,3 +4472,34 @@ export function splitPrivate(text: string): { public: string; private?: string }
 
 /** 子 agent 状态板运行中时多久重画一次。 */
 const SUBAGENT_REFRESH_MS = 30_000;
+
+/** 成员 agent 的一次工具调用 → 进度卡上的一句话；不值得显示的（命令结束、范围记录）返回 undefined。 */
+export function memberStepText(e: { kind: string; tool: string; summary: string; status: string }): string | undefined {
+  const what = e.summary.replace(/\s+/g, ' ').trim().slice(0, 80);
+  if (e.kind === 'egress') return `下载依赖：${what.split(' ')[0]}`;
+  if (e.kind !== 'tool') return undefined;
+  switch (e.tool) {
+    case 'read':
+      return `查看 ${what}`;
+    case 'write':
+      return `写入 ${what}`;
+    case 'edit':
+      return `修改 ${what}`;
+    case 'mkdir':
+      return `新建文件夹 ${what}`;
+    case 'grep':
+    case 'search':
+      return `搜索 ${what}`;
+    case 'glob':
+    case 'find':
+    case 'list':
+    case 'ls':
+      return `浏览 ${what}`;
+    case 'bash':
+      return `运行命令：${what}`;
+    case 'bash-exit':
+      return undefined;
+    default:
+      return `${e.tool} ${what}`;
+  }
+}

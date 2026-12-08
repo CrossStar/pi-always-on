@@ -251,7 +251,7 @@ async function setupHub(shells: AgentShells): Promise<{ hub: HubService; out: st
   const api = {
     sendMessage: async (_t: string, _to: string, _m: string, content: string) => (out.push(content), `om_${out.length}`),
     replyMessage: async (_m: string, _t: string, content: string) => (out.push(content), `om_${out.length}`),
-    patchMessage: async () => undefined,
+    patchMessage: async (_id: string, content: string) => void out.push(content),
     urgentApp: async () => undefined,
     uploadFile: async () => 'file_key',
     startWs: async (h: typeof handlers) => void (handlers = h),

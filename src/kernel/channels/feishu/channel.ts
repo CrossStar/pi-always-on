@@ -927,14 +927,15 @@ export class FeishuChannel implements Channel {
 
   readonly #boards = new Map<string, { pending: readonly SubagentItem[] | undefined; busy: boolean; at: number }>();
 
-  async progress(messageId: string, text: string): Promise<void> {
-    if (this.config.progress !== 'card') return;
+  async progress(messageId: string, text: string, opts: { force?: boolean; title?: string } = {}): Promise<void> {
+    // 主人的 pi：配置了进度卡才显示；群成员的后台 agent：总是显示（force）
+    if (this.config.progress !== 'card' && opts.force !== true) return;
     const place = this.#incoming.get(messageId);
     if (place === undefined) return;
     const now = this.#now();
     const cur = this.#progress.get(messageId);
     if (cur !== undefined && (cur.sending !== undefined || now - cur.at < PROGRESS_INTERVAL_MS)) return;
-    const card: Card = { severity: 'info', kind: 'progress', title: 'pi 处理中…', body: text.replace(/\s+/g, ' ').trim().slice(0, 300) || '…', ...(place.task === undefined ? {} : { taskKey: place.task }) };
+    const card: Card = { severity: 'info', kind: 'progress', title: opts.title ?? 'pi 处理中…', body: text.trim().slice(0, 600) || '…', ...(place.task === undefined ? {} : { taskKey: place.task }) };
     const entry = cur ?? { at: now };
     entry.at = now;
     this.#progress.set(messageId, entry);

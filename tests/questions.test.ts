@@ -318,7 +318,7 @@ test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wa
   const api = {
     sendMessage: async (_t: string, _to: string, _m: string, content: string) => (out.push(content), `om_${out.length}`),
     replyMessage: async (_m: string, _t: string, content: string) => (out.push(content), `om_${out.length}`),
-    patchMessage: async () => undefined,
+    patchMessage: async (_id: string, content: string) => void out.push(content),
     urgentApp: async () => undefined,
     startWs: async (h: typeof handlers) => void (handlers = h),
     close: async () => undefined,
