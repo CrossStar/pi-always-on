@@ -1,7 +1,8 @@
 // 飞书卡片 JSON 2.0（design.md §14.4、§14.7）。纯函数，不做 IO。
 // 统一 schema 2.0 + update_multi（共享卡片，才能原地更新）；每张卡最多 200 个组件、请求体不超过 30KB。
 
-import type { Card, CardKind } from '../../hub/interfaces.ts';
+import type { Card, CardChart, CardKind } from '../../hub/interfaces.ts';
+import { downsample, roundSig } from '../../common/series.ts';
 
 export const MAX_ELEMENTS = 200;
 /** 正文最多显示的行数；超出部分提示到 pi 查看。 */
@@ -250,6 +251,73 @@ export interface BuildOptions {
   token?: string;
   /** 卡片已被新卡接替（13 天更新上限）。 */
   migrated?: boolean;
+  /** 已上传的图片（im.v1.image.create 的 image_key），按顺序放在正文之后。 */
+  imageKeys?: string[];
+}
+
+/** 每张卡最多的图表数（飞书建议 ≤ 5）与所有图表点数的总预算（请求体 ≤ 30KB）。 */
+export const MAX_CHARTS = 3;
+export const CHART_POINT_BUDGET = 400;
+/** 单张图最多的点数。 */
+export const MAX_CHART_POINTS = 200;
+
+/**
+ * 折线图（卡片 JSON 2.0 的 chart 组件，VChart 定义）：多条线用 seriesField 区分。
+ * 每张图先分到 perChart 个点，再均分给各条线降采样。
+ */
+export function chartElement(chart: CardChart, perChart = MAX_CHART_POINTS): Record<string, unknown> | undefined {
+  const series = chart.series.filter((s) => s.points.some(([x, y]) => Number.isFinite(x) && Number.isFinite(y))).slice(0, 6);
+  if (series.length === 0) return undefined;
+  const each = Math.max(4, Math.floor(Math.min(perChart, MAX_CHART_POINTS) / series.length));
+  const values: { x: number; y: number; s: string }[] = [];
+  for (const s of series) {
+    const pts = s.points.filter(([x, y]) => Number.isFinite(x) && Number.isFinite(y));
+    for (const [x, y] of downsample(pts, each)) values.push({ x: roundSig(x, 6), y: roundSig(y), s: s.name.slice(0, 40) });
+  }
+  return {
+    tag: 'chart',
+    aspect_ratio: '2:1',
+    chart_spec: {
+      type: 'line',
+      title: { text: chart.title.slice(0, 60) },
+      data: { values },
+      xField: 'x',
+      yField: 'y',
+      seriesField: 's',
+      point: { visible: false },
+      axes: [
+        { orient: 'bottom', type: 'linear', ...(chart.xLabel === undefined ? {} : { title: { visible: true, text: chart.xLabel.slice(0, 20) } }) },
+        { orient: 'left', type: 'linear', zero: false },
+      ],
+      legends: { visible: series.length > 1, orient: 'bottom' },
+    },
+  };
+}
+
+function chartElements(charts: readonly CardChart[] | undefined): Record<string, unknown>[] {
+  if (charts === undefined || charts.length === 0) return [];
+  const list = charts.slice(0, MAX_CHARTS);
+  const per = Math.floor(CHART_POINT_BUDGET / list.length);
+  return list.map((c) => chartElement(c, per)).filter((e): e is Record<string, unknown> => e !== undefined);
+}
+
+function imageElement(key: string, alt: string): Record<string, unknown> {
+  return { tag: 'img', img_key: key, alt: { tag: 'plain_text', content: alt.slice(0, 60) }, preview: true, scale_type: 'fit_horizontal' };
+}
+
+/** 带一个链接按钮的小卡片（例如“完整内容在云文档里”）。 */
+export function linkCard(title: string, body: string, label: string, url: string): FeishuCardJson {
+  return {
+    schema: '2.0',
+    config: { update_multi: true, summary: { content: title.slice(0, 100) } },
+    header: { title: { tag: 'plain_text', content: title.slice(0, 200) }, template: 'blue' },
+    body: {
+      elements: [
+        md(escapeMd(body)),
+        { tag: 'button', text: { tag: 'plain_text', content: label }, type: 'primary', width: 'default', behaviors: [{ type: 'open_url', default_url: url }] },
+      ],
+    },
+  };
 }
 
 /** 按钮是否应出现：只有运维审批、且仍待处理、且有按钮定义。 */
@@ -270,6 +338,8 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
     return finish(card, elements);
   }
   if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
+  elements.push(...chartElements(card.charts));
+  (opts.imageKeys ?? []).forEach((k, i) => elements.push(imageElement(k, card.images?.[i]?.name ?? '图片')));
   if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text));
   if (kind === 'research-approval') elements.push(md('研究类决定只能在 pi 终端中批准，飞书仅作通知。'));
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));

@@ -62,7 +62,19 @@ export interface FeishuHandlers {
   /** 必须在 3 秒内返回。 */
   onCardAction(evt: CardActionEvent): Promise<CardActionResponse>;
   onMessage(evt: MessageEvent): Promise<void>;
+  /** 机器人自定义菜单 `application.bot.menu_v6`。 */
+  onMenu?(evt: MenuEvent): Promise<void>;
 }
+
+/** 机器人自定义菜单被点击（已规范化）。 */
+export interface MenuEvent {
+  operatorOpenId: string;
+  /** 开发者后台里给菜单项填的 event_key。 */
+  eventKey: string;
+}
+
+/** 云文档协作者：用户（open_id）或群（chat_id）。 */
+export type DocMemberType = 'openid' | 'openchat';
 
 export interface FeishuApi {
   /** 发送消息，返回 message_id。content 为 JSON 字符串。 */
@@ -75,6 +87,12 @@ export interface FeishuApi {
   urgentApp(messageId: string, userOpenIds: string[]): Promise<void>;
   /** 上传文件（需要“获取与上传图片或文件资源”权限），返回 file_key。 */
   uploadFile?(name: string, data: Buffer): Promise<string>;
+  /** 上传消息图片（im:resource），返回 image_key。 */
+  uploadImage?(name: string, data: Buffer): Promise<string>;
+  /** 新建云文档（docx）并写入 markdown（转换成文档块），返回文档 ID 与链接。folderToken 省略时建在应用自己的空间。 */
+  createDoc?(title: string, markdown: string, folderToken?: string): Promise<{ documentId: string; url: string }>;
+  /** 给云文档加协作者（用户或群）。 */
+  grantDoc?(documentId: string, memberType: DocMemberType, memberId: string, perm: 'view' | 'edit' | 'full_access'): Promise<void>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
   botOpenId?(): Promise<string | undefined>;
   /** 群成员的名字（需要“获取群成员信息”权限）：open_id → 名字。 */
@@ -191,6 +209,11 @@ export function normalizeMessage(data: Loose): MessageEvent {
   };
 }
 
+export function normalizeMenu(data: Loose): MenuEvent {
+  const ev: Loose = data?.event ?? data;
+  return { operatorOpenId: String(ev?.operator?.operator_id?.open_id ?? ''), eventKey: String(ev?.event_key ?? '') };
+}
+
 export function sdkApi(appId: string, appSecret: string, log: (line: string) => void = () => {}): FeishuApi {
   let lark: Loose;
   let client: Loose;
@@ -225,6 +248,65 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
       const key = r?.file_key ?? r?.data?.file_key;
       if (typeof key !== 'string') throw new Error(`upload returned no file_key: ${JSON.stringify(r).slice(0, 200)}`);
       return key;
+    },
+    async uploadImage(_name, data) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.image.create({ data: { image_type: 'message', image: data } }))) as Loose;
+      const key = r?.image_key ?? r?.data?.image_key;
+      if (typeof key !== 'string') throw new Error(`upload returned no image_key: ${JSON.stringify(r).slice(0, 200)}`);
+      return key;
+    },
+    async createDoc(title, markdown, folderToken) {
+      const c = await ready();
+      const created = (await call(() => c.docx.v1.document.create({ data: { title: title.slice(0, 200), ...(folderToken === undefined ? {} : { folder_token: folderToken }) } }))) as Loose;
+      const documentId = created?.data?.document?.document_id;
+      if (typeof documentId !== 'string') throw new Error(`document.create returned no document_id: ${JSON.stringify(created).slice(0, 200)}`);
+      const conv = (await call(() => c.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }))) as Loose;
+      const firsts: string[] = conv?.data?.first_level_block_ids ?? [];
+      // 表格块的 merge_info 是只读字段，插入前要去掉
+      const blocks: Loose[] = ((conv?.data?.blocks ?? []) as Loose[]).map((b) => {
+        if (b?.table?.property?.merge_info === undefined) return b;
+        const { merge_info: _m, ...property } = b.table.property;
+        return { ...b, table: { ...b.table, property } };
+      });
+      // 一次最多插 1000 个块：按顶层块分批（每批带上它们的全部子孙）
+      const byId = new Map<string, Loose>(blocks.map((b) => [String(b.block_id), b]));
+      const subtree = (id: string, out: Loose[]): void => {
+        const b = byId.get(id);
+        if (b === undefined) return;
+        out.push(b);
+        for (const child of (b.children ?? []) as string[]) subtree(child, out);
+      };
+      let index = 0;
+      let batch: { ids: string[]; blocks: Loose[] } = { ids: [], blocks: [] };
+      const flush = async (): Promise<void> => {
+        if (batch.ids.length === 0) return;
+        const b = batch;
+        batch = { ids: [], blocks: [] };
+        await call(() => c.docx.v1.documentBlockDescendant.create({ path: { document_id: documentId, block_id: documentId }, data: { children_id: b.ids, index, descendants: b.blocks } }));
+        index += b.ids.length;
+      };
+      for (const id of firsts) {
+        const tree: Loose[] = [];
+        subtree(id, tree);
+        if (batch.blocks.length + tree.length > 900) await flush();
+        batch.ids.push(id);
+        batch.blocks.push(...tree);
+      }
+      await flush();
+      let url = `https://feishu.cn/docx/${documentId}`;
+      try {
+        const meta = (await c.drive.v1.meta.batchQuery({ data: { request_docs: [{ doc_token: documentId, doc_type: 'docx' }], with_url: true } })) as Loose;
+        const u = meta?.data?.metas?.[0]?.url;
+        if (typeof u === 'string' && u.startsWith('https://')) url = u;
+      } catch (error) {
+        log(`[feishu] doc url lookup failed (using ${url}): ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return { documentId, url };
+    },
+    async grantDoc(documentId, memberType, memberId, perm) {
+      const c = await ready();
+      await call(() => c.drive.v1.permissionMember.create({ path: { token: documentId }, params: { type: 'docx', need_notification: false }, data: { member_type: memberType, member_id: memberId, perm } }));
     },
     async botOpenId() {
       const c = await ready();
@@ -265,6 +347,13 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
           } catch (error) {
             log(`[feishu] card action handler failed: ${error instanceof Error ? error.message : String(error)}`);
             return { toast: { type: 'error', content: '处理失败，请在 pi 中处理' } };
+          }
+        },
+        'application.bot.menu_v6': async (data: Loose) => {
+          try {
+            await handlers.onMenu?.(normalizeMenu(data));
+          } catch (error) {
+            log(`[feishu] menu handler failed: ${error instanceof Error ? error.message : String(error)}`);
           }
         },
       });

@@ -207,6 +207,27 @@ export interface NoticeExtra {
   replyTo?: string;
   /** 附件（例如超长回复的全文），渠道能发文件时作为文件随卡片发出。 */
   attachment?: { name: string; text: string };
+  /** 折线图（例如训练曲线）：渠道能画图时放进卡片，否则忽略。 */
+  charts?: CardChart[];
+  /** 图片：发送时由 hub 读成字节（只读产出库，或任务项目文件夹内的本机文件），渠道能发图时随卡片发出。 */
+  images?: NoticeImage[];
+}
+
+/** 一张折线图：每条线是 [x, y] 点列（x 一般是步数）。渠道自行降采样。 */
+export interface CardChart {
+  title: string;
+  series: { name: string; points: [number, number][] }[];
+  /** 横轴名（例如 step）。 */
+  xLabel?: string;
+}
+
+/** 通知里的图片引用（存进发件箱，不存字节）。 */
+export interface NoticeImage {
+  name?: string;
+  /** 产出库里 file 类产出的某个版本（png / jpg / gif / webp）。 */
+  artifact?: { id: string; version: number };
+  /** 本机绝对路径：只允许任务项目文件夹内（任务在本机时）。 */
+  path?: string;
 }
 
 /**
@@ -231,6 +252,8 @@ export interface ReportInput {
   pendingApprovals: readonly { id: string; title: string; owner: string; kind: string }[];
   execs: readonly string[];
   label(owner: string): string;
+  /** 只看这个任务（群日报）：events 与 pendingApprovals 已按它过滤，包只列它的运行中作业。 */
+  owner?: string;
 }
 
 export interface Card {
@@ -257,6 +280,10 @@ export interface Card {
   replyTo?: string;
   /** 附件：渠道能发文件时随卡片发出（全文）。 */
   attachment?: { name: string; text: string };
+  /** 折线图（训练曲线等）；不支持的渠道忽略。 */
+  charts?: CardChart[];
+  /** 图片字节（hub 发送前从 NoticeImage 解析出来）；不支持的渠道忽略。 */
+  images?: { name: string; data: Uint8Array }[];
   /** agent 的提问（rpiv ask_user_question）：渠道把它渲染成选项按钮或表单。 */
   question?: {
     id: string;
@@ -292,6 +319,8 @@ export interface MessageContext {
   mentionAll?: boolean;
   /** 上一次 @ 机器人之后群里的讨论（开通“获取群组中所有消息”后才有）。 */
   history?: { name: string; text: string; at: number }[];
+  /** 话题群里消息所在话题的根消息（讨论按话题取）。 */
+  root?: string;
 }
 
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */
@@ -330,6 +359,11 @@ export interface Channel {
   /** 群里所有人的默认权限（“授权 @所有人 …”）；undefined 表示查看。 */
   setDefaultRole?(task: string, role: MemberRole | undefined, until?: number): void;
   defaultRole?(task: string): { role: MemberRole; until?: number } | undefined;
+  /**
+   * 群里记下的讨论（没有 @ 机器人的消息），从游标 cursor 上次推进处开始（“记下来”与群日报各用一个游标）。
+   * root：只取这个话题里的；advance：取完把游标推进到最新。
+   */
+  discussion?(chat: string, cursor: string, opts?: { root?: string; maxAgeMs?: number; advance?: boolean }): { name: string; text: string; at: number }[];
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

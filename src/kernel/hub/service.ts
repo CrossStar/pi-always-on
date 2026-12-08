@@ -35,6 +35,9 @@ import { RULE_ACCEPT } from './interfaces.ts';
 import { PlatformTools, type PlatformConfig } from './platform.ts';
 import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { sep } from 'node:path';
+import type { NoticeImage } from './interfaces.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -502,10 +505,28 @@ export class HubService implements WorkspaceHub {
     return { level: this.config.notify?.level ?? 'important', whenPresent: this.config.notify?.whenPresent ?? false };
   }
 
-  /** 早报 / 周报：优先用领域包的版本（按任务分组、作业明细），没有时用通用统计。 */
+  /** 临时静音：到 until 为止远程渠道不推（错误、审批与你主动要的回复除外），期间的消息结束后合成一条；undefined 取消。存在 hub.db，重启不丢。 */
+  mute(until: number | undefined): void {
+    this.store.kvSet(MUTE_KV, 'until', until === undefined ? undefined : String(until));
+  }
+
+  /** 静音到什么时候（没有静音或已到期为 undefined）。 */
+  mutedUntil(now = Date.now()): number | undefined {
+    const v = Number(this.store.kvGet(MUTE_KV, 'until') ?? 0);
+    return v > now ? v : undefined;
+  }
+
+  /** 早报 / 周报：优先用领域包的版本（按任务分组、作业明细），没有时用通用统计。日报之后给开了“群日报”的绑定群各发一份。 */
   async #sendReport(kind: 'daily' | 'weekly', since: number, now: number, dedupeKey: string): Promise<void> {
-    const events = this.store.eventsSinceTime(since);
-    const pending = this.store.approvals('pending');
+    const r = await this.#buildReport(kind, since, now);
+    this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system', ...reportExtra(r, kind === 'weekly' ? '周报' : '早报') });
+    if (kind === 'daily' && dedupeKey.startsWith('report:') && !dedupeKey.startsWith('report:menu:')) await this.#sendGroupDigests(since, now);
+  }
+
+  /** 报告内容：owner 给出时只看这个任务（群日报）。 */
+  async #buildReport(kind: 'daily' | 'weekly', since: number, now: number, owner?: string): Promise<NoticeContent> {
+    const events = this.store.eventsSinceTime(since).filter((e) => owner === undefined || e.owner === owner);
+    const pending = this.store.approvals('pending').filter((a) => owner === undefined || a.owner === owner);
     const title = kind === 'weekly' ? '周报' : '早报';
     const input: ReportInput = {
       kind,
@@ -515,20 +536,72 @@ export class HubService implements WorkspaceHub {
       pendingApprovals: pending.map((a) => ({ id: a.id, title: a.title, owner: a.owner, kind: a.kind })),
       execs: [...this.links.keys()],
       label: (o) => this.label(o),
+      ...(owner === undefined ? {} : { owner }),
     };
     for (const pack of this.#packs) {
       try {
         const r = await pack.report?.(input, this.#ctx());
-        if (r !== undefined) {
-          this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system', ...(r.fields === undefined ? {} : { fields: r.fields }), ...(r.details === undefined ? {} : { details: r.details }) });
-          return;
-        }
+        if (r !== undefined) return r;
       } catch (error) {
         this.#log(`[pack] ${pack.name} report failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    const r = buildReport(events, pending.length, (o) => this.label(o), title);
-    this.notify({ severity: 'info', title: r.title, body: r.body, dedupeKey, owner: 'system' });
+    return buildReport(events, pending.length, (o) => this.label(o), title);
+  }
+
+  /** 开了群日报的绑定群：各发一份这个任务的日报（只发到绑定了群的渠道，不发到其他地方）。 */
+  async #sendGroupDigests(since: number, now: number): Promise<void> {
+    for (const t of this.store.tasks('active')) {
+      if (this.store.kvGet(DIGEST_KV, t.id) !== '1') continue;
+      for (const ch of this.#channels) {
+        const chat = ch.boundChat?.(t.id);
+        if (chat === undefined) continue;
+        try {
+          await this.#sendGroupDigest(ch, t.id, chat, since, now, true, `report:digest:${t.id}:${now}`);
+        } catch (error) {
+          this.#log(`[report] group digest for ${t.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    }
+  }
+
+  /**
+   * 一个绑定群的日报：群里讨论的要点（后台 agent 摘要；没有讨论就不写）、这个任务的作业进展、待审批。
+   * advance：定时日报把“群日报”游标推进到最新（下一份只看之后的讨论）；临时要的不推进。
+   */
+  async #sendGroupDigest(ch: Channel, task: string, chat: string, since: number, now: number, advance: boolean, dedupeKey: string): Promise<void> {
+    const r = await this.#buildReport('daily', since, now, task);
+    const lines = ch.discussion?.(chat, 'digest', { maxAgeMs: now - since, advance }) ?? [];
+    let discussion = '';
+    if (lines.length > 0) {
+      const summary = await this.#summarizeDiscussion(task, lines, 'digest');
+      discussion = `**群里的讨论（${lines.length} 条）**\n${summary ?? '（没有启用后台 agent，不做摘要）'}\n\n`;
+    }
+    const title = `群日报 · ${new Date(now).getMonth() + 1}月${new Date(now).getDate()}日`;
+    this.notify({ severity: 'info', title, body: `${discussion}${r.body}`, dedupeKey, owner: task, only: ch.name, ...reportExtra({ ...r, body: `${discussion}${r.body}` }, '群日报') });
+  }
+
+  /**
+   * 把群里的讨论整理成文字：用后台 agent 的模型做一次性补全（不进任何对话），没有 complete 时用 ask；没有后台 agent 返回 undefined。
+   * mode = notes：结论 / 待办 / 分歧；digest：几条要点。
+   */
+  async #summarizeDiscussion(task: string, lines: readonly { name: string; text: string; at: number }[], mode: 'notes' | 'digest'): Promise<string | undefined> {
+    if (this.agent === undefined) return undefined;
+    const hhmm = (at: number): string => new Date(at).toTimeString().slice(0, 5);
+    const transcript = lines.map((h) => `${hhmm(h.at)} ${h.name}：${h.text}`).join('\n');
+    const system =
+      mode === 'notes'
+        ? '你在整理一个研究小组的群聊讨论。只依据讨论内容，不要编造。用简洁的中文 markdown，分三部分：**结论**（已经达成一致的决定）、**待办**（谁要做什么；不知道负责人就不写人名）、**分歧**（还没有定下来的问题和各方观点）。每部分用列表，没有内容写“无”。不要写其他内容。'
+        : '你在为一个研究小组写群日报。只依据下面的群聊讨论，用 3–6 条中文要点（markdown 列表）概括讨论了什么、定了什么、还有什么没定。不要编造，不要写其他内容。';
+    const user = `任务：${this.label(task)}\n\n[群聊讨论]\n${transcript}\n[讨论结束]`;
+    try {
+      const out = this.agent.complete !== undefined ? await this.agent.complete({ system, user }) : await this.agent.ask(`channel:summary:${task}`, `${system}\n\n${user}`);
+      const text = out.trim();
+      return text.length > 0 ? text : undefined;
+    } catch (error) {
+      this.#log(`[summary] discussion summary for ${task} failed: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
   }
 
   #makeLink(name: string, open: PeerOpener, kind: ExecKind): PeerLink {
@@ -935,6 +1008,8 @@ export class HubService implements WorkspaceHub {
         const m: Parameters<HubService['notify']>[0] = { severity: event.severity, title: n.title, body: n.body, dedupeKey: `event:${event.id}`, owner: event.owner, tier };
         if (n.fields !== undefined) m.fields = n.fields;
         if (n.details !== undefined) m.details = n.details;
+        if (n.charts !== undefined) m.charts = n.charts;
+        if (n.images !== undefined) m.images = n.images;
         this.notify(m);
         return;
       }
@@ -952,13 +1027,15 @@ export class HubService implements WorkspaceHub {
    * - 在场：你在场（任务的会话在场，或桌面客户端在前台）时不推（控制台日志除外），除非 whenPresent 打开；
    * - 例外：早报 / 周报、你主动要的回复（状态、提问、测试）总是推送；审批超时提醒在场也推。
    */
-  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier; force?: boolean } & NoticeExtra): void {
+  notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier; force?: boolean; only?: string } & NoticeExtra): void {
     const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
     const extra: NoticeExtra = {};
     if (m.fields !== undefined && m.fields.length > 0) extra.fields = m.fields;
     if (m.details !== undefined) extra.details = m.details;
     if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
     if (m.attachment !== undefined) extra.attachment = m.attachment;
+    if (m.charts !== undefined && m.charts.length > 0) extra.charts = m.charts;
+    if (m.images !== undefined && m.images.length > 0) extra.images = m.images;
     const always = m.force === true || userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
     const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
     const settings = this.notifySettings();
@@ -966,6 +1043,8 @@ export class HubService implements WorkspaceHub {
     const bypassPresence = always || m.dedupeKey.startsWith('approval-remind:') || settings.whenPresent;
     const present = !bypassPresence && this.#ownerPresent(m.owner);
     for (const ch of this.#channels) {
+      // only：只发到这个渠道（例如只发到飞书绑定群的群日报）
+      if (m.only !== undefined && ch.name !== m.only) continue;
       if (ch.name !== 'console' && !levelOk) continue;
       // 绑定了群的任务：群是共享给别人的，你在场时也照常发到群里
       const shared = isTaskId(m.owner) && ch.boundChat?.(m.owner) !== undefined;
@@ -1072,9 +1151,12 @@ export class HubService implements WorkspaceHub {
 
   async #dispatch(now: number): Promise<void> {
     const quiet = this.#inQuietHours(now);
+    // 临时静音（飞书菜单“静音 2 小时”）：只对远程渠道，规则同免打扰时段
+    const muted = this.mutedUntil(now) !== undefined;
     for (const ch of this.#channels) {
+      const hold = quiet || (muted && ch.remote === true);
       for (const m of this.store.outbox('pending', ch.name)) {
-        if (quiet && m.severity !== 'error' && m.severity !== 'approval' && !userInitiated(m.dedupeKey)) {
+        if (hold && m.severity !== 'error' && m.severity !== 'approval' && !userInitiated(m.dedupeKey)) {
           this.store.markOutgoing(m.id, 'held');
           continue;
         }
@@ -1085,7 +1167,7 @@ export class HubService implements WorkspaceHub {
           this.#log(`[outbox] ${ch.name} send failed: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      if (!quiet) {
+      if (!hold) {
         const held = this.store.outbox('held', ch.name);
         if (held.length > 0) {
           const card: Card = { severity: 'info', title: `免打扰期间的 ${held.length} 条消息`, body: held.map((m) => `· ${m.title}`).join('\n') };
@@ -1107,6 +1189,11 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
     if (m.extra?.attachment !== undefined) card.attachment = m.extra.attachment;
+    if (m.extra?.charts !== undefined) card.charts = m.extra.charts;
+    if (m.extra?.images !== undefined) {
+      const images = this.#resolveImages(m.extra.images, m.owner);
+      if (images.length > 0) card.images = images;
+    }
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     if (m.dedupeKey.startsWith('question:')) {
@@ -1136,6 +1223,41 @@ export class HubService implements WorkspaceHub {
     }
     card.hint = a.kind === 'ops' ? `/ao approve ${a.id}` : '/ao approvals';
     return card;
+  }
+
+  /**
+   * 通知里的图片 → 字节。只读两类来源：这个任务自己的 file 类产出（产出库里的字节）；任务在本机时，项目文件夹内的图片文件
+   * （解析符号链接后仍在文件夹内）。其他一律跳过并记日志；最多 4 张、每张 ≤ 10MB。
+   */
+  #resolveImages(refs: readonly NoticeImage[], owner: string): { name: string; data: Uint8Array }[] {
+    const out: { name: string; data: Uint8Array }[] = [];
+    const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
+    for (const ref of refs.slice(0, 4)) {
+      try {
+        if (ref.artifact !== undefined) {
+          const row = this.artifacts.row(ref.artifact.id, ref.artifact.version);
+          const file = row?.payload.file;
+          if (row === undefined || row.task !== owner || file === undefined || !/^image\/(png|jpeg|gif|webp)$/.test(file.mime)) throw new Error(`artifact ${ref.artifact.id} v${ref.artifact.version} is not an image of this task`);
+          const data = this.artifacts.data(row.id, row.version);
+          if (data === undefined || data.byteLength > 10 * 1024 * 1024) throw new Error(`artifact ${row.id} has no data or is over 10MB`);
+          out.push({ name: ref.name ?? file.name, data });
+          continue;
+        }
+        if (ref.path !== undefined) {
+          const t = isTaskId(owner) ? this.store.task(owner) : undefined;
+          if (t?.project === undefined || !this.isLocalExec(this.workspaceExec(owner))) throw new Error('image paths are only read for tasks whose project folder is on this computer');
+          if (!isAbsolute(ref.path) || !IMAGE.test(ref.path)) throw new Error(`not an absolute png/jpg/gif/webp path: ${ref.path}`);
+          const root = realpathSync(t.project);
+          const real = realpathSync(ref.path);
+          if (real !== root && !real.startsWith(root.endsWith(sep) ? root : root + sep)) throw new Error(`${ref.path} is outside the task folder`);
+          if (statSync(real).size > 10 * 1024 * 1024) throw new Error(`${ref.path} is over 10MB`);
+          out.push({ name: ref.name ?? real.slice(real.lastIndexOf(sep) + 1), data: readFileSync(real) });
+        }
+      } catch (error) {
+        this.#log(`[outbox] image skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return out;
   }
 
   /** 审批状态变化后，原地更新各渠道上已发出的审批卡。 */
@@ -2133,7 +2255,7 @@ export class HubService implements WorkspaceHub {
 
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
-    if (context?.member === true) return this.#onMemberMessage(user, t, context);
+    if (context?.member === true) return this.#onMemberMessage(user, t, context, ch);
     // 你在一个群里说“绑定 <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“解绑”撤销
     const bindM = /^绑定\s*(.+)$/.exec(t);
     if (bindM !== null && context?.chat !== undefined && ch?.bindChat !== undefined) {
@@ -2225,7 +2347,64 @@ export class HubService implements WorkspaceHub {
     const reply = (severity: Severity, title: string, body: string, key: string): void =>
       this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
     if (t === '帮助' || t === 'help') {
-      reply('info', '可用指令', ['状态：待审批与进行中的任务（在任务话题里发送则只看该任务）', '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）', '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理'].join('\n'), 'status');
+      reply(
+        'info',
+        '可用指令',
+        [
+          '状态：待审批与进行中的任务（在任务话题里发送则只看该任务）',
+          '日报：马上发一份今天的日报（在绑定群里发送则是这个群的日报）；绑定群里“日报 开 / 关”设置每天自动发',
+          '记下来（或 总结、记录结论）：把群里上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务',
+          '静音 2小时 / 取消静音：暂停远程推送（错误和审批照常推）',
+          '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
+          '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理',
+        ].join('\n'),
+        'status',
+      );
+      return;
+    }
+    // 记下来：群里的讨论 → 结论 / 待办 / 分歧，记进任务对话（以后的 agent 都看得到）
+    if (NOTE_CMD.test(t) && context?.chat !== undefined) {
+      await this.#noteDiscussion(task, context, ch, context.senderName ?? '主人', (title, body, key) => reply('info', title, body, key));
+      return;
+    }
+    // 群日报开关：只在绑定群里
+    const digestM = DIGEST_CMD.exec(t);
+    if (digestM !== null) {
+      const chat = task === undefined ? undefined : ch?.boundChat?.(task);
+      if (task === undefined || chat === undefined || chat !== context?.chat) {
+        reply('info', '群日报只能在绑定群里设置', '在绑定了任务的群里 @我 发“日报 开”。', 'status');
+        return;
+      }
+      const on = /开|on/i.test(digestM[1]!);
+      this.store.kvSet(DIGEST_KV, task, on ? '1' : undefined);
+      reply('info', on ? '群日报已打开' : '群日报已关闭', on ? '每天发早报的时候，也给这个群发一份：群里讨论的要点、这个任务的作业进展、待审批。“@我 日报 关”关闭。' : '这个群不再收到每天的群日报。', 'status');
+      return;
+    }
+    if (t === '日报' || t === '早报') {
+      const now = Date.now();
+      const chat = task === undefined ? undefined : ch?.boundChat?.(task);
+      if (task !== undefined && ch !== undefined && chat !== undefined && chat === context?.chat) await this.#sendGroupDigest(ch, task, chat, now - 86_400_000, now, false, `status:digest:${task}:${now}`);
+      else await this.#sendReport('daily', now - 86_400_000, now, `report:menu:${now}`);
+      return;
+    }
+    // 临时静音（飞书菜单）：静音 2小时 / 静音 30分钟 / 取消静音
+    const muteM = MUTE_CMD.exec(t);
+    if (muteM !== null) {
+      const n = muteM[1] === undefined ? 2 : Number(muteM[1]);
+      const minutes = /分|min/i.test(muteM[2] ?? '') ? n : n * 60;
+      if (!(minutes > 0) || minutes > 24 * 60) {
+        reply('info', '静音时长不对', '用法：静音 2小时（最长 24 小时）；取消静音', 'status');
+        return;
+      }
+      const until = Date.now() + minutes * 60_000;
+      this.mute(until);
+      reply('info', '已静音', `到 ${fmtWhen(until, Date.now())} 为止不推送（错误、审批和你要的回复照常发）；期间的消息结束后合成一条。“取消静音”马上恢复。`, 'status');
+      return;
+    }
+    if (t === '取消静音' || t === '解除静音') {
+      const was = this.mutedUntil() !== undefined;
+      this.mute(undefined);
+      reply('info', '已取消静音', was ? '恢复推送；静音期间的消息会合成一条发来。' : '现在没有静音。', 'status');
       return;
     }
     if (t === '状态') {
@@ -2292,7 +2471,7 @@ export class HubService implements WorkspaceHub {
    * - 状态 / 进度：正在运行和最近结束的作业；日志：最近一个作业的日志末尾；帮助；
    * - 其他话：作为“群成员留言”转给任务（进 pi 会话，但不叫醒 agent，也不会被当作你的指令），并回复已转告。
    */
-  async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
+  async #onMemberMessage(user: string, t: string, context: MessageContext, ch?: Channel): Promise<void> {
     const task = context.task;
     if (task === undefined || this.store.task(task) === undefined) return;
     const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', dev: '（开发）', full: '（完全权限）' };
@@ -2300,7 +2479,7 @@ export class HubService implements WorkspaceHub {
     const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
     const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
     if (t === '帮助' || t === 'help') {
-      reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
+      reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '日报：这个群的日报（讨论要点、作业进展、待审批）', '记下来（协作及以上）：把上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
       return;
     }
     if (/^(状态|进度|现在.{0,6}(状态|进度)|.{0,6}跑到哪)/.test(t)) {
@@ -2309,6 +2488,24 @@ export class HubService implements WorkspaceHub {
     }
     if (/^(日志|最近日志|log)$/i.test(t)) {
       reply('最近日志', await this.#taskLogTail(task));
+      return;
+    }
+    // 记下来：协作及以上可以
+    if (NOTE_CMD.test(t) && context.chat !== undefined) {
+      if (context.role === undefined || context.role === 'viewer') {
+        reply('需要协作权限', '只有协作者以上（任务主人授权“协作”及以上）可以让我记下结论。');
+        return;
+      }
+      await this.#noteDiscussion(task, context, ch, who, (title, body, key) => reply(title, body, key));
+      return;
+    }
+    if (DIGEST_CMD.test(t) || MUTE_CMD.test(t) || t === '取消静音') {
+      reply('只有主人可以设置', '群日报开关和静音只有任务主人能设置。');
+      return;
+    }
+    if ((t === '日报' || t === '早报') && ch !== undefined && context.chat !== undefined && ch.boundChat?.(task) === context.chat) {
+      const now = Date.now();
+      await this.#sendGroupDigest(ch, task, context.chat, now - 86_400_000, now, false, `status:digest:${task}:${now}`);
       return;
     }
     // 管理这个群（绑定、授权……）只属于主人
@@ -2352,6 +2549,41 @@ export class HubService implements WorkspaceHub {
     }
     this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
     reply('已转告', '已经转告任务的主人；我不会按群成员的话去执行操作。', 'status');
+  }
+
+  /**
+   * “记下来”：取群里上一次记下之后的讨论（话题群里只取这个话题的），由后台 agent 整理成结论 / 待办 / 分歧（没有 agent 时原样记下），
+   * 作为 decision 卡片记进任务对话（工作区 agent 的输入里有它，之后打开任务也看得到），再把结果发回群里。
+   */
+  async #noteDiscussion(task: string | undefined, context: MessageContext, ch: Channel | undefined, who: string, reply: (title: string, body: string, key: string) => void): Promise<void> {
+    const chat = context.chat;
+    if (chat === undefined || ch?.discussion === undefined) {
+      reply('没法记下', '这个渠道读不到群里的讨论。', 'status');
+      return;
+    }
+    const bound = task !== undefined && ch.boundChat?.(task) === chat;
+    const opts = bound || context.root === undefined ? {} : { root: context.root };
+    const lines = ch.discussion(chat, 'notes', opts);
+    if (lines.length === 0) {
+      reply('没有新的讨论可以记', '上次“记下来”之后，群里没有新的讨论。我只记得 24 小时内、没有 @ 我的消息（需要应用开通“获取群组中所有消息”）。', 'status');
+      return;
+    }
+    const summary = await this.#summarizeDiscussion(task ?? `chat:${chat}`, lines, 'notes');
+    const hhmm = (at: number): string => new Date(at).toTimeString().slice(0, 5);
+    const raw = lines.map((h) => `${hhmm(h.at)} ${h.name}：${h.text}`).join('\n');
+    const text = summary ?? `（没有启用后台 agent，原样记下 ${lines.length} 条讨论）\n${raw}`;
+    if (task !== undefined) {
+      this.say(task, 'system', `群里讨论的结论（${who} 让我记下，${lines.length} 条消息）\n${text}`.slice(0, 20_000), {
+        type: 'decision',
+        by: who,
+        messages: lines.length,
+        from: lines[0]!.at,
+        to: lines[lines.length - 1]!.at,
+        ...(summary === undefined ? {} : { raw: raw.slice(0, 20_000) }),
+      });
+    }
+    ch.discussion(chat, 'notes', { ...opts, advance: true });
+    reply(summary === undefined ? '已原样记下' : '已记下', `${text}${task === undefined ? '\n\n（这里不属于任何任务，没有存进任务记录）' : ''}`, 'answer');
   }
 
   /** 群成员的开发工作区（ID 以 mw_ 开头；宿主的工具带着它调 hub）。 */
@@ -3626,11 +3858,22 @@ const TIER_RANK: Record<NoticeTier, number> = { critical: 0, important: 1, activ
 const LEVEL_RANK: Record<NotifyLevel, number> = { critical: 0, important: 1, all: 2 };
 
 /** 用户主动触发的消息（渠道测试、对“状态”或提问的回答）不受安静时段限制。 */
-const USER_INITIATED = ['channels.test:', 'status:', 'answer:', 'answer-err:', 'agent-pause:'];
+const USER_INITIATED = ['channels.test:', 'status:', 'answer:', 'answer-err:', 'agent-pause:', 'report:menu:'];
 
 function userInitiated(dedupeKey: string): boolean {
   return USER_INITIATED.some((p) => dedupeKey.startsWith(p));
 }
+
+/** 临时静音（channel_kv 的命名空间）。 */
+const MUTE_KV = 'hub-mute';
+/** 群日报开关：key = 任务，value = '1'。 */
+const DIGEST_KV = 'group-digest';
+/** “记下来”一类的指令。 */
+const NOTE_CMD = /^(记下来|记录结论|总结)(一下)?[。.!！]?$/;
+/** 群日报开关：日报 开 / 关。 */
+const DIGEST_CMD = /^(?:群)?日报\s*(开|关|开启|关闭|打开|on|off)$/i;
+/** 静音 [N小时|N分钟]。 */
+const MUTE_CMD = /^静音\s*(?:(\d+(?:\.\d+)?)\s*(小时|h|分钟|分|min)?)?$/i;
 
 /** 值守页用到的作业字段（exec.jobs 的行）。 */
 interface WatchJob {
@@ -3692,4 +3935,20 @@ export function longText(text: string, prefix = '回答'): { body: string; attac
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   const head = lines.slice(0, 15).join('\n').slice(0, 1_500);
   return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，完整内容见下方文件）`, attachment: { name: `${prefix}-${stamp}.md`, text } };
+}
+
+/**
+ * 报告卡片的附加内容：字段、详情、曲线；正文超过卡片能显示的长度（>40 行或 >6000 字）时，全文另作附件
+ * （飞书里按 longAs 发成 .md 文件或云文档），卡片正文不变。
+ */
+function reportExtra(r: NoticeContent, prefix: string): NoticeExtra {
+  const out: NoticeExtra = {};
+  if (r.fields !== undefined) out.fields = r.fields;
+  if (r.details !== undefined) out.details = r.details;
+  if (r.charts !== undefined && r.charts.length > 0) out.charts = r.charts;
+  if (r.body.split('\n').length > 40 || r.body.length > 6_000) {
+    const stamp = new Date().toISOString().slice(0, 10);
+    out.attachment = { name: `${prefix}-${stamp}.md`, text: r.body };
+  }
+  return out;
 }

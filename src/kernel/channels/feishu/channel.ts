@@ -8,8 +8,8 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Card, CardKind, Channel, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
-import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type ReceiveIdType } from './api.ts';
-import { buildCard, cardKind, wantsButtons } from './cards.ts';
+import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MenuEvent, type MessageEvent, type ReceiveIdType } from './api.ts';
+import { buildCard, cardKind, linkCard, wantsButtons } from './cards.ts';
 
 /** 渠道状态的持久化钩子（话题根消息、消息元数据、一次性令牌）。hub 可以用自己的数据库实现。 */
 export interface FeishuStore {
@@ -44,6 +44,10 @@ export interface FeishuConfig {
   urgent?: { enabled: boolean; kinds?: CardKind[] };
   /** 向同一用户发送的频率上限（飞书限制 5 次/秒），默认 4。 */
   rateLimitPerSecond?: number;
+  /** 超长内容（卡片的附件）怎么发：file = .md 文件（默认）；doc = 飞书云文档（失败时退回文件）。 */
+  longAs?: 'file' | 'doc';
+  /** longAs = doc 时云文档建在哪个文件夹（folder_token）；省略时建在应用自己的空间。 */
+  docFolderToken?: string;
 }
 
 export interface FeishuChannelOptions {
@@ -69,6 +73,8 @@ interface MsgMeta {
   resolved?: boolean;
   /** 被新卡接替后的新消息 ID。 */
   alias?: string;
+  /** 卡片里的图片（原地更新时沿用）。 */
+  imageKeys?: string[];
 }
 
 interface TokenEntry {
@@ -142,7 +148,7 @@ export class FeishuChannel implements Channel {
   }
 
   async start(): Promise<void> {
-    await this.api.startWs({ onCardAction: (evt) => this.handleCardAction(evt), onMessage: (evt) => this.handleMessage(evt) });
+    await this.api.startWs({ onCardAction: (evt) => this.handleCardAction(evt), onMessage: (evt) => this.handleMessage(evt), onMenu: (evt) => this.handleMenu(evt) });
     // 机器人自己的 open_id：群里读到所有消息时（开通了“获取群组中所有消息”），只有 @ 了它才触发
     this.#botId = await this.api.botOpenId?.().catch(() => undefined);
     this.#log(`[feishu] connected (topics=${this.#topicMode()}${this.#botId === undefined ? '' : `, bot ${this.#botId.slice(0, 10)}…`})`);
@@ -165,7 +171,7 @@ export class FeishuChannel implements Channel {
     // 递增序号：“上一次 @ 之后”按序号判断（同一毫秒的消息也不会漏）
     const seq = Number(this.store.get(`historyseq:${evt.chatId}`) ?? 0) + 1;
     this.store.set(`historyseq:${evt.chatId}`, String(seq));
-    list.push({ id: evt.senderOpenId, text: (evt.text ?? `[${evt.messageType}]`).slice(0, 2_000), at: now, seq });
+    list.push({ id: evt.senderOpenId, text: (evt.text ?? `[${evt.messageType}]`).slice(0, 2_000), at: now, seq, ...(evt.rootId === undefined ? {} : { root: evt.rootId }) });
     this.store.set(key, JSON.stringify(list.slice(-200)));
     if (this.store.get(`name:${evt.senderOpenId}`) === undefined) void this.#fetchNames(evt.chatId);
   }
@@ -217,18 +223,33 @@ export class FeishuChannel implements Channel {
   async send(card: Card, _message?: Outgoing): Promise<string | undefined> {
     const kind = cardKind(card);
     const token = wantsButtons(card) ? randomBytes(12).toString('base64url') : undefined;
-    const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
+    const imageKeys = await this.#uploadImages(card);
+    let content = JSON.stringify(buildCard(card, { ...(token === undefined ? {} : { token }), ...(imageKeys.length === 0 ? {} : { imageKeys }) }));
     // 回复到指定的话题（你在话题群里自己开的话题）；失败时退回正常投递
-    let id: string;
-    if (card.replyTo !== undefined) {
-      try {
-        id = await this.#call(() => this.api.replyMessage(card.replyTo!, 'interactive', content, true));
-      } catch (error) {
-        this.#log(`[feishu] reply in thread failed, sending normally: ${errText(error)}`);
-        id = await this.#deliver(card.taskKey, content);
+    const post = async (): Promise<string> => {
+      if (card.replyTo !== undefined) {
+        try {
+          return await this.#call(() => this.api.replyMessage(card.replyTo!, 'interactive', content, true));
+        } catch (error) {
+          this.#log(`[feishu] reply in thread failed, sending normally: ${errText(error)}`);
+        }
       }
-    } else id = await this.#deliver(card.taskKey, content);
+      return this.#deliver(card.taskKey, content);
+    };
+    let id: string;
+    try {
+      id = await post();
+    } catch (error) {
+      // 图表或图片不被接受（接口校验不过等）：去掉它们再发一次，不让这条通知一直卡在发件箱
+      if (!(error instanceof FeishuApiError) || error.code === FeishuCodes.rateLimited || (imageKeys.length === 0 && (card.charts?.length ?? 0) === 0)) throw error;
+      this.#log(`[feishu] card with charts/images rejected, sending without them: ${errText(error)}`);
+      const { charts: _charts, images: _images, ...plain } = card;
+      content = JSON.stringify(buildCard(plain, token === undefined ? {} : { token }));
+      imageKeys.length = 0;
+      id = await post();
+    }
     const meta: MsgMeta = { sentAt: this.#now(), hash: hash(content) };
+    if (imageKeys.length > 0) meta.imageKeys = imageKeys;
     if (card.taskKey !== undefined) meta.taskKey = card.taskKey;
     if (token !== undefined) {
       meta.token = token;
@@ -255,7 +276,7 @@ export class FeishuChannel implements Channel {
     const reuse = meta?.token !== undefined && this.#token(meta.token) !== undefined ? meta.token : undefined;
     const token = wantsButtons(card) ? (reuse ?? randomBytes(12).toString('base64url')) : undefined;
     if (token !== undefined && token !== reuse) this.#putToken(token, { approval: tokenRef(card), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
-    const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
+    const content = JSON.stringify(buildCard(card, { ...(token === undefined ? {} : { token }), ...(meta?.imageKeys === undefined ? {} : { imageKeys: meta.imageKeys }) }));
     if (meta?.hash === hash(content)) return changedRef();
 
     if (meta !== undefined && this.#now() - meta.sentAt > UPDATE_WINDOW_MS) {
@@ -328,12 +349,13 @@ export class FeishuChannel implements Channel {
     return this.#call(() => this.api.sendMessage(type, id, msgType, content));
   }
 
-  /** 附件：上传成文件，发到卡片所在的地方（同一话题 / 群 / 单聊）。没有上传权限时发一张提示卡。 */
+  /** 附件：上传成文件（longAs = doc 时先试云文档），发到卡片所在的地方（同一话题 / 群 / 单聊）。没有上传权限时发一张提示卡。 */
   async #sendAttachment(card: Card): Promise<void> {
     const a = card.attachment;
     if (a === undefined) return;
     const target = async (content: string, msgType: string): Promise<string> =>
       card.replyTo !== undefined ? this.#call(() => this.api.replyMessage(card.replyTo!, msgType, content, true)) : this.#deliver(card.taskKey, content, msgType);
+    if (this.config.longAs === 'doc' && (await this.#sendAsDoc(card, a, target))) return;
     try {
       if (this.api.uploadFile === undefined) throw new Error('this API cannot upload files');
       const key = await this.#call(() => this.api.uploadFile!(a.name, Buffer.from(a.text, 'utf8')));
@@ -342,6 +364,59 @@ export class FeishuChannel implements Channel {
       this.#log(`[feishu] attachment upload failed (grant "获取与上传图片或文件资源" im:resource): ${errText(error)}`);
       await target(JSON.stringify(buildCard({ severity: 'info', title: '完整内容没能作为文件发出', body: '需要给应用开通“获取与上传图片或文件资源”权限；完整内容请在 pi 里看。' })), 'interactive').catch(() => undefined);
     }
+  }
+
+  /** 卡片里的图片：先上传（im:resource），得到 image_key 再放进卡片。最多 4 张、每张 ≤ 10MB；失败的跳过并记日志。 */
+  async #uploadImages(card: Card): Promise<string[]> {
+    const images = (card.images ?? []).slice(0, 4);
+    if (images.length === 0) return [];
+    if (this.api.uploadImage === undefined) return [];
+    const keys: string[] = [];
+    for (const img of images) {
+      if (img.data.byteLength === 0 || img.data.byteLength > 10 * 1024 * 1024) {
+        this.#log(`[feishu] image ${img.name} skipped (${img.data.byteLength} bytes; feishu accepts up to 10MB)`);
+        continue;
+      }
+      try {
+        keys.push(await this.#call(() => this.api.uploadImage!(img.name, Buffer.from(img.data.buffer, img.data.byteOffset, img.data.byteLength))));
+      } catch (error) {
+        this.#log(`[feishu] image upload failed (grant "获取与上传图片或文件资源" im:resource): ${errText(error)}`);
+        break;
+      }
+    }
+    return keys;
+  }
+
+  /**
+   * 长内容做成云文档：新建 docx、写入 markdown、给你开可管理权限、给卡片所在的群（绑定群 / 话题群）开可阅读权限，再发一张带链接的卡片。
+   * 任何一步失败（群授权除外）返回 false，由调用方退回 .md 文件。
+   */
+  async #sendAsDoc(card: Card, a: { name: string; text: string }, target: (content: string, msgType: string) => Promise<string>): Promise<boolean> {
+    if (this.api.createDoc === undefined || this.api.grantDoc === undefined) return false;
+    const title = a.name.replace(/\.md$/i, '');
+    let doc: { documentId: string; url: string };
+    try {
+      doc = await this.#call(() => this.api.createDoc!(title, a.text, this.config.docFolderToken));
+      await this.#call(() => this.api.grantDoc!(doc.documentId, 'openid', this.config.userOpenId, 'full_access'));
+    } catch (error) {
+      this.#log(`[feishu] cloud doc failed, sending a .md file instead (grant docx:document, docx:document.block:convert, docs:permission.member:create): ${errText(error)}`);
+      return false;
+    }
+    const shared = card.taskKey === undefined ? undefined : this.store.get(`taskchat:${card.taskKey}`);
+    const chat = shared ?? (this.#topicMode() === 'group' && (card.taskKey !== undefined || card.replyTo !== undefined) ? this.config.groupChatId : undefined);
+    if (chat !== undefined) {
+      try {
+        await this.#call(() => this.api.grantDoc!(doc.documentId, 'openchat', chat, 'view'));
+      } catch (error) {
+        this.#log(`[feishu] could not share doc ${doc.documentId} with chat ${chat} (the bot must be in the group; docs:permission.member:create): ${errText(error)}`);
+      }
+    }
+    try {
+      await target(JSON.stringify(linkCard('完整内容', `「${title}」已保存为飞书云文档。`, '打开文档', doc.url)), 'interactive');
+    } catch (error) {
+      this.#log(`[feishu] doc link card failed: ${errText(error)}`);
+    }
+    return true;
   }
 
   /** 节流（每用户每秒最多 rateLimitPerSecond 次）并在 230020 时退避重试。 */
@@ -459,6 +534,8 @@ export class FeishuChannel implements Channel {
     const owner = this.#allowed.has(evt.senderOpenId);
     const boundTask = evt.chatType === 'group' ? this.store.get(`chattask:${evt.chatId}`) : undefined;
     if (evt.senderType === 'app') return; // 机器人（包括我们自己）的消息
+    // 绑定群里的成员：记下他属于哪些任务（机器人菜单里的“状态”只给他看这些任务）
+    if (!owner && boundTask !== undefined) this.#noteMemberTask(evt.senderOpenId, boundTask);
     // 群里没有 @ 机器人的消息：只记下来（已绑定任务的群、私人话题群），不触发
     if (evt.chatType === 'group' && !this.#mentionsUs(evt)) {
       if ((boundTask !== undefined || evt.chatId === this.config.groupChatId) && !this.#seenMessages.has(evt.messageId)) {
@@ -494,6 +571,7 @@ export class FeishuChannel implements Channel {
     else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
     if (evt.chatType === 'group') {
       context.chat = evt.chatId;
+      if (evt.rootId !== undefined) context.root = evt.rootId;
       // 上一次 @ 之后群里的讨论，随这条指令一起交出去
       const discussion = this.#discussion(evt.chatId);
       if (discussion.length > 0) context.history = discussion;
@@ -537,6 +615,81 @@ export class FeishuChannel implements Channel {
     else all[id] = member;
     this.store.set(`member:${task}`, Object.keys(all).length === 0 ? undefined : JSON.stringify(all));
     if (member !== undefined && member.name.length > 0) this.store.set(`name:${id}`, member.name);
+    if (member !== undefined) this.#noteMemberTask(id, task);
+  }
+
+  /** 成员 → 他所在的绑定群的任务（membertasks:<open_id>，最多 20 个）。 */
+  #noteMemberTask(id: string, task: string): void {
+    const key = `membertasks:${id}`;
+    const list = JSON.parse(this.store.get(key) ?? '[]') as string[];
+    if (list.includes(task)) return;
+    this.store.set(key, JSON.stringify([...list, task].slice(-20)));
+  }
+
+  /** 成员当前仍然绑定着群的任务。 */
+  memberTasks(id: string): string[] {
+    return (JSON.parse(this.store.get(`membertasks:${id}`) ?? '[]') as string[]).filter((t) => this.store.get(`taskchat:${t}`) !== undefined);
+  }
+
+  /**
+   * 群里记下的讨论（没有 @ 机器人的消息），从游标 cursor 上次推进处开始：“记下来”和群日报各用一个游标，互不影响，
+   * 也不影响 @ 时随指令交出去的讨论。默认 24 小时内（历史本身只留 24 小时、200 条），总长 20000 字以内（保留最新的）。
+   */
+  discussion(chat: string, cursor: string, opts: { root?: string; maxAgeMs?: number; advance?: boolean } = {}): { name: string; text: string; at: number }[] {
+    const now = this.#now();
+    const key = `cursor:${cursor}:${chat}${opts.root === undefined ? '' : `:${opts.root}`}`;
+    const after = Number(this.store.get(key) ?? 0);
+    const maxAge = opts.maxAgeMs ?? DAY;
+    const list = (JSON.parse(this.store.get(`history:${chat}`) ?? '[]') as { id: string; text: string; at: number; seq?: number; root?: string }[]).filter(
+      (x) => (x.seq ?? 0) > after && now - x.at < maxAge && (opts.root === undefined || x.root === opts.root),
+    );
+    const out = list.map((x) => ({ name: this.store.get(`name:${x.id}`) ?? `成员 ${x.id.slice(0, 10)}…`, text: x.text, at: x.at }));
+    let total = out.reduce((n, x) => n + x.text.length, 0);
+    while (total > 20_000 && out.length > 0) total -= out.shift()!.text.length;
+    if (opts.advance === true) this.store.set(key, this.store.get(`historyseq:${chat}`) ?? '0');
+    return out;
+  }
+
+  /**
+   * 机器人自定义菜单（event_key）：status / report / mute2h / unmute / help，等同于在单聊里发对应的文字指令。
+   * 只有你（白名单）能静音；群成员的“状态 / 日报”只针对他所在的绑定群的任务，结果发在那个群里。
+   */
+  async handleMenu(evt: MenuEvent): Promise<void> {
+    const key = evt.eventKey.trim().toLowerCase();
+    const text = MENU_TEXT[key];
+    const owner = this.#allowed.has(evt.operatorOpenId);
+    this.#log(`[feishu] menu ${key || '(empty)'} from ${owner ? 'owner' : `member ${evt.operatorOpenId.slice(0, 12)}`}${text === undefined ? ' (unknown event_key, ignored)' : ''}`);
+    if (text === undefined || evt.operatorOpenId.length === 0) return;
+    if (owner) {
+      await this.#messageCb?.(evt.operatorOpenId, text, {});
+      return;
+    }
+    const dm = async (title: string, body: string): Promise<void> => {
+      try {
+        await this.#sendTo('open_id', evt.operatorOpenId, JSON.stringify(buildCard({ severity: 'info', title, body })));
+      } catch (error) {
+        this.#log(`[feishu] menu reply to member failed: ${errText(error)}`);
+      }
+    };
+    if (key === 'help') {
+      await dm('可以做什么', '在绑定了任务的群里 @机器人：状态、日志、记下来（协作以上）。\n菜单里的“状态 / 日报”会把你所在群的任务状态发到那个群里。静音只有任务主人能用。');
+      return;
+    }
+    if (key !== 'status' && key !== 'report') {
+      await dm('只有主人可以用', '静音 / 取消静音只有任务主人能用。');
+      return;
+    }
+    const tasks = this.memberTasks(evt.operatorOpenId);
+    if (tasks.length === 0) {
+      await dm('没有可看的任务', '你还不在任何绑定了任务的群里（或还没在群里说过话）。在群里 @机器人 发“状态”也可以。');
+      return;
+    }
+    for (const task of tasks.slice(0, 5)) {
+      const context: MessageContext = { task, member: true, role: this.#role(task, evt.operatorOpenId), chat: this.store.get(`taskchat:${task}`)! };
+      const name = this.store.get(`name:${evt.operatorOpenId}`);
+      if (name !== undefined) context.senderName = name;
+      await this.#messageCb?.(evt.operatorOpenId, text, context);
+    }
   }
 
   members(task: string): TaskMember[] {
@@ -636,6 +789,13 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
     if (typeof rate !== 'number' || !(rate > 0) || rate > 5) throw new Error('feishu: rateLimitPerSecond must be in (0, 5]');
     config.rateLimitPerSecond = rate;
   }
+  const longAs = raw['longAs'];
+  if (longAs !== undefined) {
+    if (longAs !== 'file' && longAs !== 'doc') throw new Error('feishu: longAs must be "file" or "doc"');
+    config.longAs = longAs;
+  }
+  const folder = str('docFolderToken');
+  if (folder !== undefined && folder.length > 0) config.docFolderToken = folder;
   return new FeishuChannel(config, opts);
 }
 
@@ -645,3 +805,6 @@ function tokenRef(card: Card): string {
 }
 
 const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };
+
+/** 机器人菜单的 event_key → 等价的文字指令（docs/feishu.md）。 */
+export const MENU_TEXT: Record<string, string> = { status: '状态', report: '日报', mute2h: '静音 2小时', unmute: '取消静音', help: '帮助' };
