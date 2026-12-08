@@ -302,3 +302,36 @@ test('names refresh: members renamed in Feishu are picked up (name table, member
     await hub.close();
   }
 });
+
+test('alias: 备注 @某人 新名字 sets a name that Feishu refreshes do not overwrite; 取消备注 restores the Feishu name', async () => {
+  const names: Record<string, string> = { ou_a: '用户709105' };
+  const replies: string[] = [];
+  const api = {
+    sendMessage: async (_t: string, _to: string, _m: string, content: string) => (replies.push(content), 'om_1'),
+    replyMessage: async (_id: string, _m: string, content: string) => (replies.push(content), 'om_r'),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    chatMemberNames: async () => names,
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'group', groupChatId: 'oc_topics' }, { api: api as never, log: () => undefined });
+  ch.store.set('taskchat:t_x', 'oc_team');
+  ch.store.set('member:t_x', JSON.stringify({ ou_a: { id: 'ou_a', name: '用户709105', role: 'dev', addedAt: 1 } }));
+  await ch.refreshNames({ force: true });
+  const changes: { id: string; name: string }[] = [];
+  ch.onNamesChanged((c) => changes.push(...c));
+  const say = (text: string) => ch.handleMessage({ senderOpenId: 'ou_me', messageId: `m${Math.random()}`, chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text, rootId: undefined, threadId: undefined, mentions: [{ openId: 'ou_a', name: '用户709105' }], senderType: 'user' } as never);
+  await say('备注 @用户709105 王小明');
+  assert.equal(ch.store.get('name:ou_a'), '王小明');
+  assert.deepEqual(changes, [{ id: 'ou_a', name: '王小明' }]);
+  assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '王小明');
+  assert.match(replies.at(-1)!, /用户709105 → 王小明/);
+  await ch.refreshNames({ force: true });
+  assert.equal(ch.store.get('name:ou_a'), '王小明', 'the Feishu name does not overwrite an alias');
+  await say('取消备注 @用户709105');
+  assert.equal(ch.store.get('name:ou_a'), '用户709105');
+  assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '用户709105');
+  assert.deepEqual(changes.at(-1), { id: 'ou_a', name: '用户709105' });
+  assert.match(replies.at(-1)!, /已取消备注/);
+});

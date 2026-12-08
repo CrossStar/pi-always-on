@@ -274,7 +274,14 @@ export class FeishuChannel implements Channel {
   }
 
   /** 记下（或更新）一个人的名字；和原来不同时更新任务成员表里的名字，并告诉 hub。 */
+  /** 飞书里的名字（@ 提及、群成员名单）：设了备注名的人不覆盖。 */
   #rememberName(id: string, name: string): void {
+    if (this.store.get(`alias:${id}`) !== undefined) return;
+    this.#setName(id, name);
+  }
+
+  /** 改一个人的名字并传播（名字表、任务成员表、hub 的成员工作区）。 */
+  #setName(id: string, name: string): void {
     if (name.length === 0) return;
     const prev = this.store.get(`name:${id}`);
     if (prev === name) return;
@@ -752,6 +759,38 @@ export class FeishuChannel implements Channel {
     // 记下见过的名字（@ 提及里带名字），以后显示名字而不是 ID
     for (const m of evt.mentions ?? []) this.#rememberName(m.openId, m.name);
     if ((evt.text === undefined || evt.text.trim().length === 0) && resources.length === 0) return;
+    // 主人：给人设备注名（之后所有地方都用它，飞书里的名字不再覆盖）/ 取消备注
+    const aliasCmd = owner ? /^(取消)?备注(?:\s+([\s\S]*))?$/.exec((evt.text ?? '').trim()) : null;
+    if (aliasCmd !== null) {
+      const reply = async (title: string, body: string): Promise<void> => {
+        const content = JSON.stringify(buildCard({ severity: 'info', title, body }));
+        await (evt.chatType === 'group' ? this.#call(() => this.api.replyMessage(evt.messageId, 'interactive', content, evt.rootId !== undefined)) : this.#sendTo('open_id', evt.senderOpenId, content)).catch((error: unknown) => this.#log(`[feishu] alias reply failed: ${errText(error)}`));
+      };
+      const target = (evt.mentions ?? [])[0];
+      if (target === undefined) {
+        await reply('给谁备注？', '用法：@我 备注 @某人 新名字；@我 取消备注 @某人');
+        return;
+      }
+      if (aliasCmd[1] !== undefined) {
+        this.store.set(`alias:${target.openId}`, undefined);
+        // 恢复飞书里的名字：重新拉一次名单（按一次改名处理，成员表和 hub 的记录跟着改回）
+        await this.refreshNames({ force: true });
+        await reply('已取消备注', `以后用飞书里的名字：${this.store.get(`name:${target.openId}`) ?? target.name}`);
+        return;
+      }
+      let alias = aliasCmd[2] ?? '';
+      for (const m of evt.mentions ?? []) alias = alias.split(`@${m.name}`).join('').split(`@${this.store.get(`name:${m.openId}`) ?? m.name}`).join('');
+      alias = alias.replace(/@\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 30);
+      if (alias.length === 0) {
+        await reply('备注名是什么？', `用法：@我 备注 @${target.name} 新名字`);
+        return;
+      }
+      const before = this.store.get(`name:${target.openId}`) ?? target.name;
+      this.store.set(`alias:${target.openId}`, alias);
+      this.#setName(target.openId, alias);
+      await reply('已设置备注名', `${before} → ${alias}。状态板、进度卡、审阅卡和提交作者都会用这个名字；“@我 取消备注 @${alias}”恢复用飞书里的名字。`);
+      return;
+    }
     // 主人：立即刷新群成员的名字（平时每 30 分钟一次）
     if (owner && /^刷新名字$/.test((evt.text ?? '').trim())) {
       const r = await this.refreshNames({ force: true });
@@ -761,7 +800,7 @@ export class FeishuChannel implements Channel {
       return;
     }
     const context: MessageContext = {};
-    if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));
+    if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: this.store.get(`alias:${m.openId}`) ?? m.name }));
     if (evt.mentionAll === true) context.mentionAll = true;
     const name = this.store.get(`name:${evt.senderOpenId}`);
     if (name !== undefined) context.senderName = name;
