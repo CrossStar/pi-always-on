@@ -346,7 +346,10 @@ test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wa
     // 问答：交给后台 agent 的来宾对话
     await msg('ou_qa', 'loss 为什么不降？');
     await flush();
-    assert.deepEqual(asked.at(-1), { owner: t.id, q: 'loss 为什么不降？', guest: '李四' });
+    // 问题前面带共享上下文（member-controls.ts）
+    const last = asked.at(-1)!;
+    assert.deepEqual({ ...last, q: last.q.replace(/^\[共享上下文[\s\S]*?\[\/共享上下文\]\n/, '') }, { owner: t.id, q: 'loss 为什么不降？', guest: '李四' });
+    assert.match(last.q, /任务：消融/);
     assert.ok(out.some((c) => c.includes('只读回答')));
     // 完全：送进 pi 会话并叫醒（不是 member），带上是谁说的
     await msg('ou_full', '把 seed3 重跑一下');

@@ -282,6 +282,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         return a === undefined ? sandbox : { ...(a.toolPolicy === undefined ? {} : { toolPolicy: a.toolPolicy }), ...(a.extraRoots === undefined ? {} : { extraRoots: a.extraRoots }), ...(a.web === undefined ? {} : { web: a.web }), ...sandbox };
       };
       hubConfig.webFetch = fetchVia(() => proxySetting);
+      // 群成员的额度与审计保留天数（hub.members）
+      hubConfig.memberControls = () => config.hub.members;
       hubConfig.webProxied = (url) => resolveProxy(url, proxySetting) !== undefined;
       // agent 单独选的厂商（D46）：预设与用户自定义的都由模型设置解析（接口格式、能否看图、请求头）
       const docsChoice: DocsChoice = (provider, model, baseUrl) => {

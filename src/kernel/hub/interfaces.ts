@@ -422,11 +422,24 @@ export interface MemberAsk {
   workspace: { id: string; folder: string; branch: string; exec: string };
 }
 
+/** 一次提问的模型用量（这条对话本轮前后 pi.usage 的差）：tokens 含缓存读写。 */
+export interface AskUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  tokens: number;
+  costUsd: number;
+}
+
 /** hub 看到的后台 agent（由组装层注入；内核不依赖 agent-host）。 */
 export interface AgentPort {
   status(): Record<string, unknown>;
-  /** guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答（不和主人的对话混用）。 */
-  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk }): Promise<string>;
+  /**
+   * guest：共享群里“问答”成员的名字；给出时用该任务独立的只读对话回答（不和主人的对话混用）。
+   * onUsage：宿主报告这次提问的模型用量时调用（群成员的每日额度）；旧宿主不报告。
+   */
+  ask(owner: string, question: string, opts?: { guest?: string; member?: MemberAsk; onUsage?: (u: AskUsage) => void }): Promise<string>;
   /** 一次性补全（交付关卡的清单检查，P3 C6）：用 agent 的模型，不进任何对话。 */
   complete?(req: { system: string; user: string }): Promise<string>;
   /** 支持工作区对话（W3）：agent.post 的消息作为 kernel.agent.post 事件交给 agent 队列。 */

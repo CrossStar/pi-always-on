@@ -60,7 +60,7 @@ export function checkSandboxRoot(root: string): string | undefined {
 }
 
 /** bwrap 的参数（不含 bwrap 本身与要运行的程序）。 */
-export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnlyPaths?: string[] }): string[] {
+export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnlyPaths?: string[]; binds?: [string, string][] }): string[] {
   const args = ['--unshare-all', '--die-with-parent', '--new-session', '--ro-bind', '/usr', '/usr'];
   // /bin /sbin /lib /lib64 与本机一样：合并 /usr 的系统上是符号链接，否则只读挂进来
   for (const d of ['/bin', '/sbin', '/lib', '/lib64', '/lib32', '/libx32']) {
@@ -80,6 +80,8 @@ export function bwrapArgs(o: { root: string; cwd: string; home: string; readOnly
     if (p === o.root || p.startsWith(o.root + sep) || o.root.startsWith(p + sep)) continue;
     args.push('--ro-bind', p, p);
   }
+  // 只读挂到指定位置的文件（包镜像出口：node、转发脚本、代理的 unix socket；见 egress-proxy.ts）
+  for (const [src, dest] of o.binds ?? []) args.push('--ro-bind', src, dest);
   args.push('--bind', o.root, o.root, '--setenv', 'HOME', o.home, '--chdir', o.cwd);
   return args;
 }

@@ -18,6 +18,7 @@ import type { Grant } from './grants.ts';
 import type { Approval, HubStore } from './store.ts';
 import type { MessageRole } from './conversation.ts';
 import { isMemberWorkspaceId, type MemberWorkspace } from './member-workspaces.ts';
+import { inScopes } from './member-scopes.ts';
 
 export type BashMode = 'allow' | 'ask-risky' | 'ask-all' | 'deny';
 export const BASH_MODES: readonly BashMode[] = ['allow', 'ask-risky', 'ask-all', 'deny'];
@@ -40,7 +41,7 @@ export interface AgentToolsConfig {
   extraRoots?: string[];
   web?: WebConfig;
   /** 群成员“开发”权限的沙箱：额外只读挂进去的目录（工具链、venv、uv 缓存……；绝对路径，默认没有）。 */
-  sandbox?: { readOnlyPaths?: string[] };
+  sandbox?: { readOnlyPaths?: string[]; packageMirror?: boolean; allowHosts?: string[]; pipIndexUrl?: string };
 }
 
 /** 成员工作区不能做的事（提交作业、批处理、交付……）的统一说明。 */
@@ -59,6 +60,10 @@ export interface ToolsHub {
   memberWorkspace?(id: string): MemberWorkspace | undefined;
   /** exec 名是否指 hub 所在的电脑（成员的沙箱只能在这里运行）。 */
   isLocalExec?(name: string): boolean;
+  /** 开发成员能写的路径（相对工作树；undefined 为不限；member-scopes.ts）。 */
+  memberWriteScopes?(mw: MemberWorkspace): readonly string[] | undefined;
+  /** 成员 agent 的工具调用与沙箱出站请求：记审计、计入当天用量（member-controls.ts）。 */
+  memberToolUsed?(mw: MemberWorkspace, e: { kind: 'tool' | 'egress' | 'scope'; tool: string; summary: string; status: string }): void;
 }
 
 export type FsOp = 'stat' | 'read' | 'write' | 'mkdir' | 'list' | 'find' | 'grep';
@@ -236,7 +241,24 @@ export class WorkspaceTools {
     if (mw === undefined && (op === 'write' || op === 'mkdir') && pol.writes === 'deny') return { ok: false, code: 'permission_denied', message: 'writing files is turned off for the workspace agent (hub.agent.toolPolicy.writes = deny)' };
     const params: Record<string, unknown> = { path: r.path, roots: r.roots };
     for (const k of ['offset', 'length', 'data', 'encoding', 'append', 'limit', 'pattern', 'glob', 'ignoreCase', 'literal', 'context'] as const) if (req[k] !== undefined) params[k] = req[k];
+    // 成员：写入按路径范围核对；每次调用记审计（stat 与分段读的后续段不记）
+    const audit = (status: string): void => {
+      if (mw === undefined || op === 'stat' || (op === 'read' && typeof req['offset'] === 'number' && req['offset'] > 0)) return;
+      const rel = r.path === r.folder ? '.' : posix.relative(r.folder, r.path);
+      const tool = op === 'write' ? (req['tool'] === 'edit' ? 'edit' : 'write') : op;
+      const extra = typeof req['pattern'] === 'string' ? ` ${clip(req['pattern'], 80)}` : '';
+      this.#hub.memberToolUsed?.(mw, { kind: 'tool', tool, summary: `${rel}${extra}`, status });
+    };
+    if (mw !== undefined && (op === 'write' || op === 'mkdir')) {
+      const scopes = this.#hub.memberWriteScopes?.(mw);
+      const rel = posix.relative(r.folder, r.path);
+      if (!inScopes(rel, scopes)) {
+        audit('denied');
+        return { ok: false, code: 'permission_denied', message: `${rel} 不在这位成员能改的范围里（${(scopes ?? []).join('、')}）；只能改这些路径，其他文件可以读` };
+      }
+    }
     const out = await this.#exec<Record<string, unknown>>(task, `exec.agent.fs.${op}`, params);
+    audit(out['ok'] === true ? 'ok' : String(out['code'] ?? 'failed'));
     if (op === 'write' && out['ok'] === true && mw === undefined) {
       const tool = req['tool'] === 'edit' ? 'edit' : 'write';
       // 卡片里的相对路径一律用 /（与其他卡片、产出路径一致；Windows 工作区的 win32.relative 给的是 \）
@@ -255,9 +277,20 @@ export class WorkspaceTools {
       if (s === undefined || s.task !== task) throw bad(`unknown command ${id} in this workspace`);
       if (op === 'kill') return this.#hub.callExec(s.exec, 'exec.agent.shell.kill', { id });
       const out = await this.#hub.callExec<Record<string, unknown>>(s.exec, 'exec.agent.shell.poll', { id, waitMs: typeof req['waitMs'] === 'number' ? req['waitMs'] : 1_000 });
+      const mws = isMemberWorkspaceId(task) ? this.#hub.memberWorkspace?.(task) : undefined;
+      if (mws !== undefined && Array.isArray(out['egress'])) {
+        for (const e of out['egress'] as { method?: unknown; host?: unknown; port?: unknown; allowed?: unknown; note?: unknown }[]) {
+          this.#hub.memberToolUsed?.(mws, { kind: 'egress', tool: String(e.method ?? '?'), summary: `${String(e.host ?? '?')}:${String(e.port ?? '?')}${typeof e.note === 'string' ? ` ${e.note}` : ''}`, status: e.allowed === true ? 'ok' : 'denied' });
+        }
+        delete out['egress'];
+      }
       if (out['done'] === true) {
         this.#sessions.delete(id);
-        if (isMemberWorkspaceId(task)) return out;
+        if (isMemberWorkspaceId(task)) {
+          const err = out['error'] as { code?: string } | undefined;
+          if (mws !== undefined) this.#hub.memberToolUsed?.(mws, { kind: 'tool', tool: 'bash-exit', summary: clip(s.command.split('\n')[0] ?? '', 120), status: err?.code ?? `exit ${String(out['exitCode'] ?? '?')}` });
+          return out;
+        }
         const err = out['error'] as { code?: string } | undefined;
         const exitCode = typeof out['exitCode'] === 'number' ? out['exitCode'] : undefined;
         const state = err?.code === 'timeout' ? '超时' : err?.code === 'aborted' ? '已中止' : err !== undefined ? '没能启动' : exitCode === 0 ? '完成' : `退出码 ${exitCode ?? '?'}`;
@@ -339,7 +372,11 @@ export class WorkspaceTools {
     const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
     const extra = (this.#cfg().sandbox?.readOnlyPaths ?? []).filter((r) => typeof r === 'string' && posix.isAbsolute(r));
     const readOnlyPaths = [...(mw.gitDir === undefined ? [] : [mw.gitDir]), ...extra];
-    const out = await this.#exec<Record<string, unknown>>(task, 'exec.agent.shell.start', { cwd: folder, roots: [folder], command, timeoutMs: Math.round(timeoutSec * 1000), sandbox: { root: folder, readOnlyPaths } });
+    // 包镜像出口（默认开；hub.sandbox.packageMirror = false 关闭）：白名单在 exec 侧的代理里执行
+    const sb = this.#cfg().sandbox ?? {};
+    const egress = sb.packageMirror === false ? undefined : { ...(sb.allowHosts === undefined ? {} : { allowHosts: sb.allowHosts }), env: sb.pipIndexUrl === undefined ? {} : { PIP_INDEX_URL: sb.pipIndexUrl, UV_INDEX_URL: sb.pipIndexUrl } };
+    const out = await this.#exec<Record<string, unknown>>(task, 'exec.agent.shell.start', { cwd: folder, roots: [folder], command, timeoutMs: Math.round(timeoutSec * 1000), sandbox: { root: folder, readOnlyPaths, ...(egress === undefined ? {} : { egress }) } });
+    this.#hub.memberToolUsed?.(mw, { kind: 'tool', tool: 'bash', summary: clip(command.replace(/\s+/g, ' '), 300), status: out['ok'] === true ? 'started' : String(out['code'] ?? 'failed') });
     if (out['ok'] !== true) return { status: 'failed', text: String(out['message'] ?? 'command could not start'), code: out['code'] };
     const id = String(out['id']);
     this.#sessions.set(id, { task, exec: mw.exec, command, via: 'sandbox', risky: false, startedAt: Date.now() });

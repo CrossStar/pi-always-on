@@ -66,8 +66,13 @@ export interface AoConfig {
     notify?: { level?: 'critical' | 'important' | 'all'; whenPresent?: boolean };
     handoffGraceMinutes: number;
     channels: { console?: boolean; feishu?: Record<string, unknown> };
-    /** 群成员“开发”权限的沙箱（bwrap）：额外只读挂进去的目录（工具链、venv、uv 缓存；绝对路径，默认没有）。 */
-    sandbox?: { readOnlyPaths?: string[] };
+    /**
+     * 群成员“开发”权限的沙箱（bwrap）：额外只读挂进去的目录（工具链、venv、uv 缓存；绝对路径，默认没有）；
+     * packageMirror：包镜像出口（默认开）；allowHosts：出口白名单（默认 PyPI / npm 与国内镜像）；pipIndexUrl：沙箱里的 PIP_INDEX_URL。
+     */
+    sandbox?: { readOnlyPaths?: string[]; packageMirror?: boolean; allowHosts?: string[]; pipIndexUrl?: string };
+    /** 群成员的控制：每天的额度（0 为不限）与审计记录保留天数。 */
+    members?: { quota?: { tokensPerDay?: number; requestsPerDay?: number }; auditDays?: number };
     /** 后台 agent（D21、D30）。host 为 "self" 表示在本 daemon 内运行。 */
     agent?: {
       enabled?: boolean;
@@ -215,9 +220,25 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   if (hubRaw.agent !== undefined) cfg.hub.agent = hubRaw.agent;
   if (hubRaw.reports !== undefined) cfg.hub.reports = hubRaw.reports;
   if (hubRaw.sandbox !== undefined) {
-    const ro = (hubRaw.sandbox as { readOnlyPaths?: unknown }).readOnlyPaths;
+    const sb = hubRaw.sandbox as { readOnlyPaths?: unknown; packageMirror?: unknown; allowHosts?: unknown; pipIndexUrl?: unknown };
+    const ro = sb.readOnlyPaths;
     if (ro !== undefined && (!Array.isArray(ro) || ro.some((x) => typeof x !== 'string' || !isAbsolute(expandHome(x))))) throw new Error('config.json: hub.sandbox.readOnlyPaths must be a list of absolute paths');
-    cfg.hub.sandbox = ro === undefined ? {} : { readOnlyPaths: (ro as string[]).map((x) => expandHome(x)) };
+    if (sb.packageMirror !== undefined && typeof sb.packageMirror !== 'boolean') throw new Error('config.json: hub.sandbox.packageMirror must be true or false');
+    if (sb.allowHosts !== undefined && (!Array.isArray(sb.allowHosts) || sb.allowHosts.some((x) => typeof x !== 'string' || !/^(\*\.)?[A-Za-z0-9.-]+$/.test(x)))) throw new Error('config.json: hub.sandbox.allowHosts must be a list of host names (optionally *.example.com)');
+    if (sb.pipIndexUrl !== undefined && (typeof sb.pipIndexUrl !== 'string' || !/^https?:\/\//.test(sb.pipIndexUrl))) throw new Error('config.json: hub.sandbox.pipIndexUrl must be an http(s) URL');
+    cfg.hub.sandbox = {
+      ...(ro === undefined ? {} : { readOnlyPaths: (ro as string[]).map((x) => expandHome(x)) }),
+      ...(sb.packageMirror === undefined ? {} : { packageMirror: sb.packageMirror }),
+      ...(sb.allowHosts === undefined ? {} : { allowHosts: sb.allowHosts as string[] }),
+      ...(sb.pipIndexUrl === undefined ? {} : { pipIndexUrl: sb.pipIndexUrl }),
+    };
+  }
+  if (hubRaw.members !== undefined) {
+    const m = hubRaw.members as { quota?: { tokensPerDay?: unknown; requestsPerDay?: unknown }; auditDays?: unknown };
+    const nonNeg = (v: unknown): boolean => v === undefined || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    if (!nonNeg(m.quota?.tokensPerDay) || !nonNeg(m.quota?.requestsPerDay)) throw new Error('config.json: hub.members.quota.tokensPerDay / requestsPerDay must be numbers >= 0 (0 = unlimited)');
+    if (m.auditDays !== undefined && !(typeof m.auditDays === 'number' && m.auditDays >= 1)) throw new Error('config.json: hub.members.auditDays must be a number >= 1');
+    cfg.hub.members = m as NonNullable<AoConfig['hub']['members']>;
   }
   if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;
   const agentRaw = (raw as { agent?: AoConfig['agent'] }).agent;

@@ -6,6 +6,7 @@ import { AGENT_PROTOCOL, rpcAgentConn, type AgentConn } from '../kernel/hub/agen
 import { RpcError, RpcErrorCode, type CallContext, type Handler } from '../kernel/rpc/peer.ts';
 import { agentOps, type AgentOps } from './agent-hub-api.ts';
 import type { WsFsParams, WsShellParams, WsWebParams } from '../agent-host/api.ts';
+import { METHODS } from '../sdk/protocol.ts';
 
 const CONN = 'agentConn';
 
@@ -103,6 +104,10 @@ export function agentRpcHandlers(hub: HubService): Map<string, Handler> {
   guarded('agent.wsFs', (p) => ops.wsFs({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsFsParams['op'] }));
   guarded('agent.wsShell', (p) => ops.wsShell({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsShellParams['op'] }));
   guarded('agent.wsWeb', (p) => ops.wsWeb({ ...strip(p), task: String(p['task']), op: String(p['op']) as WsWebParams['op'] }));
+  // 群成员的 share_file：网关协议里有它的 schema 时才注册（协议在 always-on SDK，补丁见 design/patches/always-on-member-controls.patch）
+  if ('agent.wsShare' in METHODS) {
+    guarded('agent.wsShare', (p) => ops.wsShare({ task: String(p['task']), path: String(p['path'] ?? ''), ...(p['as'] === 'doc' || p['as'] === 'file' ? { as: p['as'] } : {}), ...(typeof p['caption'] === 'string' ? { caption: p['caption'] } : {}) }));
+  }
   guarded('agent.wsSkill', (p) => ops.wsSkill({ task: String(p['task']), plugin: String(p['plugin'] ?? ''), file: String(p['file'] ?? '') }));
   guarded('agent.wsBatch', (p) => ops.wsBatch({ task: String(p['task']), batch: String(p['batch'] ?? ''), ...(typeof p['maxChars'] === 'number' ? { maxChars: p['maxChars'] } : {}) }));
 

@@ -39,6 +39,8 @@ import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-wor
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage } from './interfaces.ts';
+import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
+import { METHODS } from '../../sdk/protocol.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -99,6 +101,8 @@ export interface HubConfig {
   reports?: { daily?: string | null; weekly?: string | null };
   tickMs?: number;
   log?: (line: string) => void;
+  /** 群成员的控制（hub.members）：每日额度、审计保留天数；每次读取（改配置不用重启）。 */
+  memberControls?: () => MemberControlsConfig | undefined;
 }
 
 interface SessionState {
@@ -147,6 +151,8 @@ export class HubService implements WorkspaceHub {
   readonly questions: Questions;
   /** 群成员“开发”权限的工作区（每个任务、每个成员一个 git 工作树）。 */
   readonly memberWorkspaces: MemberWorkspaces;
+  /** 群成员 agent 的共享上下文、主线同步、分享、额度、路径范围与审计（member-controls.ts）。 */
+  readonly memberControls: MemberControls;
   /** 常设授权（W2）。 */
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
@@ -194,6 +200,17 @@ export class HubService implements WorkspaceHub {
     this.timers = new Timers(this.store);
     this.questions = new Questions(this.store);
     this.memberWorkspaces = new MemberWorkspaces(this.store);
+    this.memberControls = new MemberControls(
+      {
+        store: this.store,
+        memberWorkspaces: this.memberWorkspaces,
+        callExec: (exec, method, params) => this.callExec(exec, method, params),
+        notify: (m) => this.notify(m),
+        emit: (e) => this.emit(e),
+        boundChatOf: (task) => this.#channels.map((c) => c.boundChat?.(task)).find((x) => x !== undefined),
+      },
+      { config: () => this.config.memberControls?.() },
+    );
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -2287,6 +2304,9 @@ export class HubService implements WorkspaceHub {
     if (context?.task !== undefined && context.chat !== undefined && ch?.boundChat?.(context.task) === context.chat && ch.setMember !== undefined) {
       const task = context.task;
       const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:members:${Date.now()}:${Math.random()}`, owner: task });
+      // 额度 / 范围 / 审计（member-controls.ts）；“授权 … 开发 范围 …”设好范围后继续往下授权
+      const sayPrivate = (title: string, body: string): void => this.notify({ severity: 'info', title, ...longText(body, '审计'), dedupeKey: `status:members-private:${Date.now()}:${Math.random()}`, owner: task, privateToOwner: true });
+      if (this.memberControls.ownerCommand(task, t, context, say, sayPrivate)) return;
       const grant = /^授权\b|^授权/.test(t);
       const revoke = /^(取消授权|撤销授权|收回授权)/.test(t);
       if (grant || revoke) {
@@ -2610,9 +2630,15 @@ export class HubService implements WorkspaceHub {
         reply('看不了图片', '问答 agent 只能读文字，看不了图片。请用文字描述图里的内容再问；图片已经转告任务的主人。', 'answer');
         return;
       }
+      const gate = this.memberControls.admit(task, user, name, 'qa', t);
+      if (!gate.ok) {
+        reply(gate.title, gate.message, 'answer', answers);
+        return;
+      }
       ack();
       try {
-        const answer = await this.agent.ask(task, withInbound(withDiscussion(t, context.history), inbound, 'qa'), { guest: name });
+        const shared = this.memberControls.contextFor(task, user);
+        const answer = await this.agent.ask(task, `${shared === '' ? '' : `${shared}\n`}${withInbound(withDiscussion(t, context.history), inbound, 'qa')}`, { guest: name, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
         reply('回答', answer, 'answer', answers);
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
@@ -2622,6 +2648,11 @@ export class HubService implements WorkspaceHub {
     // 开发：在他自己的 git 工作树里改文件、在沙箱里运行命令（只在主人电脑上的任务）；同时转告主人，不叫醒
     if (context.role === 'dev' && this.agent !== undefined) {
       this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      const gate = this.memberControls.admit(task, user, name, 'dev', t);
+      if (!gate.ok) {
+        reply(gate.title, gate.message, 'answer', answers);
+        return;
+      }
       let mw: MemberWorkspace;
       try {
         mw = await this.#memberWorkspaceFor(task, user, name);
@@ -2633,9 +2664,13 @@ export class HubService implements WorkspaceHub {
         // 发来的图片 / 文件复制进成员的工作树（.sandbox-home/inbox，不会被提交），问题里写相对路径
         const copied = inbound.media === undefined ? inbound : { ...inbound, media: copyIntoTree(mw.folder, inbound.media) };
         ack();
-        const answer = await this.agent.ask(task, withInbound(withDiscussion(t, context.history), copied, 'dev'), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
+        // 先把主人的主线合并进他的分支（冲突时不动并说明），问题前放共享上下文
+        const sync = await this.memberControls.syncFromMain(mw);
+        const shared = this.memberControls.contextFor(task, user);
+        const q = [shared, sync.agentNote, withInbound(withDiscussion(t, context.history), copied, 'dev')].filter((x) => x !== '').join('\n');
+        const answer = await this.agent.ask(task, q, { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } }, onUsage: (u) => this.memberControls.addUsage(task, user, u) });
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
-        reply('回答', `${committed === '' ? '' : `${committed}\n\n`}${answer}`, 'answer', answers);
+        reply('回答', `${[sync.replyNote, committed].filter((x) => x !== '').map((x) => `${x}\n\n`).join('')}${answer}`, 'answer', answers);
       } catch (error) {
         reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
       }
@@ -2685,6 +2720,22 @@ export class HubService implements WorkspaceHub {
     return this.memberWorkspaces.get(id);
   }
 
+  /** 开发成员能写的路径（WorkspaceTools 用；undefined 为不限）。 */
+  memberWriteScopes(mw: MemberWorkspace): readonly string[] | undefined {
+    return this.memberControls.scopes.get(mw.task, mw.member);
+  }
+
+  /** 成员 agent 的工具调用与沙箱出站请求（WorkspaceTools 调用）：记审计、计入用量。 */
+  memberToolUsed(mw: MemberWorkspace, e: { kind: 'tool' | 'egress' | 'scope'; tool: string; summary: string; status: string }): void {
+    this.memberControls.toolUsed(mw, e);
+  }
+
+  /** 群成员开发对话的 share_file（agent.wsShare）：只认成员工作区 ID。 */
+  async memberShare(id: string, p: { path: string; as?: 'file' | 'doc'; caption?: string }): Promise<Record<string, unknown>> {
+    if (!id.startsWith('mw_')) throw new RpcError(RpcErrorCode.invalidParams, 'share_file is only for member workspaces');
+    return this.memberControls.share(id, p);
+  }
+
   /**
    * 成员的工作区：第一次用时在主人电脑上建 git 工作树（<项目>-member-<slug>，分支 member/<slug>），之后复用（每次核对一遍还在）。
    * 只支持项目在 hub 所在电脑上的任务。
@@ -2698,25 +2749,27 @@ export class HubService implements WorkspaceHub {
     const existing = this.memberWorkspaces.find(task, member);
     let slug = existing?.branch.slice('member/'.length) ?? memberSlug(name, member);
     if (existing === undefined && this.memberWorkspaces.slugTaken(task, member, `member/${slug}`)) slug = `${slug}-${memberSlug('', member).replace(/^m-/, '').slice(-6)}`;
-    let r: { folder: string; branch: string; gitDir: string };
+    let r: { folder: string; branch: string; gitDir: string; base?: string };
     try {
-      r = await this.callExec<{ folder: string; branch: string; gitDir: string }>(exec, 'exec.sandbox.prepare', { project: tk.project, slug });
+      r = await this.callExec<{ folder: string; branch: string; gitDir: string; base?: string }>(exec, 'exec.sandbox.prepare', { project: tk.project, slug });
     } catch (error) {
       throw new Error(`没能准备你的工作树：${error instanceof Error ? error.message : String(error)}`);
     }
-    if (existing !== undefined) return existing;
-    return this.memberWorkspaces.create({ task, member, name, folder: r.folder, branch: r.branch, exec, gitDir: r.gitDir });
+    if (existing !== undefined) {
+      // 旧记录没有主线分支：用主人项目此刻检出的分支补记
+      if (existing.base === undefined && r.base !== undefined) {
+        this.memberWorkspaces.setBase(existing.id, r.base);
+        return { ...existing, base: r.base };
+      }
+      return existing;
+    }
+    return this.memberWorkspaces.create({ task, member, name, folder: r.folder, branch: r.branch, exec, gitDir: r.gitDir, ...(r.base === undefined ? {} : { base: r.base }) });
   }
 
   /** 每次回答之后把成员工作树里的改动提交到他的分支；返回给群里的一句说明（没有改动时为空）。 */
   async #commitMemberWork(mw: MemberWorkspace, message: string): Promise<string> {
-    if (mw.gitDir === undefined) return '';
-    try {
-      const c = await this.callExec<{ committed: boolean; sha?: string; files?: number }>(mw.exec, 'exec.sandbox.commit', { gitDir: mw.gitDir, folder: mw.folder, branch: mw.branch, message, author: mw.name });
-      return c.committed ? `改动已提交到分支 ${mw.branch}（${c.sha ?? '?'}，${c.files ?? 0} 个文件），等任务主人审阅合并。` : '';
-    } catch (error) {
-      return `（改动没能自动提交：${error instanceof Error ? error.message : String(error)}）`;
-    }
+    // 按路径范围还原范围外的改动、记审计（member-controls.ts）
+    return this.memberControls.commit(mw, message);
   }
 
   /** 任务的作业（所有 exec 上 owner 是这个任务的）。 */
@@ -2992,6 +3045,16 @@ export class HubService implements WorkspaceHub {
       this.notify({ severity: 'info', title, ...longText(split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
       return { ok: true };
     });
+    // 群成员的审计记录（/ao member log <名字>）：只看本会话任务的；网关协议里有它的 schema 时才注册（见 design/patches/always-on-member-controls.patch）
+    if ('members.log' in METHODS) {
+      h.set('members.log', (p, { peer }) => {
+        const { id } = this.#session(peer);
+        const owner = this.ownerFor(id);
+        if (!isTaskId(owner)) throw new RpcError(RpcErrorCode.invalidParams, 'this session is not on a task (/ao task use <id>)');
+        const q = (p ?? {}) as { member?: unknown; limit?: unknown };
+        return this.memberControls.log(owner, typeof q.member === 'string' ? q.member : undefined, typeof q.limit === 'number' ? Math.min(2_000, q.limit) : 200);
+      });
+    }
     // pi 分享文件（ao_share）：发到这个任务的话题或绑定群；文字文件可以做成云文档。路径限制在扩展里（会话的项目目录内）
     h.set('session.share', (p, { peer }) => {
       const { id } = this.#session(peer);
