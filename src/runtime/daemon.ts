@@ -202,6 +202,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           channels.push(
             feishuChannelFromConfig(config.hub.channels.feishu, {
               log,
+              // 飞书发来的图片、文件：存在 hub 数据目录下（只保存，不执行）
+              mediaDir: join(home, 'inbox-media'),
               store: {
                 get: (key) => hubRef?.store.kvGet('feishu', key),
                 set: (key, value) => hubRef?.store.kvSet('feishu', key, value),

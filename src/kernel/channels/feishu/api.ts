@@ -56,6 +56,39 @@ export interface MessageEvent {
   mentionsBot?: boolean;
   /** user 或 app（机器人自己发的消息不处理）。 */
   senderType?: string;
+  /** 被回复（引用）的那条消息。 */
+  parentId?: string;
+  /** 消息里的图片、文件、语音、视频（file_key / image_key），按出现顺序。 */
+  resources?: MessageResource[];
+}
+
+/** 消息里可下载的资源（im.v1.messageResource.get）。 */
+export interface MessageResource {
+  kind: 'image' | 'file' | 'audio' | 'media';
+  key: string;
+  /** 文件名（文件、视频有；图片没有）。 */
+  name?: string;
+}
+
+/** 下载到的资源。 */
+export interface DownloadedResource {
+  data: Buffer;
+  /** 响应头里的类型（可能没有）。 */
+  mime?: string;
+}
+
+/** 资源超过上限：下载中途停下。 */
+export class ResourceTooLargeError extends Error {
+  constructor(readonly maxBytes: number) {
+    super(`resource larger than ${Math.round(maxBytes / 1_048_576)} MB`);
+    this.name = 'ResourceTooLargeError';
+  }
+}
+
+/** 缺少权限（应用没开通对应的 scope）。99991672：应用身份缺权限；99991679：用户身份缺权限。 */
+export function isPermissionError(error: unknown): boolean {
+  if (error instanceof FeishuApiError && (error.code === 99991672 || error.code === 99991679 || error.code === 99991663)) return true;
+  return /scope|permission|access denied|权限/i.test(error instanceof Error ? error.message : String(error));
 }
 
 export interface FeishuHandlers {
@@ -77,6 +110,15 @@ export interface FeishuApi {
   uploadFile?(name: string, data: Buffer): Promise<string>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
   botOpenId?(): Promise<string | undefined>;
+  /** 下载消息里的资源（需要“获取与上传图片或文件资源”权限 im:resource）。超过 maxBytes 抛 ResourceTooLargeError。 */
+  downloadResource?(messageId: string, key: string, type: 'image' | 'file', maxBytes: number): Promise<DownloadedResource>;
+  /** 读一条消息（被引用的消息）：类型、内容 JSON、发送者类型。 */
+  getMessage?(messageId: string): Promise<{ messageType: string; content: string; senderType?: string; senderId?: string } | undefined>;
+  /** 给消息加表情回复，返回 reaction_id。 */
+  addReaction?(messageId: string, emojiType: string): Promise<string>;
+  deleteReaction?(messageId: string, reactionId: string): Promise<void>;
+  /** 语音识别（需要“语音识别”权限 speech_to_text:speech）：16k 单声道 16 位 PCM，60 秒以内。 */
+  speechToText?(pcm: Buffer): Promise<string>;
   /** 群成员的名字（需要“获取群成员信息”权限）：open_id → 名字。 */
   chatMemberNames?(chatId: string): Promise<Record<string, string>>;
   /** 建立长连接，接收卡片回调与消息。 */
@@ -188,7 +230,62 @@ export function normalizeMessage(data: Loose): MessageEvent {
     mentionedIds: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : []).map((m) => String(m?.id?.open_id ?? '')).filter((x) => x.length > 0),
     mentionsBot: (Array.isArray(msg.mentions) ? (msg.mentions as Loose[]) : []).some((m) => m?.mentioned_type === 'bot'),
     senderType: String(ev?.sender?.sender_type ?? 'user'),
+    ...(str(msg.parent_id) === undefined ? {} : { parentId: str(msg.parent_id)! }),
+    ...(() => {
+      const r = parseResources(messageType, msg.content);
+      return r.length === 0 ? {} : { resources: r };
+    })(),
   };
+}
+
+/** 消息里的资源：图片 {image_key}、文件 {file_key,file_name}、语音 {file_key}、视频 {file_key,file_name}、富文本里的 img / media。 */
+export function parseResources(messageType: string, content: unknown): MessageResource[] {
+  if (typeof content !== 'string') return [];
+  let c: Record<string, unknown>;
+  try {
+    c = JSON.parse(content) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  const s = (v: unknown): string | undefined => (typeof v === 'string' && v.length > 0 ? v : undefined);
+  if (messageType === 'image') return s(c['image_key']) === undefined ? [] : [{ kind: 'image', key: s(c['image_key'])! }];
+  if (messageType === 'file' || messageType === 'media') {
+    const key = s(c['file_key']);
+    if (key === undefined) return [];
+    const name = s(c['file_name']);
+    return [{ kind: messageType, key, ...(name === undefined ? {} : { name }) }];
+  }
+  if (messageType === 'audio') return s(c['file_key']) === undefined ? [] : [{ kind: 'audio', key: s(c['file_key'])! }];
+  if (messageType === 'post') {
+    const body = (Array.isArray(c['content']) ? c : (Object.values(c).find((v) => typeof v === 'object' && v !== null && Array.isArray((v as Record<string, unknown>)['content'])) as Record<string, unknown> | undefined)) ?? {};
+    const out: MessageResource[] = [];
+    for (const para of (body['content'] as unknown[] | undefined) ?? []) {
+      if (!Array.isArray(para)) continue;
+      for (const el of para) {
+        const e = (el ?? {}) as Record<string, unknown>;
+        if (e['tag'] === 'img' && s(e['image_key']) !== undefined) out.push({ kind: 'image', key: s(e['image_key'])! });
+        if (e['tag'] === 'media' && s(e['file_key']) !== undefined) out.push({ kind: 'media', key: s(e['file_key'])!, ...(s(e['file_name']) === undefined ? {} : { name: s(e['file_name'])! }) });
+      }
+    }
+    return out;
+  }
+  return [];
+}
+
+/** 从可读流读到上限为止（超过时中止并抛 ResourceTooLargeError）。 */
+async function readCapped(stream: AsyncIterable<unknown> & { destroy?: () => void }, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of stream) {
+    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += b.length;
+    if (total > maxBytes) {
+      stream.destroy?.();
+      throw new ResourceTooLargeError(maxBytes);
+    }
+    chunks.push(b);
+  }
+  return Buffer.concat(chunks);
 }
 
 export function sdkApi(appId: string, appSecret: string, log: (line: string) => void = () => {}): FeishuApi {
@@ -248,6 +345,58 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
         pageToken = r.data.page_token;
       }
       return out;
+    },
+    async downloadResource(messageId, key, type, maxBytes) {
+      const c = await ready();
+      let r: Loose;
+      try {
+        r = await c.im.v1.messageResource.get({ params: { type }, path: { message_id: messageId, file_key: key } });
+      } catch (error) {
+        // 下载接口的错误体可能是流：读出来（最多 64 KB）再解析错误码
+        const data: Loose = (error as Loose)?.response?.data;
+        let parsed: Loose = data;
+        if (data !== undefined && data !== null && typeof data[Symbol.asyncIterator] === 'function') {
+          try {
+            parsed = JSON.parse((await readCapped(data, 65_536)).toString('utf8'));
+          } catch {
+            parsed = undefined;
+          }
+        }
+        if (parsed !== undefined && typeof parsed?.code === 'number') throw new FeishuApiError(parsed.code, String(parsed.msg ?? ''));
+        throw error;
+      }
+      if (r !== undefined && typeof r?.code === 'number' && r.code !== 0) throw new FeishuApiError(r.code, String(r.msg ?? ''));
+      const data = await readCapped(r.getReadableStream(), maxBytes);
+      const type0 = r?.headers?.['content-type'];
+      return { data, ...(typeof type0 === 'string' && type0.length > 0 ? { mime: type0.split(';')[0]!.trim() } : {}) };
+    },
+    async getMessage(messageId) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.message.get({ path: { message_id: messageId }, params: { user_id_type: 'open_id' } }))) as Loose;
+      const item: Loose = r?.data?.items?.[0];
+      if (item === undefined) return undefined;
+      return {
+        messageType: String(item.msg_type ?? ''),
+        content: String(item.body?.content ?? ''),
+        ...(typeof item.sender?.sender_type === 'string' ? { senderType: item.sender.sender_type as string } : {}),
+        ...(typeof item.sender?.id === 'string' ? { senderId: item.sender.id as string } : {}),
+      };
+    },
+    async addReaction(messageId, emojiType) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.messageReaction.create({ path: { message_id: messageId }, data: { reaction_type: { emoji_type: emojiType } } }))) as Loose;
+      return String(r?.data?.reaction_id ?? '');
+    },
+    async deleteReaction(messageId, reactionId) {
+      const c = await ready();
+      await call(() => c.im.v1.messageReaction.delete({ path: { message_id: messageId, reaction_id: reactionId } }));
+    },
+    async speechToText(pcm) {
+      const c = await ready();
+      // file_id：16 位字母数字（调用方生成）；format 只支持 pcm，engine_type 只支持 16k_auto
+      const fileId = Array.from({ length: 16 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');
+      const r = (await call(() => c.speech_to_text.v1.speech.fileRecognize({ data: { speech: { speech: pcm.toString('base64') }, config: { file_id: fileId, format: 'pcm', engine_type: '16k_auto' } } }))) as Loose;
+      return String(r?.data?.recognition_text ?? '');
     },
     async startWs(handlers) {
       await ready();

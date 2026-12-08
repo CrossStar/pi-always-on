@@ -37,6 +37,9 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 | `im:message.p2p_msg:readonly` 读取用户发给机器人的单聊消息 | 在飞书里向 agent 提问 | 是 |
 | `im:message.group_at_msg:readonly` 获取群组中 @机器人 的消息 | 第 6 节的私有话题群 | 可选 |
 | `im:message.urgent` 发送应用内加急消息 | 安静时段内的严重故障加急 | 可选（高级权限） |
+| `im:resource` 获取与上传图片或文件资源 | 接收你发来的图片、文件、语音；超长回复作为文件发出 | 可选 |
+| `speech_to_text:speech` 语音识别 | 发语音给机器人（还需要 hub 所在机器装 ffmpeg） | 可选 |
+| `im:message.reactions:write_only` 发送、删除消息表情回复 | “处理中 / 完成”表情；已开通 `im:message` 时不用再开 | 可选 |
 
 如果之后日志里出现权限错误（飞书错误码 99991672 等），报错信息会写出缺少哪个权限，补开后**重新发布版本**即可。
 
@@ -255,11 +258,27 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 2. 之后绑定群里的普通消息只会被**记下来**（最近 24 小时、最多 200 条），**不会触发**机器人；
 3. 有人 @机器人 时，上一次 @ 之后的讨论（6 小时内、最多 40 条）会和这条指令一起交给 agent：按发送人的权限进你的 pi 会话、沙箱 agent 或只读 agent。在 pi 里显示为“群聊记录”，标注为上下文而非指令；
 4. 讨论只保存在你的 hub 数据库里；没绑定的群不记录。
+5. 讨论里发的图片、文件记为“[图片]”“[文件 a.pdf]”，先不下载；有人 @机器人 时才把上一次 @ 之后最近的 3 个下载下来，和指令一起交出去（见下一节）。
 
 注意：
 - 群里每个人都能看到发到群里的所有卡片（包括 agent 的提问和审批的内容），绑定前想清楚这个任务里有没有不便公开的东西；
 - 一个群只绑一个任务，一个任务只绑一个群；
 - 群成员的提问不消耗你的模型额度（状态、日志都是规则生成的），后台 agent 不会替群成员回答问题。
+
+## 6.7 发图片、文件、语音，引用回复，处理进度
+
+**图片和文件**（需要 `im:resource`）：在单聊、单聊里的任务话题里直接发；在群里要发 @机器人 的图文混排消息（单独的图片 / 文件消息没法 @，只能在开了“读群讨论”时作为讨论带上）。hub 把它们下载到 `~/.pi/always-on/inbox-media/<任务 ID 或 chat-群 ID>/<日期时间>-<名字>`：每个最大 20 MB、一条消息最多 6 个；文件名只保留安全字符；文件权限 600，只保存、从不执行；不自动清理，需要时手动删。之后：
+- 进你的 pi 会话（你本人或“完全”权限的人）：图片作为图片内容放进事件消息，支持看图的模型直接看得到（每批最多 4 张、每张 ≤ 5 MB、png / jpeg / gif / webp）；文件和更大的图片在事件里列出路径。pi 和 hub 不在同一台机器时，扩展经 `media.read` 从 hub 读（只能读自己任务的）；
+- 后台 agent：问题后面附上「[附件] 名字（大小）：路径」；
+- 开发成员：复制到他的工作树里的 `.sandbox-home/inbox/`（不会被提交），问题里写相对路径；
+- 问答成员：只告诉只读 agent 文件名和大小（它的模型看不了图）；只发了图片时直接回复“看不了图片”。
+没开通 `im:resource`、文件超过 20 MB 时，机器人回一张小卡片说明（日志里也有 `[feishu] ... download failed`），消息里的文字照常处理。
+
+**语音**（需要 `im:resource` 和 `speech_to_text:speech`，以及 hub 所在机器的 PATH 里有 `ffmpeg`；只在单聊里有效，群里的语音没法 @机器人）：飞书的语音是 opus，语音识别接口只收 16k PCM，所以先用 ffmpeg 转码（最多 55 秒），识别出的文字加上“（语音）”前缀，当作你发的一句话交给 pi 或 agent（因为有前缀，“状态”“帮助”这类固定指令要打字发）。没有 ffmpeg、没开权限或识别不出文字时，回一张小卡片说明原因，这条语音不交出去。飞书语音识别免费版不可用。
+
+**引用回复**：在飞书里对一条消息点“回复”再说话。被引用的是机器人发的卡片时，卡片的标题、正文和字段（作业 ID 等）随这句话一起交出去；所以对一张作业失败卡回复“重跑一下”，agent 知道是哪个作业。引用的是别人的消息时，带上它的文字。话题里不点“回复”直接说的话不算引用。
+
+**处理进度**：消息交给 pi 或 agent 后，机器人给你的消息加一个“马上就做”表情（OnIt），回复发出后换成“完成”（DONE）。配置 `"progress": "card"` 时，交给 pi 的消息还会在同一个地方出现一张“pi 处理中…”卡片，显示正在做的一步（例如“运行 squeue -u me”，至少隔 3 秒更新一次），回复直接替换这张卡片（超长回复照样另发文件）。绑定群里所有人都看得到这些步骤（含命令开头），不想公开就保持默认的 `reaction`。后台 agent 的回答只有表情。
 
 ## 7. 可选项
 
@@ -269,6 +288,7 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
   "allowedOpenIds": ["ou_…"],             // 允许点按钮、发消息的人，默认只有 userOpenId
   "urgent": { "enabled": true, "kinds": ["error", "ops-approval"] },  // 应用内加急，同一类每小时最多一次
   "rateLimitPerSecond": 4,                // 发送限速，上限 5
+  "progress": "reaction",                 // 处理进度：reaction（只加表情，默认）或 card（另加一张会更新的“处理中”卡片）
   "appIdEnv": "FEISHU_APP_ID",            // 凭据变量名可改
   "appSecretEnv": "FEISHU_APP_SECRET"
 }
@@ -301,3 +321,6 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 | 按钮点了提示失败 | 回调是否选了新版 **卡片回传交互**；看日志里的 `[feishu] action failed` |
 | 收不到推送 | 是否处在安静时段；用 `ao notify-test` 测试，并看日志里的 `[feishu]` 行 |
 | 两台机器都连着同一个应用 | 只保留一个 hub。同一应用有多条连接时，回调会随机投给其中一条 |
+| 发图片 / 文件收到“没能接收”卡片 | 开通 `im:resource` 并重新发布；看日志里的 `[feishu] image download failed` |
+| 语音没反应或提示需要 ffmpeg | hub 所在机器装 ffmpeg（`ffmpeg -version` 能运行，daemon 的 PATH 里能找到）；开通 `speech_to_text:speech` |
+| 没有“处理中”表情 | 看日志里的 `[feishu] reaction failed`；需要 `im:message` 或 `im:message.reactions:write_only` |

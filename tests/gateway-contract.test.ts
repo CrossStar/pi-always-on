@@ -813,6 +813,8 @@ test('questions: an agent question opened by a session, answered on a channel, d
   assert.deepEqual(await ui.call('questions.result', { toolCallId: 'call_x', requestId: note.params['requestId'], ok: true }), { ok: true });
   assert.deepEqual(await ui.call('questions.closed', { toolCallId: 'call_x' }), { ok: false });
   assert.deepEqual(await ui.call('session.reply', { text: '回复' }), { ok: true });
+  assert.deepEqual(await ui.call('session.progress', { text: '运行 ls', messages: ['om_unknown'] }), { ok: false });
+  await ui.callError('media.read', { id: 'md_unknown' }, /unknown media/);
   ui.close();
 });
 

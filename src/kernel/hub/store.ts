@@ -700,4 +700,11 @@ export class HubStore {
   markOutgoing(id: string, status: Outgoing['status'], ref?: string): void {
     this.#st.get('UPDATE outbox SET status = ?, ref = COALESCE(?, ref), sent_at = ? WHERE id = ?').run(status, ref ?? null, status === 'sent' ? Date.now() : null, id);
   }
+
+  /** 渠道里的消息 ID → 发出它的那条通知（引用回复时查标题、正文和字段）。 */
+  outgoingByRef(channel: string, ref: string): Pick<Outgoing, 'title' | 'body' | 'owner' | 'dedupeKey' | 'extra'> | undefined {
+    const r = this.#st.get('SELECT title, body, owner, dedupe_key, extra FROM outbox WHERE channel = ? AND ref = ? ORDER BY created_at DESC LIMIT 1').get(channel, ref) as Row | undefined;
+    if (r === undefined) return undefined;
+    return { title: s(r['title']), body: s(r['body']), owner: s(r['owner']), dedupeKey: s(r['dedupe_key']), ...(typeof r['extra'] === 'string' ? { extra: JSON.parse(r['extra']) as NoticeExtra } : {}) };
+  }
 }

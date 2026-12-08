@@ -207,6 +207,8 @@ export interface NoticeExtra {
   replyTo?: string;
   /** 附件（例如超长回复的全文），渠道能发文件时作为文件随卡片发出。 */
   attachment?: { name: string; text: string };
+  /** 这张卡回答了渠道里的哪些消息（渠道自己的消息 ID）：渠道据此把“处理中”标记换成“已完成”，或把进度卡更新成这张卡。 */
+  answers?: string[];
 }
 
 /**
@@ -257,6 +259,8 @@ export interface Card {
   replyTo?: string;
   /** 附件：渠道能发文件时随卡片发出（全文）。 */
   attachment?: { name: string; text: string };
+  /** 这张卡回答的渠道消息（见 NoticeExtra.answers）。 */
+  answers?: string[];
   /** agent 的提问（rpiv ask_user_question）：渠道把它渲染成选项按钮或表单。 */
   question?: {
     id: string;
@@ -292,6 +296,26 @@ export interface MessageContext {
   mentionAll?: boolean;
   /** 上一次 @ 机器人之后群里的讨论（开通“获取群组中所有消息”后才有）。 */
   history?: { name: string; text: string; at: number }[];
+  /** 这条消息在渠道里的 ID（加“处理中 / 已完成”标记、进度卡用）。 */
+  messageId?: string;
+  /** 随消息发来的图片、文件（已下载到 hub 的数据目录）；群里讨论中的图片带 fromDiscussion。 */
+  media?: InboundMedia[];
+  /** 被引用的是我们发出的卡片：它在渠道里的 ID（hub 按发件箱查标题和正文）。 */
+  quotedRef?: string;
+  /** 被引用的是别人的消息：它的文字。 */
+  quoted?: { text: string; from?: string };
+}
+
+/** 渠道收到并保存好的图片 / 文件。 */
+export interface InboundMedia {
+  kind: 'image' | 'file' | 'media';
+  /** hub 所在机器上的绝对路径。 */
+  path: string;
+  name: string;
+  mime: string;
+  size: number;
+  /** 来自群里之前的讨论（不是这条消息本身）。 */
+  fromDiscussion?: boolean;
 }
 
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */
@@ -330,6 +354,10 @@ export interface Channel {
   /** 群里所有人的默认权限（“授权 @所有人 …”）；undefined 表示查看。 */
   setDefaultRole?(task: string, role: MemberRole | undefined, until?: number): void;
   defaultRole?(task: string): { role: MemberRole; until?: number } | undefined;
+  /** 收到的消息已交给 pi 或 agent：加“处理中”标记（飞书：表情回复）。回答发出时（Card.answers）换成“已完成”。 */
+  acknowledge?(messageId: string): Promise<void>;
+  /** pi 正在处理这条消息时的最新一步（渠道配置了进度卡时显示，否则忽略）。 */
+  progress?(messageId: string, text: string): Promise<void>;
   start?(): Promise<void>;
   close?(): Promise<void>;
 }

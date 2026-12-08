@@ -393,7 +393,7 @@ test('rich-text (post) messages are read; own group topics carry replyTo; replie
   await ch.start();
   await api.message({ senderOpenId: ME, messageId: 'om_root', chatId: 'oc_group', chatType: 'group', messageType: 'post', text: '我开的讨论', rootId: undefined, threadId: undefined });
   await api.message({ senderOpenId: ME, messageId: 'om_img', chatId: 'oc_group', chatType: 'group', messageType: 'image', text: undefined, rootId: 'om_root', threadId: 't' });
-  assert.deepEqual(got, [{ text: '我开的讨论', ctx: { replyTo: 'om_root', chat: 'oc_group' } }]);
+  assert.deepEqual(got, [{ text: '我开的讨论', ctx: { replyTo: 'om_root', chat: 'oc_group', messageId: 'om_root' } }]);
   assert.ok(logs.some((l) => /message image in group thread: no text, ignored/.test(l)));
   // hub 的回复带 replyTo：作为话题回复发出
   await ch.send({ severity: 'info', title: '回答', body: 'x', replyTo: 'om_root' });

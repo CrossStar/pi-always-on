@@ -2,6 +2,7 @@
 // 只含内核逻辑；领域规则通过 HubPack 接入。
 
 import { EventEmitter } from 'node:events';
+import { constants as fsConstants, copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isAbsAny, joinLike } from '../common/exec-path.ts';
@@ -13,7 +14,7 @@ import { PeerLink, type ExecKind, type PeerOpener } from './peers.ts';
 import { Questions, answersFromForm, normalizeQuestions, summarizeAnswers, validateAnswers, type AnswerEntry, type QuestionItem, type QuestionRow } from './questions.ts';
 import { Timers, buildReport, parseDelay, type TimerCommand, type TimerRow } from './timers.ts';
 import { HubStore, isTaskId, ON_TIMEOUT, type Approval, type Duty, type OnTimeout, type Outgoing, type Task } from './store.ts';
-import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, MemberRole, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
+import type { AdmissionDecision, AgentNotice, AgentPort, ApprovalRequest, Card, Channel, InboundMedia, MemberRole, MessageContext, NoticeContent, NoticeExtra, NoticeTier, NotifyLevel, ReportInput, DeferredWork, EventLine, GrantMapping, GrantUse, HubPack, PackContext, Presence, ResultTable, WatchItem } from './interfaces.ts';
 import { GRANT_ACTIONS, Grants, grantRemaining, grantStatus, parseScope as parseGrantScope, type Grant, type GrantActionDef, type GrantQuery } from './grants.ts';
 import { Conversation, type AgentMessage, type MessageAttachment, type MessageRole, type MessageThinking } from './conversation.ts';
 import { buildAway, describeKernelEvent, fmtDuration, fmtWhen, grantSummary, ON_TIMEOUT_TEXT, type AwayEntry } from './workspace.ts';
@@ -959,6 +960,7 @@ export class HubService implements WorkspaceHub {
     if (m.details !== undefined) extra.details = m.details;
     if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
     if (m.attachment !== undefined) extra.attachment = m.attachment;
+    if (m.answers !== undefined && m.answers.length > 0) extra.answers = m.answers;
     const always = m.force === true || userInitiated(m.dedupeKey) || m.dedupeKey.startsWith('report:');
     const tier: NoticeTier = m.tier ?? (m.severity === 'error' || m.severity === 'approval' ? 'critical' : 'important');
     const settings = this.notifySettings();
@@ -1107,6 +1109,7 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
     if (m.extra?.attachment !== undefined) card.attachment = m.extra.attachment;
+    if (m.extra?.answers !== undefined) card.answers = m.extra.answers;
     if (isTaskId(m.owner)) card.taskKey = m.owner;
     if (m.dedupeKey.startsWith('report:')) card.kind = 'report';
     if (m.dedupeKey.startsWith('question:')) {
@@ -2133,7 +2136,7 @@ export class HubService implements WorkspaceHub {
 
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
-    if (context?.member === true) return this.#onMemberMessage(user, t, context);
+    if (context?.member === true) return this.#onMemberMessage(user, t, context, ch);
     // 你在一个群里说“绑定 <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“解绑”撤销
     const bindM = /^绑定\s*(.+)$/.exec(t);
     if (bindM !== null && context?.chat !== undefined && ch?.bindChat !== undefined) {
@@ -2222,8 +2225,8 @@ export class HubService implements WorkspaceHub {
     // 话题里的消息属于该任务：回答发回同一话题，提问带上任务上下文（agent 按任务分对话）
     const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
     const owner = task ?? 'system';
-    const reply = (severity: Severity, title: string, body: string, key: string): void =>
-      this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
+    const reply = (severity: Severity, title: string, body: string, key: string, answers?: string[]): void =>
+      this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }), ...(answers === undefined ? {} : { answers }) });
     if (t === '帮助' || t === 'help') {
       reply('info', '可用指令', ['状态：待审批与进行中的任务（在任务话题里发送则只看该任务）', '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）', '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理'].join('\n'), 'status');
       return;
@@ -2255,35 +2258,90 @@ export class HubService implements WorkspaceHub {
       reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
-    return this.#ownerLikeMessage(user, t, task, reply, undefined, context?.history);
+    return this.#ownerLikeMessage(user, t, task, reply, undefined, context?.history, this.#inboundOf(context, ch));
+  }
+
+  /** 渠道消息里随文字一起来的东西：消息 ID（表情标记、进度）、图片 / 文件、引用的内容（我们发的卡片按发件箱查出标题、正文和字段）。 */
+  #inboundOf(context: MessageContext | undefined, ch: Channel | undefined): Inbound {
+    const out: Inbound = {};
+    if (ch !== undefined) out.channel = ch;
+    if (context?.messageId !== undefined) out.messageId = context.messageId;
+    if (context?.media !== undefined && context.media.length > 0) out.media = context.media;
+    const row = context?.quotedRef !== undefined && ch !== undefined ? this.store.outgoingByRef(ch.name, context.quotedRef) : undefined;
+    if (row !== undefined) {
+      const fields = (row.extra?.fields ?? []).map((f) => `${f.label}：${f.value}`);
+      out.quoted = { title: row.title, body: [row.body, ...fields].filter((x) => x.length > 0).join('\n').slice(0, 3_000) };
+    } else if (context?.quoted !== undefined) {
+      out.quoted = { body: context.quoted.text.slice(0, 3_000), ...(context.quoted.from === undefined ? {} : { from: context.quoted.from }) };
+    }
+    return out;
+  }
+
+  /** 把收到的图片 / 文件登记给任务（pi 扩展用 media.read 按 ID 读，只能读自己任务的），返回放进事件的描述。 */
+  #registerMedia(owner: string, media: readonly InboundMedia[]): Record<string, unknown>[] {
+    return media.map((m) => {
+      const id = newId('md');
+      this.store.kvSet('inbox-media', id, JSON.stringify({ owner, path: m.path, mime: m.mime, size: m.size, at: Date.now() }));
+      return { id, kind: m.kind, name: m.name, mime: m.mime, size: m.size, path: m.path, ...(m.fromDiscussion === true ? { fromDiscussion: true } : {}) };
+    });
+  }
+
+  /** 交给 pi 的渠道消息：消息 ID → 任务与渠道（session.reply / session.progress 只认自己任务的消息）。 */
+  readonly #replyTargets = new Map<string, { owner: string; channel: string }>();
+
+  /** pi 扩展带回来的消息 ID：只留下属于这个会话任务的。 */
+  #answering(raw: unknown, owner: string): { id: string; channel: string }[] {
+    if (!Array.isArray(raw)) return [];
+    const out: { id: string; channel: string }[] = [];
+    for (const id of raw.slice(0, 20)) {
+      if (typeof id !== 'string') continue;
+      const t = this.#replyTargets.get(id);
+      if (t !== undefined && t.owner === owner) out.push({ id, channel: t.channel });
+    }
+    return out;
   }
 
   /**
    * 你（或被授权“完全”权限的人）的消息：驱动这个任务的 pi 会话在线时送进那个会话并叫醒它；
    * 否则交给后台 agent（你的对话）；没有后台 agent 时进收件箱。from：不是你本人时写明是谁。
    */
-  async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string) => void, from?: string, history?: MessageContext['history']): Promise<void> {
+  async #ownerLikeMessage(user: string, t: string, task: string | undefined, reply: (severity: Severity, title: string, body: string, key: string, answers?: string[]) => void, from?: string, history?: MessageContext['history'], inbound: Inbound = {}): Promise<void> {
+    const answers = inbound.messageId === undefined ? undefined : [inbound.messageId];
+    const ack = (): void => {
+      if (inbound.messageId !== undefined) void inbound.channel?.acknowledge?.(inbound.messageId).catch(() => undefined);
+    };
     if (task !== undefined) {
       const driver = this.store.task(task)?.driver;
       if (driver !== undefined && this.#sessions.has(driver)) {
-        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }) }, owner: task, user });
-        // 不发“已送到”的确认：这一轮结束后 pi 会把回复直接发回来（session.reply）
+        const extra: Record<string, unknown> = {};
+        if (inbound.media !== undefined) extra['media'] = this.#registerMedia(task, inbound.media);
+        if (inbound.quoted !== undefined) extra['quoted'] = inbound.quoted;
+        // 这条消息在渠道里的 ID：pi 这一轮结束后带着它调 session.reply（换“完成”表情、替换进度卡）
+        if (inbound.messageId !== undefined && inbound.channel !== undefined) {
+          extra['reply'] = { channel: inbound.channel.name, message: inbound.messageId };
+          this.#replyTargets.set(inbound.messageId, { owner: task, channel: inbound.channel.name });
+          if (this.#replyTargets.size > 500) this.#replyTargets.delete(this.#replyTargets.keys().next().value as string);
+        }
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }), ...extra }, owner: task, user });
+        // 不发“已送到”的确认卡：只加表情；这一轮结束后 pi 会把回复直接发回来（session.reply）
+        ack();
         return;
       }
     }
     // 其他消息交给后台 agent 回答（D33）；没有 agent 时作为留言进入收件箱或摘要
     if (task !== undefined) this.say(task, 'user', t);
     if (this.agent !== undefined) {
+      ack();
       try {
-        const answer = await this.agent.ask(task ?? `channel:${user}`, withDiscussion(from === undefined ? t : `（${from} 说）${t}`, history));
+        const answer = await this.agent.ask(task ?? `channel:${user}`, withInbound(withDiscussion(from === undefined ? t : `（${from} 说）${t}`, history), inbound, 'owner'));
         if (task !== undefined) this.say(task, 'agent', answer);
-        reply('info', '回答', answer, 'answer');
+        reply('info', '回答', answer, 'answer', answers);
       } catch (error) {
-        reply('warn', '后台 agent 无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
+        reply('warn', '后台 agent 无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
       }
       return;
     }
-    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel', ...(from === undefined ? {} : { from }) }, owner: task ?? user, user });
+    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel', ...(from === undefined ? {} : { from }), ...(inbound.media === undefined ? {} : { media: this.#registerMedia(task ?? user, inbound.media) }), ...(inbound.quoted === undefined ? {} : { quoted: inbound.quoted }) }, owner: task ?? user, user });
     if (task !== undefined) reply('info', '已留言', '这个任务的 pi 会话不在线：已放进它的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
   }
 
@@ -2292,13 +2350,18 @@ export class HubService implements WorkspaceHub {
    * - 状态 / 进度：正在运行和最近结束的作业；日志：最近一个作业的日志末尾；帮助；
    * - 其他话：作为“群成员留言”转给任务（进 pi 会话，但不叫醒 agent，也不会被当作你的指令），并回复已转告。
    */
-  async #onMemberMessage(user: string, t: string, context: MessageContext): Promise<void> {
+  async #onMemberMessage(user: string, t: string, context: MessageContext, ch?: Channel): Promise<void> {
     const task = context.task;
     if (task === undefined || this.store.task(task) === undefined) return;
     const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', dev: '（开发）', full: '（完全权限）' };
     const name = context.senderName ?? `群成员 ${user.slice(0, 10)}…`;
     const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
-    const reply = (title: string, body: string, key = 'status'): void => this.notify({ severity: 'info', title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task });
+    const reply = (title: string, body: string, key = 'status', answers?: string[]): void => this.notify({ severity: 'info', title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) });
+    const inbound = this.#inboundOf(context, ch);
+    const answers = inbound.messageId === undefined ? undefined : [inbound.messageId];
+    const ack = (): void => {
+      if (inbound.messageId !== undefined) void inbound.channel?.acknowledge?.(inbound.messageId).catch(() => undefined);
+    };
     if (t === '帮助' || t === 'help') {
       reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
       return;
@@ -2318,16 +2381,23 @@ export class HubService implements WorkspaceHub {
     }
     // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
     if (context.role === 'full') {
-      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key) => this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task }), who, context.history);
+      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key, answers) => this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) }), who, context.history, inbound);
     }
     // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
     if (context.role === 'qa' && this.agent !== undefined) {
       this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      // 问答 agent 的模型看不了图片：只发了图片时直接说明
+      const own = (inbound.media ?? []).filter((m) => m.fromDiscussion !== true);
+      if (MEDIA_ONLY.test(t) && own.length > 0 && own.every((m) => m.kind === 'image')) {
+        reply('看不了图片', '问答 agent 只能读文字，看不了图片。请用文字描述图里的内容再问；图片已经转告任务的主人。', 'answer');
+        return;
+      }
+      ack();
       try {
-        const answer = await this.agent.ask(task, withDiscussion(t, context.history), { guest: name });
-        reply('回答', answer, 'answer');
+        const answer = await this.agent.ask(task, withInbound(withDiscussion(t, context.history), inbound, 'qa'), { guest: name });
+        reply('回答', answer, 'answer', answers);
       } catch (error) {
-        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
+        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
       }
       return;
     }
@@ -2342,11 +2412,14 @@ export class HubService implements WorkspaceHub {
         return;
       }
       try {
-        const answer = await this.agent.ask(task, withDiscussion(t, context.history), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
+        // 发来的图片 / 文件复制进成员的工作树（.sandbox-home/inbox，不会被提交），问题里写相对路径
+        const copied = inbound.media === undefined ? inbound : { ...inbound, media: copyIntoTree(mw.folder, inbound.media) };
+        ack();
+        const answer = await this.agent.ask(task, withInbound(withDiscussion(t, context.history), copied, 'dev'), { member: { id: user, name, workspace: { id: mw.id, folder: mw.folder, branch: mw.branch, exec: mw.exec } } });
         const committed = await this.#commitMemberWork(mw, `${name}：${t.replace(/\s+/g, ' ').slice(0, 72)}`);
-        reply('回答', `${committed === '' ? '' : `${committed}\n\n`}${answer}`, 'answer');
+        reply('回答', `${committed === '' ? '' : `${committed}\n\n`}${answer}`, 'answer', answers);
       } catch (error) {
-        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err');
+        reply('暂时无法回答', error instanceof Error ? error.message : String(error), 'answer-err', answers);
       }
       return;
     }
@@ -2646,12 +2719,43 @@ export class HubService implements WorkspaceHub {
     // pi 会话处理完你从飞书发来的消息后，把 agent 的回复发回飞书（发到这个会话的任务话题或绑定群）
     h.set('session.reply', (p, { peer }) => {
       const { id } = this.#session(peer);
-      const q = (p ?? {}) as { text?: unknown; aborted?: unknown };
+      const q = (p ?? {}) as { text?: unknown; aborted?: unknown; messages?: unknown };
       const text = String(q.text ?? '').trim();
       if (text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
       const owner = this.ownerFor(id);
-      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', ...longText(text, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner });
+      // 这一轮回答的渠道消息：渠道把它们的表情换成“完成”，有进度卡时把它更新成回复
+      const answers = this.#answering(q.messages, owner).map((m) => m.id);
+      for (const a of answers) this.#replyTargets.delete(a);
+      this.notify({ severity: 'info', title: q.aborted === true ? 'pi：已中断' : 'pi 的回复', ...longText(text, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
       return { ok: true };
+    });
+    // pi 正在处理渠道消息时的最新一步（扩展按工具调用上报，至少隔 3 秒）：渠道配置了进度卡时显示
+    h.set('session.progress', (p, { peer }) => {
+      const { id } = this.#session(peer);
+      const q = (p ?? {}) as { text?: unknown; messages?: unknown };
+      const text = String(q.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      const target = this.#answering(q.messages, this.ownerFor(id)).at(-1);
+      if (target === undefined || text.length === 0) return { ok: false };
+      const ch = this.#channels.find((c) => c.name === target.channel);
+      void ch?.progress?.(target.id, text).catch((error: unknown) => this.#log(`[channel] progress failed: ${error instanceof Error ? error.message : String(error)}`));
+      return { ok: ch?.progress !== undefined };
+    });
+    // 渠道发来的图片 / 文件：pi 扩展按事件里的 media ID 读（可能不在同一台机器上）；只能读本会话任务的，最大 MEDIA_READ_MAX
+    h.set('media.read', (p, { peer }) => {
+      const { id: session } = this.#session(peer);
+      const mid = String((p as { id?: unknown } | undefined)?.id ?? '');
+      const raw = mid.length === 0 ? undefined : this.store.kvGet('inbox-media', mid);
+      if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown media ${mid}`);
+      const m = JSON.parse(raw) as { owner: string; path: string; mime: string };
+      if (m.owner !== this.ownerFor(session)) throw new RpcError(RpcErrorCode.denied, 'this media belongs to another task');
+      let size: number;
+      try {
+        size = statSync(m.path).size;
+      } catch {
+        throw new RpcError(RpcErrorCode.invalidParams, `media file is gone: ${m.path}`);
+      }
+      if (size > MEDIA_READ_MAX) throw new RpcError(RpcErrorCode.invalidParams, `media is ${size} bytes; at most ${MEDIA_READ_MAX} can be read over RPC (read ${m.path} on the hub machine)`);
+      return { data: readFileSync(m.path).toString('base64'), mime: m.mime, size };
     });
     // agent 的提问：pi 扩展在 rpiv 发出提问事件时调用；关闭（终端里回答或取消）；外部回答的结论
     h.set('questions.open', (p, { peer }) => {
@@ -3692,4 +3796,75 @@ export function longText(text: string, prefix = '回答'): { body: string; attac
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   const head = lines.slice(0, 15).join('\n').slice(0, 1_500);
   return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，完整内容见下方文件）`, attachment: { name: `${prefix}-${stamp}.md`, text } };
+}
+
+/** 渠道消息随文字带来的东西（见 #inboundOf）。 */
+interface Inbound {
+  channel?: Channel;
+  messageId?: string;
+  media?: InboundMedia[];
+  /** 被引用的内容：我们发的通知（有 title）或别人的消息。 */
+  quoted?: { title?: string; body: string; from?: string };
+}
+
+/** media.read 一次最多读多少字节（经 RPC 传 base64）。 */
+const MEDIA_READ_MAX = 8 * 1024 * 1024;
+/** 渠道给只有图片 / 文件、没有文字的消息构造的文字：“（发来 2 张图片）”。 */
+const MEDIA_ONLY = /^（发来 [^）]*）$/;
+
+function fmtBytes(n: number): string {
+  return n < 1_048_576 ? `${Math.max(1, Math.round(n / 1024))} KB` : `${(n / 1_048_576).toFixed(1)} MB`;
+}
+
+/**
+ * 给后台 agent 的问题加上引用和附件说明。owner：写 hub 上的路径；dev：写工作树里的相对路径；
+ * qa：只有文件名和大小（问答 agent 只读任务记录，模型看不了图片）。
+ */
+function withInbound(text: string, inbound: Inbound, mode: 'owner' | 'qa' | 'dev'): string {
+  let out = text;
+  const q = inbound.quoted;
+  if (q !== undefined) {
+    out =
+      q.title !== undefined
+        ? `[引用的通知] ${q.title}\n${q.body}\n[引用结束]\n\n${out}`
+        : `[引用的消息${q.from === undefined ? '' : `（${q.from}）`}] ${q.body}\n[引用结束]\n\n${out}`;
+  }
+  const media = inbound.media ?? [];
+  if (media.length > 0) {
+    const KIND: Record<string, string> = { image: '图片', file: '文件', media: '视频' };
+    const lines = media.map((m) => {
+      const head = `${m.fromDiscussion === true ? '（讨论中）' : ''}${KIND[m.kind] ?? '文件'} ${m.name}（${fmtBytes(m.size)}）`;
+      if (mode === 'qa') return `${head}${m.kind === 'image' ? '：你看不到图片内容' : '：你读不到这个文件'}`;
+      return `${head}：${m.path}${mode === 'owner' && m.kind === 'image' ? '（这里只有路径，没有图片内容）' : ''}`;
+    });
+    out += `\n\n[附件]\n${lines.join('\n')}${mode === 'dev' ? '\n（路径相对于你的工作树，这些文件不会被提交）' : ''}`;
+  }
+  return out;
+}
+
+/** 开发成员：把收到的文件复制到工作树的 .sandbox-home/inbox（已被排除在提交之外），路径改成相对路径；复制失败的不列出。 */
+export function copyIntoTree(folder: string, media: readonly InboundMedia[]): InboundMedia[] {
+  const rel = join('.sandbox-home', 'inbox');
+  const dir = join(folder, rel);
+  const out: InboundMedia[] = [];
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+  } catch {
+    return out;
+  }
+  for (const m of media) {
+    // m.name 已由渠道做过安全处理（这里再去掉路径分隔符）；重名时加序号，不覆盖
+    const base = (m.name.split(/[\\/]/).pop() ?? '').replace(/^\.+/, '') || 'file';
+    for (let i = 0; i < 20; i++) {
+      const name = i === 0 ? base : `${i}-${base}`;
+      try {
+        copyFileSync(m.path, join(dir, name), fsConstants.COPYFILE_EXCL);
+        out.push({ ...m, path: join(rel, name) });
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') break;
+      }
+    }
+  }
+  return out;
 }

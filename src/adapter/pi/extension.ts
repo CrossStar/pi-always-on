@@ -10,7 +10,7 @@ import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
-import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, type JobSummary, type Paint } from './format.ts';
+import { eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
 import { renderTerminalText } from './term-render.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
@@ -18,6 +18,42 @@ import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
 const RECEIPT_TIMEOUT_MS = 120_000;
+/** 进度上报的最小间隔。 */
+const PROGRESS_INTERVAL_MS = 3_000;
+/** 一批事件最多附带几张图、每张最大多少字节（常见看图模型单张上限约 5 MB）。 */
+const MAX_IMAGES_PER_BATCH = 4;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+/** 这批事件里你从飞书发来的消息在飞书里的 ID（hub 放在 payload.reply.message）。 */
+function replyMessages(events: readonly AoEvent[]): string[] {
+  const out: string[] = [];
+  for (const e of events) {
+    if (e.type !== 'kernel.user.message' || e.payload['member'] === true) continue;
+    const r = e.payload['reply'] as { message?: unknown } | undefined;
+    if (typeof r?.message === 'string') out.push(r.message);
+  }
+  return out;
+}
+
+/** 事件里的图片：经 hub 的 media.read 读成 base64（hub 可能在另一台机器上）。读不到的跳过（文字里仍有路径）。 */
+async function loadImages(c: HubClient, events: readonly AoEvent[]): Promise<{ type: 'image'; data: string; mimeType: string }[]> {
+  const out: { type: 'image'; data: string; mimeType: string }[] = [];
+  for (const e of events) {
+    if (e.type !== 'kernel.user.message' || !Array.isArray(e.payload['media'])) continue;
+    for (const m of e.payload['media'] as { id?: unknown; kind?: unknown; mime?: unknown; size?: unknown }[]) {
+      if (out.length >= MAX_IMAGES_PER_BATCH) return out;
+      if (m.kind !== 'image' || typeof m.id !== 'string' || !VISION_MIMES.has(String(m.mime)) || Number(m.size) > MAX_IMAGE_BYTES) continue;
+      try {
+        const r = await c.call<{ data: string; mime: string }>('media.read', { id: m.id });
+        out.push({ type: 'image', data: r.data, mimeType: r.mime });
+      } catch {
+        // 读不到：只留文字里的路径
+      }
+    }
+  }
+  return out;
+}
 
 const lit = <T extends string>(values: readonly T[]): TSchema => Type.Union(values.map((v) => Type.Literal(v)));
 
@@ -49,8 +85,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let client: HubClient | undefined;
   let current: ExtensionContext | undefined;
   let presence: 'present' | 'away' = 'present';
-  /** 当前这一轮由你从飞书发来的消息触发：结束后把回复发回飞书。 */
-  let feishuReply: { since: number } | undefined;
+  /** 当前这一轮由你从飞书发来的消息触发：结束后把回复发回飞书。messages：这一轮回答的渠道消息 ID（表情标记、进度卡）。 */
+  let feishuReply: { since: number; messages: string[] } | undefined;
+  let lastProgressAt = 0;
   let lastAssistantText = '';
   let task: { id: string; title: string; observer: boolean } | undefined;
   let lastAutonomyDraft: Record<string, unknown> | undefined;
@@ -103,12 +140,15 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const wake = events.some((e) => wantsWake(e));
       // 你从飞书发来的话（不是群成员的留言）：这一轮结束后把 agent 的回复发回飞书
       if (events.some((e) => e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true)) {
-        feishuReply = { since: Date.now() };
+        feishuReply = { since: Date.now(), messages: replyMessages(events) };
         lastAssistantText = '';
       }
       awaitingReceipt.set(batchId, { ids: events.map((e) => e.id), sentAt: Date.now() });
+      // 飞书发来的图片：作为图片内容放进这条消息（支持看图的模型能直接看到）；文件只在文字里写路径
+      const rendered = renderEventBatch(batchId, events);
+      const images = await loadImages(c, events);
       pi.sendMessage(
-        { customType: MESSAGE_TYPE, content: renderEventBatch(batchId, events), display: true, details: { batchId, events } },
+        { customType: MESSAGE_TYPE, content: images.length === 0 ? rendered : [{ type: 'text', text: rendered }, ...images], display: true, details: { batchId, events } },
         { deliverAs: 'followUp', triggerTurn: wake },
       );
     } catch {
@@ -268,9 +308,20 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       feishuReply = undefined;
       const aborted = (event as { aborted?: boolean }).aborted === true;
       const text = aborted ? '这一轮在 pi 里被中断了。' : lastAssistantText || '（agent 没有给出文字回复）';
-      void client.call('session.reply', { text, aborted }).catch(() => undefined);
+      void client.call('session.reply', { text, aborted, messages: pending.messages }).catch(() => undefined);
     }
     void pump();
+  });
+
+  // 飞书消息触发的这一轮：把正在做的一步报给 hub（至少隔 3 秒），配置了进度卡时显示在飞书里
+  pi.on('tool_execution_start', async (event) => {
+    const pending = feishuReply;
+    if (pending === undefined || pending.messages.length === 0 || client?.state !== 'connected') return;
+    const now = Date.now();
+    if (now - lastProgressAt < PROGRESS_INTERVAL_MS) return;
+    lastProgressAt = now;
+    const e = event as { toolName?: string; args?: unknown };
+    void client.call('session.progress', { text: toolProgressText(String(e.toolName ?? 'tool'), e.args), messages: pending.messages }).catch(() => undefined);
   });
 
   pi.on('input', async (event) => {

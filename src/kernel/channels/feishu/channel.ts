@@ -6,10 +6,11 @@
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { Card, CardKind, Channel, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
+import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
-import { FeishuApiError, FeishuCodes, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type ReceiveIdType } from './api.ts';
+import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type FeishuApi, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, wantsButtons } from './cards.ts';
+import { defaultTranscode, extForMime, fmtSize, MAX_MEDIA_BYTES, safeFileName, saveMedia, sniffMime } from './media.ts';
 
 /** 渠道状态的持久化钩子（话题根消息、消息元数据、一次性令牌）。hub 可以用自己的数据库实现。 */
 export interface FeishuStore {
@@ -44,6 +45,8 @@ export interface FeishuConfig {
   urgent?: { enabled: boolean; kinds?: CardKind[] };
   /** 向同一用户发送的频率上限（飞书限制 5 次/秒），默认 4。 */
   rateLimitPerSecond?: number;
+  /** 交给 pi 的消息怎么显示进展：reaction = 只加表情标记（默认）；card = 另发一张“处理中”卡片显示最新一步，回复直接替换它。 */
+  progress?: 'reaction' | 'card';
 }
 
 export interface FeishuChannelOptions {
@@ -59,6 +62,10 @@ export interface FeishuChannelOptions {
   /** 230020 最多重试次数，默认 4。 */
   maxRetries?: number;
   name?: string;
+  /** 收到的图片、文件存放的目录（daemon 给 <hub 数据目录>/inbox-media）；省略时不接收。 */
+  mediaDir?: string;
+  /** 语音（opus）→ 16k PCM；返回 undefined 表示不能转码（没有 ffmpeg）。默认用 PATH 里的 ffmpeg。 */
+  transcode?: (opus: Buffer) => Promise<Buffer | undefined>;
 }
 
 interface MsgMeta {
@@ -84,6 +91,28 @@ const URGENT_INTERVAL_MS = 3_600_000;
 
 const hash = (s: string): string => createHash('sha1').update(s).digest('hex');
 
+/** 表情回复：已交给 pi / agent（“马上就做”）、已回答。emoji_type 区分大小写（见飞书《表情文案说明》）。 */
+export const WORKING_EMOJI = 'OnIt';
+export const DONE_EMOJI = 'DONE';
+/** 一条消息最多下载几个资源；@ 时顺带下载讨论里最近几张图。 */
+const MAX_RESOURCES_PER_MESSAGE = 6;
+const MAX_DISCUSSION_MEDIA = 3;
+/** 进度卡至少隔多久更新一次。 */
+const PROGRESS_INTERVAL_MS = 3_000;
+const RESOURCE_PERMISSION_HINT = '需要给应用开通“获取与上传图片或文件资源”权限（im:resource），发布新版本后生效。';
+
+/** 讨论记录里一条消息带的资源（@ 时再下载）。 */
+interface HistoryMedia extends MessageResource {
+  msg: string;
+}
+
+/** 资源在文字里的写法：[图片]、[文件 a.pdf]、[语音]、[视频 b.mp4]。 */
+function resourceLabel(r: MessageResource): string {
+  if (r.kind === 'image') return '[图片]';
+  if (r.kind === 'audio') return '[语音]';
+  return `[${r.kind === 'media' ? '视频' : '文件'}${r.name === undefined ? '' : ` ${r.name.slice(0, 80)}`}]`;
+}
+
 export class FeishuChannel implements Channel {
   readonly remote = true;
   readonly name: string;
@@ -100,6 +129,14 @@ export class FeishuChannel implements Channel {
   /** 待处理的审批卡（按钮回调后据此生成已处理状态）。 */
   readonly #cards = new Map<string, Card>();
   readonly #seenMessages = new Set<string>();
+  readonly #mediaDir: string | undefined;
+  readonly #transcode: (opus: Buffer) => Promise<Buffer | undefined>;
+  /** 加了“处理中”表情的消息 → reaction_id。 */
+  readonly #reactions = new Map<string, string>();
+  /** 交出去的消息在哪里（进度卡发到同一个地方）。 */
+  readonly #incoming = new Map<string, { task?: string; replyTo?: string }>();
+  /** 进度卡：收到的消息 → 进度卡的消息 ID。 */
+  readonly #progress = new Map<string, { ref?: string; at: number; sending?: Promise<void> | undefined }>();
   #nextSlot = 0;
   #actionCb: ((value: Record<string, unknown>, user: string) => Promise<string | undefined>) | undefined;
   #messageCb: ((user: string, text: string, context?: MessageContext) => Promise<void>) | undefined;
@@ -117,6 +154,8 @@ export class FeishuChannel implements Channel {
     this.#intervalMs = 1000 / Math.min(5, Math.max(0.1, config.rateLimitPerSecond ?? 4));
     this.#actionTimeoutMs = opts.actionTimeoutMs ?? 2500;
     this.#maxRetries = opts.maxRetries ?? 4;
+    this.#mediaDir = opts.mediaDir;
+    this.#transcode = opts.transcode ?? defaultTranscode;
     if (opts.api !== undefined) {
       this.api = opts.api;
     } else {
@@ -161,11 +200,15 @@ export class FeishuChannel implements Channel {
   #remember(evt: MessageEvent): void {
     const key = `history:${evt.chatId}`;
     const now = this.#now();
-    const list = (JSON.parse(this.store.get(key) ?? '[]') as { id: string; text: string; at: number; seq?: number }[]).filter((x) => now - x.at < 86_400_000);
+    const list = (JSON.parse(this.store.get(key) ?? '[]') as { id: string; text: string; at: number; seq?: number; media?: HistoryMedia[] }[]).filter((x) => now - x.at < 86_400_000);
     // 递增序号：“上一次 @ 之后”按序号判断（同一毫秒的消息也不会漏）
     const seq = Number(this.store.get(`historyseq:${evt.chatId}`) ?? 0) + 1;
     this.store.set(`historyseq:${evt.chatId}`, String(seq));
-    list.push({ id: evt.senderOpenId, text: (evt.text ?? `[${evt.messageType}]`).slice(0, 2_000), at: now, seq });
+    // 图片、文件先只记下 key，@ 机器人时再下载（最近几个）
+    const resources = evt.resources ?? [];
+    const text = [evt.text, ...resources.map(resourceLabel)].filter((x) => x !== undefined && x.length > 0).join(' ');
+    const media = resources.filter((r) => r.kind !== 'audio').slice(0, 4).map((r) => ({ msg: evt.messageId, ...r }));
+    list.push({ id: evt.senderOpenId, text: (text.length > 0 ? text : `[${evt.messageType}]`).slice(0, 2_000), at: now, seq, ...(media.length === 0 ? {} : { media }) });
     this.store.set(key, JSON.stringify(list.slice(-200)));
     if (this.store.get(`name:${evt.senderOpenId}`) === undefined) void this.#fetchNames(evt.chatId);
   }
@@ -181,6 +224,17 @@ export class FeishuChannel implements Channel {
     let total = out.reduce((n, x) => n + x.text.length, 0);
     while (total > 6_000 && out.length > 0) total -= out.shift()!.text.length;
     return out;
+  }
+
+  /** 上一次 @ 之后的讨论里的图片、文件（最近 3 个），@ 时下载。 */
+  #discussionMedia(chat: string): HistoryMedia[] {
+    const now = this.#now();
+    const afterSeq = Number(this.store.get(`lasttrigger:${chat}`) ?? 0);
+    return (JSON.parse(this.store.get(`history:${chat}`) ?? '[]') as { at: number; seq?: number; media?: HistoryMedia[] }[])
+      .filter((x) => (x.seq ?? 0) > afterSeq && now - x.at < 6 * 3_600_000)
+      .slice(-40)
+      .flatMap((x) => x.media ?? [])
+      .slice(-MAX_DISCUSSION_MEDIA);
   }
 
   /** 群成员名字（需要“获取群成员信息”权限）：每个群 6 小时最多取一次。 */
@@ -215,6 +269,15 @@ export class FeishuChannel implements Channel {
   // 发送与更新
 
   async send(card: Card, _message?: Outgoing): Promise<string | undefined> {
+    // 回答收到的消息：有进度卡时把它更新成回答；之后把那些消息的表情换成“完成”
+    if (card.answers !== undefined && card.answers.length > 0) {
+      const replaced = await this.#replaceProgress(card);
+      if (replaced !== undefined) {
+        if (card.attachment !== undefined) await this.#sendAttachment(card);
+        await this.#markDone(card.answers);
+        return replaced;
+      }
+    }
     const kind = cardKind(card);
     const token = wantsButtons(card) ? randomBytes(12).toString('base64url') : undefined;
     const content = JSON.stringify(buildCard(card, token === undefined ? {} : { token }));
@@ -238,6 +301,7 @@ export class FeishuChannel implements Channel {
     if (kind === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending')) this.#cards.set(id, card);
     await this.#maybeUrgent(kind, card, id);
     if (card.attachment !== undefined) await this.#sendAttachment(card);
+    if (card.answers !== undefined && card.answers.length > 0) await this.#markDone(card.answers);
     return id;
   }
 
@@ -479,11 +543,12 @@ export class FeishuChannel implements Channel {
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
     const task = boundTask ?? (evt.rootId === undefined ? undefined : this.store.get(`topicroot:${evt.rootId}`));
+    const resources = evt.resources ?? [];
     // 每条消息记一行：排查“发了没反应”时能看出卡在哪一步
-    this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}${owner ? '' : ` from member ${evt.senderOpenId.slice(0, 12)}`}: ${evt.text === undefined ? 'no text, ignored' : `${evt.text.length} chars`}`);
+    this.#log(`[feishu] message ${evt.messageType} in ${evt.chatType}${evt.rootId === undefined ? '' : ' thread'}${task === undefined ? '' : ` (task ${task})`}${owner ? '' : ` from member ${evt.senderOpenId.slice(0, 12)}`}: ${evt.text === undefined ? (resources.length === 0 ? 'no text, ignored' : resources.map((r) => r.kind).join('+')) : `${evt.text.length} chars${resources.length === 0 ? '' : ` + ${resources.map((r) => r.kind).join('+')}`}`}`);
     // 记下见过的名字（@ 提及里带名字），以后显示名字而不是 ID
     for (const m of evt.mentions ?? []) if (m.name.length > 0) this.store.set(`name:${m.openId}`, m.name);
-    if (evt.text === undefined || evt.text.trim().length === 0) return;
+    if ((evt.text === undefined || evt.text.trim().length === 0) && resources.length === 0) return;
     const context: MessageContext = {};
     if ((evt.mentions?.length ?? 0) > 0) context.mentions = evt.mentions!.map((m) => ({ id: m.openId, name: m.name }));
     if (evt.mentionAll === true) context.mentionAll = true;
@@ -492,18 +557,241 @@ export class FeishuChannel implements Channel {
     if (task !== undefined) context.task = task;
     // 你自己在话题群里开的话题（不属于任何任务）：回复发回这个话题，而不是单聊
     else if (evt.chatType === 'group') context.replyTo = evt.rootId ?? evt.messageId;
+    let discussionMedia: HistoryMedia[] = [];
     if (evt.chatType === 'group') {
       context.chat = evt.chatId;
       // 上一次 @ 之后群里的讨论，随这条指令一起交出去
       const discussion = this.#discussion(evt.chatId);
       if (discussion.length > 0) context.history = discussion;
+      discussionMedia = this.#discussionMedia(evt.chatId);
       this.store.set(`lasttrigger:${evt.chatId}`, this.store.get(`historyseq:${evt.chatId}`) ?? '0');
     }
     if (!owner) {
       context.member = true;
       context.role = task === undefined ? 'viewer' : this.#role(task, evt.senderOpenId);
     }
-    await this.#messageCb?.(evt.senderOpenId, evt.text, context);
+    // 消息 ID：交给 pi / agent 时加表情标记、进度卡发到同一个地方
+    context.messageId = evt.messageId;
+    this.#incoming.set(evt.messageId, { ...(task === undefined ? {} : { task }), ...(context.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
+    if (this.#incoming.size > 200) this.#incoming.delete(this.#incoming.keys().next().value as string);
+    // 图片、文件、语音：下载（语音转成文字）；引用的消息：带上它的内容
+    const text = await this.#inbound(evt, context, task ?? (evt.chatType === 'group' ? `chat-${evt.chatId}` : 'dm'), discussionMedia);
+    if (text === undefined) return;
+    await this.#quote(evt, context);
+    await this.#messageCb?.(evt.senderOpenId, text, context);
+  }
+
+  /**
+   * 消息里的资源：语音识别成文字（“（语音）…”），图片 / 文件 / 视频下载到 mediaDir（每个最多 20 MB），放进 context.media。
+   * 返回要交出去的文字；undefined 表示没有可交的内容（已经用小卡片告诉发送人原因）。
+   */
+  async #inbound(evt: MessageEvent, context: MessageContext, group: string, discussion: HistoryMedia[]): Promise<string | undefined> {
+    let text = evt.text?.trim() ?? '';
+    const resources = evt.resources ?? [];
+    const problems: string[] = [];
+    let permission = false;
+    const audio = resources.find((r) => r.kind === 'audio');
+    if (audio !== undefined) {
+      const r = await this.#transcribe(evt.messageId, audio.key);
+      if ('error' in r) {
+        await this.#hint(evt.messageId, '没能听懂这条语音', r.error);
+        return undefined;
+      }
+      text = `（语音）${r.text}`;
+    }
+    const media: InboundMedia[] = [];
+    const files = resources.filter((r) => r.kind !== 'audio');
+    const wanted = [...files.slice(0, MAX_RESOURCES_PER_MESSAGE).map((r) => ({ ...r, msg: evt.messageId, fromDiscussion: false })), ...discussion.map((r) => ({ ...r, fromDiscussion: true }))];
+    if (files.length > MAX_RESOURCES_PER_MESSAGE) problems.push(`一条消息最多接收 ${MAX_RESOURCES_PER_MESSAGE} 个图片或文件，其余的没有下载。`);
+    if (wanted.length > 0 && (this.#mediaDir === undefined || this.api.downloadResource === undefined)) {
+      this.#log('[feishu] incoming image/file ignored: this hub has no media directory or the API cannot download');
+      if (files.length > 0) problems.push('这个 hub 不能接收图片和文件。');
+    } else {
+      for (const r of wanted) {
+        try {
+          media.push(await this.#download(r.msg, r, group, r.fromDiscussion));
+        } catch (error) {
+          if (r.fromDiscussion) {
+            this.#log(`[feishu] discussion ${r.kind} not downloaded: ${errText(error)}`);
+            if (isPermissionError(error)) permission = true;
+            continue;
+          }
+          if (error instanceof ResourceTooLargeError) problems.push(`${resourceLabel(r)} 超过 ${MAX_MEDIA_BYTES / 1_048_576} MB，没有接收。`);
+          else if (isPermissionError(error)) permission = true;
+          else problems.push(`${resourceLabel(r)} 没能下载：${errText(error).slice(0, 120)}`);
+          this.#log(`[feishu] ${r.kind} download failed${isPermissionError(error) ? ' (grant "获取与上传图片或文件资源" im:resource)' : ''}: ${errText(error)}`);
+        }
+      }
+    }
+    if (permission) problems.unshift(RESOURCE_PERMISSION_HINT);
+    if (problems.length > 0) await this.#hint(evt.messageId, '图片或文件没能接收', problems.join('\n'));
+    if (media.length > 0) context.media = media;
+    const own = media.filter((m) => m.fromDiscussion !== true);
+    if (text.length === 0) {
+      if (own.length === 0) return undefined;
+      const images = own.filter((m) => m.kind === 'image').length;
+      const others = own.length - images;
+      text = `（发来 ${[images > 0 ? `${images} 张图片` : '', others > 0 ? `${others} 个文件` : ''].filter((x) => x.length > 0).join('、')}）`;
+    }
+    return text;
+  }
+
+  async #download(messageId: string, r: MessageResource, group: string, fromDiscussion: boolean): Promise<InboundMedia> {
+    const got = await this.#call(() => this.api.downloadResource!(messageId, r.key, r.kind === 'image' ? 'image' : 'file', MAX_MEDIA_BYTES));
+    if (got.data.length > MAX_MEDIA_BYTES) throw new ResourceTooLargeError(MAX_MEDIA_BYTES);
+    const mime = sniffMime(got.data, got.mime, r.name);
+    const name = safeFileName(r.name, `${r.kind === 'image' ? 'image' : 'file'}-${safeFileName(r.key.slice(-10), 'x')}${extForMime(mime)}`);
+    const path = saveMedia(this.#mediaDir!, group, name, got.data, new Date(this.#now()));
+    this.#log(`[feishu] saved ${r.kind} ${fmtSize(got.data.length)} → ${path}`);
+    return { kind: r.kind === 'image' ? 'image' : r.kind === 'media' ? 'media' : 'file', path, name, mime, size: got.data.length, ...(fromDiscussion ? { fromDiscussion: true } : {}) };
+  }
+
+  /** 语音消息 → 文字：下载 opus，转成 16k PCM（ffmpeg），飞书语音识别。 */
+  async #transcribe(messageId: string, key: string): Promise<{ text: string } | { error: string }> {
+    if (this.api.downloadResource === undefined || this.api.speechToText === undefined) return { error: '这个连接不支持语音识别，请改发文字。' };
+    let opus: Buffer;
+    try {
+      opus = (await this.#call(() => this.api.downloadResource!(messageId, key, 'file', MAX_MEDIA_BYTES))).data;
+    } catch (error) {
+      this.#log(`[feishu] voice download failed${isPermissionError(error) ? ' (grant "获取与上传图片或文件资源" im:resource)' : ''}: ${errText(error)}`);
+      return { error: isPermissionError(error) ? RESOURCE_PERMISSION_HINT : `语音没能下载：${errText(error).slice(0, 120)}` };
+    }
+    let pcm: Buffer | undefined;
+    try {
+      pcm = await this.#transcode(opus);
+    } catch (error) {
+      this.#log(`[feishu] voice transcode failed: ${errText(error)}`);
+      return { error: `语音转码失败：${errText(error).slice(0, 120)}` };
+    }
+    if (pcm === undefined) {
+      this.#log('[feishu] voice message needs ffmpeg on PATH (opus → 16k PCM for speech_to_text); install ffmpeg on the hub machine');
+      return { error: '识别语音需要 hub 所在的机器装有 ffmpeg（在 PATH 里）；现在请改发文字。' };
+    }
+    try {
+      const text = (await this.#call(() => this.api.speechToText!(pcm))).trim();
+      if (text.length === 0) return { error: '没有识别出文字，请重说一次或改发文字。' };
+      return { text };
+    } catch (error) {
+      this.#log(`[feishu] speech_to_text failed${isPermissionError(error) ? ' (grant "语音识别" speech_to_text:speech)' : ''}: ${errText(error)}`);
+      return { error: isPermissionError(error) ? '需要给应用开通“语音识别”权限（speech_to_text:speech），发布新版本后生效。' : `语音识别失败：${errText(error).slice(0, 120)}` };
+    }
+  }
+
+  /**
+   * 引用回复：被引用的是我们发的卡片 → context.quotedRef（hub 查发件箱）；是别人的消息 → 读出文字放进 context.quoted。
+   * 话题里的普通回复（parent 就是话题根）不算引用。
+   */
+  async #quote(evt: MessageEvent, context: MessageContext): Promise<void> {
+    const parent = evt.parentId;
+    if (parent === undefined || parent === evt.messageId) return;
+    if (evt.threadId !== undefined && parent === evt.rootId) return;
+    if (this.#meta(parent) !== undefined) {
+      context.quotedRef = parent;
+      return;
+    }
+    if (this.api.getMessage === undefined) return;
+    try {
+      const m = await this.#call(() => this.api.getMessage!(parent));
+      if (m === undefined) return;
+      const text = parseText(m.messageType, m.content) ?? (m.messageType === 'interactive' ? '[卡片]' : m.messageType === 'image' ? '[图片]' : m.messageType === 'file' ? '[文件]' : `[${m.messageType}]`);
+      const from = m.senderType === 'app' ? '机器人' : m.senderId === undefined ? undefined : this.store.get(`name:${m.senderId}`);
+      context.quoted = { text: text.slice(0, 2_000), ...(from === undefined ? {} : { from }) };
+    } catch (error) {
+      this.#log(`[feishu] quoted message ${parent} not readable: ${errText(error)}`);
+    }
+  }
+
+  /** 回复发送人一张小提示卡（引用他的消息）。 */
+  async #hint(messageId: string, title: string, body: string): Promise<void> {
+    try {
+      await this.#call(() => this.api.replyMessage(messageId, 'interactive', JSON.stringify(buildCard({ severity: 'warn', title, body })), false));
+    } catch (error) {
+      this.#log(`[feishu] hint card failed: ${errText(error)}`);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 处理中 / 已完成（表情回复）与进度卡
+
+  /** 消息已交给 pi 或 agent：加“马上就做”表情。 */
+  async acknowledge(messageId: string): Promise<void> {
+    if (this.api.addReaction === undefined || this.#reactions.has(messageId)) return;
+    try {
+      const id = await this.#call(() => this.api.addReaction!(messageId, WORKING_EMOJI));
+      if (id.length > 0) this.#reactions.set(messageId, id);
+      if (this.#reactions.size > 500) this.#reactions.delete(this.#reactions.keys().next().value as string);
+    } catch (error) {
+      this.#log(`[feishu] reaction failed (needs im:message or im:message.reactions:write_only): ${errText(error)}`);
+    }
+  }
+
+  /** 回答发出后：去掉“马上就做”，加“完成”。 */
+  async #markDone(messageIds: readonly string[]): Promise<void> {
+    if (this.api.addReaction === undefined) return;
+    for (const id of new Set(messageIds)) {
+      const working = this.#reactions.get(id);
+      this.#reactions.delete(id);
+      this.#incoming.delete(id);
+      try {
+        if (working !== undefined) await this.#call(() => this.api.deleteReaction?.(id, working) ?? Promise.resolve());
+        await this.#call(() => this.api.addReaction!(id, DONE_EMOJI));
+      } catch (error) {
+        this.#log(`[feishu] done reaction failed: ${errText(error)}`);
+      }
+    }
+  }
+
+  /** 进度卡（progress = card）：第一次发一张“处理中…”，之后原地更新成最新一步（至少隔 3 秒）。 */
+  async progress(messageId: string, text: string): Promise<void> {
+    if (this.config.progress !== 'card') return;
+    const place = this.#incoming.get(messageId);
+    if (place === undefined) return;
+    const now = this.#now();
+    const cur = this.#progress.get(messageId);
+    if (cur !== undefined && (cur.sending !== undefined || now - cur.at < PROGRESS_INTERVAL_MS)) return;
+    const card: Card = { severity: 'info', kind: 'progress', title: 'pi 处理中…', body: text.replace(/\s+/g, ' ').trim().slice(0, 300) || '…', ...(place.task === undefined ? {} : { taskKey: place.task }) };
+    const entry = cur ?? { at: now };
+    entry.at = now;
+    this.#progress.set(messageId, entry);
+    if (this.#progress.size > 200) this.#progress.delete(this.#progress.keys().next().value as string);
+    entry.sending = (async () => {
+      try {
+        if (entry.ref !== undefined) {
+          entry.ref = (await this.update(entry.ref, card)) ?? entry.ref;
+          return;
+        }
+        const content = JSON.stringify(buildCard(card));
+        const id = place.replyTo !== undefined ? await this.#call(() => this.api.replyMessage(place.replyTo!, 'interactive', content, true)) : await this.#deliver(place.task, content);
+        this.#putMeta(id, { sentAt: this.#now(), hash: hash(content), ...(place.task === undefined ? {} : { taskKey: place.task }) });
+        entry.ref = id;
+      } catch (error) {
+        this.#log(`[feishu] progress card failed: ${errText(error)}`);
+      }
+    })();
+    try {
+      await entry.sending;
+    } finally {
+      entry.sending = undefined;
+    }
+  }
+
+  /** 回答卡：有进度卡时把它更新成回答（返回消息 ID）；没有或更新失败时 undefined（照常发新卡）。 */
+  async #replaceProgress(card: Card): Promise<string | undefined> {
+    for (const id of [...(card.answers ?? [])].reverse()) {
+      const p = this.#progress.get(id);
+      if (p === undefined) continue;
+      this.#progress.delete(id);
+      await p.sending;
+      if (p.ref === undefined) continue;
+      const { answers: _answers, attachment: _attachment, ...rest } = card;
+      try {
+        return (await this.update(p.ref, rest)) ?? p.ref;
+      } catch (error) {
+        this.#log(`[feishu] progress card not replaced, sending the answer as a new card: ${errText(error)}`);
+        return undefined;
+      }
+    }
+    return undefined;
   }
 
   // 任务绑定的群（共享）：chattask:<群> → 任务，taskchat:<任务> → 群
@@ -635,6 +923,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
   if (rate !== undefined) {
     if (typeof rate !== 'number' || !(rate > 0) || rate > 5) throw new Error('feishu: rateLimitPerSecond must be in (0, 5]');
     config.rateLimitPerSecond = rate;
+  }
+  const progress = raw['progress'];
+  if (progress !== undefined) {
+    if (progress !== 'reaction' && progress !== 'card') throw new Error('feishu: progress must be "reaction" or "card"');
+    config.progress = progress;
   }
   return new FeishuChannel(config, opts);
 }
