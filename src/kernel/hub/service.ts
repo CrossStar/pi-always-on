@@ -3309,6 +3309,9 @@ export class HubService implements WorkspaceHub {
       const { id, state } = this.#session(peer);
       const { title, project, worktree, branch, exec: execIn } = p as { title: string; project?: string; worktree?: boolean; branch?: string; exec?: string };
       if (typeof title !== 'string' || title.trim().length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'task title is required');
+      // 终端里的 pi 会话新建同名的进行中任务：多半是想继续那个任务（新建会让作业、话题和记录分到两个任务里）。图形客户端允许同名（各用各的文件夹）
+      const same = state.ui ? undefined : this.store.tasks('active').find((t) => t.title === title.trim());
+      if (same !== undefined) throw new RpcError(RpcErrorCode.conflict, `已有同名的进行中任务「${same.title}」（${same.id}，项目 ${same.project}）。要继续它：/ao task use ${same.id}；要另开一个任务请换个标题`, { task: same.id });
       const exec = execIn === undefined ? undefined : this.resolveExec(execIn);
       if (exec !== undefined && !this.links.has(exec)) throw new RpcError(RpcErrorCode.invalidParams, `unknown exec "${execIn}"; configured execs: ${[...this.links.keys()].join(', ') || '(none)'}`);
       // 没给文件夹：终端里的 pi 会话用它的当前目录；图形客户端与手机在工作区所在的机器上建 <home>/<workspaceDirName>/<标题>

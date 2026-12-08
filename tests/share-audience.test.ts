@@ -149,3 +149,16 @@ test('expanded event view is readable text, not the XML the model gets', async (
   assert.doesNotMatch(t, /<ao-events|<message/);
   assert.match(t, /群里之前的讨论：\n {2}\d\d:\d\d 小王：看下 reward\n你（飞书）：把 metrics 画成一张图/);
 });
+
+test('a terminal pi session cannot create a second active task with the same title; it is told to /ao task use', async () => {
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-dup-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present', cwd: '/tmp' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: 'Custom Prover', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    await assert.rejects(async () => h.get('tasks.create')!({ title: 'Custom Prover', project: '/tmp' }, { peer: pi.peer }), new RegExp(`已有同名的进行中任务[\\s\\S]*/ao task use ${t.id}`));
+  } finally {
+    await hub.close();
+  }
+});
