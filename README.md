@@ -357,6 +357,20 @@ agent 发起的批量处理结束时，hub 在叫醒 agent **之前**把成功�
 - 开关写进 `config.json` 并**立即生效**，不用重启（`restartRequired` 恒为 false）；改动推送 `changed`（kind = `extension`）。`extensions.set` 只限本机界面和 pi，手机只能看（`extensions.list`）。
 - **老配置迁移**：`config.json` 里没有 `extensions` 时，满足任一条件就视为已在用远程计算、保持开启：`hub.peers` 里有执行端（roles 省略或含 `exec`；只做 agent 宿主的不算）、`hub.defaultExec` 不是本机、配置了 `exec.launchers` 或 `exec.maxActiveSchedulerJobs`、hub 数据库里已有矩阵 / 流水线阶段 / 自主模式档案。否则关闭。推断结果在下一次 daemon 写配置时（`extensions.set`、`setup.proxy.set`、`peers.add`）写进文件。
 
+### 4.12a 领域包（packs）
+
+扩展是用户在界面里随时开关的功能；**领域包**是部署（产品）决定装不装的一整块领域能力，在 `config.json` 的 `packs` 里列出，改了要重启 daemon。内置两个，默认都加载（与以前相同）：
+
+| 包 | 名字 | 包含 |
+|---|---|---|
+| `research` | 科研流水线 | `research.*`（矩阵、流水线、自主模式），作业按类别的准入规则、监控预设与科研通知格式 |
+| `docs` | 批量处理 | `docs.batch.*`、`docs.review.set`、`docs.files.*`，工作区 agent 的 `ws_batch` |
+
+- 没加载的包：它的方法返回 -32004 `包“…”（<名字>）未启用`，也不出现在 `api.describe` 里；它的 agent 工具不给工作区 agent（hub 在宿主配置里下发 `hiddenTools`）。
+- 不加载 `research` 时，客户端直接调 `run.submit` 不再按作业类别要求离开时审批（那是 research 包的 `admit` 规则，内核默认放行）；工作区 agent 的 `ws_run` 仍按自己的风险分级、授权与审批。
+- **始终可用**（内核）：作业（`run.submit`、`jobs.*`，执行器实现仍在 `src/packs/research/exec/`）、模型设置 `docs.models.*`（agent 的模型也靠它；方法名保留 docs 前缀以兼容）、执行端的 `exec.docs.files.*`（工作区文件工具读文档用）。执行端总是注册全部包的执行端方法。
+- 结构：内核（`src/kernel`）不引用 `src/packs`（`tests/packs.test.ts` 检查）；daemon 只经 `src/packs/registry.ts` 认识包。新增一个包的做法见 ao-desk 仓库 `docs/new-pack.md`，可运行的骨架在 `examples/packs/coop/`（测试 `tests/example-pack.test.ts`）。
+
 ### 4.13 本地执行节点（电脑主动连出）
 
 hub 放在一台常开的服务器上（例如托管实例），文件在用户自己的电脑上（NAT 后面，hub 连不进去）。电脑跑一个只有 exec 角色的 daemon，经中继**主动连出**到 hub，成为 hub 的一个 exec（ao-desk `design/topology.md` §3.2 “本地模式”，里程碑 T3；设计见 `design/gateway.md` §9.5）。作业、批改、工作区 agent 的文件与命令都在电脑上执行，结果留在电脑上。
@@ -645,6 +659,7 @@ ao exec status
     "quietHours": { "start": "23:30", "end": "08:00" },        // 期间只发失败和审批，其余早上合并成一条
     "reports": { "daily": "30 8 * * *", "weekly": "0 17 * * 5" }, // 早报、周报（cron），null 关闭
     "idleAwayMinutes": 30,                                     // 多久没输入视为离开（0 = 不自动离开）
+    "workspaceDirName": "ao-desk",                             // 产品设置：没给文件夹的工作区建在 <用户目录>/<这个名字>/<标题>（默认 ao-desk）
     "notify": { "level": "important", "whenPresent": false }, // 通知层级 critical / important / all；在场时是否也推送
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
     "agent": {
@@ -658,6 +673,7 @@ ao exec status
     }
   },
   "gateway": { "enabled": false },
+  "packs": ["research", "docs"],    // 加载的领域包（§4.12a），默认这两个；[] 只有内核
   "extensions": { "remote-compute": { "enabled": true } },  // 可选扩展（§4.12），默认关闭；不写时按老配置迁移规则推断
   "proxy": "socks5h://127.0.0.1:7890",  // 出站代理：hub 连中继、调用模型接口（含后台 agent）、批量处理都经它；http:// 或 socks5(h)://，可带 user:pass@；
                                         // "direct" 表示不用代理；不写时看 HTTPS_PROXY / ALL_PROXY，NO_PROXY 照常生效，本机地址始终直连  // 本机网关：给 ao-desk 等图形客户端用（127.0.0.1 + 令牌），见 design/gateway.md
