@@ -35,7 +35,7 @@ function fakePeer(state: Record<string, string> = {}): FakePeer {
   return { peer, notes };
 }
 
-async function setup(opts: { docs?: boolean } = {}) {
+async function setup(opts: { docs?: boolean; autoApprove?: string[] } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'ao-w2-'));
   const jobs = new Map<string, Rec>();
   const progress = new Map<string, Rec>();
@@ -57,6 +57,13 @@ async function setup(opts: { docs?: boolean } = {}) {
     ['exec.job', h((p) => ({ job: jobs.get(String(p['id'])), ...(progress.has(String(p['id'])) ? { metrics: { progress: progress.get(String(p['id'])), updatedAt: Date.now() } } : {}) }))],
     ['exec.jobs', h(() => [...jobs.values()].filter((j) => ['admitting', 'running', 'exiting'].includes(String(j['state']))))],
     ['exec.capabilities', h(() => ({}))],
+    [
+      'exec.stop',
+      h((p) => {
+        calls.push({ method: 'exec.stop', params: p });
+        return { ok: true };
+      }),
+    ],
     ['exec.docs.batch.items', h((p) => docsItems.get(String(p['batchId'])))],
     [
       'exec.docs.batch.reset',
@@ -87,6 +94,7 @@ async function setup(opts: { docs?: boolean } = {}) {
     channels: [channel],
     reports: { daily: null, weekly: null },
     tickMs: 1_000_000,
+    ...(opts.autoApprove === undefined ? {} : { autoApprove: () => opts.autoApprove }),
   });
   await hub.start();
   const handlers = hub.handlers();
@@ -457,6 +465,29 @@ test('stop approvals are withdrawn when the job ends: at once on the terminal ev
     const a3 = ask('j_run');
     await s.hub.tick(Date.now() + 20 * 60_000);
     assert.equal(status(a3.id), 'pending');
+  } finally {
+    await s.hub.close();
+  }
+});
+
+test('auto-approve rules (hub.autoApprove): stop.own approves stopping a job of the same task only; retry.infra approves at once; others still ask', async () => {
+  const s = await setup({ autoApprove: ['stop.own', 'retry.infra'] });
+  try {
+    seed(s.jobs, 'j_own', s.task, { state: 'running' });
+    seed(s.jobs, 'j_other', 't_someone_else', { state: 'running' });
+    const stopOwn = s.hub.requestOps({ kind: 'ops', risk: 'irreversible', title: '停止 own', evidence: [], action: { type: 'stop', exec: 'fake', jobId: 'j_own' }, owner: s.task, user: 'u', requestedBy: 'session:s_pi' });
+    await stopOwn.done;
+    assert.equal(s.hub.store.approval(stopOwn.approval.id)?.status, 'approved');
+    assert.ok(s.calls.some((c) => c.method === 'exec.stop' && c.params['id'] === 'j_own'), 'the stop ran');
+    assert.ok(!s.events(EventTypes.approvalRequest).some((e) => e.subject.approval === stopOwn.approval.id), 'no approval card for an auto-approved stop');
+    const used = s.events(EventTypes.grantUsed).find((e) => e.subject.approval === stopOwn.approval.id);
+    assert.equal(used?.payload['label'], '自动审批规则');
+    const stopOther = s.hub.requestOps({ kind: 'ops', risk: 'irreversible', title: '停止 other', evidence: [], action: { type: 'stop', exec: 'fake', jobId: 'j_other' }, owner: s.task, user: 'u', requestedBy: 'session:s_pi' });
+    await stopOther.done;
+    assert.equal(s.hub.store.approval(stopOther.approval.id)?.status, 'pending', "another task's job still needs you");
+    assert.ok(s.events(EventTypes.approvalRequest).some((e) => e.subject.approval === stopOther.approval.id));
+    const research = s.hub.requestOps({ kind: 'research', risk: 'irreversible', title: '研究决定', evidence: [], action: { type: 'stop', exec: 'fake', jobId: 'j_own' }, owner: s.task, user: 'u', requestedBy: 'session:s_pi' });
+    assert.equal(s.hub.store.approval(research.approval.id)?.status, 'pending', 'research decisions are never auto-approved');
   } finally {
     await s.hub.close();
   }

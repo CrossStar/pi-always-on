@@ -103,6 +103,8 @@ export interface HubConfig {
   log?: (line: string) => void;
   /** 群成员的控制（hub.members）：每日额度、审计保留天数；每次读取（改配置不用重启）。 */
   memberControls?: () => MemberControlsConfig | undefined;
+  /** 运维审批的自动批准规则（hub.autoApprove）；每次读取。 */
+  autoApprove?: () => readonly string[] | undefined;
 }
 
 interface SessionState {
@@ -215,6 +217,7 @@ export class HubService implements WorkspaceHub {
       instructMember: (task, member, name, text) => this.instructMember(task, member, name, text),
       agentEnabled: () => this.agent !== undefined,
       log: (line) => this.#log(line),
+      autoMergeDefault: () => this.config.memberControls?.()?.autoMerge,
     });
     this.memberControls = new MemberControls(
       {
@@ -1442,26 +1445,34 @@ export class HubService implements WorkspaceHub {
     if (req.duty !== undefined) subject.brief = req.duty;
     const used = candidate === undefined ? undefined : this.grants.consume(candidate.id);
     if (used !== undefined && mapping !== undefined) {
-      const id = approval.id;
-      this.store.answerApproval(id, 'approved', `grant:${used.id}`);
+      this.store.answerApproval(approval.id, 'approved', `grant:${used.id}`);
       this.#recordGrantUse(used, req.owner, { text: req.title, subject });
-      const choice = mapping.choiceFor?.[used.action];
-      const action = choice === undefined ? req.action : { ...req.action, choice };
-      const done = this.executeAction(action).then(
-        (result) => {
-          this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
-          this.signals.emit('approval.answered', { id, status: 'approved', result });
-          return result;
-        },
-        (error: unknown) => {
-          const result = { error: error instanceof Error ? error.message : String(error) };
-          this.store.setApprovalResult(id, result);
-          this.signals.emit('approval.answered', { id, status: 'approved', result });
-          return result;
-        },
-      );
-      return { approval: this.store.approval(id)!, grant: used, done };
+      const done = this.#runApproved(approval.id, req.action, mapping.choiceFor?.[used.action]);
+      return { approval: this.store.approval(approval.id)!, grant: used, done };
     }
+    // 自动审批规则（hub.autoApprove，所有任务）：没有适用的常设授权时再看
+    const rule = mapping === undefined ? undefined : this.#autoRule(mapping);
+    if (rule !== undefined && mapping !== undefined) {
+      const approveNow = (): Promise<unknown> => {
+        this.store.answerApproval(approval.id, 'approved', `auto:${rule.rule}`);
+        this.recordAuto(req.owner, { id: `auto-approve:${approval.id}`, label: '自动审批规则' }, rule.action, { text: req.title, subject });
+        this.feed.changed('approval', approval.id);
+        return this.#runApproved(approval.id, req.action, mapping.choiceFor?.[rule.action]);
+      };
+      if (rule.rule !== 'stop.own') return { approval: this.store.approval(approval.id)!, done: approveNow() };
+      // 停止：只自动批准同一任务 / 会话自己提交的作业（查一下作业的归属）；不是的照常请你审批
+      const done = this.#ownJob(req.action, req.owner).then((own) => {
+        if (own) return approveNow();
+        this.#emitApprovalRequest(approval, req, subject, policy);
+        return undefined;
+      });
+      return { approval, done };
+    }
+    this.#emitApprovalRequest(approval, req, subject, policy);
+    return { approval };
+  }
+
+  #emitApprovalRequest(approval: Approval, req: ApprovalRequest, subject: AoEvent['subject'], policy: { onTimeout: OnTimeout }): void {
     this.emit({
       type: EventTypes.approvalRequest,
       severity: 'approval',
@@ -1471,7 +1482,46 @@ export class HubService implements WorkspaceHub {
       owner: req.owner,
       user: req.user,
     });
-    return { approval };
+  }
+
+  /** 已批准（授权或自动规则）的审批：执行动作，结果记到审批上。 */
+  #runApproved(id: string, action: Record<string, unknown>, choice: string | undefined): Promise<unknown> {
+    const act = choice === undefined ? action : { ...action, choice };
+    return this.executeAction(act).then(
+      (result) => {
+        this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
+        this.signals.emit('approval.answered', { id, status: 'approved', result });
+        return result;
+      },
+      (error: unknown) => {
+        const result = { error: error instanceof Error ? error.message : String(error) };
+        this.store.setApprovalResult(id, result);
+        this.signals.emit('approval.answered', { id, status: 'approved', result });
+        return result;
+      },
+    );
+  }
+
+  /** 这条运维审批适用的自动批准规则（hub.autoApprove）；按授权类别的顺序找第一个开着的。 */
+  #autoRule(mapping: GrantMapping): { rule: string; action: string } | undefined {
+    const rules = this.config.autoApprove?.() ?? [];
+    if (rules.length === 0) return undefined;
+    for (const action of typeof mapping.action === 'string' ? [mapping.action] : mapping.action) {
+      const rule = action === 'stop' ? 'stop.own' : action;
+      if (rules.includes(rule)) return { rule, action };
+    }
+    return undefined;
+  }
+
+  /** 要停止的作业是否属于这个任务 / 会话（查不到时按否处理，照常请你审批）。 */
+  async #ownJob(action: Record<string, unknown>, owner: string): Promise<boolean> {
+    if (typeof action['exec'] !== 'string' || typeof action['jobId'] !== 'string') return false;
+    try {
+      const d = await this.callExec<{ job?: { owner?: string } }>(action['exec'], 'exec.job', { id: action['jobId'] });
+      return d.job?.owner === owner;
+    } catch {
+      return false;
+    }
   }
 
   /** 超时策略：请求里给出的优先；其次交代单（请求所属的，或任务名下有效的）的 onTimeout / approvalTimeoutMs；默认 deny、24 小时。 */

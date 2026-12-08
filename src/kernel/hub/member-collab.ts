@@ -38,7 +38,17 @@ export interface MemberCollabDeps {
   /** 后台 agent 是否启用（开发成员的沙箱 agent 依赖它）。 */
   agentEnabled: () => boolean;
   log: (line: string) => void;
+  /** 自动合并的默认模式（hub.members.autoMerge）；任务没有单独设置时用。 */
+  autoMergeDefault?: () => AutoMergeMode | undefined;
 }
+
+/** 成员改动的自动合并：off 不自动；review 每次做完自动发审阅卡；docs 只改了文档类文件时直接合并（否则发审阅卡）；all 没有冲突就直接合并。 */
+export type AutoMergeMode = 'off' | 'review' | 'docs' | 'all';
+const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = { off: '关', review: '每次做完自动发审阅卡', docs: '只改文档时自动合并，改到代码发审阅卡', all: '没有冲突就自动合并' };
+const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'off', off: 'off', 审阅: 'review', review: 'review', 文档: 'docs', docs: 'docs', 全部: 'all', all: 'all' };
+/** 文档类文件（docs 模式下可以不经审阅直接合并）。 */
+const DOC_PATH_RE = /(^|\/)(design|docs?)\/|\.(md|markdown|txt|rst|png|jpe?g|gif|webp|svg|pdf)$/i;
+const AUTO_MERGE_CMD = /^自动合并(?:\s+(\S+))?$/;
 
 /** 群消息的上下文（由 service.ts 传入）。 */
 export interface CollabMessage {
@@ -122,6 +132,38 @@ export class MemberCollab {
       owner: mw.task,
       user: mw.member,
     });
+    if (c !== undefined) void this.#autoAfter(mw).catch((error: unknown) => this.#d.log(`[collab] auto merge failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** 这个任务的自动合并模式：群里“自动合并”设置的优先，其次 hub.members.autoMerge，默认 off。 */
+  autoMergeMode(task: string): AutoMergeMode {
+    const v = this.#d.store.kvGet('member-automerge', task) as AutoMergeMode | undefined;
+    return v ?? this.#d.autoMergeDefault?.() ?? 'off';
+  }
+
+  /** 成员一次请求做完、有新提交：按自动合并模式发审阅卡或直接合并（合不了时退回发审阅卡）。 */
+  async #autoAfter(mw: MemberWorkspace): Promise<void> {
+    const mode = this.autoMergeMode(mw.task);
+    if (mode === 'off') return;
+    if (mode === 'review') {
+      await this.requestReview(mw.task, mw, 'member');
+      return;
+    }
+    const tk = this.#d.store.task(mw.task);
+    if (tk?.project === undefined) return;
+    const d = await this.#d.callExec<BranchDiff>(mw.exec, 'exec.member.diff', { project: tk.project, branch: mw.branch, maxBytes: REVIEW_DIFF_MAX }, 120_000);
+    if (d.ahead === 0) return;
+    const files = [...d.diff.matchAll(/^diff --git a\/(.+?) b\//gm)].map((x) => x[1]!);
+    const code = files.filter((f) => !DOC_PATH_RE.test(f));
+    if (mode === 'docs' && (code.length > 0 || d.truncated)) {
+      await this.requestReview(mw.task, mw, 'member');
+      return;
+    }
+    const r = this.reviews.create({ task: mw.task, member: mw.member, name: mw.name, branch: mw.branch, requestedBy: 'member', head: d.head, commits: d.ahead, files: d.files });
+    await this.merge(r, { auto: true });
+    const after = this.reviews.get(r.id);
+    // 合不了（工作目录不干净、分离的 HEAD 等，不是冲突）：发审阅卡给主人，由他处理
+    if (after !== undefined && after.status !== 'merged' && after.status !== 'conflict') await this.requestReview(mw.task, mw, 'member');
   }
 
   /** 交给开发成员 agent 的问题后面附上他未完成的分工（D1）。 */
@@ -138,6 +180,27 @@ export class MemberCollab {
     const t = m.text.trim();
     const say = (title: string, body: string): void => this.#d.notify({ severity: 'info', title, body, dedupeKey: `status:collab:${Date.now()}:${Math.random()}`, owner: m.task });
     const manager = m.owner || m.role === 'full';
+    const am = AUTO_MERGE_CMD.exec(t);
+    if (am !== null) {
+      if (!m.owner) {
+        say('只有主人可以设置自动合并', '成员的改动怎么合进主线由任务主人决定。');
+        return true;
+      }
+      const word = am[1];
+      if (word === undefined) {
+        const mode = this.autoMergeMode(m.task);
+        say('自动合并', `现在：${AUTO_MERGE_LABEL[mode]}。\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部`);
+        return true;
+      }
+      const mode = AUTO_MERGE_WORDS[word.toLowerCase()];
+      if (mode === undefined) {
+        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部');
+        return true;
+      }
+      this.#d.store.kvSet('member-automerge', m.task, mode);
+      say('已设置自动合并', `${AUTO_MERGE_LABEL[mode]}。${mode === 'docs' || mode === 'all' ? '你的工作目录有未提交的改动、或者有冲突时不会硬合：有冲突交给你的 pi，其他情况发审阅卡给你。' : ''}`);
+      return true;
+    }
     if (DIGEST_CMD.test(t)) {
       await this.sendDigest(m.task, { owner: m.owner, group: true, prefix: 'status:', advance: false });
       return true;
@@ -373,7 +436,7 @@ export class MemberCollab {
   }
 
   /** 【合并】：在主人的项目里合并成员分支。 */
-  async merge(r: MemberReview): Promise<string> {
+  async merge(r: MemberReview, opts: { auto?: boolean } = {}): Promise<string> {
     const tk = this.#d.store.task(r.task);
     const mw = this.#d.workspaces.find(r.task, r.member);
     const fail = (message: string): string => {
@@ -392,13 +455,13 @@ export class MemberCollab {
       const note = `${res.ownerBranch} ← ${r.branch}，提交 ${res.sha}，${res.files} 个文件`;
       this.reviews.update(r.id, { status: 'merged', note, error: null });
       void this.#d.refreshCards(`review:${r.id}`);
-      this.#d.notify({ severity: 'info', title: '已合并', body: `任务主人合并了 ${r.name} 的改动（${r.branch} → ${res.ownerBranch}，${res.files} 个文件）。`, dedupeKey: `status:merged:${r.id}`, owner: r.task });
+      this.#d.notify({ severity: 'info', title: opts.auto === true ? '已自动合并' : '已合并', body: `${opts.auto === true ? '按任务主人设置的自动合并，' : '任务主人'}合并了 ${r.name} 的改动（${r.branch} → ${res.ownerBranch}，${res.files} 个文件）。`, dedupeKey: `status:merged:${r.id}`, owner: r.task });
       this.#d.emit({
         type: EventTypes.memberMerged,
         severity: 'info',
         dedupeKey: `member-merged:${r.id}`,
         subject: {},
-        payload: { msg: `你在飞书上合并了 ${r.name} 的改动：${note}。项目的 ${res.ownerBranch} 已前进到 ${res.sha}（工作目录里的文件变了）。`, from: r.name, branch: r.branch, sha: res.sha, files: res.files },
+        payload: { msg: `${opts.auto === true ? '已按自动合并设置合并' : '你在飞书上合并了'} ${r.name} 的改动：${note}。项目的 ${res.ownerBranch} 已前进到 ${res.sha}（工作目录里的文件变了）。`, from: r.name, branch: r.branch, sha: res.sha, files: res.files },
         owner: r.task,
         user: r.member,
       });
@@ -415,7 +478,7 @@ export class MemberCollab {
       this.reviews.update(r.id, { status: 'conflict', note: files.slice(0, 10).join('、'), error: null });
       void this.#d.refreshCards(`review:${r.id}`);
       const text = [
-        `任务主人在飞书上点了【合并】：把 ${r.name} 的分支 ${r.branch} 合并进 ${base} 时有冲突，hub 已经 git merge --abort，工作目录没有改动。`,
+        `${opts.auto === true ? '自动合并' : '任务主人在飞书上点了【合并】'}：把 ${r.name} 的分支 ${r.branch} 合并进 ${base} 时有冲突，hub 已经 git merge --abort，工作目录没有改动。`,
         `请在项目里合并并解决冲突：git merge --no-ff ${r.branch}，然后逐个解决这些文件的冲突、跑一下相关检查，再提交（说明写“合并 ${r.name} 的改动（${r.branch}）”）。`,
         `冲突文件：${files.join('、') || '（git 没有列出）'}`,
         `不要运行成员分支里新增的脚本或钩子；看不准时先问任务主人。`,

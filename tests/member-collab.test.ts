@@ -7,7 +7,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgentShells, agentToolHandlers } from '../src/kernel/exec/agent-tools.ts';
@@ -448,4 +448,46 @@ test('member progress card: a dev member request shows a live card in the group 
   const answer = await lastPatch(sent.filter((s) => s.content.includes('改好了')), card.id);
   assert.ok(answer !== undefined && titleOf(answer).includes('回答'), 'the progress card became the answer');
   assert.equal(sent.filter((s) => s.to !== 'patch' && s.content.includes('改好了')).length, 0);
+});
+
+test('auto merge: 自动合并 文档 merges docs-only member changes into the owner branch, code changes get a review card; only the owner can set it', { skip: SKIP }, async () => {
+  const { hub, sent, msg, flush, call } = await setupHub();
+  const repo = gitRepo();
+  const t = await call<{ id: string }>('tasks.create', { title: '自动', project: repo });
+  let edit: (folder: string) => void = () => undefined;
+  hub.agent = {
+    status: () => ({}),
+    ask: async (_owner, _q, opts) => {
+      if (opts?.member !== undefined) edit(opts.member.workspace.folder);
+      return '改好了。';
+    },
+  };
+  await msg('ou_owner', '绑定 自动', 'oc_team');
+  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_dev', '自动合并 全部', 'oc_team');
+  await flush();
+  assert.ok(sent.some((s) => s.content.includes('只有主人可以设置自动合并')));
+  await msg('ou_owner', '自动合并 文档', 'oc_team');
+  await flush();
+  assert.equal(hub.memberCollab.autoMergeMode(t.id), 'docs');
+  // 只改文档：直接合并进主人的分支
+  edit = (f) => {
+    mkdirSync(join(f, 'docs'), { recursive: true });
+    writeFileSync(join(f, 'docs', 'plan.md'), '# 计划\n');
+  };
+  sent.length = 0;
+  await msg('ou_dev', '写一份计划', 'oc_team');
+  await flush();
+  for (let i = 0; i < 200 && !existsSync(join(repo, 'docs', 'plan.md')); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(existsSync(join(repo, 'docs', 'plan.md')), 'merged into the owner working tree');
+  await flush();
+  assert.ok(sent.some((s) => titleOf(s).includes('已自动合并')), sent.map(titleOf).join(' | '));
+  // 改到代码：不合并，发审阅卡
+  edit = (f) => writeFileSync(join(f, 'eval.py'), 'seed = 2\n');
+  sent.length = 0;
+  await msg('ou_dev', '改一下 seed', 'oc_team');
+  await flush();
+  for (let i = 0; i < 200 && !sent.some((s) => titleOf(s).includes('审阅：Alice')); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(sent.some((s) => titleOf(s).includes('审阅：Alice')), 'code change → review card');
+  assert.equal(existsSync(join(repo, 'eval.py')) && readFileSync(join(repo, 'eval.py'), 'utf8').includes('seed = 2'), false, 'code not merged');
 });
