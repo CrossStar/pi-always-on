@@ -375,3 +375,25 @@ test('handoff: session.reply with handoff posts "从这里继续" to the task to
     await hub.close();
   }
 });
+
+test('cheatsheet: "命令表" (anyone who can talk to the bot) gets the PDF as a file reply; without one configured, a hint card', async () => {
+  const calls: string[] = [];
+  const api = {
+    sendMessage: async (_t: string, _to: string, m: string) => (calls.push(`send:${m}`), 'om_1'),
+    replyMessage: async (_id: string, m: string) => (calls.push(`reply:${m}`), 'om_r'),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+    uploadFile: async (name: string) => (calls.push(`upload:${name}`), 'file_k'),
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'ao-cs-'));
+  writeFileSync(join(dir, 'c.pdf'), '%PDF-1.4');
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined, cheatsheet: join(dir, 'c.pdf') });
+  await ch.handleMessage({ senderOpenId: 'ou_me', messageId: 'm1', chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text: '命令表', rootId: undefined, threadId: undefined, senderType: 'user' } as never);
+  assert.deepEqual(calls, ['upload:pi-always-on 命令速查.pdf', 'send:file']);
+  calls.length = 0;
+  const none = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
+  await none.handleMessage({ senderOpenId: 'ou_me', messageId: 'm2', chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text: 'cheatsheet', rootId: undefined, threadId: undefined, senderType: 'user' } as never);
+  assert.deepEqual(calls, ['send:interactive']);
+});

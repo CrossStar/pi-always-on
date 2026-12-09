@@ -31,7 +31,7 @@ import { ModelSettings, type ModelChoice } from '../kernel/models/settings.ts';
 import { modelHandlers } from '../kernel/models/handlers.ts';
 import { notEnabledHandler } from '../kernel/hub/packs.ts';
 import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
-import { currentBundleSha, runtimePaths } from './paths.ts';
+import { currentBundleSha, packageRoot, runtimePaths } from './paths.ts';
 import { loadSecrets, saveSecret } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
 import { agentModelView, nextAgentModel, resolveAgentModel, type DocsChoice } from './agent-model.ts';
@@ -213,6 +213,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
               log,
               // 飞书发来的图片、文件：存在 hub 数据目录下（只保存，不执行）
               mediaDir: join(home, 'inbox-media'),
+              ...(cheatsheetPath() === undefined ? {} : { cheatsheet: cheatsheetPath()! }),
               store: {
                 get: (key) => hubRef?.store.kvGet('feishu', key),
                 set: (key, value) => hubRef?.store.kvSet('feishu', key, value),
@@ -630,4 +631,14 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
   if (exec !== undefined) daemon.exec = exec;
   if (execNode !== undefined) daemon.execNode = execNode;
   return daemon;
+}
+
+/** 包里的命令速查表 PDF（docs/cheatsheet/cheatsheet.pdf）；远端只装了 bundle、没有包目录时为 undefined。 */
+function cheatsheetPath(): string | undefined {
+  try {
+    const p = join(packageRoot(), 'docs', 'cheatsheet', 'cheatsheet.pdf');
+    return existsSync(p) ? p : undefined;
+  } catch {
+    return undefined;
+  }
 }

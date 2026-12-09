@@ -14,6 +14,7 @@ import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
 import { renderTerminalText } from './term-render.ts';
+import { packageRoot } from '../../runtime/paths.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 
@@ -946,7 +947,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
+    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | cheatsheet | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -1211,6 +1212,18 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           case 'briefs': {
             const list = await c.call<{ id: string; title: string; status: string }[]>('duties.list', {});
             ctx.ui.notify(list.map((d) => `${d.id} ${d.status} ${d.title}`).join('\n') || '没有委托', 'info');
+            return;
+          }
+          case 'cheatsheet': {
+            // 命令速查表：显示位置；绑定了任务时顺便发到飞书（这个任务的话题或项目群）
+            const pdf = join(packageRoot(), 'docs', 'cheatsheet', 'cheatsheet.pdf');
+            if (!existsSync(pdf)) throw new Error(`找不到 ${pdf}`);
+            let sent = '';
+            if (task !== undefined) {
+              const r = await c.call<{ place: string }>('session.share', { name: 'pi-always-on 命令速查.pdf', data: readFileSync(pdf).toString('base64'), caption: '命令速查表（飞书里随时可以发“@机器人 命令表”要这份 PDF）' }).catch(() => undefined);
+              if (r !== undefined) sent = '，已发到飞书';
+            }
+            ctx.ui.notify(`命令速查表：${pdf}${sent}（飞书里发“@机器人 命令表”也能拿到）`, 'info');
             return;
           }
           case 'feishu': {

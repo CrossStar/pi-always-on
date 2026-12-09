@@ -1,0 +1,133 @@
+% pi-always-on 命令速查表（飞书、pi、命令行、配置）。编译：xelatex（TeX Live，ctex + fandol 字体），见 docs/cheatsheet/build.sh
+\documentclass[9pt,fontset=fandol]{ctexart}
+\usepackage[a4paper,landscape,margin=6.5mm]{geometry}
+\usepackage{multicol}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\pagestyle{empty}
+\setlength{\columnsep}{5mm}
+\setlength{\columnseprule}{0.2pt}
+\setlength{\parindent}{0pt}
+\definecolor{ink}{HTML}{1F2937}
+\definecolor{acc}{HTML}{2563EB}
+\definecolor{soft}{HTML}{EEF2FF}
+\definecolor{mute}{HTML}{6B7280}
+\color{ink}
+
+% 一组命令：彩色小标题；每条：命令（加粗）+ 说明，悬挂缩进，三栏连续排
+\newcommand{\grp}[1]{\par\vspace{1.1mm}{\colorbox{soft}{\parbox{\dimexpr\linewidth-2\fboxsep}{\small\bfseries\color{acc}#1}}}\par\vspace{0.6mm}}
+\newcommand{\cmd}[1]{{\bfseries\color{acc}#1}}
+\newcommand{\row}[2]{{\hangindent=3mm\hangafter=1\footnotesize\cmd{#1}\enspace #2\par}\vspace{0.15mm}}
+\newcommand{\note}[1]{{\raggedright\scriptsize\color{mute}#1\par}}
+\sloppy
+\begin{document}
+\begin{center}
+{\Large\bfseries pi-always-on 命令速查}\quad{\small\color{mute}飞书机器人 · pi 里的 /ao · 命令行 · 配置}\\[-1mm]
+{\scriptsize\color{mute}飞书：群里要 @机器人（单聊、你自己的话题群里你发的不用 @）；“主人”= 你本人，“成员”按授权分档：查看 < 协作 < 问答 < 开发 < 完全。大多数命令都能加有效期，如“3天”“12小时”。}
+\end{center}
+\vspace{-1mm}
+\begin{multicols}{3}
+
+\grp{飞书 · 随时可用（主人）}
+\row{帮助}{能做什么}
+\row{状态 / 进度}{作业、待审批；在任务话题里只看这个任务}
+\row{日报 / 早报}{马上要一份日报}
+\row{静音 2小时 / 取消静音}{暂停远程推送（错误、审批照发）}
+\row{btw <问题>}{旁问：只读子 agent 带着主会话上下文回答，不打断、不进主会话（也可写 /btw、side、顺便问）}
+\row{reload [全部]}{让驱动任务的 pi（或所有在线 pi）重新加载扩展，忙时等这一轮做完}
+\row{模型 [名字] [effort 级别]}{查看 / 切换驱动任务的 pi 的模型（名字写一部分）}
+\row{effort high}{只改思考级别：off / minimal / low / medium / high / xhigh / max（也写 思考、thinking）}
+\row{刷新名字}{马上重新拉成员名字（平时每 30 分钟）}
+\row{备注 @某人 新名字}{机器人用的名字；取消备注 @某人 恢复}
+\row{命令表}{发这份 PDF（也写 cheatsheet、速查）}
+\note{其他话交给驱动这个任务的 pi，回答发回原处（忙时子 agent 并行处理）；引用回复会带上那张卡；图片、文件、语音也能发。}
+
+\grp{飞书 · 项目群管理（主人）}
+\row{绑定 <任务> / 解绑}{把任务的通知发到这个群}
+\row{授权 @某人 协作 | 问答 | 开发 | 完全 [N天]}{给成员权限；@所有人 设默认}
+\row{取消授权 @某人}{恢复为查看}
+\row{成员}{成员、权限、工作树和分支}
+\row{成员动态}{按人汇总：请求、提交、待处理}
+\row{成员面板}{重新发置顶的“成员 agent 状态”卡}
+\row{日报 开 / 关}{这个群每天早上的群日报}
+\row{记下来 / 总结}{把讨论整理成结论、待办、分歧，记进任务}
+\row{审阅 @某人}{给你发他改动的审阅卡（合并 / 退回）}
+\row{分工 @某人 <内容>}{记一条待办；分工 列出；完成 N 标记}
+
+\grp{飞书 · 按人授权与管控（主人）}
+\row{自动合并 [@某人] 关 | 审阅 | 文档 | 全部 | pi}{成员改动怎么进主线；带 @某人 只设他，默认 恢复用任务的}
+\row{网络 @某人 github.com … [3天]}{沙盒额外放行的网站（含子域名）；全部 = 任意（仍走代理、记审计）；关}
+\row{数据 @某人 /data/x … [7天]}{只读挂进他沙盒的本机目录；关}
+\row{范围 @某人 design/ docs/}{只能改这些路径；全部 = 取消}
+\row{额度 [@某人 30次 | 200万 | 不限 | 默认]}{每日用量（不带 @ 看所有人）}
+\row{权限 [@某人]}{一览范围、额度、网络、数据、自动合并}
+\row{审计 @某人}{他的 agent 做过的操作，私发给你}
+\note{自动合并 pi：交给驱动任务的 pi 合并并直接修好问题，不打回。}
+
+\grp{飞书 · 成员能用的}
+\row{状态 / 日志 / 日报 / 帮助}{查看（所有成员）}
+\row{记下来}{协作及以上}
+\row{直接说要做的事}{问答：只读 agent 回答；开发：在自己的 worktree 里改、沙盒里跑命令，提交到 member/<名字>}
+\row{提交审阅}{开发：把改动交给主人审阅}
+\row{完成 N}{标记自己的分工已完成}
+\note{置顶的“成员 agent 状态”卡显示谁在处理、第几步；请求有实时进度卡，做完变成回答。}
+
+\grp{飞书 · 卡片按钮与菜单}
+\row{审批卡【批准】【拒绝】}{运维类；研究类只能在 pi 里批}
+\row{提问卡（选项 / 表单）}{回答 pi 的 ask\_user\_question}
+\row{审阅卡【合并】【退回】}{只有主人能按；退回意见交给成员 agent}
+\row{交接卡【状态】【日报】【静音】}{/ao feishu 发出，只看这个任务}
+\row{单聊菜单}{event\_key：status、report、mute2h、unmute、help}
+
+\grp{pi 里 · /ao}
+\row{/ao}{打开作业面板（←/→ 切范围，回车看日志，d 详情）}
+\row{/ao list [all] · show <id>}{作业列表 / 详情}
+\row{/ao logs <id> [源]}{日志末尾}
+\row{/ao stop <id> · forget <id>}{停止 / 忘掉作业}
+\row{/ao approvals}{待审批，点选批准 / 拒绝 / 续跑 / 重跑}
+\row{/ao approve|deny <id>}{直接批 / 拒}
+\row{/ao feishu [附言]}{交接到飞书：发“从这里继续”卡，切为离开}
+\row{/ao away · back}{离开 / 回来（离开时推送到飞书）}
+\row{/ao notify [级别] · idle <分钟>}{推送层级；多久不动算离开}
+\row{/ao task new <标题> [--worktree]}{新建任务（马上开话题）}
+\row{/ao task use <id> · leave · close}{绑定 / 离开 / 关闭任务}
+\row{/ao task set --title | --exec | --project}{改任务}
+\row{/ao sessions}{所有会话}
+\row{/ao cheatsheet}{这份速查表（绑定了任务时发到飞书）}
+\row{/ao members [digest | review | assign | done]}{群成员：动态、审阅、分工}
+\row{/ao member log [名字]}{成员审计}
+\row{/ao matrix · timers · briefs}{矩阵、定时器、交代单}
+\row{/ao agent [status | ask | move]}{后台 agent}
+\row{/ao autonomy [status | confirm | off]}{自主模式}
+\row{/ao peers [add <名字> --ssh <主机>]}{执行机器}
+\row{/ao restart · status}{重启 daemon / 状态}
+
+\grp{pi 里 · 工具（给 agent 用）}
+\row{ao\_run}{提交作业：local / sbatch / 已有分配；attach 跟踪 Slurm 作业}
+\row{ao\_inspect}{查作业、看日志}
+\row{ao\_stop}{停止（sbatch 需审批；自己的作业可自动批）}
+\row{ao\_timer}{定时提醒 / 定时命令}
+\row{ao\_brief · ao\_autonomy}{交代单、夜间自主}
+\row{ao\_share}{把项目文件发到飞书；as=doc 做成云文档（嵌图，SVG 自动转 PNG）；图片直接显示}
+
+\grp{命令行 · ao（pi-always-on）}
+\row{start · stop · status}{启停 daemon、查看}
+\row{notify-test [文字] [--topic | --sample]}{测试推送}
+\row{agent doctor [--probe]}{检查后台 agent 环境}
+\row{devices pair | list | revoke}{配对手机 / 执行节点}
+\row{gateway}{本机网关地址}
+\note{更新插件：pi update git:github.com/CrossStar/pi-always-on → ao stop / start → 飞书发 reload 全部。}
+
+\grp{配置 · \textasciitilde/.pi/always-on/config.json（hub.…）}
+\row{autoApprove}{stop.own、retry.infra、resume.checkpoint}
+\row{members.quota · autoMerge}{每日额度（0 = 不限）；默认自动合并模式}
+\row{sandbox.allowHosts · packageMirror}{沙盒默认放行的网站}
+\row{agent.model · providers}{后台 agent 的模型}
+\row{channels.feishu.progress}{reaction | card（你的 pi 的进度卡）}
+\row{channels.feishu.subagents}{card | off（子 agent 状态卡）}
+\row{channels.feishu.longAs}{file | doc（超长回复）}
+\row{notify.level · whenPresent}{推送层级、在场时是否推}
+\note{密钥在 secrets.env（权限 600）；飞书权限与菜单配置见 docs/feishu.md。}
+
+\end{multicols}
+\end{document}

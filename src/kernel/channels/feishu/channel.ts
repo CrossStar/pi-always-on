@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 // 飞书渠道（design.md §14、D18、D33）：实现内核的 Channel 接口。
 // - 每个任务一个话题：任务的第一张卡作为话题根消息，之后用 reply_in_thread 回复；总览卡片发在话题外；
 // - 运维审批卡带按钮（一次性令牌），研究类审批只通知；处理后原地更新为“✓ 已同意 · via · 时间”；
@@ -78,6 +79,8 @@ export interface FeishuChannelOptions {
   name?: string;
   /** 收到的图片、文件存放的目录（daemon 给 <hub 数据目录>/inbox-media）；省略时不接收。 */
   mediaDir?: string;
+  /** 命令速查表 PDF（“命令表”命令发它；daemon 给包里的 docs/cheatsheet/cheatsheet.pdf）。 */
+  cheatsheet?: string;
   /** 语音（opus）→ 16k PCM；返回 undefined 表示不能转码（没有 ffmpeg）。默认用 PATH 里的 ffmpeg。 */
   transcode?: (opus: Buffer) => Promise<Buffer | undefined>;
 }
@@ -173,6 +176,7 @@ export class FeishuChannel implements Channel {
     this.#actionTimeoutMs = opts.actionTimeoutMs ?? 2500;
     this.#maxRetries = opts.maxRetries ?? 4;
     this.#mediaDir = opts.mediaDir;
+    this.#cheatsheet = opts.cheatsheet;
     this.#transcode = opts.transcode ?? defaultTranscode;
     if (opts.api !== undefined) {
       this.api = opts.api;
@@ -330,6 +334,22 @@ export class FeishuChannel implements Channel {
   #renames: { from: string; to: string }[] | undefined;
 
   #namesTimer: NodeJS.Timeout | undefined;
+
+  readonly #cheatsheet: string | undefined;
+
+  /** 把命令速查表 PDF 作为文件回复到这条消息所在的地方。 */
+  async #sendCheatsheet(evt: MessageEvent): Promise<void> {
+    const where = async (content: string, msgType: string): Promise<unknown> =>
+      evt.chatType === 'group' ? this.#call(() => this.api.replyMessage(evt.messageId, msgType, content, evt.rootId !== undefined)) : this.#sendTo('open_id', evt.senderOpenId, content, msgType);
+    try {
+      if (this.#cheatsheet === undefined || this.api.uploadFile === undefined) throw new Error('no cheatsheet configured');
+      const key = await this.#call(() => this.api.uploadFile!('pi-always-on 命令速查.pdf', readFileSync(this.#cheatsheet!)));
+      await where(JSON.stringify({ file_key: key }), 'file');
+    } catch (error) {
+      this.#log(`[feishu] cheatsheet failed: ${errText(error)}`);
+      await where(JSON.stringify(buildCard({ severity: 'info', title: '命令速查表没能发出', body: '需要开通“获取与上传图片或文件资源”权限；也可以发“帮助”看简要说明。' })), 'interactive').catch(() => undefined);
+    }
+  }
 
   async close(): Promise<void> {
     if (this.#namesTimer !== undefined) clearInterval(this.#namesTimer);
@@ -798,6 +818,11 @@ export class FeishuChannel implements Channel {
       this.store.set(`alias:${target.openId}`, alias);
       this.#setName(target.openId, alias);
       await reply('已设置备注名', `${before} → ${alias}。状态板、进度卡、审阅卡和提交作者都会用这个名字；“@我 取消备注 @${alias}”恢复用飞书里的名字。`);
+      return;
+    }
+    // 命令速查表：发 PDF 到这里（主人和成员都能要）
+    if (/^(命令表|命令速查|速查表?|cheat\s*sheet|cheatsheet)$/i.test((evt.text ?? '').trim())) {
+      await this.#sendCheatsheet(evt);
       return;
     }
     // 主人：立即刷新群成员的名字（平时每 30 分钟一次）

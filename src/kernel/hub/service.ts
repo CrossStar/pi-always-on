@@ -2507,7 +2507,7 @@ export class HubService implements WorkspaceHub {
           '记下来（或 总结、记录结论）：把群里上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务',
           '静音 2小时 / 取消静音：暂停远程推送（错误和审批照常推）',
           '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
-          '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理',
+          '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理', '命令表：所有命令的速查表（PDF）',
         ].join('\n'),
         'status',
       );
@@ -2792,6 +2792,11 @@ export class HubService implements WorkspaceHub {
     // 管理这个群（绑定、授权……）只属于主人
     if (/^(绑定|解绑|取消绑定|授权|取消授权|撤销授权|收回授权|成员|协作者)/.test(t)) {
       reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
+      return;
+    }
+    // 切换 pi 的模型 / 思考级别、重新加载 pi：只属于主人（完全权限的成员也不行），不转给 pi
+    if (/^(?:模型|model)(?:\s+\S+(?:\s+(?:effort|思考|thinking)\s*[:：]?\s*\S+)?)?$/i.test(t) || /^(?:effort|思考|thinking)(?:\s*[:：]?\s*(?:off|minimal|low|medium|high|xhigh|max))?$/i.test(t) || /^(?:reload|重新加载|重载)(?:\s+(?:全部|all))?$/i.test(t)) {
+      reply('只有主人可以用', '切换模型、思考级别和重新加载 pi 只有任务主人能用。');
       return;
     }
     // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
