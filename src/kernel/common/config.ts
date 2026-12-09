@@ -77,7 +77,7 @@ export interface AoConfig {
      * 运维审批的自动批准规则（所有任务）：stop.own = 停止的是同一任务 / 会话自己提交的作业；retry.infra = 基础设施失败后原样重跑；
      * resume.checkpoint = 从 checkpoint 续跑。研究类决定从不自动批准。
      */
-    autoApprove?: ('stop.own' | 'retry.infra' | 'resume.checkpoint')[];
+    autoApprove?: AutoApproveRule[];
     /** 后台 agent（D21、D30）。host 为 "self" 表示在本 daemon 内运行。 */
     agent?: {
       enabled?: boolean;
@@ -248,7 +248,7 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   }
   if (hubRaw.autoApprove !== undefined) {
     const a = hubRaw.autoApprove;
-    if (!Array.isArray(a) || a.some((x) => !['stop.own', 'retry.infra', 'resume.checkpoint'].includes(x as string))) throw new Error('config.json: hub.autoApprove must be a list of "stop.own", "retry.infra", "resume.checkpoint"');
+    if (!Array.isArray(a) || a.some((x) => !(AUTO_APPROVE_RULES as readonly string[]).includes(x as string))) throw new Error(`config.json: hub.autoApprove must be a list of ${AUTO_APPROVE_RULES.map((r) => `"${r}"`).join(', ')}`);
     cfg.hub.autoApprove = a as NonNullable<AoConfig['hub']['autoApprove']>;
   }
   if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;
@@ -281,3 +281,12 @@ export function resolveExtensions(cfg: AoConfig, known: readonly string[]): Reco
   }
   return out;
 }
+
+/**
+ * 运维审批的自动批准规则（hub.autoApprove，所有任务）：
+ *   stop.own 停止同一任务 / 会话自己提交的作业；retry.infra 基础设施失败后原样重跑；resume.checkpoint 从 checkpoint 续跑；
+ *   submit.smoke / submit.check / submit.analysis / submit.prep 你不在时提交这类短小作业；
+ *   docs.redo 文档批处理重做失败的条目；docs.resume 文档批处理整批续跑（不含新建批次）。
+ */
+export const AUTO_APPROVE_RULES = ['stop.own', 'retry.infra', 'resume.checkpoint', 'submit.smoke', 'submit.check', 'submit.analysis', 'submit.prep', 'docs.redo', 'docs.resume'] as const;
+export type AutoApproveRule = (typeof AUTO_APPROVE_RULES)[number];

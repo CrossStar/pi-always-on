@@ -370,6 +370,26 @@ export class HubService implements WorkspaceHub {
     this.#started = true;
     for (const ch of this.#channels) await ch.start?.();
     this.#timer ??= setInterval(() => void this.tick(), this.config.tickMs ?? 2_000);
+    // 规则改过（新增了自动审批类别）后，已经挂着的待审批也按现在的规则处理一次
+    void this.#applyAutoRulesToPending().catch((error: unknown) => this.#log(`[approval] auto rules on pending failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /** 待审批里，符合自动审批规则的批掉（停止只批自己的作业）。 */
+  async #applyAutoRulesToPending(): Promise<void> {
+    for (const a of this.store.approvals('pending')) {
+      if (a.kind !== 'ops') continue;
+      const action = (typeof a.action === 'string' ? JSON.parse(a.action) : a.action) as Record<string, unknown>;
+      const mapping = this.#grantMapping(action);
+      const rule = mapping === undefined ? undefined : this.#autoRule(mapping, action);
+      if (rule === undefined || mapping === undefined) continue;
+      if (rule.rule === 'stop.own' && !(await this.#ownJob(action, a.owner))) continue;
+      if (!this.store.answerApproval(a.id, 'approved', `auto:${rule.rule}`)) continue;
+      this.recordAuto(a.owner, { id: `auto-approve:${a.id}`, label: '自动审批规则' }, rule.action, { text: a.title, subject: { approval: a.id } });
+      this.feed.changed('approval', a.id);
+      void this.#refreshApprovalCards(a.id);
+      this.#log(`[approval] ${a.id} approved by rule ${rule.rule}: ${a.title}`);
+      void this.#runApproved(a.id, action, mapping.choiceFor?.[rule.action]);
+    }
   }
 
   /** command 定时器到点：上一次还在跑就跳过；否则作为普通作业提交到 exec（日志、核对、通知全部复用）。 */
@@ -1468,7 +1488,7 @@ export class HubService implements WorkspaceHub {
       return { approval: this.store.approval(approval.id)!, grant: used, done };
     }
     // 自动审批规则（hub.autoApprove，所有任务）：没有适用的常设授权时再看
-    const rule = mapping === undefined ? undefined : this.#autoRule(mapping);
+    const rule = mapping === undefined ? undefined : this.#autoRule(mapping, req.action);
     if (rule !== undefined && mapping !== undefined) {
       const approveNow = (): Promise<unknown> => {
         this.store.answerApproval(approval.id, 'approved', `auto:${rule.rule}`);
@@ -1520,11 +1540,12 @@ export class HubService implements WorkspaceHub {
   }
 
   /** 这条运维审批适用的自动批准规则（hub.autoApprove）；按授权类别的顺序找第一个开着的。 */
-  #autoRule(mapping: GrantMapping): { rule: string; action: string } | undefined {
+  #autoRule(mapping: GrantMapping, act: Record<string, unknown>): { rule: string; action: string } | undefined {
     const rules = this.config.autoApprove?.() ?? [];
     if (rules.length === 0) return undefined;
     for (const action of typeof mapping.action === 'string' ? [mapping.action] : mapping.action) {
-      const rule = action === 'stop' ? 'stop.own' : action;
+      // 文档批处理：整批续跑和新建批次同属 docs.batch，规则 docs.resume 只认续跑
+      const rule = action === 'stop' ? 'stop.own' : action === 'docs.batch' && act['type'] === 'docs.batch.resume' ? 'docs.resume' : action;
       if (rules.includes(rule)) return { rule, action };
     }
     return undefined;
@@ -2568,7 +2589,7 @@ export class HubService implements WorkspaceHub {
         reply('info', '切换哪个 pi 的模型？', task === undefined ? '在任务的话题或项目群里发：@我 模型（查看）；@我 模型 opus（切换，名字写一部分就行）；@我 模型 opus 思考 high。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
         return;
       }
-      this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}`, subject: {}, payload: { via: 'feishu', query: (mdl[1] ?? '').trim() }, owner: task, user });
+      this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: 'feishu', query: (mdl[1] ?? '').trim() }, owner: task, user });
       return;
     }
     // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“全部”是所有在线的 pi 会话。
@@ -2583,7 +2604,7 @@ export class HubService implements WorkspaceHub {
       }
       for (const sid of targets) {
         const owner = this.ownerFor(sid);
-        this.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${sid}:${Date.now()}`, subject: {}, payload: { via: 'feishu' }, owner, user });
+        this.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${sid}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: 'feishu' }, owner, user });
       }
       reply('info', '已通知重新加载', `${targets.map((sid) => this.label(sid)).join('、')}：正在干活的会等这一轮做完再重新加载。`, 'status');
       return;

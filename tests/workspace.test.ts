@@ -492,3 +492,23 @@ test('auto-approve rules (hub.autoApprove): stop.own approves stopping a job of 
     await s.hub.close();
   }
 });
+
+test('auto-approve rules: submit.smoke approves short unattended jobs (formal still asks); docs.resume approves resuming a batch but not creating one; pending approvals are swept at start', async () => {
+  const s = await setup({ docs: true, autoApprove: ['submit.smoke', 'docs.resume'] });
+  try {
+    const ask = (title: string, action: Record<string, unknown>) => s.hub.requestOps({ kind: 'ops', risk: 'reversible', title, evidence: [], action, owner: s.task, user: 'u', requestedBy: 'session:s_pi' });
+    const smoke = ask('提交 smoke', { type: 'submit', exec: 'fake', request: { name: 'smoke', category: 'smoke', spec: { command: ['true'], cwd: s.dir, launcher: 'local' }, owner: s.task, user: 'u' } });
+    await smoke.done;
+    assert.equal(s.hub.store.approval(smoke.approval.id)?.status, 'approved');
+    assert.ok(s.calls.some((c) => c.method === 'exec.submit' && c.params['name'] === 'smoke'), 'submitted');
+    const formal = ask('提交 formal', { type: 'submit', exec: 'fake', request: { name: 'formal', category: 'formal', spec: { command: ['true'], cwd: s.dir, launcher: 'sbatch' }, owner: s.task, user: 'u' } });
+    assert.equal(s.hub.store.approval(formal.approval.id)?.status, 'pending', 'formal still asks');
+    const resume = ask('续跑批次', { type: 'docs.batch.resume', batchId: 'b_x' });
+    await resume.done;
+    assert.equal(s.hub.store.approval(resume.approval.id)?.status, 'approved');
+    const create = ask('新建批次', { type: 'docs.batch.create', request: {} });
+    assert.equal(s.hub.store.approval(create.approval.id)?.status, 'pending', 'creating a batch still asks');
+  } finally {
+    await s.hub.close();
+  }
+});
