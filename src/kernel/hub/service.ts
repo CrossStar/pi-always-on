@@ -4646,7 +4646,7 @@ export function memberBoardCard(
       const p = r.progress;
       return `🟢 **${r.name}** 处理中：「${p.request}」\n　已用 ${dur(b.now - p.startedAt)}${p.steps > 0 ? ` · 第 ${p.steps} 步` : ''} · ${p.last ?? '正在思考…'}`;
     }
-    if (r.auto?.waitingPi === true) return `🔁 **${r.name}** 自动审阅第 ${r.auto.round} 轮：等 pi 审阅`;
+    if (r.auto?.waitingPi === true) return `🔁 **${r.name}** 改动已交给 pi：合并并修正中`;
     if (r.reviewing) return `📝 **${r.name}** 等任务主人审阅`;
     const last = r.last === undefined ? '' : ` · 最近 ${hhmm(r.last.at)}「${excerpt(r.last.text, 24)}」`;
     return `⚪ **${r.name}** 空闲 · 今天 ${r.today} 次请求${last}`;

@@ -534,45 +534,39 @@ test('auto merge pi: a finished member request wakes the owner pi to review (mer
   assert.equal(existsSync(join(repo, 'eval.py')) && readFileSync(join(repo, 'eval.py'), 'utf8').includes('seed = 3'), false, 'hub itself does not merge in pi mode');
 });
 
-test('auto review loop: pi feedback (修改意见：) goes to the member agent, the fix comes back for another review; at most 3 rounds', { skip: SKIP }, async () => {
-  const { reviewFeedback } = await import('../src/kernel/hub/member-collab.ts');
-  assert.equal(reviewFeedback('结论：先不合并。\n\n**修改意见：**\n1. seed 改回 1\n\n仅自己可见：\n他方向有点偏'), '1. seed 改回 1');
-  assert.equal(reviewFeedback('已合并 member/alice。'), undefined);
+test('auto review by pi: pi is asked to merge and fix problems itself on the main line; its reply never sends work back to the member', { skip: SKIP }, async () => {
   const { hub, msg, flush, call } = await setupHub();
   const repo = gitRepo();
-  const t = await call<{ id: string }>('tasks.create', { title: '闭环', project: repo });
+  const t = await call<{ id: string }>('tasks.create', { title: '直修', project: repo });
   const asked: string[] = [];
-  let n = 0;
   hub.agent = {
     status: () => ({}),
     ask: async (_owner, q, opts) => {
       if (opts?.member !== undefined) {
         asked.push(q);
-        writeFileSync(join(opts.member.workspace.folder, 'eval.py'), `seed = ${++n}\n`);
+        writeFileSync(join(opts.member.workspace.folder, 'eval.py'), 'seed = 7\n');
       }
       return '改好了。';
     },
   };
-  await msg('ou_owner', '绑定 闭环', 'oc_team');
+  await msg('ou_owner', '绑定 直修', 'oc_team');
   await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await msg('ou_owner', '自动合并 pi', 'oc_team');
   await msg('ou_dev', '改一下 seed', 'oc_team');
   await flush();
-  const reviews = (): AoEvent[] => hub.store.eventsForOwner(t.id, 0, 500).filter((e) => e.type === 'kernel.user.message' && e.payload['from'] === '自动审阅');
-  const waitReviews = async (k: number): Promise<void> => {
-    for (let i = 0; i < 200 && reviews().length < k; i++) await new Promise((r) => setTimeout(r, 25));
-  };
-  await waitReviews(1);
-  assert.match(String(reviews()[0]!.payload['text']), /第 1 轮/);
-  // pi 打回：意见交给成员的 agent，改完再交回 pi（第 2 轮）
-  await call('session.reply', { text: '先不合并。\n\n修改意见：\nseed 要用 42。' });
-  for (let i = 0; i < 200 && asked.length < 2; i++) await new Promise((r) => setTimeout(r, 25));
-  assert.match(asked[1]!, /pi 的审阅意见（第 1 轮）[\s\S]*seed 要用 42/);
-  await flush();
-  await waitReviews(2);
-  assert.match(String(reviews()[1]!.payload['text']), /第 2 轮/);
-  // pi 通过：不再交给成员
-  await call('session.reply', { text: '已合并 member/alice。' });
-  await new Promise((r) => setTimeout(r, 100));
-  assert.equal(asked.length, 2);
+  let ev: AoEvent | undefined;
+  for (let i = 0; i < 200 && ev === undefined; i++) {
+    ev = hub.store.eventsForOwner(t.id, 0, 500).find((e) => e.type === 'kernel.user.message' && e.payload['from'] === '自动审阅');
+    if (ev === undefined) await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.ok(ev !== undefined);
+  const text = String(ev.payload['text']);
+  assert.match(text, /git merge --no-ff member\/alice/);
+  assert.match(text, /不要打回给 Alice，直接在 .+ 上修好/);
+  assert.equal(hub.memberCollab.autoReviewState(hub.memberWorkspaces.list(t.id)[0]!.id, t.id)?.waitingPi, true, 'the board shows it is with pi');
+  // pi 的回复里即使写了“修改意见：”，也不再交给成员
+  await call('session.reply', { text: '已合并并修正。\n\n修改意见：\nseed 要用 42。' });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(asked.length, 1, 'nothing is sent back to the member agent');
+  assert.equal(hub.memberCollab.autoReviewState(hub.memberWorkspaces.list(t.id)[0]!.id, t.id), undefined, 'done');
 });
