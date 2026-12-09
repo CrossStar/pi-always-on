@@ -2558,6 +2558,19 @@ export class HubService implements WorkspaceHub {
       reply('info', '已取消静音', was ? '恢复推送；静音期间的消息会合成一条发来。' : '现在没有静音。', 'status');
       return;
     }
+    // 在飞书上查看 / 切换驱动这个任务的 pi 的模型：hub 转给它的扩展（kernel.session.model），结果由扩展回复
+    // “effort high” / “思考 high” 只切换思考级别（effort），等同“模型 思考 high”
+    const eff = /^(?:effort|思考|thinking)(?:\s*[:：]?\s*(off|minimal|low|medium|high|xhigh|max))?$/i.exec(t);
+    const mdl = eff !== null ? ['', eff[1] === undefined ? '' : `思考 ${eff[1]}`] : /^(?:模型|model)(?:\s+([\s\S]+))?$/i.exec(t);
+    if (mdl !== null) {
+      const driver = task === undefined ? undefined : this.store.task(task)?.driver;
+      if (task === undefined || driver === undefined || !this.#sessions.has(driver)) {
+        reply('info', '切换哪个 pi 的模型？', task === undefined ? '在任务的话题或项目群里发：@我 模型（查看）；@我 模型 opus（切换，名字写一部分就行）；@我 模型 opus 思考 high。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
+        return;
+      }
+      this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}`, subject: {}, payload: { via: 'feishu', query: (mdl[1] ?? '').trim() }, owner: task, user });
+      return;
+    }
     // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“全部”是所有在线的 pi 会话。
     // pi 正忙时等这一轮做完再 reload（扩展收到 kernel.session.reload 后处理）
     const rl = /^(?:reload|重新加载|重载)(\s+(?:全部|all))?$/i.exec(t);

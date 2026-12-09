@@ -199,6 +199,49 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       void c;
     });
 
+  // 飞书上的“模型 [名字] [思考 级别]”：列出或切换这个会话的模型，结果回复到飞书
+  const handleModelCommand = async (ctx: ExtensionContext, c: HubClient, query: string): Promise<void> => {
+    const say = (text: string): Promise<unknown> => c.call('session.reply', { text }).catch(() => undefined);
+    const cur = ctx.model as { provider?: string; id?: string } | undefined;
+    const curName = cur === undefined ? '（未设置）' : `${cur.provider}/${cur.id}`;
+    const scoped = (ctx.scopedModels ?? []).map((x) => x.model);
+    const available = (scoped.length > 0 ? scoped : ctx.modelRegistry.getAvailable()) as { provider: string; id: string; name?: string; reasoning?: boolean }[];
+    const thinkingMatch = /(?:思考|thinking|effort)\s*[:：]?\s*(off|minimal|low|medium|high|xhigh|max)/i.exec(query);
+    const q = query.replace(/(?:思考|thinking|effort)\s*[:：]?\s*\S+/i, '').trim().toLowerCase();
+    if (q === '' && thinkingMatch === null) {
+      const list = available.slice(0, 20).map((m) => `${m.provider}/${m.id}${cur !== undefined && m.provider === cur.provider && m.id === cur.id ? '（当前）' : ''}`);
+      await say(`**当前模型**：${curName}，思考 ${pi.getThinkingLevel()}\n\n**可以切换到**：\n${list.map((x) => `· ${x}`).join('\n')}${available.length > 20 ? `\n…共 ${available.length} 个` : ''}\n\n切换：@我 模型 <名字的一部分> [思考 off/low/medium/high/xhigh/max]`);
+      return;
+    }
+    let changed = '';
+    if (q !== '') {
+      const full = available.filter((m) => `${m.provider}/${m.id}`.toLowerCase() === q);
+      const byId = available.filter((m) => m.id.toLowerCase() === q);
+      const partial = available.filter((m) => `${m.provider}/${m.id} ${m.name ?? ''}`.toLowerCase().includes(q));
+      const hits = full.length > 0 ? full : byId.length > 0 ? byId : partial;
+      if (hits.length === 0) {
+        await say(`没有找到“${q}”。可以切换到：${available.slice(0, 12).map((m) => `${m.provider}/${m.id}`).join('、')}`);
+        return;
+      }
+      if (hits.length > 1) {
+        await say(`“${q}”对应好几个模型，请写得更具体：\n${hits.slice(0, 12).map((m) => `· ${m.provider}/${m.id}`).join('\n')}`);
+        return;
+      }
+      const target = hits[0]!;
+      const ok = await pi.setModel(target as Parameters<typeof pi.setModel>[0]);
+      if (!ok) {
+        await say(`没能切换到 ${target.provider}/${target.id}：这个服务商没有配置密钥。`);
+        return;
+      }
+      changed = `模型 ${curName} → ${target.provider}/${target.id}`;
+    }
+    if (thinkingMatch !== null) {
+      pi.setThinkingLevel(thinkingMatch[1]!.toLowerCase() as Parameters<typeof pi.setThinkingLevel>[0]);
+      changed = `${changed}${changed === '' ? '' : '；'}思考 ${pi.getThinkingLevel()}`;
+    }
+    await say(`已切换：${changed}。只影响这个会话，不改 pi 的默认设置；正在进行的这一轮做完后生效。`);
+  };
+
   // 飞书上请求的 reload：空闲（这一轮做完、没有等着的消息）时执行；扩展命令里才能调用 ctx.reload()，所以经 /ao-reload 命令转一下
   let reloadRequested = false;
   const maybeReload = (ctx: ExtensionContext): void => {
@@ -230,6 +273,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const batchId = claimed.batchId;
       let events = claimed.events;
       if (events.length === 0) return;
+      // 飞书上的“模型”：查看或切换这个会话的模型（不交给模型）
+      const models = events.filter((e) => e.type === 'kernel.session.model');
+      if (models.length > 0) {
+        await c.call('events.ack', { ids: models.map((e) => e.id) });
+        for (const e of models) if (Date.now() - e.createdAt < 10 * 60_000) await handleModelCommand(ctx, c, String(e.payload['query'] ?? ''));
+        events = events.filter((e) => e.type !== 'kernel.session.model');
+        if (events.length === 0) return;
+      }
       // 飞书上的“reload”：不交给模型；确认收下，等会话空闲时重新加载扩展（10 分钟前的旧请求忽略）
       const reloads = events.filter((e) => e.type === 'kernel.session.reload');
       if (reloads.length > 0) {

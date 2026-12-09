@@ -733,6 +733,43 @@ test('btw from Feishu: a side question goes to a read-only Explore subagent that
   await h4.emit('session_shutdown', {}, fc4.ctx);
 });
 
+test('model from Feishu: 模型 <part> switches the session model (unique match), 思考 sets the thinking level; ambiguous or unknown names change nothing', async () => {
+  const h5 = makeApi();
+  const setModels: string[] = [];
+  let thinking = 'medium';
+  Object.assign(h5.api as object, {
+    setModel: async (m: { provider: string; id: string }) => (setModels.push(`${m.provider}/${m.id}`), true),
+    getThinkingLevel: () => thinking,
+    setThinkingLevel: (l: string) => void (thinking = l),
+  });
+  piAlwaysOn(h5.api);
+  const S5 = 'harness-model';
+  const fc5 = makeCtx(cwd, S5);
+  fc5.idle = true;
+  Object.assign(fc5.ctx as object, {
+    model: { provider: 'vm2api', id: 'claude-opus-5-5' },
+    scopedModels: [],
+    modelRegistry: { getAvailable: () => [{ provider: 'vm2api', id: 'claude-opus-5-5' }, { provider: 'openai', id: 'gpt-6-astra' }, { provider: 'openai', id: 'gpt-6-astra-mini' }] },
+  });
+  await h5.emit('session_start', {}, fc5.ctx);
+  await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S5)?.online === true || undefined, 10_000, 'model session online');
+  const ask = async (query: string): Promise<void> => {
+    daemon.hub!.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${S5}:${Math.random()}`, subject: {}, payload: { via: 'feishu', query }, owner: S5, user: 'me' });
+    await new Promise((r) => setTimeout(r, 400));
+    await h5.emit('agent_settled', {}, fc5.ctx);
+    await new Promise((r) => setTimeout(r, 200));
+  };
+  await ask('gpt');
+  assert.deepEqual(setModels, [], 'ambiguous: gpt-6-astra and gpt-6-astra-mini');
+  await ask('nope');
+  assert.deepEqual(setModels, []);
+  await ask('gpt-6-astra 思考 high');
+  assert.deepEqual(setModels, ['openai/gpt-6-astra'], 'an exact id wins over partial matches');
+  assert.equal(thinking, 'high');
+  assert.equal(h5.sent.filter((x) => x.message.customType === 'ao-events').length, 0, 'never shown to the model');
+  await h5.emit('session_shutdown', {}, fc5.ctx);
+});
+
 test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {
   const h3 = makeApi();
   piAlwaysOn(h3.api);
