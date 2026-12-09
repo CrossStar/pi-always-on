@@ -62,6 +62,8 @@ export interface ToolsHub {
   isLocalExec?(name: string): boolean;
   /** 开发成员能写的路径（相对工作树；undefined 为不限；member-scopes.ts）。 */
   memberWriteScopes?(mw: MemberWorkspace): readonly string[] | undefined;
+  /** 这个成员的单独授权：额外放行的主机（'*' 为任意）、只读挂载的目录（member-grants.ts）。 */
+  memberSandboxGrants?(mw: MemberWorkspace): { allowHosts?: string[]; readOnlyPaths?: string[] };
   /** 成员 agent 的工具调用与沙箱出站请求：记审计、计入当天用量（member-controls.ts）。 */
   memberToolUsed?(mw: MemberWorkspace, e: { kind: 'tool' | 'egress' | 'scope'; tool: string; summary: string; status: string }): void;
 }
@@ -371,10 +373,19 @@ export class WorkspaceTools {
     const pol = this.policy();
     const timeoutSec = Math.min(pol.maxTimeoutSec, typeof req['timeout'] === 'number' && req['timeout'] > 0 ? req['timeout'] : pol.timeoutSec);
     const extra = (this.#cfg().sandbox?.readOnlyPaths ?? []).filter((r) => typeof r === 'string' && posix.isAbsolute(r));
-    const readOnlyPaths = [...(mw.gitDir === undefined ? [] : [mw.gitDir]), ...extra];
-    // 包镜像出口（默认开；hub.sandbox.packageMirror = false 关闭）：白名单在 exec 侧的代理里执行
+    const grants = this.#hub.memberSandboxGrants?.(mw) ?? {};
+    const readOnlyPaths = [...(mw.gitDir === undefined ? [] : [mw.gitDir]), ...extra, ...(grants.readOnlyPaths ?? [])];
+    // 包镜像出口（默认开；hub.sandbox.packageMirror = false 关闭）：白名单在 exec 侧的代理里执行；
+    // 这个成员单独授权的主机（extraHosts，'*' 为任意）加在白名单之外——包镜像关着时只放行这些
     const sb = this.#cfg().sandbox ?? {};
-    const egress = sb.packageMirror === false ? undefined : { ...(sb.allowHosts === undefined ? {} : { allowHosts: sb.allowHosts }), env: sb.pipIndexUrl === undefined ? {} : { PIP_INDEX_URL: sb.pipIndexUrl, UV_INDEX_URL: sb.pipIndexUrl } };
+    const extraHosts = grants.allowHosts ?? [];
+    const env = sb.pipIndexUrl === undefined ? {} : { PIP_INDEX_URL: sb.pipIndexUrl, UV_INDEX_URL: sb.pipIndexUrl };
+    const egress =
+      sb.packageMirror === false
+        ? extraHosts.length === 0
+          ? undefined
+          : { allowHosts: extraHosts, env }
+        : { ...(sb.allowHosts === undefined ? {} : { allowHosts: sb.allowHosts }), ...(extraHosts.length === 0 ? {} : { extraHosts }), env };
     const out = await this.#exec<Record<string, unknown>>(task, 'exec.agent.shell.start', { cwd: folder, roots: [folder], command, timeoutMs: Math.round(timeoutSec * 1000), sandbox: { root: folder, readOnlyPaths, ...(egress === undefined ? {} : { egress }) } });
     this.#hub.memberToolUsed?.(mw, { kind: 'tool', tool: 'bash', summary: clip(command.replace(/\s+/g, ' '), 300), status: out['ok'] === true ? 'started' : String(out['code'] ?? 'failed') });
     if (out['ok'] !== true) return { status: 'failed', text: String(out['message'] ?? 'command could not start'), code: out['code'] };

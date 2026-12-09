@@ -570,3 +570,49 @@ test('auto review by pi: pi is asked to merge and fix problems itself on the mai
   assert.equal(asked.length, 1, 'nothing is sent back to the member agent');
   assert.equal(hub.memberCollab.autoReviewState(hub.memberWorkspaces.list(t.id)[0]!.id, t.id), undefined, 'done');
 });
+
+test('per-member grants from the group: 网络 / 数据 / 自动合并 @某人 / 权限 @某人; only the owner; the sandbox gets them', { skip: SKIP }, async () => {
+  const { hub, sent, msg, flush, call } = await setupHub();
+  const repo = gitRepo();
+  const t = await call<{ id: string }>('tasks.create', { title: '授权', project: repo });
+  hub.agent = { status: () => ({}), ask: async () => '好的。' };
+  await msg('ou_owner', '绑定 授权', 'oc_team');
+  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_dev', '看一下 README', 'oc_team'); // 建出工作树
+  await flush();
+  const mw = hub.memberWorkspaces.find(t.id, 'ou_dev')!;
+  assert.ok(mw !== undefined);
+  const alice = { mentions: [{ openId: 'ou_dev', name: 'Alice' }] };
+  // 成员自己不能给自己开
+  sent.length = 0;
+  await msg('ou_dev', '网络 @Alice 全部', 'oc_team', alice);
+  await flush();
+  assert.equal(hub.memberSandboxGrants(mw).allowHosts, undefined);
+  // 主人：网络（带有效期）、数据目录
+  const data = mkdtempSync(join(tmpdir(), 'ao-data-'));
+  await msg('ou_owner', '网络 @Alice github.com huggingface.co 3天', 'oc_team', alice);
+  await msg('ou_owner', `数据 @Alice ${data}`, 'oc_team', alice);
+  await msg('ou_owner', '自动合并 @Alice 全部', 'oc_team', alice);
+  await flush();
+  const g = hub.memberSandboxGrants(mw);
+  assert.deepEqual(g.allowHosts, ['github.com', '*.github.com', 'huggingface.co', '*.huggingface.co']);
+  assert.deepEqual(g.readOnlyPaths, [data]);
+  assert.equal(hub.memberCollab.autoMergeMode(t.id, 'ou_dev'), 'all');
+  assert.equal(hub.memberCollab.autoMergeMode(t.id), 'off', 'the task setting is unchanged');
+  assert.ok(sent.some((s) => s.content.includes('已授权网络') && s.content.includes('github.com')));
+  // 成员 agent 的上下文里写明了他能多做什么
+  assert.match(hub.memberControls.contextFor(t.id, 'ou_dev'), /\[单独授权\][\s\S]*github\.com[\s\S]*只读数据目录/);
+  // 权限 @某人：一览
+  sent.length = 0;
+  await msg('ou_owner', '权限 @Alice', 'oc_team', alice);
+  await flush();
+  const overview = sent.find((s) => s.content.includes('成员的单独设置'))!;
+  assert.match(overview.content, /网络：github\.com、huggingface\.co（到 [\s\S]*数据：[\s\S]*自动合并：没有冲突就自动合并/);
+  // 关
+  await msg('ou_owner', '网络 @Alice 关', 'oc_team', alice);
+  await msg('ou_owner', '数据 @Alice 关', 'oc_team', alice);
+  await msg('ou_owner', '自动合并 @Alice 默认', 'oc_team', alice);
+  await flush();
+  assert.deepEqual(hub.memberSandboxGrants(mw), {});
+  assert.equal(hub.memberCollab.autoMergeMode(t.id, 'ou_dev'), 'off');
+});

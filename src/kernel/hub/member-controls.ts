@@ -15,6 +15,7 @@ import { AUDIT_KEEP_DAYS, formatAudit, MemberAudit, type AuditEntry } from './me
 import { memberContextBlock, type OpenAssignmentsProvider } from './member-context.ts';
 import { fmtTokens, MemberQuota, membersUsage, parseQuotaArg, type MemberQuotaConfig } from './member-quota.ts';
 import { MemberScopes, parseScopeArg } from './member-scopes.ts';
+import { checkDataPath, MemberGrants, parseDuration, parseHosts, type MemberGrant } from './member-grants.ts';
 import type { MemberWorkspace, MemberWorkspaces } from './member-workspaces.ts';
 
 export interface MemberControlsConfig {
@@ -44,6 +45,8 @@ export class MemberControls {
   readonly audit: MemberAudit;
   readonly quota: MemberQuota;
   readonly scopes: MemberScopes;
+  /** 按人的单独授权：网络、只读数据目录（member-grants.ts）。 */
+  readonly grants: MemberGrants;
   /** 成员名下未完成的待办（assignments.ts 的 openAssignments 接到这里；没有时上下文里不列待办）。 */
   assignments: OpenAssignmentsProvider | undefined;
   readonly #hub: MemberControlsHub;
@@ -54,6 +57,7 @@ export class MemberControls {
     this.audit = new MemberAudit(hub.store, { keepDays: () => cfg()?.auditDays ?? AUDIT_KEEP_DAYS });
     this.quota = new MemberQuota(hub.store, { config: () => cfg()?.quota });
     this.scopes = new MemberScopes(hub.store);
+    this.grants = new MemberGrants(hub.store.db);
     this.assignments = opts.assignments;
   }
 
@@ -90,10 +94,35 @@ export class MemberControls {
   contextFor(task: string, member: string): string {
     const t = this.#hub.store.task(task);
     if (t === undefined) return '';
-    return memberContextBlock(
+    const block = memberContextBlock(
       { db: this.#hub.store.db, task: t, duties: this.#hub.store.duties('active'), workspaces: this.#hub.memberWorkspaces.list(task), assignments: this.assignments },
       member,
     );
+    // 单独授权：告诉他的 agent 能多做什么（网络、只读数据目录）
+    const extra: string[] = [];
+    const net = this.grants.get(task, member, 'net');
+    if (net !== undefined) extra.push(net.values.includes('*') ? '网络：可以访问任意网站（经代理，HTTP_PROXY / HTTPS_PROXY 已设好，只开 80/443 端口）。' : `网络：除了包镜像，还可以访问 ${net.values.filter((h) => !h.startsWith('*.')).join('、')}（经代理，HTTP_PROXY / HTTPS_PROXY 已设好）。`);
+    const data = this.grants.get(task, member, 'data');
+    if (data !== undefined) extra.push(`只读数据目录（在沙箱里用 bash / python 读取，不能写）：${data.values.join('、')}`);
+    if (extra.length === 0) return block;
+    const note = `[单独授权]\n${extra.join('\n')}\n[/单独授权]`;
+    return block === '' ? note : `${block}\n${note}`;
+  }
+
+  /** “权限”列表里显示的自动合并设置（member-collab 提供）。 */
+  autoMergeOf: ((task: string, member: string) => string) | undefined;
+
+  #nameOf(task: string, member: string): string {
+    return this.#hub.memberWorkspaces.find(task, member)?.name ?? this.audit.list(task, { member, limit: 1 })[0]?.name ?? member.slice(0, 10);
+  }
+
+  /** 组装沙箱命令时用：这个成员额外放行的主机（'*' 为任意）和只读挂载的目录。 */
+  sandboxGrants(mw: MemberWorkspace): { allowHosts?: string[]; readOnlyPaths?: string[] } {
+    const net = this.grants.get(mw.task, mw.member, 'net');
+    const data = this.grants.get(mw.task, mw.member, 'data');
+    // 挂载前再核对一遍（授权之后目录可能被换成了指向别处的链接）
+    const paths = (data?.values ?? []).map((p) => checkDataPath(p)).filter((r): r is { ok: true; path: string } => r.ok).map((r) => r.path);
+    return { ...(net === undefined ? {} : { allowHosts: net.values }), ...(paths.length === 0 ? {} : { readOnlyPaths: paths }) };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -255,6 +284,79 @@ export class MemberControls {
       say('已设置额度', `${people.map(who).join('、')} 每天：${lim.requestsPerDay === 0 ? '请求不限' : `${lim.requestsPerDay} 次请求`}，${lim.tokensPerDay === 0 ? 'token 不限' : `${fmtTokens(lim.tokensPerDay)} token`}。`);
       return true;
     }
+    if (/^网络(\s|$)/.test(t)) {
+      if (people.length === 0) {
+        const lines = this.grants.list(task).filter((g) => g.kind === 'net').map((g) => `· ${this.#nameOf(task, g.member)}：${grantText(g)}`);
+        say('网络授权', `${lines.length === 0 ? '没有人单独开网络（都只能访问包镜像）。' : lines.join('\n')}\n设置：@我 网络 @张三 github.com huggingface.co [3天]；@我 网络 @张三 全部；@我 网络 @张三 关`);
+        return true;
+      }
+      const { ms, rest } = parseDuration(stripMentions(t.replace(/^网络/, ''), people));
+      const words = rest.split(/[\s,，、]+/).filter((w) => w !== '');
+      if (words.length === 1 && /^(关|关闭|取消|off|默认)$/i.test(words[0]!)) {
+        for (const p of people) this.grants.clear(task, p.id, 'net');
+        say('已关闭网络授权', `${people.map(who).join('、')} 恢复为只能访问包镜像。`);
+        return true;
+      }
+      const parsed = parseHosts(words);
+      if (!parsed.all && parsed.hosts.length === 0) {
+        say('要放行哪些网站？', `用法：@我 网络 @${who(people[0]!)} github.com huggingface.co [3天]；全部；关${parsed.bad.length > 0 ? `\n看不懂的：${parsed.bad.join('、')}` : ''}`);
+        return true;
+      }
+      const expiresAt = ms === undefined ? undefined : Date.now() + ms;
+      for (const p of people) this.grants.set(task, p.id, 'net', parsed.all ? ['*'] : parsed.hosts, expiresAt);
+      const what = parsed.all ? '任意网站（仍走代理、只开 80/443 端口，每个请求记审计）' : parsed.hosts.filter((h) => !h.startsWith('*.')).join('、') + '（含子域名）';
+      say('已授权网络', `${people.map(who).join('、')} 的沙箱现在可以访问：${what}${expiresAt === undefined ? '' : `，到 ${fmtWhenShort(expiresAt)} 为止`}。${parsed.bad.length > 0 ? `\n没认出来的：${parsed.bad.join('、')}` : ''}`);
+      return true;
+    }
+    if (/^数据(\s|$)/.test(t)) {
+      if (people.length === 0) {
+        const lines = this.grants.list(task).filter((g) => g.kind === 'data').map((g) => `· ${this.#nameOf(task, g.member)}：${grantText(g)}`);
+        say('只读数据目录', `${lines.length === 0 ? '没有人挂了额外的目录。' : lines.join('\n')}\n设置：@我 数据 @张三 /data/datasets [7天]；@我 数据 @张三 关`);
+        return true;
+      }
+      const { ms, rest } = parseDuration(stripMentions(t.replace(/^数据/, ''), people));
+      const words = rest.split(/\s+/).filter((w) => w !== '');
+      if (words.length === 1 && /^(关|关闭|取消|off)$/i.test(words[0]!)) {
+        for (const p of people) this.grants.clear(task, p.id, 'data');
+        say('已取消数据目录', `${people.map(who).join('、')} 的沙箱不再挂额外的目录。`);
+        return true;
+      }
+      const ok: string[] = [];
+      const bad: string[] = [];
+      for (const w of words) {
+        const r = checkDataPath(w);
+        if (r.ok) ok.push(r.path);
+        else bad.push(r.reason);
+      }
+      if (ok.length === 0) {
+        say('没有可以挂的目录', `${bad.join('\n') || '用法：@我 数据 @张三 /data/datasets [7天]'}`);
+        return true;
+      }
+      const expiresAt = ms === undefined ? undefined : Date.now() + ms;
+      for (const p of people) this.grants.set(task, p.id, 'data', ok, expiresAt);
+      say('已挂载只读目录', `${people.map(who).join('、')} 的沙箱可以只读访问：${ok.join('、')}${expiresAt === undefined ? '' : `，到 ${fmtWhenShort(expiresAt)} 为止`}。${bad.length > 0 ? `\n没挂上的：${bad.join('；')}` : ''}`);
+      return true;
+    }
+    if (/^权限(\s|$)/.test(t)) {
+      const targets = people.length > 0 ? people.map((p) => p.id) : [...new Set([...this.#hub.memberWorkspaces.list(task).map((w) => w.member), ...this.grants.list(task).map((g) => g.member)])];
+      if (targets.length === 0) {
+        say('成员的单独设置', '还没有成员的单独设置。可以设：范围、额度、网络、数据、自动合并 @某人。');
+        return true;
+      }
+      const lines = targets.map((m) => {
+        const lim = this.quota.limits(task, m);
+        const parts = [
+          `范围：${this.scopes.get(task, m)?.join('、') ?? '整个工作树'}`,
+          `额度：${lim.requestsPerDay === 0 && lim.tokensPerDay === 0 ? '不限' : `${lim.requestsPerDay === 0 ? '请求不限' : `${lim.requestsPerDay} 次/天`}，${lim.tokensPerDay === 0 ? 'token 不限' : `${fmtTokens(lim.tokensPerDay)}/天`}`}`,
+          `网络：${grantText(this.grants.get(task, m, 'net')) || '只有包镜像'}`,
+          `数据：${grantText(this.grants.get(task, m, 'data')) || '无'}`,
+          ...(this.autoMergeOf === undefined ? [] : [`自动合并：${this.autoMergeOf(task, m)}`]),
+        ];
+        return `**${this.#nameOf(task, m)}**\n${parts.map((x) => `· ${x}`).join('\n')}`;
+      });
+      say('成员的单独设置', lines.join('\n\n'));
+      return true;
+    }
     if (/^审计/.test(t)) {
       const target = people[0];
       const raw = t.replace(/^审计/, '').trim();
@@ -277,4 +379,24 @@ export class MemberControls {
     const entries = this.audit.list(task, { ...(found === undefined ? {} : { member: found.member }), limit });
     return { ...(found === undefined ? {} : { name: found.name, member: found.member }), entries, text: entries.length === 0 ? '没有记录。' : formatAudit(entries, { maxChars: 20_000 }) };
   }
+}
+
+/** 去掉命令里的 @提及（@名字），剩下参数。 */
+function stripMentions(text: string, people: readonly { id: string; name: string }[]): string {
+  let out = text;
+  for (const p of people) if (p.name !== '') out = out.split(`@${p.name}`).join(' ');
+  return out.replace(/@\S+/g, ' ').trim();
+}
+
+/** 授权内容加有效期的一句话。 */
+function grantText(g: MemberGrant | undefined): string {
+  if (g === undefined) return '';
+  const v = g.kind === 'net' ? (g.values.includes('*') ? '任意网站' : g.values.filter((h) => !h.startsWith('*.')).join('、')) : g.values.join('、');
+  return `${v}${g.expiresAt === undefined ? '' : `（到 ${fmtWhenShort(g.expiresAt)}）`}`;
+}
+
+/** 月-日 时:分。 */
+function fmtWhenShort(at: number): string {
+  const d = new Date(at);
+  return `${d.getMonth() + 1}-${d.getDate()} ${d.toTimeString().slice(0, 5)}`;
 }

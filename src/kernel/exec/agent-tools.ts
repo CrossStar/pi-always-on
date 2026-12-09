@@ -17,7 +17,7 @@ import { findShell, fitsEncoded, shellArgs, type ShellProgram } from './shell.ts
 import { bwrapArgs, checkSandboxRoot, defaultSandboxProbe, prepareMemberWorktree, sandboxEnv, sandboxShell, SandboxError, SANDBOX_HOME_DIR, type SandboxProbe, type SandboxProbeResult } from './sandbox.ts';
 import { memberGitHandlers } from './member-git.ts';
 import { commitMemberChanges, syncMemberWorktree } from './member-sync.ts';
-import { EGRESS_DIR, EGRESS_PORT, EgressProxy, egressEnv, FORWARDER_SCRIPT, type EgressRecord } from './egress-proxy.ts';
+import { DEFAULT_ALLOW_HOSTS, EGRESS_DIR, EGRESS_PORT, EgressProxy, egressEnv, FORWARDER_SCRIPT, type EgressRecord } from './egress-proxy.ts';
 
 /** 单次读的上限（更大的文件分段读）。 */
 export const AGENT_READ_CHUNK_MAX = 4 * 1024 * 1024;
@@ -579,10 +579,15 @@ export class AgentShells {
       box = { root: s.root, readOnlyPaths: ro, bwrap: probe.bwrap };
       // 包镜像出口：{ allowHosts?, env? }（见 egress-proxy.ts）
       if (typeof s.egress === 'object' && s.egress !== null) {
-        const e = s.egress as { allowHosts?: unknown; env?: unknown };
+        const e = s.egress as { allowHosts?: unknown; extraHosts?: unknown; env?: unknown };
         const env: Record<string, string> = {};
         if (typeof e.env === 'object' && e.env !== null) for (const [k, v] of Object.entries(e.env)) if (typeof v === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) env[k] = v;
-        box.egress = { env, ...(Array.isArray(e.allowHosts) ? { allowHosts: e.allowHosts.filter((x): x is string => typeof x === 'string') } : {}) };
+        const strs = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+        // 成员单独授权的主机（extraHosts）加在白名单（给了 allowHosts 用它，否则用默认的包镜像列表）之外
+        const extra = strs(e.extraHosts);
+        const base = Array.isArray(e.allowHosts) ? strs(e.allowHosts) : extra.length > 0 ? [...DEFAULT_ALLOW_HOSTS] : undefined;
+        const allow = base === undefined ? undefined : [...base, ...extra];
+        box.egress = { env, ...(allow === undefined ? {} : { allowHosts: allow }) };
       }
       // 命令的工作目录必须在沙箱里
       roots = [s.root];

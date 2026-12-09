@@ -36,7 +36,7 @@ import { TriggerEngine, TriggerError, type TriggerConfig } from './triggers.ts';
 import { RULE_ACCEPT } from './interfaces.ts';
 import { PlatformTools, type PlatformConfig } from './platform.ts';
 import { MemberWorkspaces, memberSlug, type MemberWorkspace } from './member-workspaces.ts';
-import { MemberCollab } from './member-collab.ts';
+import { autoMergeLabel, MemberCollab } from './member-collab.ts';
 import { memberUsage } from './member-quota.ts';
 import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
@@ -236,6 +236,7 @@ export class HubService implements WorkspaceHub {
       },
       { config: () => this.config.memberControls?.() },
     );
+    this.memberControls.autoMergeOf = (task, member) => autoMergeLabel(this.memberCollab.autoMergeMode(task, member));
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -2903,6 +2904,11 @@ export class HubService implements WorkspaceHub {
   }
 
   /** 成员 agent 的工具调用与沙箱出站请求（WorkspaceTools 调用）：记审计、计入用量。 */
+  /** 成员的单独授权（网络、只读数据目录）：组装沙箱命令时用。 */
+  memberSandboxGrants(mw: MemberWorkspace): { allowHosts?: string[]; readOnlyPaths?: string[] } {
+    return this.memberControls.sandboxGrants(mw);
+  }
+
   memberToolUsed(mw: MemberWorkspace, e: { kind: 'tool' | 'egress' | 'scope'; tool: string; summary: string; status: string }): void {
     this.memberControls.toolUsed(mw, e);
     // 群里的进度卡：这一步做了什么

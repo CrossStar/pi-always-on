@@ -47,6 +47,11 @@ export interface MemberCollabDeps {
 }
 
 /** 成员改动的自动合并：off 不自动；review 每次做完自动发审阅卡；docs 只改了文档类文件时直接合并（否则发审阅卡）；all 没有冲突就直接合并。 */
+/** 自动合并模式的说明（“权限”列表用）。 */
+export function autoMergeLabel(mode: AutoMergeMode): string {
+  return AUTO_MERGE_LABEL[mode];
+}
+
 export type AutoMergeMode = 'off' | 'review' | 'docs' | 'all' | 'pi';
 const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = {
   off: '关',
@@ -58,7 +63,7 @@ const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = {
 const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'off', off: 'off', 审阅: 'review', review: 'review', 文档: 'docs', docs: 'docs', 全部: 'all', all: 'all', pi: 'pi', pi审阅: 'pi', 交给pi: 'pi' };
 /** 文档类文件（docs 模式下可以不经审阅直接合并）。 */
 const DOC_PATH_RE = /(^|\/)(design|docs?)\/|\.(md|markdown|txt|rst|png|jpe?g|gif|webp|svg|pdf)$/i;
-const AUTO_MERGE_CMD = /^自动合并(?:\s+(\S+))?$/;
+const AUTO_MERGE_CMD = /^自动合并(?:\s+([\s\S]+))?$/;
 const BOARD_CMD = /^(成员面板|成员状态|状态面板)$/;
 
 /** 群消息的上下文（由 service.ts 传入）。 */
@@ -173,14 +178,16 @@ export class MemberCollab {
   }
 
   /** 这个任务的自动合并模式：群里“自动合并”设置的优先，其次 hub.members.autoMerge，默认 off。 */
-  autoMergeMode(task: string): AutoMergeMode {
+  autoMergeMode(task: string, member?: string): AutoMergeMode {
+    const own = member === undefined ? undefined : (this.#d.store.kvGet('member-automerge', `${task}:${member}`) as AutoMergeMode | undefined);
+    if (own !== undefined) return own;
     const v = this.#d.store.kvGet('member-automerge', task) as AutoMergeMode | undefined;
     return v ?? this.#d.autoMergeDefault?.() ?? 'off';
   }
 
   /** 成员一次请求做完、有新提交：按自动合并模式发审阅卡或直接合并（合不了时退回发审阅卡）。 */
   async #autoAfter(mw: MemberWorkspace): Promise<void> {
-    const mode = this.autoMergeMode(mw.task);
+    const mode = this.autoMergeMode(mw.task, mw.member);
     if (mode === 'off') return;
     if (mode === 'review') {
       await this.requestReview(mw.task, mw, 'member');
@@ -260,15 +267,30 @@ export class MemberCollab {
         say('只有主人可以设置自动合并', '成员的改动怎么合进主线由任务主人决定。');
         return true;
       }
-      const word = am[1];
+      // 去掉 @提及后剩下的最后一个词是模式；带 @某人 时只设这个人（优先于任务的设置），“默认”恢复用任务的设置
+      let rest = am[1] ?? '';
+      for (const p of m.mentions ?? []) rest = rest.split(`@${p.name}`).join(' ');
+      const word = rest.replace(/@\S+/g, ' ').trim().split(/\s+/).filter((x) => x !== '').at(-1);
+      const people = m.mentions ?? [];
       if (word === undefined) {
         const mode = this.autoMergeMode(m.task);
-        say('自动合并', `现在：${AUTO_MERGE_LABEL[mode]}。\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi`);
+        const own = this.#d.workspaces.list(m.task).filter((w) => this.#d.store.kvGet('member-automerge', `${m.task}:${w.member}`) !== undefined).map((w) => `${w.name}：${AUTO_MERGE_LABEL[this.autoMergeMode(m.task, w.member)]}`);
+        say('自动合并', `任务：${AUTO_MERGE_LABEL[mode]}。${own.length > 0 ? `\n单独设置：${own.join('；')}` : ''}\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi；只设某人：@我 自动合并 @张三 全部（“默认”恢复用任务的设置）`);
+        return true;
+      }
+      if (people.length > 0 && /^(默认|default)$/i.test(word)) {
+        for (const p of people) this.#d.store.kvSet('member-automerge', `${m.task}:${p.id}`, undefined);
+        say('已恢复默认', `${people.map((p) => p.name).join('、')} 的改动按任务的设置合并：${AUTO_MERGE_LABEL[this.autoMergeMode(m.task)]}。`);
         return true;
       }
       const mode = AUTO_MERGE_WORDS[word.toLowerCase()];
       if (mode === undefined) {
-        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi');
+        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi；只设某人：@我 自动合并 @张三 全部');
+        return true;
+      }
+      if (people.length > 0) {
+        for (const p of people) this.#d.store.kvSet('member-automerge', `${m.task}:${p.id}`, mode);
+        say('已设置自动合并', `${people.map((p) => p.name).join('、')}：${AUTO_MERGE_LABEL[mode]}（只对他们，优先于任务的设置）。`);
         return true;
       }
       this.#d.store.kvSet('member-automerge', m.task, mode);

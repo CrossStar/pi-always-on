@@ -42,6 +42,7 @@ export function hostAllowed(host: string, list: readonly string[]): boolean {
   if (h === '') return false;
   return list.some((raw) => {
     const e = raw.toLowerCase().trim().replace(/\.$/, '');
+    if (e === '*') return true; // 单独授权了“全部”：任意主机（仍只开允许的端口）
     if (e.startsWith('*.')) return h.endsWith(e.slice(1)) && h.length > e.length - 1;
     return h === e;
   });
