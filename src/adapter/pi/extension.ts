@@ -395,28 +395,82 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       })
       .catch(() => undefined); // hub 还不认识 session.subagent（协议未同步）时静默
   };
-  // 进展：每条模型消息的用量（subagents:usage）累计成 token，每个子 agent 至少隔 15 秒报一次（状态板据此显示 token 和多久没动静）
-  const liveTokens = new Map<string, { tokens: number; reportedAt: number }>();
+  // 子 agent 的实时进展（流式）：订阅它自己的 pi 会话（pi-subagents 的注册表给出记录），每一步工具调用都上报——
+  // 第几步、正在做什么、工具调用次数；模型消息的用量（subagents:usage）累计成 token。同一个子 agent 至少隔 1 秒上报一次，期间的变化合并。
+  interface Live { tokens: number; steps: number; activity?: string; toolUses?: number | undefined; sentAt: number; timer?: NodeJS.Timeout | undefined; unsub?: () => void }
+  const live = new Map<string, Live>();
+  const sendLive = (id: string): void => {
+    const l = live.get(id);
+    if (l === undefined || client?.state !== 'connected') return;
+    const wait = 1_000 - (Date.now() - l.sentAt);
+    if (wait > 0) {
+      l.timer ??= setTimeout(() => {
+        l.timer = undefined;
+        sendLive(id);
+      }, wait);
+      return;
+    }
+    l.sentAt = Date.now();
+    void client
+      .call('session.subagent', {
+        id,
+        state: 'running',
+        tokens: Math.round(l.tokens),
+        steps: l.steps,
+        ...(l.activity === undefined ? {} : { activity: l.activity }),
+        ...(l.toolUses === undefined ? {} : { toolUses: l.toolUses }),
+      })
+      .catch(() => undefined);
+  };
+  type SubRecord = { toolUses?: number; session?: { subscribe(fn: (e: unknown) => void): () => void } };
+  const registry = (): { getRecord(id: string): SubRecord | undefined } | undefined =>
+    (globalThis as Record<symbol, unknown>)[Symbol.for('pi-subagents:manager')] as { getRecord(id: string): SubRecord | undefined } | undefined;
+  /** 子 agent 的会话在它开始后不久才建好：最多等 10 秒。 */
+  const attachLive = (id: string, tries = 0): void => {
+    const l = live.get(id);
+    if (l === undefined || l.unsub !== undefined) return;
+    const rec = registry()?.getRecord(id);
+    if (rec?.session === undefined) {
+      if (tries < 40) setTimeout(() => attachLive(id, tries + 1), 250).unref?.();
+      return;
+    }
+    l.unsub = rec.session.subscribe((ev: unknown) => {
+      const e = ev as { type?: string; toolName?: string; args?: unknown };
+      if (e.type === 'tool_execution_start') {
+        l.steps += 1;
+        l.activity = toolProgressText(String(e.toolName ?? 'tool'), e.args);
+        l.toolUses = registry()?.getRecord(id)?.toolUses ?? l.steps;
+        sendLive(id);
+      } else if (e.type === 'turn_end') {
+        l.toolUses = registry()?.getRecord(id)?.toolUses ?? l.toolUses;
+        sendLive(id);
+      }
+    });
+  };
   const reportUsage = (data: unknown): void => {
-    if (client?.state !== 'connected') return;
     const d = (data ?? {}) as { id?: unknown; usage?: { input?: unknown; output?: unknown }; parentAgentId?: unknown; workflowId?: unknown };
     // 只看顶层子 agent（嵌套的和工作流里的由它们的上级汇报）
     if (typeof d.id !== 'string' || d.parentAgentId !== undefined || d.workflowId !== undefined) return;
-    const cur = liveTokens.get(d.id);
-    if (cur === undefined) return; // 没见过它开始（例如别的会话的），不报
+    const l = live.get(d.id);
+    if (l === undefined) return; // 没见过它开始（例如别的会话的），不报
     const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-    cur.tokens += n(d.usage?.input) + n(d.usage?.output);
-    const now = Date.now();
-    if (now - cur.reportedAt < 15_000) return;
-    cur.reportedAt = now;
-    void client.call('session.subagent', { id: d.id, state: 'running', tokens: Math.round(cur.tokens) }).catch(() => undefined);
+    l.tokens += n(d.usage?.input) + n(d.usage?.output);
+    sendLive(d.id);
   };
   bus?.on('subagents:started', (data: unknown) => {
     const d = (data ?? {}) as { id?: unknown };
-    if (typeof d.id === 'string') liveTokens.set(d.id, { tokens: 0, reportedAt: Date.now() });
-    if (liveTokens.size > 200) liveTokens.delete(liveTokens.keys().next().value as string);
+    if (typeof d.id !== 'string') return;
+    live.set(d.id, { tokens: 0, steps: 0, sentAt: Date.now() });
+    if (live.size > 200) live.delete(live.keys().next().value as string);
+    attachLive(d.id);
   });
-  const forget = (data: unknown): void => void liveTokens.delete(String((data as { id?: unknown } | undefined)?.id ?? ''));
+  const forget = (data: unknown): void => {
+    const id = String((data as { id?: unknown } | undefined)?.id ?? '');
+    const l = live.get(id);
+    if (l?.timer !== undefined) clearTimeout(l.timer);
+    l?.unsub?.();
+    live.delete(id);
+  };
   bus?.on('subagents:completed', forget);
   bus?.on('subagents:failed', forget);
   bus?.on('subagents:usage', reportUsage);

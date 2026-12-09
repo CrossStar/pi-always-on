@@ -1,0 +1,19 @@
+always-on SDK 的协议补丁：session.subagent 增加两个可选字段，子 agent 状态卡流式刷新用。
+  steps    第几步（子 agent 工具调用开始的次数）
+  activity 正在做什么（最近一次工具调用的简述，例如“修改 design/x.md”，≤120 字）
+旧调用不变。引擎这边已经在发送和接收这两个字段（hub 不按 schema 校验本机套接字的参数）；同步后 schema 与实现一致。
+在 SDK（CrossStar/always-on）的 packages/protocol/src/v1.ts 应用（下面的路径是引擎里的 vendor 副本，同一份文件），重新生成客户端类型和 schemaHash，再按 vendor/always-on/README.md 同步进引擎。
+
+diff --git a/vendor/always-on/protocol/src/v1.ts b/vendor/always-on/protocol/src/v1.ts
+index d064c21..70a0f18 100644
+--- a/vendor/always-on/protocol/src/v1.ts
++++ b/vendor/always-on/protocol/src/v1.ts
+@@ -912,6 +912,8 @@ export const METHODS = {
+       toolUses: Opt(Int),
+       tokens: Opt(Int),
+       error: Opt(Str),
++      steps: Opt(Int),
++      activity: Opt(Str),
+     }),
+     Type.Object({ ok: Bool }),
+     'pi 会话里子 agent（pi-subagents）的状态：开始（running）、完成、失败；hub 在任务话题或绑定群里显示一张原地更新的状态卡。会话没有任务时 ok=false',

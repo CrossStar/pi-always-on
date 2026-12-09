@@ -3351,6 +3351,8 @@ export class HubService implements WorkspaceHub {
       const num = (k: string): number | undefined => (typeof q[k] === 'number' && Number.isFinite(q[k]) ? Math.max(0, Math.round(q[k] as number)) : undefined);
       const tokens = num('tokens') ?? prev?.tokens;
       const toolUses = num('toolUses') ?? prev?.toolUses;
+      const steps = num('steps') ?? prev?.steps;
+      const activity = typeof q['activity'] === 'string' && q['activity'].trim() !== '' ? q['activity'].replace(/\s+/g, ' ').trim().slice(0, 120) : prev?.activity;
       const item: SubagentItem = {
         id: sid,
         state,
@@ -3362,11 +3364,12 @@ export class HubService implements WorkspaceHub {
         ...(num('durationMs') === undefined ? {} : { durationMs: num('durationMs')! }),
         ...(toolUses === undefined ? {} : { toolUses }),
         ...(tokens === undefined ? {} : { tokens }),
+        ...(steps === undefined ? {} : { steps }),
+        ...(activity === undefined || state !== 'running' ? {} : { activity }),
         ...(state === 'failed' && typeof q['error'] === 'string' && q['error'].trim() !== '' ? { error: q['error'].trim().split('\n')[0]!.slice(0, 200) } : {}),
       };
       board.set(sid, item);
-      // 只是进展（运行中 → 运行中）：交给定时刷新合并显示，不每条都改卡片
-      if (prev?.state === 'running' && state === 'running') return { ok: true };
+      // 每条进展都马上推给渠道（流式）；渠道自己限速（同一张卡至少隔 3 秒）并合并期间的变化。30 秒的定时刷新只为长时间没动作时让用时往前走
       this.#pushSubagents(owner, now);
       return { ok: true };
     });

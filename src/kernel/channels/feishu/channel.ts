@@ -1404,13 +1404,14 @@ export function subagentCard(task: string, items: readonly SubagentItem[], now: 
     const took = x.durationMs ?? (x.endedAt ?? now) - x.startedAt;
     // 运行中却超过 5 分钟没有动静（模型消息的用量上报也算动静）：多半卡住了，或者 pi 会话已关
     const quiet = x.state === 'running' && x.lastActivityAt !== undefined && now - x.lastActivityAt > 5 * 60_000 ? `⚠ ${dur(now - x.lastActivityAt)}没有动静` : undefined;
-    const meta = [x.type, x.state === 'running' ? `已运行 ${dur(now - x.startedAt)}` : `用时 ${dur(took)}`, quiet, x.toolUses === undefined ? undefined : `${x.toolUses} 次工具调用`, x.tokens === undefined ? undefined : `${tok(x.tokens)} token`].filter((v) => v !== undefined && v !== '').join(' · ');
-    return `${icon[x.state]} **${x.description}**\n${meta}${x.error === undefined ? '' : `\n原因：${x.error.split('\n')[0]!.slice(0, 200)}`}`;
+    const meta = [x.type, x.state === 'running' ? `已运行 ${dur(now - x.startedAt)}` : `用时 ${dur(took)}`, x.state === 'running' && x.steps !== undefined && x.steps > 0 ? `第 ${x.steps} 步` : undefined, quiet, x.toolUses === undefined ? undefined : `${x.toolUses} 次工具调用`, x.tokens === undefined ? undefined : `${tok(x.tokens)} token`].filter((v) => v !== undefined && v !== '').join(' · ');
+    const doing = x.state === 'running' && x.activity !== undefined ? `\n最近：${x.activity}` : '';
+    return `${icon[x.state]} **${x.description}**\n${meta}${doing}${x.error === undefined ? '' : `\n原因：${x.error.split('\n')[0]!.slice(0, 200)}`}`;
   });
   const running = items.filter((x) => x.state === 'running').length;
   const failed = items.filter((x) => x.state === 'failed').length;
   const title = running > 0 ? `子 agent：${running} 个运行中` : failed > 0 ? `子 agent：已结束（${failed} 个失败）` : '子 agent：全部完成';
   const at = new Date(now).toTimeString().slice(0, 8);
-  const footer = running > 0 ? `更新于 ${at}（运行中每 30 秒刷新）` : `更新于 ${at}`;
+  const footer = `更新于 ${at}`;
   return { severity: failed > 0 && running === 0 ? 'warn' : 'info', title, body: `${lines.join('\n\n') || '（没有子 agent）'}\n\n${footer}`, taskKey: task };
 }

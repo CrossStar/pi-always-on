@@ -382,6 +382,10 @@ export interface SubagentItem {
   error?: string;
   /** 最近一次有动静（开始、模型消息的用量上报、结束）的时间。 */
   lastActivityAt?: number;
+  /** 第几步（工具调用开始的次数）。 */
+  steps?: number;
+  /** 正在做什么（最近一次工具调用，例如“修改 design/x.md”）。 */
+  activity?: string;
 }
 
 /** 查看 < 协作 < 问答 < 开发 < 完全（每一档包含上一档）。 */
