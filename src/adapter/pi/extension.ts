@@ -42,6 +42,9 @@ function lastAssistantLine(ctx: ExtensionContext): string | undefined {
   return undefined;
 }
 
+/** 飞书上的旁问（像 pi 的 /btw）：btw / /btw / side / 顺便问 开头。 */
+const BTW_RE = /^(?:\/?(?:btw|side)\b[:：]?|顺便问(?:一下)?[:：]?)\s*/i;
+
 /** 你（任务主人）从飞书发来的消息（不是群成员的留言、不是自动审阅）。 */
 function isOwnerFeishuMessage(e: AoEvent): boolean {
   return e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true && e.payload['from'] !== '自动审阅';
@@ -144,15 +147,25 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
 
   // 并行处理（pi 正忙时你从飞书发来的消息）：用 pi-subagents 在这个会话里起一个后台子 agent，做完把结果发回飞书
   let subagentsReady = false;
-  /** 子 agent ID → 这条消息在渠道里的 ID（回复时换“完成”标记、替换进度卡）。 */
-  const parallelReplies = new Map<string, { messages: string[] }>();
-  const spawnParallel = (c: HubClient, batchId: string, e: AoEvent): Promise<boolean> =>
+  /** 子 agent ID → 这条消息在渠道里的 ID（回复时换“完成”标记、替换进度卡）；btw 的结果不进主会话（认领掉完成通知）。 */
+  const parallelReplies = new Map<string, { messages: string[]; btw: boolean }>();
+  /**
+   * 交给子 agent 处理一条飞书消息。parallel：主 pi 正忙时并行干活（可以改文件）；btw：旁问——只读的子 agent，复制主会话的上下文来回答，
+   * 不打断主 pi，结果只发回飞书、不进主会话。
+   */
+  const spawnParallel = (c: HubClient, batchId: string, e: AoEvent, mode: 'parallel' | 'btw' = 'parallel'): Promise<boolean> =>
     new Promise((resolve) => {
       const events = (pi as { events?: { on(ch: string, h: (d: unknown) => void): () => void; emit(ch: string, d: unknown): void } }).events;
       if (events === undefined) return resolve(false);
       const requestId = `ao-${batchId}-${e.id}`;
       const text = String(e.payload['text'] ?? '').replace(/\s+/g, ' ').trim();
-      const prompt = [
+      const question = text.replace(BTW_RE, '').trim();
+      const prompt = mode === 'btw' ? [
+        `任务主人在飞书上顺便问了一个问题（旁问，像 pi 的 /btw）：${question}`,
+        '',
+        '你看得到主会话到现在为止的上下文。主 pi 正在继续自己的工作，不要打断它，也不要改任何文件——只读、查看、回答。',
+        '你最后一条回答会原样发回飞书：先一句结论，再简短说明依据；手机上看，尽量简短。',
+      ].join('\n') : [
         renderEventBatch(`${batchId}-p`, [e]),
         '',
         '你是一个子 agent：任务主人刚从飞书发来上面这条消息，主 pi 这时正忙着别的事，所以由你立刻并行处理。',
@@ -166,11 +179,16 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         off();
         const r = (reply ?? {}) as { success?: boolean; data?: { id?: string }; error?: string };
         if (r.success === true && typeof r.data?.id === 'string') {
-          parallelReplies.set(r.data.id, { messages: replyMessages([e]) });
+          parallelReplies.set(r.data.id, { messages: replyMessages([e]), btw: mode === 'btw' });
           resolve(true);
         } else resolve(false);
       });
-      events.emit('subagents:rpc:spawn', { requestId, type: 'general-purpose', prompt, options: { description: `飞书：${text.slice(0, 40) || '新消息'}`, isBackground: true, bypassQueue: true } });
+      events.emit('subagents:rpc:spawn', {
+        requestId,
+        type: mode === 'btw' ? 'Explore' : 'general-purpose',
+        prompt,
+        options: mode === 'btw' ? { description: `飞书 btw：${question.slice(0, 40) || '旁问'}`, isBackground: true, bypassQueue: true, inheritContext: true } : { description: `飞书：${text.slice(0, 40) || '新消息'}`, isBackground: true, bypassQueue: true },
+      });
       // 没有回应（pi-subagents 没装好）：当作失败，交回主 pi 处理
       setTimeout(() => {
         if (settled) return;
@@ -222,6 +240,15 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           maybeReload(ctx);
           return;
         }
+      }
+      // 旁问（btw）：不管主 pi 忙不忙，都交给只读子 agent，不进主会话；pi-subagents 不可用时照常交给主 pi
+      if (subagentsReady) {
+        const btw = events.filter((e) => isOwnerFeishuMessage(e) && BTW_RE.test(String(e.payload['text'] ?? '').trim()));
+        const started: AoEvent[] = [];
+        for (const e of btw) if (await spawnParallel(c, batchId, e, 'btw')) started.push(e);
+        if (started.length > 0) await c.call('events.ack', { ids: started.map((e) => e.id) });
+        events = events.filter((e) => !started.includes(e));
+        if (events.length === 0) return;
       }
       if (busy) {
         const mine = events.filter(isOwnerFeishuMessage);
@@ -523,6 +550,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     const p = typeof d.id === 'string' ? parallelReplies.get(d.id) : undefined;
     if (p === undefined || typeof d.id !== 'string') return;
     parallelReplies.delete(d.id);
+    // btw：认领完成通知（必须在这个同步回调里），主 pi 不会收到这次旁问
+    if (p.btw) bus?.emit('subagents:rpc:consume', { requestId: `ao-consume-${d.id}`, agentId: d.id });
     const text = failed ? `这条消息没能处理完：${String(d.error ?? '子 agent 失败').split('\n')[0]}` : String(d.result ?? '').trim() || '（子 agent 没有给出文字回复）';
     void client?.call('session.reply', { text, messages: p.messages, ...(failed ? { aborted: true } : {}) }).catch(() => undefined);
   };

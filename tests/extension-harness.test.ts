@@ -689,6 +689,50 @@ test('busy pi: a Feishu message from the owner is handed to a parallel subagent 
   await h2.emit('session_shutdown', {}, fc2.ctx);
 });
 
+test('btw from Feishu: a side question goes to a read-only Explore subagent that inherits the main context (even when pi is idle); its completion is consumed so the main pi never sees it', async () => {
+  const h4 = makeApi();
+  const listeners = new Map<string, ((d: unknown) => void)[]>();
+  const spawns: { type: string; prompt: string; options: Record<string, unknown> }[] = [];
+  const emitted: { ch: string; d: unknown }[] = [];
+  const bus = {
+    on(ch: string, fn: (d: unknown) => void): () => void {
+      listeners.set(ch, [...(listeners.get(ch) ?? []), fn]);
+      return () => listeners.set(ch, (listeners.get(ch) ?? []).filter((x) => x !== fn));
+    },
+    emit(ch: string, d: unknown): void {
+      emitted.push({ ch, d });
+      if (ch === 'subagents:rpc:ping') {
+        for (const fn of listeners.get(`subagents:rpc:ping:reply:${(d as { requestId: string }).requestId}`) ?? []) fn({ success: true });
+        return;
+      }
+      if (ch === 'subagents:rpc:spawn') {
+        const q = d as { requestId: string; type: string; prompt: string; options: Record<string, unknown> };
+        spawns.push({ type: q.type, prompt: q.prompt, options: q.options });
+        for (const fn of listeners.get(`subagents:rpc:spawn:reply:${q.requestId}`) ?? []) fn({ success: true, data: { id: 'sa_btw' } });
+        return;
+      }
+      for (const fn of listeners.get(ch) ?? []) fn(d);
+    },
+  };
+  (h4.api as unknown as { events: typeof bus }).events = bus;
+  piAlwaysOn(h4.api);
+  const S4 = 'harness-btw';
+  const fc4 = makeCtx(cwd, S4);
+  fc4.idle = true; // 主 pi 空闲也走旁问
+  await h4.emit('session_start', {}, fc4.ctx);
+  await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S4)?.online === true || undefined, 10_000, 'btw session online');
+  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:btw:${Date.now()}`, subject: {}, payload: { text: 'btw 现在训练到哪一步了？', via: 'feishu', reply: { channel: 'feishu', message: 'om_btw' } }, owner: S4, user: 'me' });
+  await waitFor(() => (spawns.length > 0 ? true : undefined), 10_000, 'btw subagent spawned');
+  assert.equal(spawns[0]!.type, 'Explore');
+  assert.equal(spawns[0]!.options['inheritContext'], true);
+  assert.match(spawns[0]!.prompt, /旁问[\s\S]*现在训练到哪一步了？[\s\S]*不要改任何文件/);
+  assert.equal(h4.sent.filter((x) => x.message.customType === 'ao-events').length, 0, 'the main pi does not get it');
+  // 完成：认领掉完成通知
+  bus.emit('subagents:completed', { id: 'sa_btw', result: '第 42 步，loss 0.41。' });
+  assert.ok(emitted.some((x) => x.ch === 'subagents:rpc:consume' && (x.d as { agentId: string }).agentId === 'sa_btw'));
+  await h4.emit('session_shutdown', {}, fc4.ctx);
+});
+
 test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {
   const h3 = makeApi();
   piAlwaysOn(h3.api);
