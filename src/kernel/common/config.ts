@@ -149,6 +149,26 @@ function isProxyUrl(v: string): boolean {
   return /^(http|socks5h?|socks):\/\/[^\s/]+(:\d+)?\/?$/.test(v);
 }
 
+/**
+ * 客户端（pi 扩展、命令行）连 hub 只需要 client 段：只读它、宽松处理，config.json 里 hub 段写了什么（包括更新的版本才认识的值）
+ * 都不影响连接。读不到或格式不对时当作本机 hub。
+ */
+export function loadClientConfig(home: string = defaultHome()): AoConfig['client'] {
+  try {
+    const file = join(home, 'config.json');
+    if (!existsSync(file)) return {};
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as { client?: { hub?: { ssh?: unknown; node?: unknown; home?: unknown } } };
+    const h = raw.client?.hub;
+    if (h === undefined || typeof h.ssh !== 'string' || h.ssh === '') return {};
+    return { hub: { ssh: h.ssh, ...(typeof h.node === 'string' ? { node: h.node } : {}), ...(typeof h.home === 'string' ? { home: h.home } : {}) } };
+  } catch {
+    return {};
+  }
+}
+
+/** 不认识的配置值（例如较新版本才有的类别）：记一条警告、忽略，不让整个配置失效。 */
+export const configWarnings: string[] = [];
+
 export function loadConfig(home: string = defaultHome()): AoConfig {
   const file = join(home, 'config.json');
   let raw: Partial2<AoConfig> & { hub?: Partial<AoConfig['hub']>; exec?: Partial<AoConfig['exec']>; client?: AoConfig['client'] } = {};
@@ -240,7 +260,10 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   }
   if (hubRaw.members !== undefined) {
     const m = hubRaw.members as { quota?: { tokensPerDay?: unknown; requestsPerDay?: unknown }; auditDays?: unknown; autoMerge?: unknown };
-    if (m.autoMerge !== undefined && !['off', 'review', 'docs', 'all', 'pi'].includes(m.autoMerge as string)) throw new Error('config.json: hub.members.autoMerge must be "off", "review", "docs", "all" or "pi"');
+    if (m.autoMerge !== undefined && !['off', 'review', 'docs', 'all', 'pi'].includes(m.autoMerge as string)) {
+      configWarnings.push(`config.json: hub.members.autoMerge "${String(m.autoMerge)}" is not known; ignored (off / review / docs / all / pi)`);
+      delete m.autoMerge;
+    }
     const nonNeg = (v: unknown): boolean => v === undefined || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
     if (!nonNeg(m.quota?.tokensPerDay) || !nonNeg(m.quota?.requestsPerDay)) throw new Error('config.json: hub.members.quota.tokensPerDay / requestsPerDay must be numbers >= 0 (0 = unlimited)');
     if (m.auditDays !== undefined && !(typeof m.auditDays === 'number' && m.auditDays >= 1)) throw new Error('config.json: hub.members.auditDays must be a number >= 1');
@@ -248,8 +271,10 @@ export function loadConfig(home: string = defaultHome()): AoConfig {
   }
   if (hubRaw.autoApprove !== undefined) {
     const a = hubRaw.autoApprove;
-    if (!Array.isArray(a) || a.some((x) => !(AUTO_APPROVE_RULES as readonly string[]).includes(x as string))) throw new Error(`config.json: hub.autoApprove must be a list of ${AUTO_APPROVE_RULES.map((r) => `"${r}"`).join(', ')}`);
-    cfg.hub.autoApprove = a as NonNullable<AoConfig['hub']['autoApprove']>;
+    if (!Array.isArray(a)) throw new Error(`config.json: hub.autoApprove must be a list of ${AUTO_APPROVE_RULES.map((r) => `"${r}"`).join(', ')}`);
+    const unknown = a.filter((x) => !(AUTO_APPROVE_RULES as readonly string[]).includes(x as string));
+    if (unknown.length > 0) configWarnings.push(`config.json: hub.autoApprove: unknown rule(s) ${unknown.map((x) => JSON.stringify(x)).join(', ')} ignored`);
+    cfg.hub.autoApprove = a.filter((x) => (AUTO_APPROVE_RULES as readonly string[]).includes(x as string)) as NonNullable<AoConfig['hub']['autoApprove']>;
   }
   if (cfg.hub.agent?.enabled === true) cfg.hub.agentEnabled = true;
   const agentRaw = (raw as { agent?: AoConfig['agent'] }).agent;

@@ -6,7 +6,7 @@ import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
-import { loadConfig } from '../kernel/common/config.ts';
+import { loadClientConfig } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { sshOpener } from '../kernel/hub/peers.ts';
 import { currentBundleSha, runtimePaths } from '../runtime/paths.ts';
@@ -45,8 +45,8 @@ export class HubClient extends EventEmitter {
   }
 
   async #open(): Promise<RpcPeer> {
-    const config = loadConfig(this.home);
-    const remote = config.client.hub;
+    // 只读 client 段：hub 段的内容（包括较新版本才认识的值）不影响连接
+    const remote = loadClientConfig(this.home).hub;
     if (remote !== undefined) {
       this.target = remote.ssh;
       const spec = { host: remote.ssh, home: remote.home ?? '~/.pi/always-on', node: remote.node ?? 'auto' };

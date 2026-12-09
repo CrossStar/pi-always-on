@@ -37,3 +37,19 @@ test('member grants: durations, hosts (with subdomains, 全部), data paths (no 
   assert.equal(g.get('t', 'ou_a', 'net'), undefined, 'expired');
   assert.equal(g.list('t').length, 0);
 });
+
+test('config forward-compat: clients read only the client section; unknown hub values (from a newer version) are dropped with a warning instead of failing', async () => {
+  const { loadClientConfig, loadConfig, configWarnings } = await import('../src/kernel/common/config.ts');
+  const { writeFileSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'ao-cfg-'));
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ hub: { autoApprove: ['stop.own', 'submit.future-thing'], members: { autoMerge: 'someday' }, somethingNew: { x: 1 } }, client: { hub: { ssh: 'myhub' } } }));
+  assert.deepEqual(loadClientConfig(home), { hub: { ssh: 'myhub' } });
+  configWarnings.length = 0;
+  const cfg = loadConfig(home);
+  assert.deepEqual(cfg.hub.autoApprove, ['stop.own']);
+  assert.equal(cfg.hub.members?.autoMerge, undefined);
+  assert.equal(configWarnings.length, 2);
+  // 完全坏掉的 JSON：客户端当作本机 hub，照样能连
+  writeFileSync(join(home, 'config.json'), '{ not json');
+  assert.deepEqual(loadClientConfig(home), {});
+});

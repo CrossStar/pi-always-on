@@ -6,7 +6,7 @@ import { writeFileAtomic } from '../kernel/common/atomic-file.ts';
 import { dirname, join } from 'node:path';
 import { hostname } from 'node:os';
 import { InstanceLock } from '../kernel/common/lock.ts';
-import { loadConfig, resolveExtensions, type AoConfig } from '../kernel/common/config.ts';
+import { loadConfig, resolveExtensions, type AoConfig, configWarnings } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
 import { HubService } from '../kernel/hub/service.ts';
@@ -92,6 +92,7 @@ export interface DaemonOptions {
 
 export async function startDaemon(home: string, log: (line: string) => void = makeLogger(), options: DaemonOptions = {}): Promise<Daemon> {
   const config = loadConfig(home);
+  for (const w of configWarnings.splice(0)) log(`[config] ${w}`);
   const extraPacks = options.extraPacks ?? [];
   const packSel = selectPacks(config.packs, extraPacks);
   mkdirSync(home, { recursive: true, mode: 0o700 });
