@@ -29,6 +29,11 @@ const MAX_IMAGES_PER_BATCH = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
+/** 你（任务主人）从飞书发来的消息（不是群成员的留言、不是自动审阅）。 */
+function isOwnerFeishuMessage(e: AoEvent): boolean {
+  return e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true && e.payload['from'] !== '自动审阅';
+}
+
 /** 这批事件里你从飞书发来的消息在飞书里的 ID（hub 放在 payload.reply.message）。 */
 function replyMessages(events: readonly AoEvent[]): string[] {
   const out: string[] = [];
@@ -124,6 +129,45 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     return false;
   };
 
+  // 并行处理（pi 正忙时你从飞书发来的消息）：用 pi-subagents 在这个会话里起一个后台子 agent，做完把结果发回飞书
+  let subagentsReady = false;
+  /** 子 agent ID → 这条消息在渠道里的 ID（回复时换“完成”标记、替换进度卡）。 */
+  const parallelReplies = new Map<string, { messages: string[] }>();
+  const spawnParallel = (c: HubClient, batchId: string, e: AoEvent): Promise<boolean> =>
+    new Promise((resolve) => {
+      const events = (pi as { events?: { on(ch: string, h: (d: unknown) => void): () => void; emit(ch: string, d: unknown): void } }).events;
+      if (events === undefined) return resolve(false);
+      const requestId = `ao-${batchId}-${e.id}`;
+      const text = String(e.payload['text'] ?? '').replace(/\s+/g, ' ').trim();
+      const prompt = [
+        renderEventBatch(`${batchId}-p`, [e]),
+        '',
+        '你是一个子 agent：任务主人刚从飞书发来上面这条消息，主 pi 这时正忙着别的事，所以由你立刻并行处理。',
+        '直接把这件事做完（可以读写项目文件、运行命令）；主 pi 可能同时在改别的文件，动手前先看一眼 git status，避免覆盖它正在改的内容。',
+        '你最后一条回答会原样发回飞书（同一个话题或群），按上面 <note> 的要求写：先一句结论，再说明做了什么。',
+      ].join('\n');
+      let settled = false;
+      const off = events.on(`subagents:rpc:spawn:reply:${requestId}`, (reply) => {
+        if (settled) return;
+        settled = true;
+        off();
+        const r = (reply ?? {}) as { success?: boolean; data?: { id?: string }; error?: string };
+        if (r.success === true && typeof r.data?.id === 'string') {
+          parallelReplies.set(r.data.id, { messages: replyMessages([e]) });
+          resolve(true);
+        } else resolve(false);
+      });
+      events.emit('subagents:rpc:spawn', { requestId, type: 'general-purpose', prompt, options: { description: `飞书：${text.slice(0, 40) || '新消息'}`, isBackground: true, bypassQueue: true } });
+      // 没有回应（pi-subagents 没装好）：当作失败，交回主 pi 处理
+      setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        off();
+        resolve(false);
+      }, 5_000).unref?.();
+      void c;
+    });
+
   const pump = async (): Promise<void> => {
     const ctx = current;
     const c = client;
@@ -138,12 +182,25 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           awaitingReceipt.delete(batchId); // hub 会在认领超时后重新投递
         }
       }
-      if (awaitingReceipt.size > 0 || !ctx.isIdle() || ctx.hasPendingMessages()) return;
-      const { batchId, events } = await c.call<{ batchId: string; events: AoEvent[] }>('events.claim', { limit: 20 });
+      if (awaitingReceipt.size > 0) return;
+      // pi 正忙：没装 pi-subagents 时照旧等它空闲；装了的话先把事件领下来，你从飞书发来的消息交给子 agent 马上并行处理
+      const busy = !ctx.isIdle() || ctx.hasPendingMessages();
+      if (busy && !subagentsReady) return;
+      const claimed = await c.call<{ batchId: string; events: AoEvent[] }>('events.claim', { limit: 20 });
+      const batchId = claimed.batchId;
+      let events = claimed.events;
       if (events.length === 0) return;
+      if (busy) {
+        const mine = events.filter(isOwnerFeishuMessage);
+        const started: AoEvent[] = [];
+        for (const e of mine) if (await spawnParallel(c, batchId, e)) started.push(e);
+        if (started.length > 0) await c.call('events.ack', { ids: started.map((e) => e.id) });
+        events = events.filter((e) => !started.includes(e));
+        if (events.length === 0) return;
+      }
       const wake = events.some((e) => wantsWake(e));
       // 你从飞书发来的话（不是群成员的留言）：这一轮结束后把 agent 的回复发回飞书
-      if (events.some((e) => e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true)) {
+      if (events.some(isOwnerFeishuMessage)) {
         feishuReply = { since: Date.now(), messages: replyMessages(events) };
         lastAssistantText = '';
       }
@@ -364,6 +421,25 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   bus?.on('subagents:failed', forget);
   bus?.on('subagents:usage', reportUsage);
   // 用上面的事件总线（旧版 pi、测试替身没有时为 undefined，就不报）
+  // pi-subagents 在这个会话里可用：并行处理飞书消息时才用它（会话开始时它发 subagents:ready；也主动问一次）
+  bus?.on('subagents:ready', () => {
+    subagentsReady = true;
+  });
+  bus?.on('subagents:rpc:ping:reply:ao-ping', (reply: unknown) => {
+    if ((reply as { success?: boolean } | undefined)?.success === true) subagentsReady = true;
+  });
+  bus?.emit('subagents:rpc:ping', { requestId: 'ao-ping' });
+  // 并行处理飞书消息的子 agent 结束：结果发回飞书（同一个话题或群，替换“处理中”标记）
+  const parallelDone = (failed: boolean) => (data: unknown): void => {
+    const d = (data ?? {}) as { id?: unknown; result?: unknown; error?: unknown };
+    const p = typeof d.id === 'string' ? parallelReplies.get(d.id) : undefined;
+    if (p === undefined || typeof d.id !== 'string') return;
+    parallelReplies.delete(d.id);
+    const text = failed ? `这条消息没能处理完：${String(d.error ?? '子 agent 失败').split('\n')[0]}` : String(d.result ?? '').trim() || '（子 agent 没有给出文字回复）';
+    void client?.call('session.reply', { text, messages: p.messages, ...(failed ? { aborted: true } : {}) }).catch(() => undefined);
+  };
+  bus?.on('subagents:completed', parallelDone(false));
+  bus?.on('subagents:failed', parallelDone(true));
   bus?.on('subagents:started', reportSubagent('running'));
   bus?.on('subagents:completed', reportSubagent('completed'));
   bus?.on('subagents:failed', reportSubagent('failed'));

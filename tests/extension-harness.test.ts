@@ -639,6 +639,50 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   assert.match(rpc.notes[0]?.msg ?? '', /requires interactive mode/);
 });
 
+test('busy pi: a Feishu message from the owner is handed to a parallel subagent right away (pi-subagents RPC); its result goes back to Feishu', async () => {
+  // 第二个扩展实例：带事件总线（模拟 pi-subagents 的 spawn 回应），会话正忙
+  const h2 = makeApi();
+  const listeners = new Map<string, ((d: unknown) => void)[]>();
+  const spawns: { prompt: string; options: Record<string, unknown> }[] = [];
+  const bus = {
+    on(ch: string, fn: (d: unknown) => void): () => void {
+      listeners.set(ch, [...(listeners.get(ch) ?? []), fn]);
+      return () => listeners.set(ch, (listeners.get(ch) ?? []).filter((x) => x !== fn));
+    },
+    emit(ch: string, d: unknown): void {
+      if (ch === 'subagents:rpc:ping') {
+        for (const fn of listeners.get(`subagents:rpc:ping:reply:${(d as { requestId: string }).requestId}`) ?? []) fn({ success: true });
+        return;
+      }
+      if (ch === 'subagents:rpc:spawn') {
+        const q = d as { requestId: string; prompt: string; options: Record<string, unknown> };
+        spawns.push({ prompt: q.prompt, options: q.options });
+        for (const fn of listeners.get(`subagents:rpc:spawn:reply:${q.requestId}`) ?? []) fn({ success: true, data: { id: `sa_${spawns.length}` } });
+        return;
+      }
+      for (const fn of listeners.get(ch) ?? []) fn(d);
+    },
+  };
+  (h2.api as unknown as { events: typeof bus }).events = bus;
+  piAlwaysOn(h2.api);
+  const S2 = 'harness-busy';
+  const fc2 = makeCtx(cwd, S2);
+  fc2.idle = false; // pi 正在忙
+  await h2.emit('session_start', {}, fc2.ctx);
+  await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S2)?.online === true || undefined, 10_000, 'busy session online');
+  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:busy:${Date.now()}`, subject: {}, payload: { text: '把 README 的错别字改了', via: 'feishu', reply: { channel: 'feishu', message: 'om_busy' } }, owner: S2, user: 'me' });
+  await waitFor(() => (spawns.length > 0 ? true : undefined), 10_000, 'subagent spawned');
+  assert.match(spawns[0]!.prompt, /把 README 的错别字改了[\s\S]*主 pi 这时正忙/);
+  assert.equal(spawns[0]!.options['isBackground'], true);
+  assert.match(String(spawns[0]!.options['description']), /^飞书：把 README/);
+  assert.equal(h2.sent.filter((x) => x.message.customType === 'ao-events').length, 0, 'not queued behind the busy pi');
+  await waitFor(async () => {
+    const list = (await observer.call('sessions.list', {})) as { id: string; pending: number }[];
+    return list.find((x) => x.id === S2)?.pending === 0 ? true : undefined;
+  }, 10_000, 'the message is acked');
+  await h2.emit('session_shutdown', {}, fc2.ctx);
+});
+
 test('session_shutdown closes the client', async () => {
   await h.emit('session_shutdown', {}, fc.ctx);
   await waitFor(async () => {
