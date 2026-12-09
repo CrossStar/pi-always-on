@@ -770,6 +770,53 @@ test('model from Feishu: 模型 <part> switches the session model (unique match)
   await h5.emit('session_shutdown', {}, fc5.ctx);
 });
 
+test('follow-ups in Feishu mode: after a Feishu-triggered turn, a turn woken by events posts its reply as 后续进展; after terminal input it does not', async () => {
+  const h6 = makeApi();
+  piAlwaysOn(h6.api);
+  const S6 = 'harness-followup';
+  const fc6 = makeCtx(cwd, S6);
+  fc6.idle = true;
+  await h6.emit('session_start', {}, fc6.ctx);
+  await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S6)?.online === true || undefined, 10_000, 'follow-up session online');
+  // 截获 hub 发出的通知（测试 daemon 没有配置推送渠道）
+  const posted: { title: string; body: string; owner?: string }[] = [];
+  const hub = daemon.hub! as unknown as { notify: (m: { title: string; body: string; owner?: string }) => void };
+  const orig = hub.notify.bind(hub);
+  hub.notify = (m) => {
+    posted.push(m);
+    orig(m);
+  };
+  const replies = (): string[] => posted.filter((m) => m.owner === S6 && m.title.includes('pi 的回复')).map((m) => m.body);
+  const turn = async (text: string): Promise<void> => {
+    await h6.emit('message_end', { message: { role: 'assistant', content: [{ type: 'text', text }] } }, fc6.ctx);
+    await h6.emit('agent_settled', {}, fc6.ctx);
+    await new Promise((r) => setTimeout(r, 300));
+  };
+  const deliver = async (ev: Record<string, unknown>): Promise<void> => {
+    const n = h6.sent.length;
+    daemon.hub!.emit({ severity: 'info', subject: {}, owner: S6, user: 'me', dedupeKey: `fu:${Math.random()}`, ...ev } as never);
+    await waitFor(() => (h6.sent.length > n ? true : undefined), 10_000, 'delivered to pi');
+    // 像 pi 那样把这批事件记进会话（扩展据此确认送达、领下一批）
+    const last = h6.sent.at(-1)!;
+    fc6.entries.push({ type: 'custom_message', customType: 'ao-events', details: last.message.details });
+  };
+  await deliver({ type: 'kernel.user.message', payload: { text: '训练怎么样了', via: 'feishu' } });
+  await turn('在跑，第 42 步。');
+  await waitFor(() => (replies().some((b) => b.includes('第 42 步')) ? true : undefined), 5_000, 'feishu reply');
+  // 作业事件叫醒的一轮：补充也发回飞书
+  await deliver({ type: 'research.job.terminal', severity: 'error', subject: { job: 'j_x' }, payload: { name: 'train', state: 'failed', failure: 'infra' } });
+  await turn('训练因为节点故障停了，已经重跑。');
+  await waitFor(() => (replies().some((b) => b.includes('后续进展') && b.includes('节点故障')) ? true : undefined), 5_000, 'follow-up posted');
+  // 你回到终端输入之后：补充只留在终端
+  await h6.emit('input', { source: 'interactive', text: '好' }, fc6.ctx);
+  await turn('好的。');
+  await deliver({ type: 'research.job.terminal', severity: 'error', subject: { job: 'j_y' }, payload: { name: 'train2', state: 'failed', failure: 'infra' } });
+  await turn('第二个也停了。');
+  assert.equal(replies().some((b) => b.includes('第二个也停了')), false);
+  hub.notify = orig;
+  await h6.emit('session_shutdown', {}, fc6.ctx);
+});
+
 test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {
   const h3 = makeApi();
   piAlwaysOn(h3.api);

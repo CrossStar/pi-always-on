@@ -115,6 +115,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let feishuReply: { since: number; messages: string[] } | undefined;
   let lastProgressAt = 0;
   let lastAssistantText = '';
+  /** 最近一次从飞书收到你的消息的时间；最近一次在终端里输入的时间（“飞书对话状态”的判断用）。 */
+  let lastFeishuAt = 0;
+  let lastTerminalAt = 0;
+  /** 这一轮是你在终端里输入触发的。 */
+  let turnFromTerminal = false;
+  /** 处于“飞书对话状态”：最近 3 小时内从飞书发过消息、之后没在终端里输入过；或者会话是“离开”。这时事件触发的轮次的回复也发回飞书。 */
+  const feishuMode = (): boolean => presence === 'away' || (lastFeishuAt > 0 && lastFeishuAt > lastTerminalAt && Date.now() - lastFeishuAt < 3 * 3_600_000);
   let task: { id: string; title: string; observer: boolean } | undefined;
   let lastAutonomyDraft: Record<string, unknown> | undefined;
   let pumpTimer: NodeJS.Timeout | undefined;
@@ -313,6 +320,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const wake = events.some((e) => wantsWake(e));
       // 你从飞书发来的话（不是群成员的留言）：这一轮结束后把 agent 的回复发回飞书
       if (events.some(isOwnerFeishuMessage)) {
+        lastFeishuAt = Date.now();
         feishuReply = { since: Date.now(), messages: replyMessages(events) };
         lastAssistantText = '';
       }
@@ -460,7 +468,6 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
 
   // 记下这一轮 agent 的最后一段回复文字（发回飞书用）
   pi.on('message_end', async (event) => {
-    if (feishuReply === undefined) return;
     const m = (event as { message?: { role?: string; content?: unknown } }).message;
     if (m?.role !== 'assistant') return;
     const text = Array.isArray(m.content)
@@ -484,7 +491,12 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const aborted = (event as { aborted?: boolean }).aborted === true;
       const text = aborted ? '这一轮在 pi 里被中断了。' : lastAssistantText || '（agent 没有给出文字回复）';
       void client.call('session.reply', { text, aborted, messages: pending.messages }).catch(() => undefined);
+    } else if (!turnFromTerminal && lastAssistantText !== '' && feishuMode() && client?.state === 'connected' && (event as { aborted?: boolean }).aborted !== true) {
+      // 事件（作业结束、子 agent 完成等）叫醒的这一轮：你在用飞书时，把补充也发回飞书
+      void client.call('session.reply', { text: `**后续进展**\n\n${lastAssistantText}` }).catch(() => undefined);
     }
+    lastAssistantText = '';
+    turnFromTerminal = false;
     void pump();
     if (current !== undefined) maybeReload(current);
   });
@@ -626,6 +638,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
 
   pi.on('input', async (event) => {
     const e = event as { source?: string };
+    if (e.source === 'interactive') {
+      lastTerminalAt = Date.now();
+      turnFromTerminal = true;
+    }
     if (e.source === 'interactive' && client?.state === 'connected') {
       void client.call('session.presence', { input: true }).then((r) => {
         presence = (r as { presence: 'present' | 'away' }).presence;
