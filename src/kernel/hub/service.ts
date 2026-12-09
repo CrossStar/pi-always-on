@@ -2557,6 +2557,23 @@ export class HubService implements WorkspaceHub {
       reply('info', '已取消静音', was ? '恢复推送；静音期间的消息会合成一条发来。' : '现在没有静音。', 'status');
       return;
     }
+    // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“全部”是所有在线的 pi 会话。
+    // pi 正忙时等这一轮做完再 reload（扩展收到 kernel.session.reload 后处理）
+    const rl = /^(?:reload|重新加载|重载)(\s+(?:全部|all))?$/i.exec(t);
+    if (rl !== null) {
+      const piSessions = [...this.#sessions.entries()].filter(([, st]) => !st.ui && !st.observer);
+      const targets = rl[1] !== undefined ? piSessions.map(([sid]) => sid) : task !== undefined ? piSessions.filter(([sid]) => this.store.task(task)?.driver === sid).map(([sid]) => sid) : [];
+      if (targets.length === 0) {
+        reply('info', '没有要重新加载的会话', rl[1] !== undefined ? '现在没有在线的 pi 会话。' : task === undefined ? '在任务的话题或项目群里发“reload”，重新加载驱动这个任务的 pi；发“reload 全部”重新加载所有在线的 pi。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
+        return;
+      }
+      for (const sid of targets) {
+        const owner = this.ownerFor(sid);
+        this.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${sid}:${Date.now()}`, subject: {}, payload: { via: 'feishu' }, owner, user });
+      }
+      reply('info', '已通知重新加载', `${targets.map((sid) => this.label(sid)).join('、')}：正在干活的会等这一轮做完再重新加载。`, 'status');
+      return;
+    }
     if (t === '状态') {
       if (task !== undefined) {
         const tk = this.store.task(task)!;

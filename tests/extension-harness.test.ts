@@ -45,6 +45,7 @@ interface FakeApi {
   renderers: Map<string, RendererLike>;
   handlers: Map<string, EventHandler[]>;
   sent: Sent[];
+  userMessages: { content: unknown; options: unknown }[];
   emit(event: string, payload: unknown, ctx: ExtensionContext): Promise<void>;
 }
 
@@ -55,6 +56,7 @@ function makeApi(): FakeApi {
   const renderers = new Map<string, RendererLike>();
   const handlers = new Map<string, EventHandler[]>();
   const sent: Sent[] = [];
+  const userMessages: { content: unknown; options: unknown }[] = [];
   const api = {
     on(event: string, handler: EventHandler): void {
       handlers.set(event, [...(handlers.get(event) ?? []), handler]);
@@ -74,6 +76,9 @@ function makeApi(): FakeApi {
     sendMessage(message: Sent['message'], options?: Sent['options']): void {
       sent.push({ message, options });
     },
+    sendUserMessage(content: unknown, options?: unknown): void {
+      userMessages.push({ content, options });
+    },
     getSessionName(): string {
       return 'harness-session';
     },
@@ -86,6 +91,7 @@ function makeApi(): FakeApi {
     renderers,
     handlers,
     sent,
+    userMessages,
     async emit(event, payload, ctx) {
       for (const h of handlers.get(event) ?? []) await h(payload, ctx);
     },
@@ -681,6 +687,28 @@ test('busy pi: a Feishu message from the owner is handed to a parallel subagent 
     return list.find((x) => x.id === S2)?.pending === 0 ? true : undefined;
   }, 10_000, 'the message is acked');
   await h2.emit('session_shutdown', {}, fc2.ctx);
+});
+
+test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {
+  const h3 = makeApi();
+  piAlwaysOn(h3.api);
+  assert.ok(h3.commands.has('ao-reload'));
+  const S3 = 'harness-reload';
+  const fc3 = makeCtx(cwd, S3);
+  fc3.idle = false;
+  await h3.emit('session_start', {}, fc3.ctx);
+  await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S3)?.online === true || undefined, 10_000, 'reload session online');
+  daemon.hub!.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${S3}:${Date.now()}`, subject: {}, payload: { via: 'feishu' }, owner: S3, user: 'me' });
+  // 忙：先不 reload
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(h3.userMessages.length, 0);
+  // 空闲了（这一轮结束）：执行 /ao-reload
+  fc3.idle = true;
+  await h3.emit('agent_settled', {}, fc3.ctx);
+  await waitFor(() => (h3.userMessages.length > 0 ? true : undefined), 10_000, 'reload command sent');
+  assert.deepEqual(h3.userMessages[0], { content: '/ao-reload', options: { expandPromptTemplates: true } });
+  assert.equal(h3.sent.filter((x) => x.message.customType === 'ao-events').length, 0, 'the model never sees the reload event');
+  await h3.emit('session_shutdown', {}, fc3.ctx);
 });
 
 test('session_shutdown closes the client', async () => {

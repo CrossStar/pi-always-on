@@ -181,6 +181,15 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       void c;
     });
 
+  // 飞书上请求的 reload：空闲（这一轮做完、没有等着的消息）时执行；扩展命令里才能调用 ctx.reload()，所以经 /ao-reload 命令转一下
+  let reloadRequested = false;
+  const maybeReload = (ctx: ExtensionContext): void => {
+    if (!reloadRequested || !ctx.isIdle() || ctx.hasPendingMessages()) return;
+    reloadRequested = false;
+    void client?.call('session.reply', { text: '正在重新加载 pi 扩展，稍后自动重新连上。' }).catch(() => undefined);
+    pi.sendUserMessage('/ao-reload', { expandPromptTemplates: true });
+  };
+
   const pump = async (): Promise<void> => {
     const ctx = current;
     const c = client;
@@ -203,6 +212,17 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const batchId = claimed.batchId;
       let events = claimed.events;
       if (events.length === 0) return;
+      // 飞书上的“reload”：不交给模型；确认收下，等会话空闲时重新加载扩展（10 分钟前的旧请求忽略）
+      const reloads = events.filter((e) => e.type === 'kernel.session.reload');
+      if (reloads.length > 0) {
+        await c.call('events.ack', { ids: reloads.map((e) => e.id) });
+        if (reloads.some((e) => Date.now() - e.createdAt < 10 * 60_000)) reloadRequested = true;
+        events = events.filter((e) => e.type !== 'kernel.session.reload');
+        if (events.length === 0) {
+          maybeReload(ctx);
+          return;
+        }
+      }
       if (busy) {
         const mine = events.filter(isOwnerFeishuMessage);
         const started: AoEvent[] = [];
@@ -387,6 +407,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       void client.call('session.reply', { text, aborted, messages: pending.messages }).catch(() => undefined);
     }
     void pump();
+    if (current !== undefined) maybeReload(current);
   });
 
   // 子 agent（pi-subagents 的事件总线）：开始、完成、失败报给 hub，在任务话题或绑定群里显示状态板
@@ -534,6 +555,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
 
   // ---------------------------------------------------------------------------
   // 渲染
+
+  pi.registerCommand('ao-reload', {
+    description: '重新加载扩展（飞书上发“reload”时由 ao 调用；等同 /reload）',
+    handler: async (_args, ctx) => {
+      await ctx.reload();
+      return;
+    },
+  });
 
   pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
     const details = message.details as { events?: AoEvent[] } | undefined;
