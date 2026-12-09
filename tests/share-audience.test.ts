@@ -397,3 +397,56 @@ test('cheatsheet: "命令表" (anyone who can talk to the bot) gets the PDF as a
   await none.handleMessage({ senderOpenId: 'ou_me', messageId: 'm2', chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text: 'cheatsheet', rootId: undefined, threadId: undefined, senderType: 'user' } as never);
   assert.deepEqual(calls, ['send:interactive']);
 });
+
+test('approvals by text and resurfacing: "批准" approves the only pending one, several are listed and picked by number, research ones are refused; a pi reply mentioning an approval re-posts its card with buttons', async () => {
+  const sent: { content: string }[] = [];
+  let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
+  const api = {
+    sendMessage: async (_t: string, _to: string, _m: string, content: string) => (sent.push({ content }), `om_${sent.length}`),
+    replyMessage: async (_id: string, _m: string, content: string) => (sent.push({ content }), `om_r${sent.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-txtappr-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null }, notify: { whenPresent: true } });
+  const h = hub.handlers();
+  const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+  const say = (text: string) => handlers!.onMessage({ senderOpenId: 'ou_me', messageId: `m${Math.random()}`, chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text, rootId: undefined, threadId: undefined, senderType: 'user' });
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer });
+    const t = (await h.get('tasks.create')!({ title: '审批', project: '/tmp' }, { peer })) as { id: string };
+    const ask = (title: string, kind: 'ops' | 'research' = 'ops') => hub.requestApproval({ kind, risk: 'reversible', title, evidence: ['证据'], action: { type: 'noop' }, owner: t.id, user: 'u', requestedBy: 'session:s1' });
+    const a1 = ask('停止 A');
+    await say('批准');
+    assert.equal(hub.store.approval(a1.id)?.status, 'approved');
+    // 多条：列出，按编号处理
+    const a2 = ask('停止 B');
+    const a3 = ask('研究决定 C', 'research');
+    await hub.tick(Date.now());
+    sent.length = 0;
+    await say('批准');
+    await hub.tick(Date.now());
+    assert.ok(sent.some((s) => s.content.includes('有 2 条待审批') && s.content.includes('1. 停止 B')), sent.map((s) => s.content).join('\n'));
+    await say('拒绝 1');
+    assert.equal(hub.store.approval(a2.id)?.status, 'denied');
+    sent.length = 0;
+    await say('批准');
+    await hub.tick(Date.now());
+    assert.ok(sent.some((s) => s.content.includes('研究类审批只能在 pi 里批')));
+    assert.equal(hub.store.approval(a3.id)?.status, 'pending');
+    // pi 的回复提到审批：待审批卡重新发一张到下面（带按钮）
+    const a4 = ask('停止 D');
+    await hub.tick(Date.now());
+    sent.length = 0;
+    await h.get('session.reply')!({ text: '训练已经停了，需要你批准停止 D。' }, { peer });
+    await hub.tick(Date.now());
+    const again = sent.find((s) => s.content.includes('待审批：停止 D'));
+    assert.ok(again !== undefined, sent.map((s) => s.content.slice(0, 80)).join('\n'));
+    assert.match(again.content, new RegExp(`"approval":"${a4.id}"`), 'the re-posted card has the approval buttons');
+  } finally {
+    await hub.close();
+  }
+});

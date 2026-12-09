@@ -1301,7 +1301,8 @@ export class HubService implements WorkspaceHub {
       }
       return card;
     }
-    const id = m.dedupeKey.startsWith('approval:') ? m.dedupeKey.slice('approval:'.length) : undefined;
+    // approval:<id>，或重新发到底部的 approval:<id>#again:<时间>
+    const id = m.dedupeKey.startsWith('approval:') ? m.dedupeKey.slice('approval:'.length).split('#')[0] : undefined;
     const a = id === undefined ? undefined : this.store.approval(id);
     if (a === undefined) return card;
     card.kind = a.kind === 'ops' ? 'ops-approval' : 'research-approval';
@@ -1439,10 +1440,11 @@ export class HubService implements WorkspaceHub {
     for (const ch of this.#channels) {
       if (ch.update === undefined) continue;
       try {
-        const m = this.store.outbox('sent', ch.name).find((o) => o.dedupeKey === `approval:${id}` && o.ref !== undefined);
-        if (m?.ref === undefined) continue;
-        const ref = await ch.update(m.ref, this.#cardFor(m));
-        if (typeof ref === 'string' && ref !== m.ref) this.store.markOutgoing(m.id, 'sent', ref);
+        // 原卡和重新发到底部的那几张都更新
+        for (const m of this.store.outbox('sent', ch.name).filter((o) => (o.dedupeKey === `approval:${id}` || o.dedupeKey.startsWith(`approval:${id}#`)) && o.ref !== undefined)) {
+          const ref = await ch.update(m.ref!, this.#cardFor(m));
+          if (typeof ref === 'string' && ref !== m.ref) this.store.markOutgoing(m.id, 'sent', ref);
+        }
       } catch (error) {
         this.#log(`[outbox] ${ch.name} update failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1507,6 +1509,52 @@ export class HubService implements WorkspaceHub {
     }
     this.#emitApprovalRequest(approval, req, subject, policy);
     return { approval };
+  }
+
+  /**
+   * pi 的回复提到了还在等的审批（写了“审批”或审批编号）：把这些审批卡重新发一张到回复下面（带按钮），免得原卡被长回复顶上去看不到。
+   * 只发运维类（研究类只能在 pi 里批），最多 3 张；之后批准或拒绝时所有副本一起更新。
+   */
+  #resurfaceApprovals(owner: string, text: string): void {
+    if (!isTaskId(owner)) return;
+    const pending = this.store.approvals('pending').filter((a) => a.owner === owner && a.kind === 'ops');
+    const mentioned = pending.filter((a) => text.includes(a.id) || text.includes(a.id.slice(0, 10)) || /审批|批准/.test(text));
+    for (const a of mentioned.slice(0, 3)) {
+      this.notify({ severity: 'approval', title: `待审批：${a.title}`, body: `${a.evidence.join('\n')}\n（也可以直接回复“批准”或“拒绝”）`.trim(), dedupeKey: `approval:${a.id}#again:${Date.now()}`, owner, force: true });
+    }
+  }
+
+  /**
+   * 你在飞书上用文字审批：“批准 / 同意 / 通过 / 拒绝 / 驳回 [编号或 续跑 / 重跑]”。任务话题或项目群里只看这个任务的待审批，单聊里看全部。
+   * 只有一条时直接处理；多条时列出来，回复“批准 2”处理第 2 条。研究类只能在 pi 里批。
+   */
+  async #textApproval(task: string | undefined, verb: string, arg: string, reply: (severity: Severity, title: string, body: string, key: string) => void): Promise<void> {
+    const approve = !/^(拒绝|驳回|不同意|deny)$/i.test(verb);
+    const pending = this.store.approvals('pending').filter((a) => task === undefined || a.owner === task).sort((x, y) => x.createdAt - y.createdAt);
+    if (pending.length === 0) {
+      reply('info', '没有待审批', task === undefined ? '现在没有等你处理的审批。' : '这个任务现在没有等你处理的审批。', 'status');
+      return;
+    }
+    const n = /^\d+$/.test(arg) ? Number(arg) : undefined;
+    const byId = arg !== '' && n === undefined ? pending.find((a) => a.id.startsWith(arg)) : undefined;
+    const target = n !== undefined ? pending[n - 1] : byId ?? (pending.length === 1 ? pending[0] : undefined);
+    if (target === undefined) {
+      const list = pending.slice(0, 10).map((a, i) => `${i + 1}. ${a.kind === 'research' ? '[研究] ' : ''}${a.title}（${this.label(a.owner)}）`);
+      reply('info', `有 ${pending.length} 条待审批`, `${list.join('\n')}\n\n回复“批准 2”或“拒绝 2”处理第 2 条（研究类只能在 pi 里批）。`, 'status');
+      return;
+    }
+    if (target.kind === 'research') {
+      reply('info', '研究类审批只能在 pi 里批', `「${target.title}」：在 pi 里 /ao approvals 处理。`, 'status');
+      return;
+    }
+    const choice = /续跑|resume/i.test(arg) ? 'resume' : /重跑|从头|restart/i.test(arg) ? 'restart' : undefined;
+    const decision = !approve ? 'denied' : choice !== undefined && approvalChoices(target.action).some((c) => c.value === choice) ? (`approved:${choice}` as const) : 'approved';
+    try {
+      const r = await this.answerApproval(target.id, decision, 'feishu', { owner: true });
+      reply('info', r.status === 'approved' ? '已批准' : r.status === 'denied' ? '已拒绝' : `已处理（${r.status}）`, `${target.title}${choice === undefined ? '' : `（${choice === 'resume' ? '续跑' : '从头重跑'}）`}`, 'status');
+    } catch (error) {
+      reply('warn', '没能处理这条审批', `${target.title}：${error instanceof Error ? error.message : String(error)}`, 'status');
+    }
   }
 
   #emitApprovalRequest(approval: Approval, req: ApprovalRequest, subject: AoEvent['subject'], policy: { onTimeout: OnTimeout }): void {
@@ -2579,6 +2627,12 @@ export class HubService implements WorkspaceHub {
       reply('info', '已取消静音', was ? '恢复推送；静音期间的消息会合成一条发来。' : '现在没有静音。', 'status');
       return;
     }
+    // 文字审批：批准 / 同意 / 通过 / 拒绝 / 驳回 [编号 | 续跑 | 重跑]
+    const ta = /^(批准|同意|通过|approve|拒绝|驳回|不同意|deny)(?:\s+(\S+))?[。.!！]?$/i.exec(t);
+    if (ta !== null) {
+      await this.#textApproval(task, ta[1]!, (ta[2] ?? '').trim(), reply);
+      return;
+    }
     // 在飞书上查看 / 切换驱动这个任务的 pi 的模型：hub 转给它的扩展（kernel.session.model），结果由扩展回复
     // “effort high” / “思考 high” 只切换思考级别（effort），等同“模型 思考 high”
     const eff = /^(?:effort|思考|thinking)(?:\s*[:：]?\s*(off|minimal|low|medium|high|xhigh|max))?$/i.exec(t);
@@ -3384,6 +3438,7 @@ export class HubService implements WorkspaceHub {
         return { ok: true, private: true };
       }
       this.notify({ severity: 'info', title, ...longText(split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
+      this.#resurfaceApprovals(owner, text);
       return { ok: true };
     });
     // 群成员的审计记录（/ao member log <名字>）：只看本会话任务的
