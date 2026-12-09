@@ -335,3 +335,43 @@ test('alias: 备注 @某人 新名字 sets a name that Feishu refreshes do not o
   assert.deepEqual(changes.at(-1), { id: 'ou_a', name: '用户709105' });
   assert.match(replies.at(-1)!, /已取消备注/);
 });
+
+test('handoff: session.reply with handoff posts "从这里继续" to the task topic with command buttons; only the owner can press them, which runs the command for that task', async () => {
+  const sent: { content: string }[] = [];
+  const api = {
+    sendMessage: async (_t: string, _to: string, _m: string, content: string) => (sent.push({ content }), `om_${sent.length}`),
+    replyMessage: async (_id: string, _m: string, content: string) => (sent.push({ content }), `om_r${sent.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async () => undefined,
+    close: async () => undefined,
+  };
+  const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'group', groupChatId: 'oc_topics' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-handoff-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+  const got: { text: string; task?: string }[] = [];
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer });
+    await assert.rejects(async () => h.get('session.reply')!({ text: 'x', handoff: true }, { peer }), /not driving a task/);
+    const t = (await h.get('tasks.create')!({ title: '交接', project: '/tmp' }, { peer })) as { id: string };
+    await new Promise((r) => setTimeout(r, 1_200));
+    sent.length = 0;
+    await h.get('session.reply')!({ text: '**最近在做**：画对比图', handoff: true }, { peer });
+    await hub.tick(Date.now());
+    const card = sent.find((s) => s.content.includes('从这里继续：交接'))!;
+    assert.ok(card !== undefined);
+    assert.match(card.content, /"cmd":"status"[\s\S]*"cmd":"report"[\s\S]*"cmd":"mute2h"/);
+    ch.onMessage(async (_u, text, context) => void got.push({ text, ...(context?.task === undefined ? {} : { task: context.task }) }));
+    const id = `om_r${sent.indexOf(card) + 1}`;
+    const r1 = await ch.handleCardAction({ operatorOpenId: 'ou_other', messageId: id, chatId: undefined, value: { cmd: 'status' } } as never);
+    assert.match(String(r1.toast?.content), /只有任务主人/);
+    const r2 = await ch.handleCardAction({ operatorOpenId: 'ou_me', messageId: id, chatId: undefined, value: { cmd: 'status' } } as never);
+    assert.match(String(r2.toast?.content), /已执行：状态/);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(got, [{ text: '状态', task: t.id }]);
+  } finally {
+    await hub.close();
+  }
+});

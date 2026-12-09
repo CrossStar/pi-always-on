@@ -1098,6 +1098,7 @@ export class HubService implements WorkspaceHub {
     if (m.replyTo !== undefined) extra.replyTo = m.replyTo;
     if (m.attachment !== undefined) extra.attachment = m.attachment;
     if (m.privateToOwner === true) extra.privateToOwner = true;
+    if (m.commands !== undefined && m.commands.length > 0) extra.commands = m.commands;
     if (m.answers !== undefined && m.answers.length > 0) extra.answers = m.answers;
     if (m.charts !== undefined && m.charts.length > 0) extra.charts = m.charts;
     if (m.images !== undefined && m.images.length > 0) extra.images = m.images;
@@ -1256,6 +1257,7 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
     if (m.extra?.attachment !== undefined) card.attachment = m.extra.attachment;
+    if (m.extra?.commands !== undefined) card.commands = m.extra.commands;
     if (m.extra?.answers !== undefined) card.answers = m.extra.answers;
     if (m.extra?.charts !== undefined) card.charts = m.extra.charts;
     if (m.extra?.images !== undefined) {
@@ -3282,10 +3284,28 @@ export class HubService implements WorkspaceHub {
     // pi 会话处理完你从飞书发来的消息后，把 agent 的回复发回飞书（发到这个会话的任务话题或绑定群）
     h.set('session.reply', (p, { peer }) => {
       const { id } = this.#session(peer);
-      const q = (p ?? {}) as { text?: unknown; aborted?: unknown; messages?: unknown };
+      const q = (p ?? {}) as { text?: unknown; aborted?: unknown; messages?: unknown; handoff?: unknown };
       const text = String(q.text ?? '').trim();
       if (text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
       const owner = this.ownerFor(id);
+      // 交接到飞书（/ao feishu）：在任务的话题或绑定群里发一张“从这里继续”的卡，带常用指令按钮；之后在那里回复就是对这个 pi 说
+      if (q.handoff === true) {
+        if (!isTaskId(owner)) throw new RpcError(RpcErrorCode.invalidParams, 'this session is not driving a task; bind one first (/ao task use <id>)');
+        this.notify({
+          severity: 'info',
+          title: `从这里继续：${this.store.task(owner)?.title ?? owner}`,
+          body: text,
+          dedupeKey: `answer:handoff:${Date.now()}:${Math.random()}`,
+          owner,
+          force: true,
+          commands: [
+            { label: '状态', cmd: 'status' },
+            { label: '日报', cmd: 'report' },
+            { label: '静音 2 小时', cmd: 'mute2h' },
+          ],
+        });
+        return { ok: true };
+      }
       // 这一轮回答的渠道消息：渠道把它们的表情换成“完成”，有进度卡时把它更新成回复
       const answers = this.#answering(q.messages, owner).map((m) => m.id);
       for (const a of answers) this.#replyTargets.delete(a);

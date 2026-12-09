@@ -211,6 +211,8 @@ export interface NoticeExtra {
   attachment?: Attachment;
   /** 只发给主人本人（单聊），不发到任务的话题或绑定群；例如回复里“仅自己可见”的部分。 */
   privateToOwner?: boolean;
+  /** 指令按钮：点了以任务主人的身份执行这条文字指令（状态、日报、静音…）；只有主人能点。 */
+  commands?: { label: string; cmd: string }[];
   /** 这张卡回答了渠道里的哪些消息（渠道自己的消息 ID）：渠道据此把“处理中”标记换成“已完成”，或把进度卡更新成这张卡。 */
   answers?: string[];
   /** 折线图（例如训练曲线）：渠道能画图时放进卡片，否则忽略。 */
@@ -296,6 +298,8 @@ export interface Card {
   replyTo?: string;
   /** 附件：渠道能发文件时随卡片发出（全文）。 */
   attachment?: Attachment;
+  /** 指令按钮（见 NoticeExtra.commands）。 */
+  commands?: { label: string; cmd: string }[];
   /** 这张卡回答的渠道消息（见 NoticeExtra.answers）。 */
   answers?: string[];
   /** 折线图（训练曲线等）；不支持的渠道忽略。 */

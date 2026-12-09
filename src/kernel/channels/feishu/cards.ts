@@ -383,6 +383,15 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));
   if (card.review !== undefined) elements.push(...reviewElements(card.review, opts.migrated === true ? undefined : opts.token));
+  // 指令按钮（交接卡等）：点了以主人身份执行文字指令
+  if (opts.migrated !== true && card.commands !== undefined && card.commands.length > 0) {
+    elements.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: 'default',
+      columns: card.commands.slice(0, 6).map((c, i) => ({ tag: 'column', width: 'auto', elements: [button(c.label, { cmd: c.cmd }, i === 0)] })),
+    });
+  }
   if (opts.migrated !== true && wantsButtons(card) && card.review === undefined) {
     const actions = (card.actions ?? []).slice(0, 6);
     elements.push({

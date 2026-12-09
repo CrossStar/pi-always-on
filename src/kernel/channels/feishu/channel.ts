@@ -658,6 +658,15 @@ export class FeishuChannel implements Channel {
   /** 卡片按钮回调；必须在 3 秒内返回。 */
   async handleCardAction(evt: CardActionEvent): Promise<CardActionResponse> {
     const owner = this.#allowed.has(evt.operatorOpenId);
+    // 指令按钮（交接卡）：只有主人能点；按机器人菜单的方式执行，限在这张卡所属的任务
+    if (typeof evt.value['cmd'] === 'string') {
+      const text = MENU_TEXT[evt.value['cmd']];
+      if (!owner) return { toast: { type: 'error', content: '只有任务主人可以用' } };
+      if (text === undefined) return { toast: { type: 'warning', content: '这个按钮已不支持' } };
+      const task = evt.messageId === undefined ? undefined : this.#meta(evt.messageId)?.taskKey;
+      void this.#messageCb?.(evt.operatorOpenId, text, task === undefined ? {} : { task }).catch((error: unknown) => this.#log(`[feishu] command button failed: ${errText(error)}`));
+      return { toast: { type: 'success', content: `已执行：${text}` } };
+    }
     let actor: { name: string } | undefined;
     if (!owner) {
       // 协作者：只能处理自己被授权的那个任务的运维审批和提问（研究类审批本来就没有按钮）

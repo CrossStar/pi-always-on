@@ -29,6 +29,19 @@ const MAX_IMAGES_PER_BATCH = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
+/** 会话里最近一条 agent 回答的第一句（交接卡的“最近在做”）。 */
+function lastAssistantLine(ctx: ExtensionContext): string | undefined {
+  const entries = ctx.sessionManager.getEntries() as { type?: string; message?: { role?: string; content?: unknown } }[];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const m = entries[i]?.message;
+    if (entries[i]?.type !== 'message' || m?.role !== 'assistant') continue;
+    const text = Array.isArray(m.content) ? (m.content as { type?: string; text?: string }[]).filter((x) => x.type === 'text').map((x) => x.text ?? '').join(' ') : typeof m.content === 'string' ? m.content : '';
+    const first = text.replace(/[#*`>]/g, '').split(/\n|。/).map((x) => x.trim()).find((x) => x.length > 0);
+    if (first !== undefined) return first.length > 80 ? `${first.slice(0, 79)}…` : first;
+  }
+  return undefined;
+}
+
 /** 你（任务主人）从飞书发来的消息（不是群成员的留言、不是自动审阅）。 */
 function isOwnerFeishuMessage(e: AoEvent): boolean {
   return e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true && e.payload['from'] !== '自动审阅';
@@ -824,7 +837,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
+    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -1089,6 +1102,31 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
           case 'briefs': {
             const list = await c.call<{ id: string; title: string; status: string }[]>('duties.list', {});
             ctx.ui.notify(list.map((d) => `${d.id} ${d.status} ${d.title}`).join('\n') || '没有委托', 'info');
+            return;
+          }
+          case 'feishu': {
+            // 交接到飞书：在这个任务的话题（或绑定群）里发一张“从这里继续”的卡；离开电脑后在那里回复，就是对这个 pi 说
+            if (task === undefined) throw new Error('这个会话还没有绑定任务：先 /ao task use <id> 或 /ao task new <标题>');
+            const note = rest.join(' ').trim();
+            const [groups, approvals] = await Promise.all([
+              c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 50, scope: 'task', active: true }).catch(() => []),
+              c.call<{ title: string }[]>('approvals.list', { status: 'pending', scope: 'task' }).catch(() => []),
+            ]);
+            const running = groups.flatMap((g) => g.jobs).filter((j) => j.state === 'running' || j.state === 'admitting');
+            const doing = lastAssistantLine(ctx);
+            const lines = [
+              ...(note === '' ? [] : [note, '']),
+              ...(doing === undefined ? [] : [`**最近在做**：${doing}`]),
+              `**作业**：${running.length === 0 ? '没有运行中的' : `${running.length} 个运行中（${running.slice(0, 3).map((j) => j.name).join('、')}${running.length > 3 ? ' 等' : ''}）`}`,
+              `**待审批**：${approvals.length === 0 ? '没有' : `${approvals.length} 项（${approvals.slice(0, 2).map((a) => a.title).join('；')}${approvals.length > 2 ? ' 等' : ''}）`}`,
+              '',
+              '在这个话题里直接回复，就是对这个 pi 说；它的回答也会发回这里。',
+            ];
+            await c.call('session.reply', { text: lines.join('\n'), handoff: true });
+            // 交接后按“离开”处理：之后的通知推到飞书
+            presence = 'away';
+            await c.call('session.presence', { presence: 'away' }).catch(() => undefined);
+            ctx.ui.notify(`已交接到飞书：「${task.title}」的话题里有一张“从这里继续”的卡；你已切换为离开（回来后 /ao back）`, 'info');
             return;
           }
           case 'away':
