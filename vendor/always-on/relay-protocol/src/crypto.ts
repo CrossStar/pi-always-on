@@ -1,4 +1,4 @@
-// vendored from always-on 3e8e6ea13753 (packages/relay-protocol/src/crypto.ts); edit in the SDK, then re-sync.
+// vendored from always-on 687e1b0b9980 (packages/relay-protocol/src/crypto.ts); edit in the SDK, then re-sync.
 // 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 /**
  * End-to-end crypto shared by the hub (engine), client apps and tests. WebCrypto only, so the same

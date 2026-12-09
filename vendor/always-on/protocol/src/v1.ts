@@ -1,4 +1,4 @@
-// vendored from always-on 3e8e6ea13753 (packages/protocol/src/v1.ts); edit in the SDK, then re-sync.
+// vendored from always-on 687e1b0b9980 (packages/protocol/src/v1.ts); edit in the SDK, then re-sync.
 // 不要在这里修改：先改 always-on SDK，再运行它的 scripts/vendor-into-engine.mjs，引擎提交 vendor/ 的更新（见 vendor/always-on/README.md）。
 // 网关协议 v1 的机器可读定义（gateway.md §5、§5.2，里程碑 G3）。
 // 每个暴露给 local-ui 客户端的方法都有 params / result 的 TypeBox schema，网关推送的通知也有。
@@ -912,9 +912,11 @@ export const METHODS = {
       toolUses: Opt(Int),
       tokens: Opt(Int),
       error: Opt(Str),
+      steps: Opt(Int),
+      activity: Opt(Str),
     }),
     Type.Object({ ok: Bool }),
-    'pi 会话里子 agent（pi-subagents）的状态：开始（running）、完成、失败；hub 在任务话题或绑定群里显示一张原地更新的状态卡。会话没有任务时 ok=false',
+    'pi 会话里子 agent（pi-subagents）的状态：开始（running）、完成、失败；hub 在任务话题或绑定群里显示一张原地更新的状态卡。steps、activity 用于状态卡实时显示子 agent 进展。会话没有任务时 ok=false',
   ),
   'session.share': m(
     Type.Object({ name: Str, data: Str, as: Opt(Type.Union([Type.Literal('file'), Type.Literal('doc')])), caption: Opt(Str), images: Opt(Type.Array(Type.Object({ ref: Str, name: Str, data: Str }))) }),
