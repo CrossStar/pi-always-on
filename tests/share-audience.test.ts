@@ -6,6 +6,7 @@ import test from 'node:test';
 import { shareablePath } from '../src/adapter/pi/extension.ts';
 import { renderEventBatch } from '../src/adapter/pi/format.ts';
 import { FeishuChannel } from '../src/kernel/channels/feishu/channel.ts';
+import type { Card, Channel } from '../src/kernel/hub/interfaces.ts';
 import { HubService, splitPrivate } from '../src/kernel/hub/service.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 
@@ -501,6 +502,31 @@ test('English-only commands: old Chinese spellings (状态, 批准, 静音 2小�
     await say('approve');
     assert.equal(pending(), 0);
     assert.equal(piTexts().length, before, 'English commands are not passed on to pi');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('ao_share from an unbound session (e.g. a subagent) inside a task project goes to that task, not the private chat; ambiguous or outside stays private', async () => {
+  const cards: Card[] = [];
+  const channel: Channel = { name: 'feishu', remote: true, send: async (c) => (cards.push(c), undefined) };
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-subshare-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const mk = () => ({ state: new Map<string, unknown>(), notify: () => undefined, once: () => undefined, on: () => undefined, isClosed: false }) as unknown as RpcPeer;
+  const main = mk();
+  const sub = mk();
+  const stray = mk();
+  try {
+    await h.get('session.hello')!({ sessionId: 'main', user: 'u', presence: 'present', cwd: '/w/proj' }, { peer: main });
+    const t = (await h.get('tasks.create')!({ title: '项目', project: '/w/proj' }, { peer: main })) as { id: string };
+    await h.get('session.hello')!({ sessionId: 'sub', user: 'u', presence: 'present', cwd: '/w/proj/design' }, { peer: sub });
+    await h.get('session.hello')!({ sessionId: 'stray', user: 'u', presence: 'present', cwd: '/elsewhere' }, { peer: stray });
+    const data = Buffer.from('png').toString('base64');
+    await h.get('session.share')!({ name: 'flow.png', data }, { peer: sub });
+    await h.get('session.share')!({ name: 'other.png', data }, { peer: stray });
+    await hub.tick(Date.now());
+    assert.equal(cards.find((c) => c.title.includes('flow.png'))?.taskKey, t.id, "the subagent's file goes to the task's place");
+    assert.equal(cards.find((c) => c.title.includes('other.png'))?.taskKey, undefined, 'outside any project: private');
   } finally {
     await hub.close();
   }

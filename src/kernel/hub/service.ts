@@ -2766,6 +2766,20 @@ export class HubService implements WorkspaceHub {
 
   readonly #subagentsPushedAt = new Map<string, number>();
 
+  /**
+   * ao_share 的归属：会话绑定了任务就是那个任务；没绑定时，如果会话的工作目录是（或在）某个进行中任务的项目目录里，并且只有一个这样的任务，
+   * 归到它——pi 派出去的子 agent 是独立会话、不绑定任务，它们分享的文件应该发到父任务的话题或项目群，而不是你的单聊。
+   */
+  #shareOwner(sessionId: string): string {
+    const owner = this.ownerFor(sessionId);
+    if (isTaskId(owner)) return owner;
+    const cwd = this.#sessions.get(sessionId)?.cwd;
+    if (cwd === undefined || cwd === '') return owner;
+    const inside = (dir: string | undefined): boolean => dir !== undefined && dir !== '' && (cwd === dir || cwd.startsWith(`${dir.replace(/\/+$/, '')}/`));
+    const hits = this.store.tasks('active').filter((t) => inside(t.project));
+    return hits.length === 1 ? hits[0]!.id : owner;
+  }
+
   /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
   #audience(task: string | undefined): { audience?: string } {
     if (task === undefined) return {};
@@ -3459,7 +3473,8 @@ export class HubService implements WorkspaceHub {
       if (name.length === 0 || data.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'name and data are required');
       const size = Math.floor((data.length * 3) / 4);
       if (size > SHARE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `file is about ${size} bytes; at most ${SHARE_MAX} can be shared`);
-      const owner = this.ownerFor(id);
+      // 没绑定任务的会话（例如 pi 派出去的子 agent）在某个任务的项目目录里：分享归到那个任务（发到它的话题或项目群），只有一个任务对得上时
+      const owner = this.#shareOwner(id);
       if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel (Feishu) is configured; nothing to share to');
       const asDoc = q.as === 'doc';
       // as=doc 时 Markdown 引用的本地图片（扩展已按路径规则筛过）：最多 SHARE_IMAGES_MAX 张、合计不超过 SHARE_MAX
