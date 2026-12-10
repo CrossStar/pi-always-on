@@ -200,7 +200,7 @@ test('longAs=doc: the attachment becomes a cloud doc shared with you (and the bo
   assert.throws(() => feishuChannelFromConfig({ userOpenId: 'ou_me', longAs: 'pdf' }, { api: ok.api as never }), /longAs/);
 });
 
-test('记下来: the discussion since the last note is summarized into decisions, stored in the task conversation and posted; viewers cannot, collaborators can; 日报 开 sends the group a digest', async () => {
+test('summarize: the discussion since the last note is summarized into decisions, stored in the task conversation and posted; viewers cannot, collaborators can; daily on sends the group a digest', async () => {
   const { api, calls, handlers } = fakeApi();
   const ME = 'ou_owner';
   const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
@@ -223,16 +223,16 @@ test('记下来: the discussion since the last note is summarized into decisions
     const h = hub.handlers();
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi });
     const t = (await h.get('tasks.create')!({ title: '讨论', project: '/tmp' }, { peer: pi })) as { id: string };
-    await say(ME, '绑定 讨论', ['ou_bot']);
+    await say(ME, 'bind 讨论', ['ou_bot']);
     await say('ou_alice', '我觉得 loss 在 300 步之后变平了');
     await say('ou_bob', '学习率衰减太快，改 cosine 吧');
     await new Promise((r) => setTimeout(r, 20));
     // 中途 @ 一次（推进的是 @ 的游标，不影响“记下来”）
-    await say(ME, '状态', ['ou_bot']);
+    await say(ME, 'status', ['ou_bot']);
     await say('ou_alice', '好，我来跑 smoke');
     await flush();
     calls.length = 0;
-    await say(ME, '记下来', ['ou_bot']);
+    await say(ME, 'summarize', ['ou_bot']);
     await flush();
     assert.match(prompts[0]!.user, /小王：我觉得 loss[\s\S]*小李：学习率衰减[\s\S]*小王：好，我来跑 smoke/);
     const decision = hub.conversation.history(t.id).messages.find((m) => m.card?.['type'] === 'decision')!;
@@ -241,25 +241,25 @@ test('记下来: the discussion since the last note is summarized into decisions
     assert.ok(calls.some((c) => c.to === 'oc_team' && c.content.includes('已记下') && c.content.includes('小李跑 smoke')));
     // 再记一次：没有新讨论
     calls.length = 0;
-    await say(ME, '总结', ['ou_bot']);
+    await say(ME, 'Summarize', ['ou_bot']);
     await flush();
     assert.ok(calls.some((c) => c.content.includes('没有新的讨论可以记')));
     // 只能查看的成员不能记；协作者可以
     await say('ou_bob', '新的想法：试试 warmup');
     calls.length = 0;
-    await say('ou_alice', '记下来', ['ou_bot']);
+    await say('ou_alice', 'summarize', ['ou_bot']);
     await flush();
     assert.ok(calls.some((c) => c.content.includes('需要协作权限')));
     ch.setMember(t.id, 'ou_alice', { id: 'ou_alice', name: '小王', role: 'collaborator', addedAt: Date.now() });
-    await say('ou_alice', '记下来', ['ou_bot']);
+    await say('ou_alice', 'summarize', ['ou_bot']);
     await flush();
     assert.equal(hub.conversation.history(t.id).messages.filter((m) => m.card?.['type'] === 'decision').length, 2);
     // 成员不能开日报；主人可以
     calls.length = 0;
-    await say('ou_alice', '日报 开', ['ou_bot']);
+    await say('ou_alice', 'daily on', ['ou_bot']);
     await flush();
     assert.ok(calls.some((c) => c.content.includes('只有主人可以设置')));
-    await say(ME, '日报 开', ['ou_bot']);
+    await say(ME, 'daily on', ['ou_bot']);
     await flush();
     assert.ok(calls.some((c) => c.content.includes('群日报已打开')));
     await say('ou_bob', '明天开组会讨论结果');

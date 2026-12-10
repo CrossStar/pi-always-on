@@ -1,6 +1,6 @@
 // 群成员协作：汇总、审阅与合并、分工（docs/feishu.md §6.6“汇总、审阅与分工”）。
 //   · 成员动态：每个开发成员处理了哪些请求、分支、新提交、待合并的改动、分工进度；主人版另有“待你处理”。
-//     每天发早报时发一次（主人私下一份、绑定群一份），群里“@机器人 成员动态”、pi 里 /ao members digest 随时看。
+//     每天发早报时发一次（主人私下一份、绑定群一份），群里“@机器人 digest”、pi 里 /ao members digest 随时看。
 //   · 完成通知：开发成员的一次请求做完（回答 + 提交）后，给主人的 pi 一条不叫醒的事件。
 //   · 审阅：成员“提交审阅”或主人“审阅 @某人” → 主人私下收到审阅卡（提交、diff --stat、完整 diff 文档）和【合并】【退回】；
 //     合并在主人的项目里做（exec.member.merge，沙箱外、关掉钩子）；有冲突时放弃合并，叫醒主人的 pi 去合并并解决冲突；
@@ -60,11 +60,11 @@ const AUTO_MERGE_LABEL: Record<AutoMergeMode, string> = {
   all: '没有冲突就自动合并',
   pi: '每次做完交给驱动任务的 pi：它合并，并在主线上直接把问题修好（不打回给成员；pi 不在线时改发审阅卡给你）',
 };
-const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { 关: 'off', 关闭: 'off', off: 'off', 审阅: 'review', review: 'review', 文档: 'docs', docs: 'docs', 全部: 'all', all: 'all', pi: 'pi', pi审阅: 'pi', 交给pi: 'pi' };
+const AUTO_MERGE_WORDS: Record<string, AutoMergeMode> = { off: 'off', review: 'review', docs: 'docs', all: 'all', pi: 'pi' };
 /** 文档类文件（docs 模式下可以不经审阅直接合并）。 */
 const DOC_PATH_RE = /(^|\/)(design|docs?)\/|\.(md|markdown|txt|rst|png|jpe?g|gif|webp|svg|pdf)$/i;
-const AUTO_MERGE_CMD = /^自动合并(?:\s+([\s\S]+))?$/;
-const BOARD_CMD = /^(成员面板|成员状态|状态面板)$/;
+const AUTO_MERGE_CMD = /^automerge(?:\s+([\s\S]+))?$/i;
+const BOARD_CMD = /^board$/i;
 
 /** 群消息的上下文（由 service.ts 传入）。 */
 export interface CollabMessage {
@@ -87,11 +87,11 @@ const DIGEST_KV = 'member-digest';
 const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };
 const ROLE_LABEL: Record<MemberRole, string> = { viewer: '查看', collaborator: '协作', qa: '问答', dev: '开发', full: '完全' };
 
-const DIGEST_CMD = /^(成员动态|成员进展|成员汇总)$/;
-const SUBMIT_CMD = /^(提交审阅|申请审阅|请求审阅)$/;
-const REVIEW_CMD = /^审阅(?:\s+(.+))?$/;
-const ASSIGN_CMD = /^分工(?:\s+([\s\S]+))?$/;
-const DONE_CMD = /^完成\s*#?(\d+)$/;
+const DIGEST_CMD = /^digest$/i;
+const SUBMIT_CMD = /^submit$/i;
+const REVIEW_CMD = /^review(?:\s+(.+))?$/i;
+const ASSIGN_CMD = /^assign(?:\s+([\s\S]+))?$/i;
+const DONE_CMD = /^done\s*#?(\d+)$/i;
 
 interface BranchDiff extends MemberBranchStatus {
   diff: string;
@@ -138,7 +138,7 @@ export class MemberCollab {
     const msg =
       c === undefined
         ? `${mw.name}：已回答「${summary}」（没有改文件）`
-        : `${mw.name}：已在 ${mw.branch} 完成「${summary}」，提交 ${c.sha}，改 ${c.files} 个文件。审阅：/ao members review ${mw.name}（或在群里“@机器人 审阅 @${mw.name}”）`;
+        : `${mw.name}：已在 ${mw.branch} 完成「${summary}」，提交 ${c.sha}，改 ${c.files} 个文件。审阅：/ao members review ${mw.name}（或在群里“@机器人 review @${mw.name}”）`;
     this.#d.emit({
       type: EventTypes.memberDone,
       severity: 'info',
@@ -275,17 +275,17 @@ export class MemberCollab {
       if (word === undefined) {
         const mode = this.autoMergeMode(m.task);
         const own = this.#d.workspaces.list(m.task).filter((w) => this.#d.store.kvGet('member-automerge', `${m.task}:${w.member}`) !== undefined).map((w) => `${w.name}：${AUTO_MERGE_LABEL[this.autoMergeMode(m.task, w.member)]}`);
-        say('自动合并', `任务：${AUTO_MERGE_LABEL[mode]}。${own.length > 0 ? `\n单独设置：${own.join('；')}` : ''}\n设置：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi；只设某人：@我 自动合并 @张三 全部（“默认”恢复用任务的设置）`);
+        say('自动合并', `任务：${AUTO_MERGE_LABEL[mode]}。${own.length > 0 ? `\n单独设置：${own.join('；')}` : ''}\n设置：@我 automerge off / review / docs / all / pi；只设某人：@我 automerge @张三 all（“default”恢复用任务的设置）`);
         return true;
       }
-      if (people.length > 0 && /^(默认|default)$/i.test(word)) {
+      if (people.length > 0 && /^default$/i.test(word)) {
         for (const p of people) this.#d.store.kvSet('member-automerge', `${m.task}:${p.id}`, undefined);
         say('已恢复默认', `${people.map((p) => p.name).join('、')} 的改动按任务的设置合并：${AUTO_MERGE_LABEL[this.autoMergeMode(m.task)]}。`);
         return true;
       }
       const mode = AUTO_MERGE_WORDS[word.toLowerCase()];
       if (mode === undefined) {
-        say('自动合并', '用法：@我 自动合并 关 / 审阅 / 文档 / 全部 / pi；只设某人：@我 自动合并 @张三 全部');
+        say('自动合并', '用法：@我 automerge off / review / docs / all / pi；只设某人：@我 automerge @张三 all');
         return true;
       }
       if (people.length > 0) {
@@ -303,7 +303,7 @@ export class MemberCollab {
     }
     if (SUBMIT_CMD.test(t)) {
       if (m.owner) {
-        say('提交审阅是成员用的', '要审阅某个成员的改动，发“@我 审阅 @他”；pi 里用 /ao members review <名字>。');
+        say('提交审阅是成员用的', '要审阅某个成员的改动，发“@我 review @他”；pi 里用 /ao members review <名字>。');
         return true;
       }
       const mw = this.#d.workspaces.find(m.task, m.user);
@@ -318,12 +318,12 @@ export class MemberCollab {
     const rv = REVIEW_CMD.exec(t);
     if (rv !== null) {
       if (!manager) {
-        say('只有主人可以发起审阅', '成员自己发“@我 提交审阅”；“审阅 @某人”只有任务主人能用。');
+        say('只有主人可以发起审阅', '成员自己发“@我 submit”；“review @某人”只有任务主人能用。');
         return true;
       }
       const targets = this.#targets(m.task, m.mentions, rv[1]);
       if (targets.length === 0) {
-        say('要审阅谁？', `用法：@我 审阅 @某人。有工作树的成员：${this.#d.workspaces.list(m.task).map((w) => w.name).join('、') || '还没有'}`);
+        say('要审阅谁？', `用法：@我 review @某人。有工作树的成员：${this.#d.workspaces.list(m.task).map((w) => w.name).join('、') || '还没有'}`);
         return true;
       }
       for (const mw of targets) {
@@ -335,12 +335,12 @@ export class MemberCollab {
     const as = ASSIGN_CMD.exec(t);
     if (as !== null) {
       const rest = (as[1] ?? '').trim();
-      if (rest === '' || rest === '列表') {
+      if (rest === '' || rest.toLowerCase() === 'list') {
         say('分工', this.#assignmentList(m.task));
         return true;
       }
       if (!manager) {
-        say('只有主人可以分工', '分工只有任务主人（或“完全”权限的人）能做；“@我 分工”可以查看。');
+        say('只有主人可以分工', '分工只有任务主人（或“完全”权限的人）能做；“@我 assign”可以查看。');
         return true;
       }
       let who = m.mentions;
@@ -355,11 +355,11 @@ export class MemberCollab {
         }
       }
       if (who.length === 0 || content.trim() === '') {
-        say('分工给谁？', '用法：@我 分工 @某人 <要做的事>；“@我 分工”列出，“@我 完成 <编号>”标记完成。');
+        say('分工给谁？', '用法：@我 assign @某人 <要做的事>；“@我 assign”列出，“@我 done <编号>”标记完成。');
         return true;
       }
       const made = who.map((p) => this.assign(m.task, { id: p.id, name: p.name || p.id.slice(0, 10) }, content, m.owner ? '任务主人' : m.name));
-      say('已分工', made.map((a) => assignmentLine(a)).join('\n') + '\n做完后由他本人或任务主人发“@我 完成 <编号>”。');
+      say('已分工', made.map((a) => assignmentLine(a)).join('\n') + '\n做完后由他本人或任务主人发“@我 done <编号>”。');
       return true;
     }
     const dn = DONE_CMD.exec(t);
@@ -367,7 +367,7 @@ export class MemberCollab {
       const no = Number(dn[1]);
       const a = this.assignments.get(m.task, no);
       if (a === undefined) {
-        say('没有这个分工', `这个任务没有编号 #${no} 的分工；“@我 分工”列出全部。`);
+        say('没有这个分工', `这个任务没有编号 #${no} 的分工；“@我 assign”列出全部。`);
         return true;
       }
       if (!manager && a.assignee !== m.user) {
@@ -430,7 +430,7 @@ export class MemberCollab {
 
   #assignmentList(task: string): string {
     const all = this.assignments.list(task);
-    if (all.length === 0) return '这个任务还没有分工。任务主人发“@我 分工 @某人 <要做的事>”分配。';
+    if (all.length === 0) return '这个任务还没有分工。任务主人发“@我 assign @某人 <要做的事>”分配。';
     const open = all.filter((a) => a.status === 'open');
     const done = all.filter((a) => a.status === 'done');
     return [
@@ -607,12 +607,12 @@ export class MemberCollab {
     this.#d.notify({
       severity: 'info',
       title: '审阅退回',
-      body: `任务主人退回了 ${r.name} 的改动：${feedback}${canRun ? `\n已把意见交给 ${r.name} 的 agent 去改，改完可以再“@我 提交审阅”。` : ''}`,
+      body: `任务主人退回了 ${r.name} 的改动：${feedback}${canRun ? `\n已把意见交给 ${r.name} 的 agent 去改，改完可以再“@我 submit”。` : ''}`,
       dedupeKey: `status:returned:${r.id}`,
       owner: r.task,
     });
     if (!canRun) return `review:已退回（${r.name} 现在没有开发权限或后台 agent 没启用，意见只发到了群里）`;
-    const text = `【任务主人的审阅意见】你在分支 ${r.branch} 上的改动被退回了，请按下面的意见修改；改完后告诉成员可以再“提交审阅”。\n${feedback}`;
+    const text = `【任务主人的审阅意见】你在分支 ${r.branch} 上的改动被退回了，请按下面的意见修改；改完后告诉成员可以再“@机器人 submit”。\n${feedback}`;
     void this.#d.instructMember(r.task, r.member, r.name, text).catch((error: unknown) => this.#d.log(`[collab] return feedback to ${r.name} failed: ${error instanceof Error ? error.message : String(error)}`));
     return `review:已退回，意见已交给 ${r.name} 的 agent`;
   }
@@ -755,7 +755,7 @@ export class MemberCollab {
       const text = String(q.text ?? '').trim();
       if (text === '') throw new RpcError(RpcErrorCode.invalidParams, 'text is required');
       const a = this.assign(task, who, text, '任务主人');
-      this.#d.notify({ severity: 'info', title: '已分工', body: `${assignmentLine(a)}\n做完后由他本人或任务主人发“@我 完成 ${a.no}”。`, dedupeKey: `status:assign:${task}:${a.no}`, owner: task });
+      this.#d.notify({ severity: 'info', title: '已分工', body: `${assignmentLine(a)}\n做完后由他本人或任务主人发“@我 done ${a.no}”。`, dedupeKey: `status:assign:${task}:${a.no}`, owner: task });
       return a;
     });
     h.set('members.done', (p, { peer }) => {

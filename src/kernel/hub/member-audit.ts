@@ -1,5 +1,5 @@
 // 群成员的审计记录（docs/feishu.md §6.6）：成员的每次请求、成员 agent 的每次工具调用（工具名、参数摘要、结果、时间）、
-// 分享、提交、合并主线、沙箱的出站请求、额度拒绝。主人在 pi 里 /ao member log <名字>、在飞书“@机器人 审计 @某人”（只发给主人）查看。
+// 分享、提交、合并主线、沙箱的出站请求、额度拒绝。主人在 pi 里 /ao member log <名字>、在飞书“@机器人 audit @某人”（只发给主人）查看。
 // 表在 hub 数据库中（CREATE IF NOT EXISTS，与 questions.ts 相同的做法）；默认保留 30 天（hub.members.auditDays）。
 
 import type { DatabaseSync } from 'node:sqlite';

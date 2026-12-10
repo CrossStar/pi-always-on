@@ -62,7 +62,7 @@ test('shared group: pi is told the audience; 仅自己可见 goes to the owner p
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
     const t = (await h.get('tasks.create')!({ title: '共享', project: '/tmp' }, { peer: pi.peer })) as { id: string };
     const say = (text: string) => handlers!.onMessage({ senderOpenId: ME, messageId: `m${Math.random()}`, chatId: 'oc_team', chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, mentionedIds: ['ou_bot'], senderType: 'user', mentions: [] });
-    await say('绑定 共享');
+    await say('bind 共享');
     await say('写一份阶段说明');
     const ev = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
     assert.match(String(ev.payload['audience']), /shared Feishu project group/);
@@ -303,7 +303,7 @@ test('names refresh: members renamed in Feishu are picked up (name table, member
   }
 });
 
-test('alias: 备注 @某人 新名字 sets a name that Feishu refreshes do not overwrite; 取消备注 restores the Feishu name', async () => {
+test('alias: alias @某人 新名字 sets a name that Feishu refreshes do not overwrite; unalias restores the Feishu name', async () => {
   const names: Record<string, string> = { ou_a: '用户709105' };
   const replies: string[] = [];
   const api = {
@@ -322,14 +322,14 @@ test('alias: 备注 @某人 新名字 sets a name that Feishu refreshes do not o
   const changes: { id: string; name: string }[] = [];
   ch.onNamesChanged((c) => changes.push(...c));
   const say = (text: string) => ch.handleMessage({ senderOpenId: 'ou_me', messageId: `m${Math.random()}`, chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text, rootId: undefined, threadId: undefined, mentions: [{ openId: 'ou_a', name: '用户709105' }], senderType: 'user' } as never);
-  await say('备注 @用户709105 王小明');
+  await say('alias @用户709105 王小明');
   assert.equal(ch.store.get('name:ou_a'), '王小明');
   assert.deepEqual(changes, [{ id: 'ou_a', name: '王小明' }]);
   assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '王小明');
   assert.match(replies.at(-1)!, /用户709105 → 王小明/);
   await ch.refreshNames({ force: true });
   assert.equal(ch.store.get('name:ou_a'), '王小明', 'the Feishu name does not overwrite an alias');
-  await say('取消备注 @用户709105');
+  await say('unalias @用户709105');
   assert.equal(ch.store.get('name:ou_a'), '用户709105');
   assert.equal((JSON.parse(ch.store.get('member:t_x')!) as Record<string, { name: string }>)['ou_a']!.name, '用户709105');
   assert.deepEqual(changes.at(-1), { id: 'ou_a', name: '用户709105' });
@@ -368,15 +368,15 @@ test('handoff: session.reply with handoff posts "从这里继续" to the task to
     const r1 = await ch.handleCardAction({ operatorOpenId: 'ou_other', messageId: id, chatId: undefined, value: { cmd: 'status' } } as never);
     assert.match(String(r1.toast?.content), /只有任务主人/);
     const r2 = await ch.handleCardAction({ operatorOpenId: 'ou_me', messageId: id, chatId: undefined, value: { cmd: 'status' } } as never);
-    assert.match(String(r2.toast?.content), /已执行：状态/);
+    assert.match(String(r2.toast?.content), /已执行：status/);
     await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(got, [{ text: '状态', task: t.id }]);
+    assert.deepEqual(got, [{ text: 'status', task: t.id }]);
   } finally {
     await hub.close();
   }
 });
 
-test('cheatsheet: "命令表" (anyone who can talk to the bot) gets the PDF as a file reply; without one configured, a hint card', async () => {
+test('cheatsheet: "cheatsheet" (anyone who can talk to the bot) gets the PDF as a file reply; without one configured, a hint card', async () => {
   const calls: string[] = [];
   const api = {
     sendMessage: async (_t: string, _to: string, m: string) => (calls.push(`send:${m}`), 'om_1'),
@@ -390,7 +390,7 @@ test('cheatsheet: "命令表" (anyone who can talk to the bot) gets the PDF as a
   const dir = mkdtempSync(join(tmpdir(), 'ao-cs-'));
   writeFileSync(join(dir, 'c.pdf'), '%PDF-1.4');
   const ch = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined, cheatsheet: join(dir, 'c.pdf') });
-  await ch.handleMessage({ senderOpenId: 'ou_me', messageId: 'm1', chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text: '命令表', rootId: undefined, threadId: undefined, senderType: 'user' } as never);
+  await ch.handleMessage({ senderOpenId: 'ou_me', messageId: 'm1', chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text: 'Cheatsheet', rootId: undefined, threadId: undefined, senderType: 'user' } as never);
   assert.deepEqual(calls, ['upload:pi-always-on 命令速查.pdf', 'send:file']);
   calls.length = 0;
   const none = new FeishuChannel({ userOpenId: 'ou_me', topics: 'off' }, { api: api as never, log: () => undefined });
@@ -398,7 +398,7 @@ test('cheatsheet: "命令表" (anyone who can talk to the bot) gets the PDF as a
   assert.deepEqual(calls, ['send:interactive']);
 });
 
-test('approvals by text and resurfacing: "批准" approves the only pending one, several are listed and picked by number, research ones are refused; a pi reply mentioning an approval re-posts its card with buttons', async () => {
+test('approvals by text and resurfacing: "approve" approves the only pending one, several are listed and picked by number, research ones are refused; a pi reply mentioning an approval re-posts its card with buttons', async () => {
   const sent: { content: string }[] = [];
   let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
   const api = {
@@ -420,20 +420,20 @@ test('approvals by text and resurfacing: "批准" approves the only pending one,
     const t = (await h.get('tasks.create')!({ title: '审批', project: '/tmp' }, { peer })) as { id: string };
     const ask = (title: string, kind: 'ops' | 'research' = 'ops') => hub.requestApproval({ kind, risk: 'reversible', title, evidence: ['证据'], action: { type: 'noop' }, owner: t.id, user: 'u', requestedBy: 'session:s1' });
     const a1 = ask('停止 A');
-    await say('批准');
+    await say('approve');
     assert.equal(hub.store.approval(a1.id)?.status, 'approved');
     // 多条：列出，按编号处理
     const a2 = ask('停止 B');
     const a3 = ask('研究决定 C', 'research');
     await hub.tick(Date.now());
     sent.length = 0;
-    await say('批准');
+    await say('approve');
     await hub.tick(Date.now());
     assert.ok(sent.some((s) => s.content.includes('有 2 条待审批') && s.content.includes('1. 停止 B')), sent.map((s) => s.content).join('\n'));
-    await say('拒绝 1');
+    await say('deny 1');
     assert.equal(hub.store.approval(a2.id)?.status, 'denied');
     sent.length = 0;
-    await say('批准');
+    await say('Approve');
     await hub.tick(Date.now());
     assert.ok(sent.some((s) => s.content.includes('研究类审批只能在 pi 里批')));
     assert.equal(hub.store.approval(a3.id)?.status, 'pending');
@@ -446,6 +446,61 @@ test('approvals by text and resurfacing: "批准" approves the only pending one,
     const again = sent.find((s) => s.content.includes('待审批：停止 D'));
     assert.ok(again !== undefined, sent.map((s) => s.content.slice(0, 80)).join('\n'));
     assert.match(again.content, new RegExp(`"approval":"${a4.id}"`), 'the re-posted card has the approval buttons');
+  } finally {
+    await hub.close();
+  }
+});
+
+test('English-only commands: old Chinese spellings (状态, 批准, 静音 2小时, 授权 @x 开发, 绑定 …) are ordinary messages that reach pi; the English ones are commands', async () => {
+  let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
+  const sent: string[] = [];
+  const api = {
+    sendMessage: async (_t: string, _to: string, _m: string, content: string) => (sent.push(content), `om_${sent.length}`),
+    replyMessage: async (_id: string, _m: string, content: string) => (sent.push(content), `om_r${sent.length}`),
+    patchMessage: async () => undefined,
+    urgentApp: async () => undefined,
+    startWs: async (h: typeof handlers) => void (handlers = h),
+    close: async () => undefined,
+    botOpenId: async () => 'ou_bot',
+  };
+  const ME = 'ou_owner';
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_private' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-en-cmd-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const pi = fakePeer();
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
+    const t = (await h.get('tasks.create')!({ title: '英文命令', project: '/tmp' }, { peer: pi.peer })) as { id: string };
+    const say = (text: string, mentions: { id: { open_id: string }; name: string }[] = []) =>
+      handlers!.onMessage({ senderOpenId: ME, messageId: `m${Math.random()}`, chatId: 'oc_team', chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, mentionedIds: ['ou_bot'], senderType: 'user', mentions });
+    const piTexts = (): string[] => hub.store.eventsForOwner(t.id, 0, 500).filter((e) => e.type === 'kernel.user.message').map((e) => String(e.payload['text']));
+    // 旧的“绑定”不再绑定群
+    await say('绑定 英文命令');
+    assert.equal(ch.boundChat(t.id), undefined);
+    await say('BIND 英文命令');
+    assert.equal(ch.boundChat(t.id), 'oc_team');
+    const alice = [{ id: { open_id: 'ou_a' }, name: 'Alice' }];
+    hub.requestApproval({ kind: 'ops', risk: 'reversible', title: '停止 A', evidence: ['证据'], action: { type: 'noop' }, owner: t.id, user: 'u', requestedBy: 'session:s1' });
+    const pending = (): number => hub.store.approvals('pending').length;
+    for (const text of ['状态', '批准', '静音 2小时', '授权 开发', '帮助', '日报 开', '模型 opus']) await say(text, text.startsWith('授权') ? alice : []);
+    assert.deepEqual(piTexts().slice(-7), ['状态', '批准', '静音 2小时', '授权 开发', '帮助', '日报 开', '模型 opus'], 'old spellings go to pi as ordinary messages');
+    assert.equal(pending(), 1, '批准 approves nothing');
+    assert.equal(hub.mutedUntil(), undefined, '静音 does not mute');
+    assert.equal(ch.members(t.id).length, 0, '授权 grants nothing');
+    assert.equal(hub.store.eventsForOwner(t.id, 0, 1_000).filter((e) => e.type === 'kernel.session.model').length, 0);
+    // 英文的照常是命令（不转给 pi）
+    const before = piTexts().length;
+    await say('grant dev 7d', alice);
+    assert.equal(ch.members(t.id)[0]?.role, 'dev');
+    assert.ok((ch.members(t.id)[0]?.until ?? 0) > Date.now() + 6 * 86_400_000);
+    await say('mute 30m');
+    assert.ok((hub.mutedUntil() ?? 0) > Date.now() + 25 * 60_000 && (hub.mutedUntil() ?? 0) < Date.now() + 31 * 60_000);
+    await say('Unmute');
+    assert.equal(hub.mutedUntil(), undefined);
+    await say('approve');
+    assert.equal(pending(), 0);
+    assert.equal(piTexts().length, before, 'English commands are not passed on to pi');
   } finally {
     await hub.close();
   }

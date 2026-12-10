@@ -82,7 +82,7 @@ export function memberContextBlock(deps: MemberContextDeps, member: string, opts
   if (decisions.length > 0) {
     // 每条按剩余预算平分，至少 300 字
     const each = Math.max(300, Math.floor((max * 0.6) / decisions.length));
-    parts.push(`最近“记下来”的结论（新的在前）：\n${decisions.map((d) => `- ${when(d.at)}${d.by === '' ? '' : ` ${d.by}`}：${clip(d.text.replace(/^群里讨论的结论（[^）]*）\n?/, ''), each)}`).join('\n')}`);
+    parts.push(`最近“summarize”记下的结论（新的在前）：\n${decisions.map((d) => `- ${when(d.at)}${d.by === '' ? '' : ` ${d.by}`}：${clip(d.text.replace(/^群里讨论的结论（[^）]*）\n?/, ''), each)}`).join('\n')}`);
   }
   if (deps.assignments !== undefined) {
     let items: readonly unknown[] = [];

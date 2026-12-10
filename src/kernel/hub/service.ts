@@ -42,6 +42,7 @@ import { MEMBER_WS_LOCAL_ONLY } from './agent-tools.ts';
 import { sep } from 'node:path';
 import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
+import { parseDuration } from './member-grants.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -1520,16 +1521,16 @@ export class HubService implements WorkspaceHub {
     const pending = this.store.approvals('pending').filter((a) => a.owner === owner && a.kind === 'ops');
     const mentioned = pending.filter((a) => text.includes(a.id) || text.includes(a.id.slice(0, 10)) || /审批|批准/.test(text));
     for (const a of mentioned.slice(0, 3)) {
-      this.notify({ severity: 'approval', title: `待审批：${a.title}`, body: `${a.evidence.join('\n')}\n（也可以直接回复“批准”或“拒绝”）`.trim(), dedupeKey: `approval:${a.id}#again:${Date.now()}`, owner, force: true });
+      this.notify({ severity: 'approval', title: `待审批：${a.title}`, body: `${a.evidence.join('\n')}\n（也可以直接回复“approve”或“deny”）`.trim(), dedupeKey: `approval:${a.id}#again:${Date.now()}`, owner, force: true });
     }
   }
 
   /**
-   * 你在飞书上用文字审批：“批准 / 同意 / 通过 / 拒绝 / 驳回 [编号或 续跑 / 重跑]”。任务话题或项目群里只看这个任务的待审批，单聊里看全部。
-   * 只有一条时直接处理；多条时列出来，回复“批准 2”处理第 2 条。研究类只能在 pi 里批。
+   * 你在飞书上用文字审批：“approve / deny [编号或 resume / restart]”。任务话题或项目群里只看这个任务的待审批，单聊里看全部。
+   * 只有一条时直接处理；多条时列出来，回复“approve 2”处理第 2 条。研究类只能在 pi 里批。
    */
   async #textApproval(task: string | undefined, verb: string, arg: string, reply: (severity: Severity, title: string, body: string, key: string) => void): Promise<void> {
-    const approve = !/^(拒绝|驳回|不同意|deny)$/i.test(verb);
+    const approve = !/^deny$/i.test(verb);
     const pending = this.store.approvals('pending').filter((a) => task === undefined || a.owner === task).sort((x, y) => x.createdAt - y.createdAt);
     if (pending.length === 0) {
       reply('info', '没有待审批', task === undefined ? '现在没有等你处理的审批。' : '这个任务现在没有等你处理的审批。', 'status');
@@ -1540,14 +1541,14 @@ export class HubService implements WorkspaceHub {
     const target = n !== undefined ? pending[n - 1] : byId ?? (pending.length === 1 ? pending[0] : undefined);
     if (target === undefined) {
       const list = pending.slice(0, 10).map((a, i) => `${i + 1}. ${a.kind === 'research' ? '[研究] ' : ''}${a.title}（${this.label(a.owner)}）`);
-      reply('info', `有 ${pending.length} 条待审批`, `${list.join('\n')}\n\n回复“批准 2”或“拒绝 2”处理第 2 条（研究类只能在 pi 里批）。`, 'status');
+      reply('info', `有 ${pending.length} 条待审批`, `${list.join('\n')}\n\n回复“approve 2”或“deny 2”处理第 2 条（研究类只能在 pi 里批）。`, 'status');
       return;
     }
     if (target.kind === 'research') {
       reply('info', '研究类审批只能在 pi 里批', `「${target.title}」：在 pi 里 /ao approvals 处理。`, 'status');
       return;
     }
-    const choice = /续跑|resume/i.test(arg) ? 'resume' : /重跑|从头|restart/i.test(arg) ? 'restart' : undefined;
+    const choice = /^resume$/i.test(arg) ? 'resume' : /^restart$/i.test(arg) ? 'restart' : undefined;
     const decision = !approve ? 'denied' : choice !== undefined && approvalChoices(target.action).some((c) => c.value === choice) ? (`approved:${choice}` as const) : 'approved';
     try {
       const r = await this.answerApproval(target.id, decision, 'feishu', { owner: true });
@@ -2471,8 +2472,8 @@ export class HubService implements WorkspaceHub {
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
     if (context?.member === true) return this.#onMemberMessage(user, t, context, ch);
-    // 你在一个群里说“绑定 <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“解绑”撤销
-    const bindM = /^绑定\s*(.+)$/.exec(t);
+    // 你在一个群里说“bind <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“unbind”撤销
+    const bindM = /^bind\s+(.+)$/i.exec(t);
     if (bindM !== null && context?.chat !== undefined && ch?.bindChat !== undefined) {
       const raw = bindM[1]!.trim();
       const tid = resolveId(raw, this.store.tasks('active').map((x) => x.id)) ?? this.store.tasks('active').find((x) => x.title === raw)?.id;
@@ -2481,43 +2482,43 @@ export class HubService implements WorkspaceHub {
         return;
       }
       ch.bindChat(tid, context.chat);
-      this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员默认只能查看（@我 状态、日志）；主人用“@我 授权 @某人 协作 / 问答 / 开发 / 完全”给更多权限，“@我 成员”查看。只有 @我 的消息会被处理；开通相应权限后我会记下群里的讨论，@我 时一起带上。主人发“@我 解绑”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
+      this.notify({ severity: 'info', title: '已绑定到这个群', body: `之后任务「${this.label(tid)}」的通知都发到这里。群成员默认只能查看（@我 status、logs）；主人用“@我 grant @某人 collaborator / qa / dev / full”给更多权限，“@我 members”查看。只有 @我 的消息会被处理；开通相应权限后我会记下群里的讨论，@我 时一起带上。主人发“@我 unbind”可撤销。`, dedupeKey: `status:bind:${Date.now()}`, owner: tid });
       return;
     }
-    // 主人在绑定群里管理协作者：授权 @张三 [协作|查看] [N天]；取消授权 @张三；成员
+    // 主人在绑定群里管理协作者：grant @张三 [collaborator|qa|dev|full|viewer] [7d]；revoke @张三；members
     if (context?.task !== undefined && context.chat !== undefined && ch?.boundChat?.(context.task) === context.chat && ch.setMember !== undefined) {
       const task = context.task;
       // 成员动态、审阅、分工（member-collab.ts）
       if (await this.memberCollab.onGroupMessage({ task, user, owner: true, name: context.senderName ?? '任务主人', text: t, mentions: context.mentions ?? [] })) return;
       const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:members:${Date.now()}:${Math.random()}`, owner: task });
-      // 额度 / 范围 / 审计（member-controls.ts）；“授权 … 开发 范围 …”设好范围后继续往下授权
+      // quota / scope / audit / net / data / perms（member-controls.ts）；“grant … dev scope …”设好范围后继续往下授权
       const sayPrivate = (title: string, body: string): void => this.notify({ severity: 'info', title, ...longText(body, '审计'), dedupeKey: `status:members-private:${Date.now()}:${Math.random()}`, owner: task, privateToOwner: true });
       if (this.memberControls.ownerCommand(task, t, context, say, sayPrivate)) return;
-      const grant = /^授权\b|^授权/.test(t);
-      const revoke = /^(取消授权|撤销授权|收回授权)/.test(t);
+      const grant = /^grant(\s|$)/i.test(t);
+      const revoke = /^revoke(\s|$)/i.test(t);
       if (grant || revoke) {
         const people = context.mentions ?? [];
-        // @所有人（或写“所有人 / 全体成员”）：设置群里每个人的默认权限
-        const everyone = context.mentionAll === true || /所有人|全体成员|全体/.test(t);
+        // @所有人（或写“everyone”）：设置群里每个人的默认权限
+        const everyone = context.mentionAll === true || /@所有人|(^|\s)everyone(\s|$)/i.test(t);
         if (everyone && ch.setDefaultRole !== undefined) {
           if (revoke) {
             ch.setDefaultRole(task, undefined);
             say('已恢复默认', '群里所有人恢复为只能查看（单独授权过的人不受影响）。');
             return;
           }
-          const d = /(\d+)\s*天/.exec(t);
-          const until = d === null ? undefined : Date.now() + Number(d[1]) * 86_400_000;
-          const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /开发/.test(t) ? 'dev' : /问答|提问/.test(t) ? 'qa' : /协作/.test(t) ? 'collaborator' : 'viewer';
+          const d = parseDuration(t).ms;
+          const until = d === undefined ? undefined : Date.now() + d;
+          const role: MemberRole = grantRole(t) ?? 'viewer';
           ch.setDefaultRole(task, role, until);
           const LBL: Record<MemberRole, string> = { viewer: '查看', collaborator: '协作', qa: '问答', dev: '开发', full: '完全' };
           say(
             `所有人：${LBL[role]}`,
-            `群里每个人现在至少有“${LBL[role]}”权限${until === undefined ? '' : `，到 ${new Date(until).toLocaleDateString('zh-CN')}`}${role === 'full' ? '。注意：这意味着群里任何人的话都会送进你的 pi 会话并叫醒 agent' : ''}。单独授权更高权限的人不受影响；“@我 取消授权 @所有人”恢复为查看。`,
+            `群里每个人现在至少有“${LBL[role]}”权限${until === undefined ? '' : `，到 ${new Date(until).toLocaleDateString('zh-CN')}`}${role === 'full' ? '。注意：这意味着群里任何人的话都会送进你的 pi 会话并叫醒 agent' : ''}。单独授权更高权限的人不受影响；“@我 revoke @所有人”恢复为查看。`,
           );
           return;
         }
         if (people.length === 0) {
-          say('要授权谁？', '用法：@我 授权 @张三 协作（可加有效期，例如 7天）；@我 取消授权 @张三');
+          say('要授权谁？', '用法：@我 grant @张三 collaborator / qa / dev / full（可加有效期，例如 7d）；@我 revoke @张三');
           return;
         }
         if (revoke) {
@@ -2525,9 +2526,9 @@ export class HubService implements WorkspaceHub {
           say('已收回协作权限', `${people.map((p) => p.name || p.id.slice(0, 10)).join('、')} 现在只能查看这个任务。`);
           return;
         }
-        const days = /(\d+)\s*天/.exec(t);
-        const until = days === null ? undefined : Date.now() + Number(days[1]) * 86_400_000;
-        const role: MemberRole = /完全|全部权限|同主人/.test(t) ? 'full' : /开发/.test(t) ? 'dev' : /问答|提问/.test(t) ? 'qa' : /查看/.test(t) && !/协作/.test(t) ? 'viewer' : 'collaborator';
+        const dur = parseDuration(t).ms;
+        const until = dur === undefined ? undefined : Date.now() + dur;
+        const role: MemberRole = grantRole(t) ?? 'collaborator';
         for (const p of people) ch.setMember(task, p.id, { id: p.id, name: p.name, role, addedAt: Date.now(), ...(until === undefined ? {} : { until }) });
         say(
           { viewer: '已设为查看', collaborator: '已授权协作', qa: '已授权问答', dev: '已授权开发', full: '已授权完全权限' }[role],
@@ -2543,7 +2544,7 @@ export class HubService implements WorkspaceHub {
         );
         return;
       }
-      if (t === '成员' || t === '协作者') {
+      if (/^members$/i.test(t)) {
         const list = ch.members?.(task) ?? [];
         const RL: Record<string, string> = { viewer: '查看', collaborator: '协作', qa: '问答', dev: '开发', full: '完全' };
         const all = ch.defaultRole?.(task);
@@ -2554,7 +2555,7 @@ export class HubService implements WorkspaceHub {
         return;
       }
     }
-    if ((t === '解绑' || t === '取消绑定') && context?.task !== undefined && ch?.unbindChat !== undefined && ch.boundChat?.(context.task) !== undefined) {
+    if (/^unbind$/i.test(t) && context?.task !== undefined && ch?.unbindChat !== undefined && ch.boundChat?.(context.task) !== undefined) {
       const task = context.task;
       this.notify({ severity: 'info', title: '已解除绑定', body: '这个群不再收到这个任务的通知，群成员也不能再查询它。', dedupeKey: `status:unbind:${Date.now()}`, owner: task });
       // 先把这条确认发到群里，再解绑
@@ -2566,23 +2567,26 @@ export class HubService implements WorkspaceHub {
     const owner = task ?? 'system';
     const reply = (severity: Severity, title: string, body: string, key: string, answers?: string[]): void =>
       this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }), ...(answers === undefined ? {} : { answers }) });
-    if (t === '帮助' || t === 'help') {
+    if (/^help$/i.test(t)) {
       reply(
         'info',
         '可用指令',
         [
-          '状态：待审批与进行中的任务（在任务话题里发送则只看该任务）',
-          '日报：马上发一份今天的日报（在绑定群里发送则是这个群的日报）；绑定群里“日报 开 / 关”设置每天自动发',
-          '记下来（或 总结、记录结论）：把群里上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务',
-          '静音 2小时 / 取消静音：暂停远程推送（错误和审批照常推）',
+          'status：待审批与进行中的任务（在任务话题里发送则只看该任务）',
+          'report：马上发一份今天的日报（在绑定群里发送则是这个群的日报）；绑定群里“daily on / off”设置每天自动发',
+          'summarize：把群里上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务',
+          'mute 2h / mute 30m / unmute：暂停远程推送（错误和审批照常推）',
+          'approve / deny [编号 | resume | restart]：用文字处理运维类审批（也可以直接点卡片按钮；研究类只能在 pi 里处理）',
+          'model [名字] [effort 级别] / effort 级别 / reload [all]：查看或切换驱动任务的 pi 的模型、思考级别，重新加载 pi',
+          'btw <问题>：旁问驱动任务的 pi（不打断它手上的事）',
           '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
-          '审批：运维类直接点卡片按钮；研究类只能在 pi 里处理', '命令表：所有命令的速查表（PDF）',
+          'cheatsheet：所有命令的速查表（PDF）',
         ].join('\n'),
         'status',
       );
       return;
     }
-    // 记下来：群里的讨论 → 结论 / 待办 / 分歧，记进任务对话（以后的 agent 都看得到）
+    // summarize：群里的讨论 → 结论 / 待办 / 分歧，记进任务对话（以后的 agent 都看得到）
     if (NOTE_CMD.test(t) && context?.chat !== undefined) {
       await this.#noteDiscussion(task, context, ch, context.senderName ?? '主人', (title, body, key) => reply('info', title, body, key));
       return;
@@ -2592,68 +2596,68 @@ export class HubService implements WorkspaceHub {
     if (digestM !== null) {
       const chat = task === undefined ? undefined : ch?.boundChat?.(task);
       if (task === undefined || chat === undefined || chat !== context?.chat) {
-        reply('info', '群日报只能在绑定群里设置', '在绑定了任务的群里 @我 发“日报 开”。', 'status');
+        reply('info', '群日报只能在绑定群里设置', '在绑定了任务的群里 @我 发“daily on”。', 'status');
         return;
       }
-      const on = /开|on/i.test(digestM[1]!);
+      const on = /^on$/i.test(digestM[1]!);
       this.store.kvSet(DIGEST_KV, task, on ? '1' : undefined);
-      reply('info', on ? '群日报已打开' : '群日报已关闭', on ? '每天发早报的时候，也给这个群发一份：群里讨论的要点、这个任务的作业进展、待审批。“@我 日报 关”关闭。' : '这个群不再收到每天的群日报。', 'status');
+      reply('info', on ? '群日报已打开' : '群日报已关闭', on ? '每天发早报的时候，也给这个群发一份：群里讨论的要点、这个任务的作业进展、待审批。“@我 daily off”关闭。' : '这个群不再收到每天的群日报。', 'status');
       return;
     }
-    if (t === '日报' || t === '早报') {
+    if (/^report$/i.test(t)) {
       const now = Date.now();
       const chat = task === undefined ? undefined : ch?.boundChat?.(task);
       if (task !== undefined && ch !== undefined && chat !== undefined && chat === context?.chat) await this.#sendGroupDigest(ch, task, chat, now - 86_400_000, now, false, `status:digest:${task}:${now}`);
       else await this.#sendReport('daily', now - 86_400_000, now, `report:menu:${now}`);
       return;
     }
-    // 临时静音（飞书菜单）：静音 2小时 / 静音 30分钟 / 取消静音
+    // 临时静音（飞书菜单）：mute 2h / mute 30m / unmute
     const muteM = MUTE_CMD.exec(t);
     if (muteM !== null) {
       const n = muteM[1] === undefined ? 2 : Number(muteM[1]);
-      const minutes = /分|min/i.test(muteM[2] ?? '') ? n : n * 60;
+      const minutes = (muteM[2] ?? 'h').toLowerCase() === 'm' ? n : n * 60;
       if (!(minutes > 0) || minutes > 24 * 60) {
-        reply('info', '静音时长不对', '用法：静音 2小时（最长 24 小时）；取消静音', 'status');
+        reply('info', '静音时长不对', '用法：mute 2h 或 mute 30m（最长 24 小时）；unmute', 'status');
         return;
       }
       const until = Date.now() + minutes * 60_000;
       this.mute(until);
-      reply('info', '已静音', `到 ${fmtWhen(until, Date.now())} 为止不推送（错误、审批和你要的回复照常发）；期间的消息结束后合成一条。“取消静音”马上恢复。`, 'status');
+      reply('info', '已静音', `到 ${fmtWhen(until, Date.now())} 为止不推送（错误、审批和你要的回复照常发）；期间的消息结束后合成一条。“unmute”马上恢复。`, 'status');
       return;
     }
-    if (t === '取消静音' || t === '解除静音') {
+    if (/^unmute$/i.test(t)) {
       const was = this.mutedUntil() !== undefined;
       this.mute(undefined);
       reply('info', '已取消静音', was ? '恢复推送；静音期间的消息会合成一条发来。' : '现在没有静音。', 'status');
       return;
     }
-    // 文字审批：批准 / 同意 / 通过 / 拒绝 / 驳回 [编号 | 续跑 | 重跑]
-    const ta = /^(批准|同意|通过|approve|拒绝|驳回|不同意|deny)(?:\s+(\S+))?[。.!！]?$/i.exec(t);
+    // 文字审批：approve / deny [编号 | resume | restart]
+    const ta = /^(approve|deny)(?:\s+(\S+))?$/i.exec(t);
     if (ta !== null) {
       await this.#textApproval(task, ta[1]!, (ta[2] ?? '').trim(), reply);
       return;
     }
     // 在飞书上查看 / 切换驱动这个任务的 pi 的模型：hub 转给它的扩展（kernel.session.model），结果由扩展回复
-    // “effort high” / “思考 high” 只切换思考级别（effort），等同“模型 思考 high”
-    const eff = /^(?:effort|思考|thinking)(?:\s*[:：]?\s*(off|minimal|low|medium|high|xhigh|max))?$/i.exec(t);
-    const mdl = eff !== null ? ['', eff[1] === undefined ? '' : `思考 ${eff[1]}`] : /^(?:模型|model)(?:\s+([\s\S]+))?$/i.exec(t);
+    // “effort high” 只切换思考级别（effort），等同“model effort high”
+    const eff = /^effort(?:\s+(off|minimal|low|medium|high|xhigh|max))?$/i.exec(t);
+    const mdl = eff !== null ? ['', eff[1] === undefined ? '' : `effort ${eff[1]}`] : /^model(?:\s+([\s\S]+))?$/i.exec(t);
     if (mdl !== null) {
       const driver = task === undefined ? undefined : this.store.task(task)?.driver;
       if (task === undefined || driver === undefined || !this.#sessions.has(driver)) {
-        reply('info', '切换哪个 pi 的模型？', task === undefined ? '在任务的话题或项目群里发：@我 模型（查看）；@我 模型 opus（切换，名字写一部分就行）；@我 模型 opus 思考 high。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
+        reply('info', '切换哪个 pi 的模型？', task === undefined ? '在任务的话题或项目群里发：@我 model（查看）；@我 model opus（切换，名字写一部分就行）；@我 model opus effort high；@我 effort high。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
         return;
       }
       this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: 'feishu', query: (mdl[1] ?? '').trim() }, owner: task, user });
       return;
     }
-    // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“全部”是所有在线的 pi 会话。
+    // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“reload all”是所有在线的 pi 会话。
     // pi 正忙时等这一轮做完再 reload（扩展收到 kernel.session.reload 后处理）
-    const rl = /^(?:reload|重新加载|重载)(\s+(?:全部|all))?$/i.exec(t);
+    const rl = /^reload(\s+all)?$/i.exec(t);
     if (rl !== null) {
       const piSessions = [...this.#sessions.entries()].filter(([, st]) => !st.ui && !st.observer);
       const targets = rl[1] !== undefined ? piSessions.map(([sid]) => sid) : task !== undefined ? piSessions.filter(([sid]) => this.store.task(task)?.driver === sid).map(([sid]) => sid) : [];
       if (targets.length === 0) {
-        reply('info', '没有要重新加载的会话', rl[1] !== undefined ? '现在没有在线的 pi 会话。' : task === undefined ? '在任务的话题或项目群里发“reload”，重新加载驱动这个任务的 pi；发“reload 全部”重新加载所有在线的 pi。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
+        reply('info', '没有要重新加载的会话', rl[1] !== undefined ? '现在没有在线的 pi 会话。' : task === undefined ? '在任务的话题或项目群里发“reload”，重新加载驱动这个任务的 pi；发“reload all”重新加载所有在线的 pi。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
         return;
       }
       for (const sid of targets) {
@@ -2663,7 +2667,7 @@ export class HubService implements WorkspaceHub {
       reply('info', '已通知重新加载', `${targets.map((sid) => this.label(sid)).join('、')}：正在干活的会等这一轮做完再重新加载。`, 'status');
       return;
     }
-    if (t === '状态') {
+    if (/^status$/i.test(t)) {
       if (task !== undefined) {
         const tk = this.store.task(task)!;
         const approvals = this.store.approvals('pending').filter((a) => a.owner === task);
@@ -2684,10 +2688,6 @@ export class HubService implements WorkspaceHub {
       const pending = this.store.approvals('pending').length;
       const running = this.store.tasks('active').map((x) => `· ${x.title}${x.driver !== undefined && this.#sessions.has(x.driver) ? '（会话在线）' : ''}`).join('\n');
       reply('info', '状态', `待审批 ${pending} 项\n进行中的任务：\n${running || '无'}`, 'status');
-      return;
-    }
-    if (t === '暂停 agent' && this.agent !== undefined) {
-      reply('info', '后台 agent', '请在 pi 中执行 /ao agent pause（尚未实现远程暂停）', 'agent-pause');
       return;
     }
     return this.#ownerLikeMessage(user, t, task, reply, undefined, context?.history, this.#inboundOf(context, ch));
@@ -2817,7 +2817,7 @@ export class HubService implements WorkspaceHub {
 
   /**
    * 绑定群里的成员（不是你）：只能查看这个任务。
-   * - 状态 / 进度：正在运行和最近结束的作业；日志：最近一个作业的日志末尾；帮助；
+   * - status：正在运行和最近结束的作业；logs：最近一个作业的日志末尾；help；
    * - 其他话：作为“群成员留言”转给任务（进 pi 会话，但不叫醒 agent，也不会被当作你的指令），并回复已转告。
    */
   async #onMemberMessage(user: string, t: string, context: MessageContext, ch?: Channel): Promise<void> {
@@ -2832,19 +2832,19 @@ export class HubService implements WorkspaceHub {
     const ack = (): void => {
       if (inbound.messageId !== undefined) void inbound.channel?.acknowledge?.(inbound.messageId).catch(() => undefined);
     };
-    if (t === '帮助' || t === 'help') {
-      reply('可以问我', ['状态（或 进度）：这个任务正在运行和最近结束的作业', '日志：最近一个作业的日志末尾', '日报：这个群的日报（讨论要点、作业进展、待审批）', '记下来（协作及以上）：把上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
+    if (/^help$/i.test(t)) {
+      reply('可以问我', ['status：这个任务正在运行和最近结束的作业', 'logs：最近一个作业的日志末尾', 'report：这个群的日报（讨论要点、作业进展、待审批）', 'summarize（协作及以上）：把上次记下之后的讨论整理成结论 / 待办 / 分歧，记进任务', 'cheatsheet：所有命令的速查表（PDF）', '其他话会转告任务的主人；审批和提问只有主人能处理'].join('\n'));
       return;
     }
-    if (/^(状态|进度|现在.{0,6}(状态|进度)|.{0,6}跑到哪)/.test(t)) {
+    if (/^status$/i.test(t)) {
       reply('任务状态', await this.#taskStatusText(task));
       return;
     }
-    if (/^(日志|最近日志|log)$/i.test(t)) {
+    if (/^logs$/i.test(t)) {
       reply('最近日志', await this.#taskLogTail(task));
       return;
     }
-    // 记下来：协作及以上可以
+    // summarize：协作及以上可以
     if (NOTE_CMD.test(t) && context.chat !== undefined) {
       if (context.role === undefined || context.role === 'viewer') {
         reply('需要协作权限', '只有协作者以上（任务主人授权“协作”及以上）可以让我记下结论。');
@@ -2853,24 +2853,24 @@ export class HubService implements WorkspaceHub {
       await this.#noteDiscussion(task, context, ch, who, (title, body, key) => reply(title, body, key));
       return;
     }
-    if (DIGEST_CMD.test(t) || MUTE_CMD.test(t) || t === '取消静音') {
+    if (DIGEST_CMD.test(t) || MUTE_CMD.test(t) || /^unmute$/i.test(t)) {
       reply('只有主人可以设置', '群日报开关和静音只有任务主人能设置。');
       return;
     }
-    if ((t === '日报' || t === '早报') && ch !== undefined && context.chat !== undefined && ch.boundChat?.(task) === context.chat) {
+    if (/^report$/i.test(t) && ch !== undefined && context.chat !== undefined && ch.boundChat?.(task) === context.chat) {
       const now = Date.now();
       await this.#sendGroupDigest(ch, task, context.chat, now - 86_400_000, now, false, `status:digest:${task}:${now}`);
       return;
     }
-    // 成员动态、提交审阅、分工（member-collab.ts；放在“成员”管理命令之前，“成员动态”不算管理）
+    // digest、submit、assign 等（member-collab.ts）
     if (await this.memberCollab.onGroupMessage({ task, user, owner: false, ...(context.role === undefined ? {} : { role: context.role }), name, text: t, mentions: context.mentions ?? [] })) return;
     // 管理这个群（绑定、授权……）只属于主人
-    if (/^(绑定|解绑|取消绑定|授权|取消授权|撤销授权|收回授权|成员|协作者)/.test(t)) {
+    if (/^(bind|unbind|grant|revoke|members)(\s|$)/i.test(t)) {
       reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
       return;
     }
     // 切换 pi 的模型 / 思考级别、重新加载 pi：只属于主人（完全权限的成员也不行），不转给 pi
-    if (/^(?:模型|model)(?:\s+\S+(?:\s+(?:effort|思考|thinking)\s*[:：]?\s*\S+)?)?$/i.test(t) || /^(?:effort|思考|thinking)(?:\s*[:：]?\s*(?:off|minimal|low|medium|high|xhigh|max))?$/i.test(t) || /^(?:reload|重新加载|重载)(?:\s+(?:全部|all))?$/i.test(t)) {
+    if (/^model(?:\s+\S+)?(?:\s+effort\s+\S+)?$/i.test(t) || /^effort(?:\s+(?:off|minimal|low|medium|high|xhigh|max))?$/i.test(t) || /^reload(?:\s+all)?$/i.test(t)) {
       reply('只有主人可以用', '切换模型、思考级别和重新加载 pi 只有任务主人能用。');
       return;
     }
@@ -2930,7 +2930,7 @@ export class HubService implements WorkspaceHub {
         // 先把主人的主线合并进他的分支（冲突时不动并说明），问题前放共享上下文
         const sync = await this.memberControls.syncFromMain(mw);
         const shared = this.memberControls.contextFor(task, user);
-        // 他名下未完成的分工（带编号，做完可以说“完成 N”）跟在问题后面（member-collab.ts）
+        // 他名下未完成的分工（带编号，做完可以说“done N”）跟在问题后面（member-collab.ts）
         const q = [shared, sync.agentNote, this.memberCollab.withAssignments(task, user, withInbound(withDiscussion(t, context.history), copied, 'dev'))].filter((x) => x !== '').join('\n');
         const stopProgress = this.#startMemberProgress(mw.id, task, inbound, name, t);
         let answer: string;
@@ -2965,7 +2965,7 @@ export class HubService implements WorkspaceHub {
     const opts = bound || context.root === undefined ? {} : { root: context.root };
     const lines = ch.discussion(chat, 'notes', opts);
     if (lines.length === 0) {
-      reply('没有新的讨论可以记', '上次“记下来”之后，群里没有新的讨论。我只记得 24 小时内、没有 @ 我的消息（需要应用开通“获取群组中所有消息”）。', 'status');
+      reply('没有新的讨论可以记', '上次“summarize”之后，群里没有新的讨论。我只记得 24 小时内、没有 @ 我的消息（需要应用开通“获取群组中所有消息”）。', 'status');
       return;
     }
     const summary = await this.#summarizeDiscussion(task ?? `chat:${chat}`, lines, 'notes');
@@ -4526,12 +4526,19 @@ function userInitiated(dedupeKey: string): boolean {
 const MUTE_KV = 'hub-mute';
 /** 群日报开关：key = 任务，value = '1'。 */
 const DIGEST_KV = 'group-digest';
-/** “记下来”一类的指令。 */
-const NOTE_CMD = /^(记下来|记录结论|总结)(一下)?[。.!！]?$/;
-/** 群日报开关：日报 开 / 关。 */
-const DIGEST_CMD = /^(?:群)?日报\s*(开|关|开启|关闭|打开|on|off)$/i;
-/** 静音 [N小时|N分钟]。 */
-const MUTE_CMD = /^静音\s*(?:(\d+(?:\.\d+)?)\s*(小时|h|分钟|分|min)?)?$/i;
+/** summarize：把讨论记成结论。 */
+const NOTE_CMD = /^summarize$/i;
+/** 群日报开关：daily on / off。 */
+const DIGEST_CMD = /^daily\s+(on|off)$/i;
+/** mute [2h|30m]。 */
+const MUTE_CMD = /^mute(?:\s+(\d+(?:\.\d+)?)([hm]))?$/i;
+
+/** grant 命令里的角色词（英文）；没有时 undefined。 */
+function grantRole(t: string): MemberRole | undefined {
+  const words = t.toLowerCase().split(/\s+/);
+  for (const r of ['full', 'dev', 'qa', 'collaborator', 'viewer'] as const) if (words.includes(r)) return r;
+  return undefined;
+}
 
 /** 值守页用到的作业字段（exec.jobs 的行）。 */
 interface WatchJob {
@@ -4792,7 +4799,7 @@ export function memberBoardCard(
     return `⚪ **${r.name}** 空闲 · 今天 ${r.today} 次请求${last}`;
   });
   const busy = b.rows.filter((r) => r.progress !== undefined).length;
-  const footer = `更新于 ${new Date(b.now).toTimeString().slice(0, 8)}${busy > 0 ? '（处理中每 30 秒刷新）' : ''} · @我 成员面板 可重新置顶`;
+  const footer = `更新于 ${new Date(b.now).toTimeString().slice(0, 8)}${busy > 0 ? '（处理中每 30 秒刷新）' : ''} · @我 board 可重新置顶`;
   return {
     severity: 'info',
     title: busy > 0 ? `成员 agent 状态：${busy} 个处理中` : '成员 agent 状态：都空闲',

@@ -43,8 +43,8 @@ function lastAssistantLine(ctx: ExtensionContext): string | undefined {
   return undefined;
 }
 
-/** 飞书上的旁问（像 pi 的 /btw）：btw / /btw / side / 顺便问 开头。 */
-const BTW_RE = /^(?:\/?(?:btw|side)\b[:：]?|顺便问(?:一下)?[:：]?)\s*/i;
+/** 飞书上的旁问（像 pi 的 /btw）：btw <问题>。 */
+const BTW_RE = /^btw(?:\s+|$)/i;
 
 /** 你（任务主人）从飞书发来的消息（不是群成员的留言、不是自动审阅）。 */
 function isOwnerFeishuMessage(e: AoEvent): boolean {
@@ -207,18 +207,18 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       void c;
     });
 
-  // 飞书上的“模型 [名字] [思考 级别]”：列出或切换这个会话的模型，结果回复到飞书
+  // 飞书上的“model [名字] [effort 级别]”：列出或切换这个会话的模型，结果回复到飞书
   const handleModelCommand = async (ctx: ExtensionContext, c: HubClient, query: string): Promise<void> => {
     const say = (text: string): Promise<unknown> => c.call('session.reply', { text }).catch(() => undefined);
     const cur = ctx.model as { provider?: string; id?: string } | undefined;
     const curName = cur === undefined ? '（未设置）' : `${cur.provider}/${cur.id}`;
     const scoped = (ctx.scopedModels ?? []).map((x) => x.model);
     const available = (scoped.length > 0 ? scoped : ctx.modelRegistry.getAvailable()) as { provider: string; id: string; name?: string; reasoning?: boolean }[];
-    const thinkingMatch = /(?:思考|thinking|effort)\s*[:：]?\s*(off|minimal|low|medium|high|xhigh|max)/i.exec(query);
-    const q = query.replace(/(?:思考|thinking|effort)\s*[:：]?\s*\S+/i, '').trim().toLowerCase();
+    const thinkingMatch = /(?:^|\s)effort\s+(off|minimal|low|medium|high|xhigh|max)(?=\s|$)/i.exec(query);
+    const q = query.replace(/(?:^|\s)effort(?:\s+\S+)?/i, '').trim().toLowerCase();
     if (q === '' && thinkingMatch === null) {
       const list = available.slice(0, 20).map((m) => `${m.provider}/${m.id}${cur !== undefined && m.provider === cur.provider && m.id === cur.id ? '（当前）' : ''}`);
-      await say(`**当前模型**：${curName}，思考 ${pi.getThinkingLevel()}\n\n**可以切换到**：\n${list.map((x) => `· ${x}`).join('\n')}${available.length > 20 ? `\n…共 ${available.length} 个` : ''}\n\n切换：@我 模型 <名字的一部分> [思考 off/low/medium/high/xhigh/max]`);
+      await say(`**当前模型**：${curName}，思考 ${pi.getThinkingLevel()}\n\n**可以切换到**：\n${list.map((x) => `· ${x}`).join('\n')}${available.length > 20 ? `\n…共 ${available.length} 个` : ''}\n\n切换：@我 model <名字的一部分> [effort off/low/medium/high/xhigh/max]`);
       return;
     }
     let changed = '';
@@ -1157,7 +1157,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
               r = await c.call<{ name?: string; text: string }>('members.log', { ...(who === '' ? {} : { member: who }) });
             } catch (e) {
               const msg = e instanceof Error ? e.message : String(e);
-              if (/not found|unknown method|-32601/i.test(msg)) throw new Error('这个 hub 版本较旧，还没有 members.log（升级 pi-always-on 后可用）；可以先在飞书群里发“@机器人 审计 @某人”');
+              if (/not found|unknown method|-32601/i.test(msg)) throw new Error('这个 hub 版本较旧，还没有 members.log（升级 pi-always-on 后可用）；可以先在飞书群里发“@机器人 audit @某人”');
               throw e;
             }
             ctx.ui.notify(`成员审计：${r.name ?? (who === '' ? '所有成员' : who)}\n${r.text}`, 'info');
@@ -1236,10 +1236,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             if (!existsSync(pdf)) throw new Error(`找不到 ${pdf}`);
             let sent = '';
             if (task !== undefined) {
-              const r = await c.call<{ place: string }>('session.share', { name: 'pi-always-on 命令速查.pdf', data: readFileSync(pdf).toString('base64'), caption: '命令速查表（飞书里随时可以发“@机器人 命令表”要这份 PDF）' }).catch(() => undefined);
+              const r = await c.call<{ place: string }>('session.share', { name: 'pi-always-on 命令速查.pdf', data: readFileSync(pdf).toString('base64'), caption: '命令速查表（飞书里随时可以发“@机器人 cheatsheet”要这份 PDF）' }).catch(() => undefined);
               if (r !== undefined) sent = '，已发到飞书';
             }
-            ctx.ui.notify(`命令速查表：${pdf}${sent}（飞书里发“@机器人 命令表”也能拿到）`, 'info');
+            ctx.ui.notify(`命令速查表：${pdf}${sent}（飞书里发“@机器人 cheatsheet”也能拿到）`, 'info');
             return;
           }
           case 'feishu': {

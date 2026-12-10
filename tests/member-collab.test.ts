@@ -226,15 +226,15 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
       return '改好了。';
     },
   };
-  await msg('ou_owner', '绑定 消融', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_owner', '授权 协作', 'oc_team', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
+  await msg('ou_owner', 'bind 消融', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'grant collaborator', 'oc_team', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
   await flush();
 
   // D1：分工（主人）；协作成员不能分工；开发成员的 agent 看得到自己未完成的分工
   sent.length = 0;
-  await msg('ou_owner', '分工 给 eval.py 加 seed 参数', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_bob', '分工 写周报', 'oc_team', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
+  await msg('ou_owner', 'assign 给 eval.py 加 seed 参数', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_bob', 'assign 写周报', 'oc_team', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
   await flush();
   assert.ok(sent.some((s) => s.content.includes('#1 Alice：给 eval.py 加 seed 参数')), sent.map((s) => s.content).join('\n'));
   assert.ok(sent.some((s) => s.content.includes('只有主人可以分工')));
@@ -270,8 +270,8 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   await assert.rejects(collab('members.assign', { name: 'Nobody', text: 'x' }), /unknown member/);
   // 完成：不是自己的分工不行；本人可以
   sent.length = 0;
-  await msg('ou_bob', '完成 1', 'oc_team');
-  await msg('ou_dev', '完成 1', 'oc_team');
+  await msg('ou_bob', 'done 1', 'oc_team');
+  await msg('ou_dev', 'done 1', 'oc_team');
   await flush();
   assert.ok(sent.some((s) => s.content.includes('不是你的分工')));
   assert.equal(hub.memberCollab.assignments.get(t.id, 1)?.status, 'done');
@@ -281,7 +281,7 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
 
   // B1：成员提交审阅 → 主人私下收到审阅卡（按钮 + 退回表单），群里一句“已提交审阅”
   sent.length = 0;
-  await msg('ou_dev', '提交审阅', 'oc_team');
+  await msg('ou_dev', 'submit', 'oc_team');
   await flush();
   const card = sent.find((s) => titleOf(s).includes('审阅：Alice 的改动'));
   assert.ok(card !== undefined, sent.map((s) => titleOf(s)).join('\n'));
@@ -330,7 +330,7 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   writeFileSync(join(repo, 'README.md'), '# 项目\n主人改的\n');
   gitIn(repo, 'commit', '-q', '-am', 'owner edit');
   sent.length = 0;
-  await msg('ou_owner', '审阅', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'review', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   const card2 = sent.find((s) => titleOf(s).includes('审阅：Alice 的改动'))!;
   assert.ok(card2 !== undefined);
@@ -355,7 +355,7 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   await msg('ou_dev', '再加个文件', 'oc_team');
   await flush();
   sent.length = 0;
-  await msg('ou_dev', '提交审阅', 'oc_team');
+  await msg('ou_dev', 'submit', 'oc_team');
   await flush();
   const card3 = sent.find((s) => titleOf(s).includes('审阅：Alice 的改动'))!;
   const ret = findButton(card3.content, (v) => v['decision'] === 'return')!;
@@ -381,7 +381,7 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
 
   // A1：成员动态（群里要：群版发到群；主人要：另外私下发完整版）；定时日报两份
   sent.length = 0;
-  await msg('ou_bob', '成员动态', 'oc_team');
+  await msg('ou_bob', 'digest', 'oc_team');
   await flush();
   const groupDigest = sent.filter((s) => titleOf(s).includes('成员动态'));
   assert.equal(groupDigest.length, 1);
@@ -390,7 +390,7 @@ test('hub: assignments reach the member agent; done notice; members.* RPC; revie
   assert.match(groupDigest[0]!.content, /处理请求/);
   assert.doesNotMatch(groupDigest[0]!.content, /待你处理/);
   sent.length = 0;
-  await msg('ou_owner', '成员动态', 'oc_team');
+  await msg('ou_owner', 'digest', 'oc_team');
   await flush();
   assert.ok(sent.some((s) => s.to === 'ou_owner' && titleOf(s).includes('仅你可见')));
   assert.ok(sent.some((s) => s.to === 'oc_team' && titleOf(s).includes('成员动态')));
@@ -422,8 +422,8 @@ test('member progress card: a dev member request shows a live card in the group 
       return '改好了：场景四、五已按意见调整。';
     },
   };
-  await msg('ou_owner', '绑定 进度', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'bind 进度', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   sent.length = 0;
   const pending = msg('ou_dev', '把场景四和五的亮点放进过程里', 'oc_team');
@@ -450,7 +450,7 @@ test('member progress card: a dev member request shows a live card in the group 
   assert.equal(sent.filter((s) => s.to !== 'patch' && s.content.includes('改好了')).length, 0);
 });
 
-test('auto merge: 自动合并 文档 merges docs-only member changes into the owner branch, code changes get a review card; only the owner can set it', { skip: SKIP }, async () => {
+test('auto merge: automerge docs merges docs-only member changes into the owner branch, code changes get a review card; only the owner can set it', { skip: SKIP }, async () => {
   const { hub, sent, msg, flush, call } = await setupHub();
   const repo = gitRepo();
   const t = await call<{ id: string }>('tasks.create', { title: '自动', project: repo });
@@ -462,12 +462,12 @@ test('auto merge: 自动合并 文档 merges docs-only member changes into the o
       return '改好了。';
     },
   };
-  await msg('ou_owner', '绑定 自动', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_dev', '自动合并 全部', 'oc_team');
+  await msg('ou_owner', 'bind 自动', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_dev', 'automerge all', 'oc_team');
   await flush();
   assert.ok(sent.some((s) => s.content.includes('只有主人可以设置自动合并')));
-  await msg('ou_owner', '自动合并 文档', 'oc_team');
+  await msg('ou_owner', 'automerge docs', 'oc_team');
   await flush();
   assert.equal(hub.memberCollab.autoMergeMode(t.id), 'docs');
   // 只改文档：直接合并进主人的分支
@@ -512,9 +512,9 @@ test('auto merge pi: a finished member request wakes the owner pi to review (mer
       return '改好了。';
     },
   };
-  await msg('ou_owner', '绑定 派审', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_owner', '自动合并 pi', 'oc_team');
+  await msg('ou_owner', 'bind 派审', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'automerge pi', 'oc_team');
   await flush();
   assert.equal(hub.memberCollab.autoMergeMode(t.id), 'pi');
   sent.length = 0;
@@ -549,9 +549,9 @@ test('auto review by pi: pi is asked to merge and fix problems itself on the mai
       return '改好了。';
     },
   };
-  await msg('ou_owner', '绑定 直修', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_owner', '自动合并 pi', 'oc_team');
+  await msg('ou_owner', 'bind 直修', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'automerge pi', 'oc_team');
   await msg('ou_dev', '改一下 seed', 'oc_team');
   await flush();
   let ev: AoEvent | undefined;
@@ -571,13 +571,13 @@ test('auto review by pi: pi is asked to merge and fix problems itself on the mai
   assert.equal(hub.memberCollab.autoReviewState(hub.memberWorkspaces.list(t.id)[0]!.id, t.id), undefined, 'done');
 });
 
-test('per-member grants from the group: 网络 / 数据 / 自动合并 @某人 / 权限 @某人; only the owner; the sandbox gets them', { skip: SKIP }, async () => {
+test('per-member grants from the group: net / data / automerge @x / perms @x; only the owner; the sandbox gets them', { skip: SKIP }, async () => {
   const { hub, sent, msg, flush, call } = await setupHub();
   const repo = gitRepo();
   const t = await call<{ id: string }>('tasks.create', { title: '授权', project: repo });
   hub.agent = { status: () => ({}), ask: async () => '好的。' };
-  await msg('ou_owner', '绑定 授权', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'bind 授权', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await msg('ou_dev', '看一下 README', 'oc_team'); // 建出工作树
   await flush();
   const mw = hub.memberWorkspaces.find(t.id, 'ou_dev')!;
@@ -585,14 +585,14 @@ test('per-member grants from the group: 网络 / 数据 / 自动合并 @某人 /
   const alice = { mentions: [{ openId: 'ou_dev', name: 'Alice' }] };
   // 成员自己不能给自己开
   sent.length = 0;
-  await msg('ou_dev', '网络 @Alice 全部', 'oc_team', alice);
+  await msg('ou_dev', 'net @Alice all', 'oc_team', alice);
   await flush();
   assert.equal(hub.memberSandboxGrants(mw).allowHosts, undefined);
   // 主人：网络（带有效期）、数据目录
   const data = mkdtempSync(join(tmpdir(), 'ao-data-'));
-  await msg('ou_owner', '网络 @Alice github.com huggingface.co 3天', 'oc_team', alice);
-  await msg('ou_owner', `数据 @Alice ${data}`, 'oc_team', alice);
-  await msg('ou_owner', '自动合并 @Alice 全部', 'oc_team', alice);
+  await msg('ou_owner', 'net @Alice github.com huggingface.co 3d', 'oc_team', alice);
+  await msg('ou_owner', `data @Alice ${data}`, 'oc_team', alice);
+  await msg('ou_owner', 'automerge @Alice all', 'oc_team', alice);
   await flush();
   const g = hub.memberSandboxGrants(mw);
   assert.deepEqual(g.allowHosts, ['github.com', '*.github.com', 'huggingface.co', '*.huggingface.co']);
@@ -604,14 +604,14 @@ test('per-member grants from the group: 网络 / 数据 / 自动合并 @某人 /
   assert.match(hub.memberControls.contextFor(t.id, 'ou_dev'), /\[单独授权\][\s\S]*github\.com[\s\S]*只读数据目录/);
   // 权限 @某人：一览
   sent.length = 0;
-  await msg('ou_owner', '权限 @Alice', 'oc_team', alice);
+  await msg('ou_owner', 'perms @Alice', 'oc_team', alice);
   await flush();
   const overview = sent.find((s) => s.content.includes('成员的单独设置'))!;
   assert.match(overview.content, /网络：github\.com、huggingface\.co（到 [\s\S]*数据：[\s\S]*自动合并：没有冲突就自动合并/);
   // 关
-  await msg('ou_owner', '网络 @Alice 关', 'oc_team', alice);
-  await msg('ou_owner', '数据 @Alice 关', 'oc_team', alice);
-  await msg('ou_owner', '自动合并 @Alice 默认', 'oc_team', alice);
+  await msg('ou_owner', 'net @Alice off', 'oc_team', alice);
+  await msg('ou_owner', 'data @Alice off', 'oc_team', alice);
+  await msg('ou_owner', 'automerge @Alice default', 'oc_team', alice);
   await flush();
   assert.deepEqual(hub.memberSandboxGrants(mw), {});
   assert.equal(hub.memberCollab.autoMergeMode(t.id, 'ou_dev'), 'off');

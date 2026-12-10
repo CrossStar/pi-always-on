@@ -1,4 +1,4 @@
-// 开发成员的路径范围（docs/feishu.md §6.6）：主人用“@机器人 授权 @某人 开发 范围 design/ docs/”或“@机器人 范围 @某人 design/ docs/”
+// 开发成员的路径范围（docs/feishu.md §6.6）：主人用“@机器人 grant @某人 dev scope design/ docs/”或“@机器人 scope @某人 design/ docs/”
 // 限定他能改的路径（相对项目根目录；以 / 结尾或是目录名的按目录前缀，否则按单个文件）。没有设置时整个工作树都能改。
 //   · hub 的文件工具（write / edit / mkdir）按范围拒绝范围外的写入；读不受限（仍只限他的工作树）；
 //   · bash 在沙箱里无法按路径限制，所以提交时再核一次：范围外的改动不提交，并在沙箱外用 git 还原（已跟踪的文件恢复、新文件删除），在回复里列出。
@@ -31,16 +31,16 @@ export function inScopes(rel: string, scopes: readonly string[] | undefined): bo
   });
 }
 
-/** “范围 …”后面的路径列表；“全部 / 不限 / 取消”返回 []（清除范围）；没有可识别的路径时 undefined。 */
+/** “scope …”后面的路径列表；“all”返回 []（清除范围）；没有可识别的路径时 undefined。 */
 export function parseScopeArg(text: string): string[] | undefined {
-  const i = text.indexOf('范围');
-  if (i < 0) return undefined;
-  const rest = text.slice(i + 2).trim();
-  if (/^(全部|不限|取消|清除|无|所有)/.test(rest)) return [];
+  const m = /(?:^|\s)scope(?=\s|$)/i.exec(text);
+  if (m === null) return undefined;
+  const rest = text.slice(m.index + m[0].length).trim();
+  if (/^all$/i.test(rest)) return [];
   const items = rest
     .split(/[\s,，、;；]+/)
     .map((x) => normalizeScope(x))
-    .filter((x): x is string => x !== undefined && !/^(开发|协作|问答|查看|完全|\d+天)$/.test(x));
+    .filter((x): x is string => x !== undefined && !/^(dev|collaborator|qa|viewer|full|\d+(?:\.\d+)?[dhm])$/i.test(x));
   return items.length === 0 ? undefined : [...new Set(items)].slice(0, 50);
 }
 

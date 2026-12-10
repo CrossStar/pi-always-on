@@ -69,7 +69,7 @@ export class MemberControls {
     const c = this.quota.check(task, member, now);
     if (!c.ok) {
       this.audit.record({ task, member, name, kind: 'quota', tool: ROLE_NAME[role] ?? role, summary: text, status: 'denied', at: now });
-      return { ok: false, title: '今天的额度用完了', message: `${name} ${c.reason}，今天不再受理你的请求，明天自动恢复。需要更多额度请找任务主人（“@我 额度 @${name} …”）。` };
+      return { ok: false, title: '今天的额度用完了', message: `${name} ${c.reason}，今天不再受理你的请求，明天自动恢复。需要更多额度请找任务主人（“@我 quota @${name} …”）。` };
     }
     this.quota.addRequest(task, member, now);
     this.audit.record({ task, member, name, kind: 'request', tool: ROLE_NAME[role] ?? role, summary: text, status: 'ok', at: now });
@@ -232,37 +232,37 @@ export class MemberControls {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // 主人在绑定群里的命令：额度、范围、审计
+  // 主人在绑定群里的命令：quota、scope、audit、net、data、perms
 
   /**
-   * 处理主人的“额度 / 范围 / 审计”命令；返回 true 表示已处理。“授权 @某人 开发 范围 …”设置范围后返回 false（授权照常继续）。
+   * 处理主人的“quota / scope / audit / net / data / perms”命令；返回 true 表示已处理。“grant @某人 dev scope …”设置范围后返回 false（授权照常继续）。
    * sayPrivate：只发给主人（审计记录）。
    */
   ownerCommand(task: string, t: string, context: MessageContext, say: Say, sayPrivate: Say): boolean {
     const people = context.mentions ?? [];
     const who = (p: { id: string; name: string }): string => p.name || p.id.slice(0, 10);
-    if (/^授权/.test(t) && /范围/.test(t)) {
+    if (/^grant(\s|$)/i.test(t) && /(^|\s)scope(\s|$)/i.test(t)) {
       const paths = parseScopeArg(t);
       if (paths !== undefined && people.length > 0) for (const p of people) this.scopes.set(task, p.id, paths);
       if (paths !== undefined && people.length > 0) say('已设置范围', paths.length === 0 ? `${people.map(who).join('、')} 可以改整个工作树。` : `${people.map(who).join('、')} 只能改：${paths.join('、')}（其他文件可以读；bash 在范围外留下的改动不会提交、会被还原）。`);
       return false;
     }
-    if (/^(范围|取消范围)/.test(t)) {
+    if (/^scope(\s|$)/i.test(t)) {
       if (people.length === 0) {
-        say('要给谁设范围？', '用法：@我 范围 @张三 design/ docs/（只能改这些路径）；@我 范围 @张三 全部（取消限制）');
+        say('要给谁设范围？', '用法：@我 scope @张三 design/ docs/（只能改这些路径）；@我 scope @张三 all（取消限制）');
         return true;
       }
-      const paths = /^取消范围/.test(t) ? [] : parseScopeArg(t);
+      const paths = parseScopeArg(t);
       if (paths === undefined) {
         const cur = people.map((p) => `· ${who(p)}：${this.scopes.get(task, p.id)?.join('、') ?? '整个工作树'}`).join('\n');
-        say('现在的范围', `${cur}\n设置：@我 范围 @张三 design/ docs/；取消：@我 范围 @张三 全部`);
+        say('现在的范围', `${cur}\n设置：@我 scope @张三 design/ docs/；取消：@我 scope @张三 all`);
         return true;
       }
       for (const p of people) this.scopes.set(task, p.id, paths);
       say('已设置范围', paths.length === 0 ? `${people.map(who).join('、')} 可以改整个工作树。` : `${people.map(who).join('、')} 只能改：${paths.join('、')}（其他文件可以读；bash 在范围外留下的改动不会提交、会被还原）。`);
       return true;
     }
-    if (/^额度/.test(t)) {
+    if (/^quota(\s|$)/i.test(t)) {
       if (people.length === 0) {
         const rows = membersUsage(this.#hub.store, task);
         const names = new Map(this.#hub.memberWorkspaces.list(task).map((w) => [w.member, w.name]));
@@ -271,12 +271,12 @@ export class MemberControls {
           const name = names.get(u.member) ?? this.audit.list(task, { member: u.member, limit: 1 })[0]?.name ?? u.member.slice(0, 10);
           return `· ${name}：${u.requests}${lim.requestsPerDay > 0 ? `/${lim.requestsPerDay}` : ''} 次请求，${u.toolCalls} 次工具调用，${fmtTokens(u.tokens)}${lim.tokensPerDay > 0 ? `/${fmtTokens(lim.tokensPerDay)}` : ''} token`;
         });
-        say('今天的用量', `${lines.length === 0 ? '今天还没有成员用过后台 agent。' : lines.join('\n')}\n单独设置：@我 额度 @张三 200万（token）或 30次（请求）；不限；默认`);
+        say('今天的用量', `${lines.length === 0 ? '今天还没有成员用过后台 agent。' : lines.join('\n')}\n单独设置：@我 quota @张三 2m（token）或 30req（请求）；unlimited；default`);
         return true;
       }
       const arg = parseQuotaArg(t);
       if (arg === undefined) {
-        say('额度怎么设', '用法：@我 额度 @张三 200万（每天 token）；@我 额度 @张三 30次（每天请求数）；不限；默认（恢复 hub.members.quota）');
+        say('额度怎么设', '用法：@我 quota @张三 2m（每天 token，也可以写 500k）；@我 quota @张三 30req（每天请求数）；unlimited（不限）；default（恢复 hub.members.quota）');
         return true;
       }
       for (const p of people) this.quota.setOverride(task, p.id, arg);
@@ -284,22 +284,22 @@ export class MemberControls {
       say('已设置额度', `${people.map(who).join('、')} 每天：${lim.requestsPerDay === 0 ? '请求不限' : `${lim.requestsPerDay} 次请求`}，${lim.tokensPerDay === 0 ? 'token 不限' : `${fmtTokens(lim.tokensPerDay)} token`}。`);
       return true;
     }
-    if (/^网络(\s|$)/.test(t)) {
+    if (/^net(\s|$)/i.test(t)) {
       if (people.length === 0) {
         const lines = this.grants.list(task).filter((g) => g.kind === 'net').map((g) => `· ${this.#nameOf(task, g.member)}：${grantText(g)}`);
-        say('网络授权', `${lines.length === 0 ? '没有人单独开网络（都只能访问包镜像）。' : lines.join('\n')}\n设置：@我 网络 @张三 github.com huggingface.co [3天]；@我 网络 @张三 全部；@我 网络 @张三 关`);
+        say('网络授权', `${lines.length === 0 ? '没有人单独开网络（都只能访问包镜像）。' : lines.join('\n')}\n设置：@我 net @张三 github.com huggingface.co [3d]；@我 net @张三 all；@我 net @张三 off`);
         return true;
       }
-      const { ms, rest } = parseDuration(stripMentions(t.replace(/^网络/, ''), people));
+      const { ms, rest } = parseDuration(stripMentions(t.replace(/^net/i, ''), people));
       const words = rest.split(/[\s,，、]+/).filter((w) => w !== '');
-      if (words.length === 1 && /^(关|关闭|取消|off|默认)$/i.test(words[0]!)) {
+      if (words.length === 1 && /^off$/i.test(words[0]!)) {
         for (const p of people) this.grants.clear(task, p.id, 'net');
         say('已关闭网络授权', `${people.map(who).join('、')} 恢复为只能访问包镜像。`);
         return true;
       }
       const parsed = parseHosts(words);
       if (!parsed.all && parsed.hosts.length === 0) {
-        say('要放行哪些网站？', `用法：@我 网络 @${who(people[0]!)} github.com huggingface.co [3天]；全部；关${parsed.bad.length > 0 ? `\n看不懂的：${parsed.bad.join('、')}` : ''}`);
+        say('要放行哪些网站？', `用法：@我 net @${who(people[0]!)} github.com huggingface.co [3d]；all；off${parsed.bad.length > 0 ? `\n看不懂的：${parsed.bad.join('、')}` : ''}`);
         return true;
       }
       const expiresAt = ms === undefined ? undefined : Date.now() + ms;
@@ -308,15 +308,15 @@ export class MemberControls {
       say('已授权网络', `${people.map(who).join('、')} 的沙箱现在可以访问：${what}${expiresAt === undefined ? '' : `，到 ${fmtWhenShort(expiresAt)} 为止`}。${parsed.bad.length > 0 ? `\n没认出来的：${parsed.bad.join('、')}` : ''}`);
       return true;
     }
-    if (/^数据(\s|$)/.test(t)) {
+    if (/^data(\s|$)/i.test(t)) {
       if (people.length === 0) {
         const lines = this.grants.list(task).filter((g) => g.kind === 'data').map((g) => `· ${this.#nameOf(task, g.member)}：${grantText(g)}`);
-        say('只读数据目录', `${lines.length === 0 ? '没有人挂了额外的目录。' : lines.join('\n')}\n设置：@我 数据 @张三 /data/datasets [7天]；@我 数据 @张三 关`);
+        say('只读数据目录', `${lines.length === 0 ? '没有人挂了额外的目录。' : lines.join('\n')}\n设置：@我 data @张三 /data/datasets [7d]；@我 data @张三 off`);
         return true;
       }
-      const { ms, rest } = parseDuration(stripMentions(t.replace(/^数据/, ''), people));
+      const { ms, rest } = parseDuration(stripMentions(t.replace(/^data/i, ''), people));
       const words = rest.split(/\s+/).filter((w) => w !== '');
-      if (words.length === 1 && /^(关|关闭|取消|off)$/i.test(words[0]!)) {
+      if (words.length === 1 && /^off$/i.test(words[0]!)) {
         for (const p of people) this.grants.clear(task, p.id, 'data');
         say('已取消数据目录', `${people.map(who).join('、')} 的沙箱不再挂额外的目录。`);
         return true;
@@ -329,7 +329,7 @@ export class MemberControls {
         else bad.push(r.reason);
       }
       if (ok.length === 0) {
-        say('没有可以挂的目录', `${bad.join('\n') || '用法：@我 数据 @张三 /data/datasets [7天]'}`);
+        say('没有可以挂的目录', `${bad.join('\n') || '用法：@我 data @张三 /data/datasets [7d]'}`);
         return true;
       }
       const expiresAt = ms === undefined ? undefined : Date.now() + ms;
@@ -337,10 +337,10 @@ export class MemberControls {
       say('已挂载只读目录', `${people.map(who).join('、')} 的沙箱可以只读访问：${ok.join('、')}${expiresAt === undefined ? '' : `，到 ${fmtWhenShort(expiresAt)} 为止`}。${bad.length > 0 ? `\n没挂上的：${bad.join('；')}` : ''}`);
       return true;
     }
-    if (/^权限(\s|$)/.test(t)) {
+    if (/^perms(\s|$)/i.test(t)) {
       const targets = people.length > 0 ? people.map((p) => p.id) : [...new Set([...this.#hub.memberWorkspaces.list(task).map((w) => w.member), ...this.grants.list(task).map((g) => g.member)])];
       if (targets.length === 0) {
-        say('成员的单独设置', '还没有成员的单独设置。可以设：范围、额度、网络、数据、自动合并 @某人。');
+        say('成员的单独设置', '还没有成员的单独设置。可以设：scope、quota、net、data、automerge @某人。');
         return true;
       }
       const lines = targets.map((m) => {
@@ -357,9 +357,9 @@ export class MemberControls {
       say('成员的单独设置', lines.join('\n\n'));
       return true;
     }
-    if (/^审计/.test(t)) {
+    if (/^audit(\s|$)/i.test(t)) {
       const target = people[0];
-      const raw = t.replace(/^审计/, '').trim();
+      const raw = t.replace(/^audit/i, '').trim();
       const found = target !== undefined ? { member: target.id, name: who(target) } : raw === '' ? undefined : this.audit.findMember(task, raw);
       const entries = this.audit.list(task, { ...(found === undefined ? {} : { member: found.member }), limit: 80 });
       sayPrivate(`审计：${found?.name ?? (raw === '' ? '所有成员' : raw)}`, entries.length === 0 ? '没有记录（保留 30 天）。' : formatAudit(entries, { maxChars: 6_000 }));

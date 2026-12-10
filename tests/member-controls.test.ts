@@ -311,9 +311,9 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
       return '好了。';
     },
   };
-  await msg('ou_owner', '绑定 消融实验', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
-  await msg('ou_owner', '授权 问答', 'oc_team', { mentions: [{ openId: 'ou_qa', name: 'Bob' }] });
+  await msg('ou_owner', 'bind 消融实验', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'grant qa', 'oc_team', { mentions: [{ openId: 'ou_qa', name: 'Bob' }] });
   await flush();
 
   // C1：问答与开发都带上共享上下文
@@ -364,7 +364,7 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
   g('reset', '-q', '--hard', 'HEAD~1'); // 主人撤回，避免影响后面的请求
 
   // E2：范围。写入范围外被拒；bash 留下的范围外改动不提交、还原，回复里列出
-  await msg('ou_owner', '范围 docs/', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'scope docs/', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   const denied = await hub.tools.fs(mw.id, { op: 'write', path: 'train.py', data: 'x' });
   assert.equal(denied['ok'], false);
@@ -400,7 +400,7 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
   await assert.rejects(hub.memberShare(t.id, { path: 'docs/plan.md' }), /only for member workspaces/);
 
   // E1：主人设额度；超额拒绝
-  await msg('ou_owner', '额度 3次', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'quota 3req', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   const before = asked.length;
   out.length = 0;
@@ -409,17 +409,17 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
   assert.equal(asked.length, before, 'over the quota: the agent is not asked');
   assert.ok(out.some((c) => c.includes('今天的额度用完了')), out.join('\n'));
   out.length = 0;
-  await msg('ou_owner', '额度', 'oc_team');
+  await msg('ou_owner', 'quota', 'oc_team');
   await flush();
   assert.ok(out.some((c) => c.includes('Alice') && c.includes('/3 次请求')), out.join('\n'));
   // 成员不能设额度 / 范围 / 审计（走成员的流程，不会改设置）
-  await msg('ou_dev', '额度 不限', 'oc_team');
+  await msg('ou_dev', 'quota unlimited', 'oc_team');
   await flush();
   assert.equal(hub.memberControls.quota.limits(t.id, 'ou_dev').requestsPerDay, 3);
 
   // E3：审计记录（私发主人）；/ao member log 的数据
   out.length = 0;
-  await msg('ou_owner', '审计', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'audit', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   const priv = out.join('\n');
   assert.match(priv, /审计：Alice/);
@@ -438,17 +438,20 @@ test('hub: shared context, main-line sync and conflicts, quota, path scopes, aud
 // (e) 解析
 
 test('quota and scope arguments', () => {
-  assert.deepEqual(parseQuotaArg('额度 30次'), { requestsPerDay: 30 });
-  assert.deepEqual(parseQuotaArg('额度 200万'), { tokensPerDay: 2_000_000 });
-  assert.deepEqual(parseQuotaArg('额度 2m'), { tokensPerDay: 2_000_000 });
-  assert.deepEqual(parseQuotaArg('额度 20次 100万'), { requestsPerDay: 20, tokensPerDay: 1_000_000 });
-  assert.deepEqual(parseQuotaArg('额度 不限'), { tokensPerDay: 0, requestsPerDay: 0 });
-  assert.equal(parseQuotaArg('额度 默认'), 'reset');
-  assert.equal(parseQuotaArg('额度'), undefined);
-  assert.deepEqual(parseScopeArg('授权 开发 范围 design/ docs/'), ['design/', 'docs/']);
-  assert.deepEqual(parseScopeArg('范围 ./src/a.py, ../x /etc'), ['src/a.py', 'etc']);
-  assert.deepEqual(parseScopeArg('范围 全部'), []);
-  assert.equal(parseScopeArg('授权 开发'), undefined);
+  assert.deepEqual(parseQuotaArg('quota 30req'), { requestsPerDay: 30 });
+  assert.deepEqual(parseQuotaArg('quota 2m'), { tokensPerDay: 2_000_000 });
+  assert.deepEqual(parseQuotaArg('Quota 500k'), { tokensPerDay: 500_000 });
+  assert.deepEqual(parseQuotaArg('quota 2000000'), { tokensPerDay: 2_000_000 });
+  assert.deepEqual(parseQuotaArg('quota 20req 1m'), { requestsPerDay: 20, tokensPerDay: 1_000_000 });
+  assert.deepEqual(parseQuotaArg('quota unlimited'), { tokensPerDay: 0, requestsPerDay: 0 });
+  assert.equal(parseQuotaArg('quota default'), 'reset');
+  assert.equal(parseQuotaArg('quota'), undefined);
+  assert.equal(parseQuotaArg('quota 30次'), undefined, 'Chinese units are no longer understood');
+  assert.deepEqual(parseScopeArg('grant dev scope design/ docs/ 7d'), ['design/', 'docs/']);
+  assert.deepEqual(parseScopeArg('scope ./src/a.py, ../x /etc'), ['src/a.py', 'etc']);
+  assert.deepEqual(parseScopeArg('scope all'), []);
+  assert.equal(parseScopeArg('grant dev'), undefined);
+  assert.equal(parseScopeArg('范围 docs/'), undefined);
   assert.equal(inScopes('docs/a/b.md', ['docs/']), true);
   assert.equal(inScopes('docs', ['docs/']), true);
   assert.equal(inScopes('docsx/a', ['docs/']), false);

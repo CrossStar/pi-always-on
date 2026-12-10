@@ -1,7 +1,7 @@
 // 群成员的单独授权（按任务、按人，可带有效期）：
 //   网络 net   —— 沙盒代理在默认白名单（hub.sandbox.allowHosts / 包镜像）之外额外放行的主机；'*' 为任意主机（仍走代理、只开 80/443、每个请求记审计）
 //   数据 data  —— 只读挂进他沙盒的本机目录（数据集、模型等）；密钥类目录、家目录本身、系统目录一律拒绝
-// 主人在绑定群里用“网络 / 数据 / 权限”命令设置（member-controls.ts 的 ownerCommand）；hub 组装沙盒命令时读取（agent-tools.ts）。
+// 主人在绑定群里用“net / data / perms”命令设置（member-controls.ts 的 ownerCommand）；hub 组装沙盒命令时读取（agent-tools.ts）。
 // 到期的授权在读取时自动作废。
 
 import type { DatabaseSync } from 'node:sqlite';
@@ -86,19 +86,19 @@ function toGrant(r: Row): MemberGrant {
   };
 }
 
-/** 命令里的有效期：“3天”“12小时”“2h”“7d”；没有时 undefined。返回毫秒和去掉有效期后的文字。 */
+/** 命令里的有效期：“3d”“12h”“30m”；没有时 undefined。返回毫秒和去掉有效期后的文字。 */
 export function parseDuration(text: string): { ms: number | undefined; rest: string } {
-  const m = /(\d+(?:\.\d+)?)\s*(天|日|d|小时|h)(?=\s|$)/i.exec(text);
+  const m = /(?<=^|\s)(\d+(?:\.\d+)?)([dhm])(?=\s|$)/i.exec(text);
   if (m === null) return { ms: undefined, rest: text };
   const n = Number(m[1]);
   const unit = m[2]!.toLowerCase();
-  const ms = Math.round(n * (unit === '天' || unit === '日' || unit === 'd' ? 86_400_000 : 3_600_000));
+  const ms = Math.round(n * (unit === 'd' ? 86_400_000 : unit === 'h' ? 3_600_000 : 60_000));
   return { ms: ms > 0 ? ms : undefined, rest: (text.slice(0, m.index) + text.slice(m.index + m[0].length)).trim() };
 }
 
 /**
  * 网络授权的主机：去掉协议、路径、端口；每个域名同时放行它的子域名（github.com → github.com、*.github.com）。
- * “全部 / all / *”为任意主机。不合法的忽略。
+ * “all / *”为任意主机。不合法的忽略。
  */
 export function parseHosts(words: readonly string[]): { hosts: string[]; all: boolean; bad: string[] } {
   const hosts: string[] = [];
@@ -107,7 +107,7 @@ export function parseHosts(words: readonly string[]): { hosts: string[]; all: bo
   for (const raw of words) {
     const w = raw.trim();
     if (w === '') continue;
-    if (/^(全部|所有|all|\*)$/i.test(w)) {
+    if (/^(all|\*)$/i.test(w)) {
       all = true;
       continue;
     }

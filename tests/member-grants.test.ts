@@ -7,12 +7,15 @@ import test from 'node:test';
 import { checkDataPath, MemberGrants, parseDuration, parseHosts } from '../src/kernel/hub/member-grants.ts';
 import { hostAllowed } from '../src/kernel/exec/egress-proxy.ts';
 
-test('member grants: durations, hosts (with subdomains, 全部), data paths (no home, system or secret dirs), expiry', () => {
-  assert.deepEqual(parseDuration('github.com 3天'), { ms: 3 * 86_400_000, rest: 'github.com' });
-  assert.deepEqual(parseDuration('github.com 12小时'), { ms: 12 * 3_600_000, rest: 'github.com' });
+test('member grants: durations, hosts (with subdomains, all), data paths (no home, system or secret dirs), expiry', () => {
+  assert.deepEqual(parseDuration('github.com 3d'), { ms: 3 * 86_400_000, rest: 'github.com' });
+  assert.deepEqual(parseDuration('github.com 12h'), { ms: 12 * 3_600_000, rest: 'github.com' });
+  assert.deepEqual(parseDuration('github.com 30m'), { ms: 30 * 60_000, rest: 'github.com' });
+  assert.deepEqual(parseDuration('github.com 3天'), { ms: undefined, rest: 'github.com 3天' });
   assert.deepEqual(parseDuration('github.com'), { ms: undefined, rest: 'github.com' });
   assert.deepEqual(parseHosts(['https://github.com/foo', 'huggingface.co:443', '???']), { hosts: ['github.com', '*.github.com', 'huggingface.co', '*.huggingface.co'], all: false, bad: ['???'] });
-  assert.equal(parseHosts(['全部']).all, true);
+  assert.equal(parseHosts(['all']).all, true);
+  assert.equal(parseHosts(['全部']).all, false);
   assert.equal(hostAllowed('api.github.com', ['github.com', '*.github.com']), true);
   assert.equal(hostAllowed('example.org', ['github.com', '*.github.com']), false);
   assert.equal(hostAllowed('example.org', ['*']), true, '全部');

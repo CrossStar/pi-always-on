@@ -102,6 +102,6 @@ export function reviewStatusLine(r: MemberReview): string | undefined {
     case 'conflict':
       return `⚠ 合并有冲突，已交给 pi 处理${r.note === undefined ? '' : `：${r.note}`}`;
     case 'superseded':
-      return '这次审阅已被同一成员新的“提交审阅”取代';
+      return '这次审阅已被同一成员新的“submit”取代';
   }
 }

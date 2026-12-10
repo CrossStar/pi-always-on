@@ -60,9 +60,9 @@ test('feishu: model / effort / reload are owner-only (members, even with full ri
   };
 
   const t = await call<{ id: string }>('tasks.create', { title: '消融实验', project: mkdtempSync(join(tmpdir(), 'ao-owner-only-proj-')) });
-  await msg('ou_owner', '绑定 消融实验');
-  await msg('ou_owner', '授权 完全', { mentions: [{ openId: 'ou_full', name: 'Alice' }] });
-  await msg('ou_owner', '授权 开发', { mentions: [{ openId: 'ou_dev', name: 'Bob' }] });
+  await msg('ou_owner', 'bind 消融实验');
+  await msg('ou_owner', 'grant full', { mentions: [{ openId: 'ou_full', name: 'Alice' }] });
+  await msg('ou_owner', 'grant dev', { mentions: [{ openId: 'ou_dev', name: 'Bob' }] });
   await flush();
   const of = (type: string): number => hub.store.eventsForOwner(t.id, 0, 500).filter((e) => e.type === type).length;
   const userMsgs = (): number => hub.store.eventsForOwner(t.id, 0, 500).filter((e) => e.type === 'kernel.user.message').length;
@@ -70,7 +70,7 @@ test('feishu: model / effort / reload are owner-only (members, even with full ri
   const before = userMsgs();
   const refused = out.length;
   for (const who of ['ou_full', 'ou_dev']) {
-    for (const text of ['模型', '模型 opus', '模型 opus 思考 high', 'effort high', '思考 low', 'reload', 'reload 全部']) await msg(who, text);
+    for (const text of ['model', 'model opus', 'MODEL opus effort high', 'effort high', 'Effort low', 'reload', 'reload all']) await msg(who, text);
   }
   await flush();
   assert.equal(of('kernel.session.model'), 0, 'members cannot switch the model');
@@ -78,13 +78,13 @@ test('feishu: model / effort / reload are owner-only (members, even with full ri
   assert.equal(userMsgs(), before, 'the commands are not passed on to pi either');
   assert.ok(out.slice(refused).filter((c) => c.includes('只有主人可以用')).length >= 14, out.slice(refused).join('\n'));
 
-  // 普通的话（含“模型”两个字）照常转给 pi
-  await msg('ou_full', '模型 为什么 不收敛');
+  // 普通的话（以 model 开头）照常转给 pi
+  await msg('ou_full', 'model 为什么 不收敛 呢');
   await flush();
   assert.equal(userMsgs(), before + 1);
 
   // 主人照常可以用
-  await msg('ou_owner', '模型 opus');
+  await msg('ou_owner', 'model opus');
   await msg('ou_owner', 'effort high');
   await flush();
   assert.equal(of('kernel.session.model'), 2);

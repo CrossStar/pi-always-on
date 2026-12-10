@@ -1,5 +1,5 @@
 // 分工（docs/feishu.md §6.6“分工”）：任务主人（或“完全”权限的人）把一件事分给群里某个人；按任务编号（#1、#2……）。
-// 群里“@机器人 分工 @某人 <内容>”记一条，“分工”列出，“完成 <编号>”由被分配的人或主人标记完成；pi 里 /ao members assign / done。
+// 群里“@机器人 assign @某人 <内容>”记一条，“assign”列出，“done <编号>”由被分配的人或主人标记完成；pi 里 /ao members assign / done。
 // 开发成员的沙箱 agent 每次收到请求时看得到自己未完成的分工（memberAssignmentsPrompt）。表在 hub 数据库中（CREATE IF NOT EXISTS）。
 
 import type { DatabaseSync } from 'node:sqlite';
@@ -114,7 +114,7 @@ export function memberAssignmentsPrompt(list: readonly Assignment[]): string {
   return [
     '[你的分工（任务主人分配给你、还没完成的事；只是背景，这一次照用户的请求做）]',
     ...list.slice(0, 20).map((a) => `- ${assignmentLine(a, { withName: false })}`),
-    '做完某一项时，提醒用户在群里发“@机器人 完成 <编号>”。',
+    '做完某一项时，提醒用户在群里发“@机器人 done <编号>”。',
     '[分工结束]',
   ].join('\n');
 }

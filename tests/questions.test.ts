@@ -185,17 +185,17 @@ test('shared group: owner binds a task; members can ask status/logs, their other
     assert.equal(calls.length, 1, 'the new task opens its topic in the topic group');
     calls.length = 0;
     // 绑定前：群成员的消息被忽略
-    await msg('ou_alice', '状态');
+    await msg('ou_alice', 'status');
     await flush();
     assert.equal(calls.length, 0);
     // 主人在新群里绑定
-    await msg(ME, '绑定 GRPO 消融');
+    await msg(ME, 'bind GRPO 消融');
     await flush();
     assert.equal(ch.boundChat(t.id), 'oc_team');
     assert.ok(calls.some((c) => c.to === 'oc_team' && c.content?.includes('已绑定到这个群')), 'confirmation in the team group even though the owner is present');
     calls.length = 0;
     // 成员问状态：回复在群里
-    await msg('ou_alice', '状态');
+    await msg('ou_alice', 'status');
     await flush();
     assert.ok(calls.some((c) => c.to === 'oc_team' && c.content?.includes('任务状态') && c.content.includes('现在没有正在运行的作业')));
     calls.length = 0;
@@ -211,7 +211,7 @@ test('shared group: owner binds a task; members can ask status/logs, their other
     const res = (await handlers!.onCardAction({ operatorOpenId: 'ou_alice', messageId: 'om_x', chatId: 'oc_team', value: { approval: 'a', decision: 'approved', token: 'x' } })) as { toast?: { content: string } };
     assert.match(res.toast?.content ?? '', /只有本人/);
     // 主人解绑
-    await msg(ME, '解绑');
+    await msg(ME, 'unbind');
     await flush();
     await new Promise((r) => setTimeout(r, 5_200));
     assert.equal(ch.boundChat(t.id), undefined);
@@ -255,8 +255,8 @@ test('collaborators: the owner grants by @mention; a collaborator can answer the
     await hub.start();
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'away' }, { peer: pi.peer });
     const t = (await h.get('tasks.create')!({ title: '消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
-    await msg(ME, '绑定 消融');
-    await msg(ME, '授权 协作 7天', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
+    await msg(ME, 'bind 消融');
+    await msg(ME, 'grant collaborator 7d', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
     await flush();
     assert.deepEqual(ch.members(t.id).map((m) => [m.name, m.role]), [['张三', 'collaborator']]);
     assert.ok(calls.some((c) => c.content?.includes('已授权协作') && c.content.includes('张三')));
@@ -277,7 +277,7 @@ test('collaborators: the owner grants by @mention; a collaborator can answer the
     const note = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
     assert.equal(note.payload['from'], '张三（协作者）');
     // 收回
-    await msg(ME, '取消授权', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
+    await msg(ME, 'revoke', [{ id: { open_id: 'ou_bob' }, name: '张三' }]);
     assert.deepEqual(ch.members(t.id), []);
   } finally {
     await hub.close();
@@ -340,9 +340,9 @@ test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wa
     await hub.start();
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
     const t = (await h.get('tasks.create')!({ title: '消融', project: '/tmp' }, { peer: pi.peer })) as { id: string };
-    await msg(ME, '绑定 消融');
-    await msg(ME, '授权 问答', { mentions: [{ openId: 'ou_qa', name: '李四' }] });
-    await msg(ME, '授权 完全', { mentions: [{ openId: 'ou_full', name: '王五' }] });
+    await msg(ME, 'bind 消融');
+    await msg(ME, 'grant qa', { mentions: [{ openId: 'ou_qa', name: '李四' }] });
+    await msg(ME, 'grant full', { mentions: [{ openId: 'ou_full', name: '王五' }] });
     // 问答：交给后台 agent 的来宾对话
     await msg('ou_qa', 'loss 为什么不降？');
     await flush();
@@ -359,11 +359,11 @@ test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wa
     assert.equal(wantsWake(ev), true);
     // 管理仍只属于主人
     out.length = 0;
-    await msg('ou_full', '授权 完全', { mentions: [{ openId: 'ou_x', name: '赵六' }] });
+    await msg('ou_full', 'grant full', { mentions: [{ openId: 'ou_x', name: '赵六' }] });
     await flush();
     assert.ok(out.some((c) => c.includes('只有主人可以管理')));
     // @所有人 问答：没单独授权的人也能提问
-    await msg(ME, '授权 问答', { mentionAll: true });
+    await msg(ME, 'grant qa', { mentionAll: true });
     asked.length = 0;
     await msg('ou_someone', '现在第几步了？');
     await flush();
@@ -372,7 +372,7 @@ test('roles in a shared group: 问答 goes to a read-only guest agent, 完全 wa
     await msg('ou_full', '看一下 GPU');
     assert.equal(hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!.payload['from'], '王五（完全权限）');
     // 取消 @所有人：回到查看
-    await msg(ME, '取消授权', { mentionAll: true });
+    await msg(ME, 'revoke', { mentionAll: true });
     asked.length = 0;
     await msg('ou_someone', '还在跑吗？');
     await flush();
@@ -407,7 +407,7 @@ test('group discussion: un-mentioned messages are only recorded; an @ carries th
     await hub.start();
     await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'present' }, { peer: pi.peer });
     const t = (await h.get('tasks.create')!({ title: '讨论', project: '/tmp' }, { peer: pi.peer })) as { id: string };
-    await say(ME, '绑定 讨论', ['ou_bot']);
+    await say(ME, 'bind 讨论', ['ou_bot']);
     // 讨论：不触发
     await say('ou_alice', '我觉得 loss 曲线在 300 步之后变平了');
     await say('ou_bob', '可能是学习率衰减太快');

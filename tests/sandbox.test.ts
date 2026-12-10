@@ -229,8 +229,8 @@ test('hub: a 开发 member gets a worktree on member/<slug>; ask carries the mem
       return '已修好。';
     },
   };
-  await msg('ou_owner', '绑定 消融', 'oc_team');
-  await msg('ou_owner', '授权 开发', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'bind 消融', 'oc_team');
+  await msg('ou_owner', 'grant dev', 'oc_team', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   await flush();
   assert.ok(out.some((c) => c.includes('已授权开发')), out.join('\n'));
   await msg('ou_dev', '把 fix.py 补上', 'oc_team');
@@ -284,15 +284,15 @@ test('hub: a 开发 member gets a worktree on member/<slug>; ask carries the mem
   await assert.rejects(ops.wsBatch({ task: id, batch: {} as never }), /请找任务主人提交/);
   // 成员列表里有工作树分支
   out.length = 0;
-  await msg('ou_owner', '成员', 'oc_team');
+  await msg('ou_owner', 'members', 'oc_team');
   await flush();
   assert.ok(out.some((c) => c.includes('member/alice')), out.join('\n'));
 
   // 任务不在主人电脑上：拒绝
   const remoteProject = mkdtempSync(join(tmpdir(), 'ao-sbx-remote-'));
   await call('tasks.create', { title: '远程', project: remoteProject, exec: 'gpu' });
-  await msg('ou_owner', '绑定 远程', 'oc_remote');
-  await msg('ou_owner', '授权 开发', 'oc_remote', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'bind 远程', 'oc_remote');
+  await msg('ou_owner', 'grant dev', 'oc_remote', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   out.length = 0;
   const before = asked.length;
   await msg('ou_dev', '改一下代码', 'oc_remote');
@@ -302,8 +302,8 @@ test('hub: a 开发 member gets a worktree on member/<slug>; ask carries the mem
   // 不是 git 仓库：拒绝
   const plain = mkdtempSync(join(tmpdir(), 'ao-sbx-plain-'));
   await call('tasks.create', { title: '普通', project: plain });
-  await msg('ou_owner', '绑定 普通', 'oc_plain');
-  await msg('ou_owner', '授权 开发', 'oc_plain', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
+  await msg('ou_owner', 'bind 普通', 'oc_plain');
+  await msg('ou_owner', 'grant dev', 'oc_plain', { mentions: [{ openId: 'ou_dev', name: 'Alice' }] });
   out.length = 0;
   await msg('ou_dev', '改一下代码', 'oc_plain');
   await flush();
@@ -343,8 +343,8 @@ test('host: the member conversation uses pi file and command tools locked to the
     (c) => (seen.push(last(c)), fauxAssistantMessage(fauxToolCall('bash', { command: 'echo boxed > boxed.txt; cat /etc/hostname >/dev/null; echo done' }), toolUse)),
     (c) => (seen.push(last(c)), fauxAssistantMessage('已写好笔记。')),
   ]);
-  await msg('ou_owner', '绑定 主机', 'oc_host');
-  await msg('ou_owner', '授权 开发', 'oc_host', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
+  await msg('ou_owner', 'bind 主机', 'oc_host');
+  await msg('ou_owner', 'grant dev', 'oc_host', { mentions: [{ openId: 'ou_bob', name: 'Bob' }] });
   await msg('ou_bob', '写个笔记', 'oc_host');
   await flush();
   const folder = `${repo}-member-bob`;

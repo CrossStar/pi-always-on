@@ -79,7 +79,7 @@ export interface FeishuChannelOptions {
   name?: string;
   /** 收到的图片、文件存放的目录（daemon 给 <hub 数据目录>/inbox-media）；省略时不接收。 */
   mediaDir?: string;
-  /** 命令速查表 PDF（“命令表”命令发它；daemon 给包里的 docs/cheatsheet/cheatsheet.pdf）。 */
+  /** 命令速查表 PDF（“cheatsheet”命令发它；daemon 给包里的 docs/cheatsheet/cheatsheet.pdf）。 */
   cheatsheet?: string;
   /** 语音（opus）→ 16k PCM；返回 undefined 表示不能转码（没有 ffmpeg）。默认用 PATH 里的 ffmpeg。 */
   transcode?: (opus: Buffer) => Promise<Buffer | undefined>;
@@ -330,7 +330,7 @@ export class FeishuChannel implements Channel {
     return { chats: chats.size, changed };
   }
 
-  /** refreshNames 期间收集改名（给“刷新名字”的回复用）。 */
+  /** refreshNames 期间收集改名（给“names”的回复用）。 */
   #renames: { from: string; to: string }[] | undefined;
 
   #namesTimer: NodeJS.Timeout | undefined;
@@ -347,7 +347,7 @@ export class FeishuChannel implements Channel {
       await where(JSON.stringify({ file_key: key }), 'file');
     } catch (error) {
       this.#log(`[feishu] cheatsheet failed: ${errText(error)}`);
-      await where(JSON.stringify(buildCard({ severity: 'info', title: '命令速查表没能发出', body: '需要开通“获取与上传图片或文件资源”权限；也可以发“帮助”看简要说明。' })), 'interactive').catch(() => undefined);
+      await where(JSON.stringify(buildCard({ severity: 'info', title: '命令速查表没能发出', body: '需要开通“获取与上传图片或文件资源”权限；也可以发“help”看简要说明。' })), 'interactive').catch(() => undefined);
     }
   }
 
@@ -777,7 +777,7 @@ export class FeishuChannel implements Channel {
       this.#log(`[feishu] ignored message from non-whitelisted ${evt.senderOpenId} (chat_type=${evt.chatType} chat_id=${evt.chatId})`);
       return;
     }
-    if (owner && evt.chatType === 'group' && evt.chatId !== this.config.groupChatId && boundTask === undefined) this.#log(`[feishu] message in group chat_id=${evt.chatId} (not the configured groupChatId; say "绑定 <任务>" here to share a task with this group)`);
+    if (owner && evt.chatType === 'group' && evt.chatId !== this.config.groupChatId && boundTask === undefined) this.#log(`[feishu] message in group chat_id=${evt.chatId} (not the configured groupChatId; say "bind <task>" here to share a task with this group)`);
     if (this.#seenMessages.has(evt.messageId)) return; // 重推去重
     this.#seenMessages.add(evt.messageId);
     if (this.#seenMessages.size > 1000) this.#seenMessages.delete(this.#seenMessages.values().next().value as string);
@@ -789,7 +789,7 @@ export class FeishuChannel implements Channel {
     for (const m of evt.mentions ?? []) this.#rememberName(m.openId, m.name);
     if ((evt.text === undefined || evt.text.trim().length === 0) && resources.length === 0) return;
     // 主人：给人设备注名（之后所有地方都用它，飞书里的名字不再覆盖）/ 取消备注
-    const aliasCmd = owner ? /^(取消)?备注(?:\s+([\s\S]*))?$/.exec((evt.text ?? '').trim()) : null;
+    const aliasCmd = owner ? /^(un)?alias(?:\s+([\s\S]*))?$/i.exec((evt.text ?? '').trim()) : null;
     if (aliasCmd !== null) {
       const reply = async (title: string, body: string): Promise<void> => {
         const content = JSON.stringify(buildCard({ severity: 'info', title, body }));
@@ -797,7 +797,7 @@ export class FeishuChannel implements Channel {
       };
       const target = (evt.mentions ?? [])[0];
       if (target === undefined) {
-        await reply('给谁备注？', '用法：@我 备注 @某人 新名字；@我 取消备注 @某人');
+        await reply('给谁备注？', '用法：@我 alias @某人 新名字；@我 unalias @某人');
         return;
       }
       if (aliasCmd[1] !== undefined) {
@@ -811,22 +811,22 @@ export class FeishuChannel implements Channel {
       for (const m of evt.mentions ?? []) alias = alias.split(`@${m.name}`).join('').split(`@${this.store.get(`name:${m.openId}`) ?? m.name}`).join('');
       alias = alias.replace(/@\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 30);
       if (alias.length === 0) {
-        await reply('备注名是什么？', `用法：@我 备注 @${target.name} 新名字`);
+        await reply('备注名是什么？', `用法：@我 alias @${target.name} 新名字`);
         return;
       }
       const before = this.store.get(`name:${target.openId}`) ?? target.name;
       this.store.set(`alias:${target.openId}`, alias);
       this.#setName(target.openId, alias);
-      await reply('已设置备注名', `${before} → ${alias}。状态板、进度卡、审阅卡和提交作者都会用这个名字；“@我 取消备注 @${alias}”恢复用飞书里的名字。`);
+      await reply('已设置备注名', `${before} → ${alias}。状态板、进度卡、审阅卡和提交作者都会用这个名字；“@我 unalias @${alias}”恢复用飞书里的名字。`);
       return;
     }
     // 命令速查表：发 PDF 到这里（主人和成员都能要）
-    if (/^(命令表|命令速查|速查表?|cheat\s*sheet|cheatsheet)$/i.test((evt.text ?? '').trim())) {
+    if (/^cheatsheet$/i.test((evt.text ?? '').trim())) {
       await this.#sendCheatsheet(evt);
       return;
     }
     // 主人：立即刷新群成员的名字（平时每 30 分钟一次）
-    if (owner && /^刷新名字$/.test((evt.text ?? '').trim())) {
+    if (owner && /^names$/i.test((evt.text ?? '').trim())) {
       const r = await this.refreshNames({ force: true });
       const body = r.changed.length > 0 ? `有 ${r.changed.length} 人改了名：${r.changed.map((c) => `${c.from} → ${c.to}`).join('、')}` : `没有人改名（查了 ${r.chats} 个群）。名字显示成“用户123456”的，是本人在飞书里还没设置名字。`;
       const content = JSON.stringify(buildCard({ severity: 'info', title: '已刷新名字', body }));
@@ -1257,7 +1257,7 @@ export class FeishuChannel implements Channel {
 
   /**
    * 机器人自定义菜单（event_key）：status / report / mute2h / unmute / help，等同于在单聊里发对应的文字指令。
-   * 只有你（白名单）能静音；群成员的“状态 / 日报”只针对他所在的绑定群的任务，结果发在那个群里。
+   * 只有你（白名单）能静音；群成员的“status / report”只针对他所在的绑定群的任务，结果发在那个群里。
    */
   async handleMenu(evt: MenuEvent): Promise<void> {
     const key = evt.eventKey.trim().toLowerCase();
@@ -1277,16 +1277,16 @@ export class FeishuChannel implements Channel {
       }
     };
     if (key === 'help') {
-      await dm('可以做什么', '在绑定了任务的群里 @机器人：状态、日志、记下来（协作以上）。\n菜单里的“状态 / 日报”会把你所在群的任务状态发到那个群里。静音只有任务主人能用。');
+      await dm('可以做什么', '在绑定了任务的群里 @机器人：status、logs、report、summarize（协作以上）、cheatsheet。\n菜单里的“status / report”会把你所在群的任务状态发到那个群里。mute 只有任务主人能用。');
       return;
     }
     if (key !== 'status' && key !== 'report') {
-      await dm('只有主人可以用', '静音 / 取消静音只有任务主人能用。');
+      await dm('只有主人可以用', 'mute / unmute 只有任务主人能用。');
       return;
     }
     const tasks = this.memberTasks(evt.operatorOpenId);
     if (tasks.length === 0) {
-      await dm('没有可看的任务', '你还不在任何绑定了任务的群里（或还没在群里说过话）。在群里 @机器人 发“状态”也可以。');
+      await dm('没有可看的任务', '你还不在任何绑定了任务的群里（或还没在群里说过话）。在群里 @机器人 发“status”也可以。');
       return;
     }
     for (const task of tasks.slice(0, 5)) {
@@ -1427,7 +1427,7 @@ function tokenRef(card: Card): string {
 const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };
 
 /** 机器人菜单的 event_key → 等价的文字指令（docs/feishu.md）。 */
-export const MENU_TEXT: Record<string, string> = { status: '状态', report: '日报', mute2h: '静音 2小时', unmute: '取消静音', help: '帮助' };
+export const MENU_TEXT: Record<string, string> = { status: 'status', report: 'report', mute2h: 'mute 2h', unmute: 'unmute', help: 'help' };
 
 /** 子 agent 状态板的卡片：运行中的在前，每个一行（状态、描述、类型、用时、工具调用次数、token；失败的附原因）。 */
 export function subagentCard(task: string, items: readonly SubagentItem[], now: number): Card {

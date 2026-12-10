@@ -733,7 +733,7 @@ test('btw from Feishu: a side question goes to a read-only Explore subagent that
   await h4.emit('session_shutdown', {}, fc4.ctx);
 });
 
-test('model from Feishu: 模型 <part> switches the session model (unique match), 思考 sets the thinking level; ambiguous or unknown names change nothing', async () => {
+test('model from Feishu: model <part> switches the session model (unique match), effort sets the thinking level; ambiguous or unknown names change nothing', async () => {
   const h5 = makeApi();
   const setModels: string[] = [];
   let thinking = 'medium';
@@ -763,7 +763,7 @@ test('model from Feishu: 模型 <part> switches the session model (unique match)
   assert.deepEqual(setModels, [], 'ambiguous: gpt-6-astra and gpt-6-astra-mini');
   await ask('nope');
   assert.deepEqual(setModels, []);
-  await ask('gpt-6-astra 思考 high');
+  await ask('gpt-6-astra effort high');
   assert.deepEqual(setModels, ['openai/gpt-6-astra'], 'an exact id wins over partial matches');
   assert.equal(thinking, 'high');
   assert.equal(h5.sent.filter((x) => x.message.customType === 'ao-events').length, 0, 'never shown to the model');

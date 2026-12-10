@@ -1,5 +1,5 @@
 // 群成员的每日额度（docs/feishu.md §6.6）：按任务、成员、天统计后台 agent 的用量（请求数、工具调用数、token 与花费），
-// 超过额度时当天不再受理他的请求（群里回复说明）。默认额度来自 hub.members.quota，主人可以用“@机器人 额度 @某人 …”单独设置。
+// 超过额度时当天不再受理他的请求（群里回复说明）。默认额度来自 hub.members.quota，主人可以用“@机器人 quota @某人 …”单独设置。
 // token 来自宿主报告的模型用量（这个成员对话本轮前后 pi.usage 的差，含缓存读写）；旧宿主不报告时只统计请求与工具调用。
 // 表在 hub 数据库中（CREATE IF NOT EXISTS）。memberUsage() 给群日报等读取用量。
 
@@ -156,22 +156,26 @@ export function fmtTokens(n: number): string {
 }
 
 /**
- * “额度 @某人 …”的参数：`30次` → 请求数；`200万`、`2000000`、`2m`、`500k` → token；`不限` → 两项都不限；`默认` → 删除单独设置。
+ * “quota @某人 …”的参数：`30req` → 请求数；`2m`、`500k`、`2000000` → token；`unlimited` → 两项都不限；`default` → 删除单独设置。
  * 没有可识别的值时返回 undefined。
  */
 export function parseQuotaArg(text: string): { tokensPerDay?: number | null; requestsPerDay?: number | null } | 'reset' | undefined {
-  const t = text.replace(/^额度/, '').trim();
-  if (/默认|恢复|重置/.test(t)) return 'reset';
-  if (/不限|无限|unlimited/i.test(t)) return { tokensPerDay: 0, requestsPerDay: 0 };
+  const t = text.replace(/^quota\b/i, '').trim();
+  const words = t.split(/\s+/).filter((w) => w !== '');
+  if (words.some((w) => /^default$/i.test(w))) return 'reset';
+  if (words.some((w) => /^unlimited$/i.test(w))) return { tokensPerDay: 0, requestsPerDay: 0 };
   const out: { tokensPerDay?: number; requestsPerDay?: number } = {};
-  const req = /(\d+)\s*(次|个请求|requests?)/i.exec(t);
-  if (req !== null) out.requestsPerDay = Number(req[1]);
-  const rest = req === null ? t : t.replace(req[0], ' ');
-  const tok = /(\d+(?:\.\d+)?)\s*(亿|万|[km])?\s*(token)?/i.exec(rest);
-  if (tok !== null) {
-    const unit = (tok[2] ?? '').toLowerCase();
-    const mul = unit === '亿' ? 1e8 : unit === '万' ? 1e4 : unit === 'm' ? 1e6 : unit === 'k' ? 1e3 : 1;
-    out.tokensPerDay = Math.round(Number(tok[1]) * mul);
+  for (const w of words) {
+    const req = /^(\d+)req$/i.exec(w);
+    if (req !== null) {
+      out.requestsPerDay = Number(req[1]);
+      continue;
+    }
+    const tok = /^(\d+(?:\.\d+)?)([km])?$/i.exec(w);
+    if (tok !== null) {
+      const unit = (tok[2] ?? '').toLowerCase();
+      out.tokensPerDay = Math.round(Number(tok[1]) * (unit === 'm' ? 1e6 : unit === 'k' ? 1e3 : 1));
+    }
   }
   return out.requestsPerDay === undefined && out.tokensPerDay === undefined ? undefined : out;
 }
