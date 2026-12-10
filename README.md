@@ -158,7 +158,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 
 ### 4.5 飞书
 
-失败、审批、早报发到飞书；在飞书里能点按钮处理运维审批、发 `状态` 查进度、在任务话题里留言。配置步骤和话题模式的用法见 **[docs/feishu.md](docs/feishu.md)**。
+失败、审批、早报发到飞书；在飞书里能点按钮处理运维审批、发 `status` 查进度、在任务话题里留言。配置步骤和话题模式的用法见 **[docs/feishu.md](docs/feishu.md)**。
 
 ### 4.5.1 agent 的提问也能在飞书上回答
 

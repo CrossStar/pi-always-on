@@ -2579,6 +2579,7 @@ export class HubService implements WorkspaceHub {
           'approve / deny [编号 | resume | restart]：用文字处理运维类审批（也可以直接点卡片按钮；研究类只能在 pi 里处理）',
           'model [名字] [effort 级别] / effort 级别 / reload [all]：查看或切换驱动任务的 pi 的模型、思考级别，重新加载 pi',
           'btw <问题>：旁问驱动任务的 pi（不打断它手上的事）',
+          '项目群（主人）：bind / unbind、grant / revoke、members、digest、board、assign / done、review、automerge、scope、quota、net、data、perms、audit',
           '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
           'cheatsheet：所有命令的速查表（PDF）',
         ].join('\n'),

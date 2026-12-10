@@ -23,61 +23,61 @@
 \begin{document}
 \begin{center}
 {\Large\bfseries pi-always-on 命令速查}\quad{\small\color{mute}飞书机器人 · pi 里的 /ao · 命令行 · 配置}\\[-1mm]
-{\scriptsize\color{mute}飞书：群里要 @机器人（单聊、你自己的话题群里你发的不用 @）；“主人”= 你本人，“成员”按授权分档：查看 < 协作 < 问答 < 开发 < 完全。大多数命令都能加有效期，如“3天”“12小时”。}
+{\scriptsize\color{mute}飞书：群里要 @机器人（单聊、你自己的话题群里你发的不用 @）；命令只认英文（大小写都行），中文写法当普通消息；“主人”= 你本人，“成员”按授权分档：viewer < collaborator < qa < dev < full。有效期写 3d、12h、30m。}
 \end{center}
 \vspace{-1mm}
 \begin{multicols}{3}
 
 \grp{飞书 · 随时可用（主人）}
-\row{帮助}{能做什么}
-\row{状态 / 进度}{作业、待审批；在任务话题里只看这个任务}
-\row{批准 / 拒绝 [N | 续跑 | 重跑]}{文字审批：一条直接处理，多条先列出（研究类只能在 pi 里批）}
-\row{日报 / 早报}{马上要一份日报}
-\row{静音 2小时 / 取消静音}{暂停远程推送（错误、审批照发）}
-\row{btw <问题>}{旁问：只读子 agent 带着主会话上下文回答，不打断、不进主会话（也可写 /btw、side、顺便问）}
-\row{reload [全部]}{让驱动任务的 pi（或所有在线 pi）重新加载扩展，忙时等这一轮做完}
-\row{模型 [名字] [effort 级别]}{查看 / 切换驱动任务的 pi 的模型（名字写一部分）}
-\row{effort high}{只改思考级别：off / minimal / low / medium / high / xhigh / max（也写 思考、thinking）}
-\row{刷新名字}{马上重新拉成员名字（平时每 30 分钟）}
-\row{备注 @某人 新名字}{机器人用的名字；取消备注 @某人 恢复}
-\row{命令表}{发这份 PDF（也写 cheatsheet、速查）}
+\row{help}{能做什么}
+\row{status}{作业、待审批；在任务话题里只看这个任务}
+\row{approve / deny [N | resume | restart]}{文字审批：一条直接处理，多条先列出（研究类只能在 pi 里批）}
+\row{report}{马上要一份日报}
+\row{mute 2h / mute 30m / unmute}{暂停远程推送（错误、审批照发）}
+\row{btw <问题>}{旁问：只读子 agent 带着主会话上下文回答，不打断、不进主会话}
+\row{reload [all]}{让驱动任务的 pi（或所有在线 pi）重新加载扩展，忙时等这一轮做完}
+\row{model [名字] [effort 级别]}{查看 / 切换驱动任务的 pi 的模型（名字写一部分）}
+\row{effort high}{只改思考级别：off / minimal / low / medium / high / xhigh / max}
+\row{names}{马上重新拉成员名字（平时每 30 分钟）}
+\row{alias @某人 新名字}{机器人用的名字；unalias @某人 恢复}
+\row{cheatsheet}{发这份 PDF}
 \note{其他话交给驱动这个任务的 pi，回答发回原处（忙时子 agent 并行处理）；引用回复会带上那张卡；图片、文件、语音也能发。}
 
 \grp{飞书 · 项目群管理（主人）}
-\row{绑定 <任务> / 解绑}{把任务的通知发到这个群}
-\row{授权 @某人 协作 | 问答 | 开发 | 完全 [N天]}{给成员权限；@所有人 设默认}
-\row{取消授权 @某人}{恢复为查看}
-\row{成员}{成员、权限、工作树和分支}
-\row{成员动态}{按人汇总：请求、提交、待处理}
-\row{成员面板}{重新发置顶的“成员 agent 状态”卡}
-\row{日报 开 / 关}{这个群每天早上的群日报}
-\row{记下来 / 总结}{把讨论整理成结论、待办、分歧，记进任务}
-\row{审阅 @某人}{给你发他改动的审阅卡（合并 / 退回）}
-\row{分工 @某人 <内容>}{记一条待办；分工 列出；完成 N 标记}
+\row{bind <任务> / unbind}{把任务的通知发到这个群}
+\row{grant @某人 collaborator | qa | dev | full [7d]}{给成员权限；@所有人 设默认}
+\row{revoke @某人}{恢复为查看}
+\row{members}{成员、权限、工作树和分支}
+\row{digest}{按人汇总：请求、提交、待处理}
+\row{board}{重新发置顶的“成员 agent 状态”卡}
+\row{daily on / off}{这个群每天早上的群日报}
+\row{summarize}{把讨论整理成结论、待办、分歧，记进任务}
+\row{review @某人}{给你发他改动的审阅卡（合并 / 退回）}
+\row{assign @某人 <内容>}{记一条待办；assign 列出；done N 标记}
 
 \grp{飞书 · 按人授权与管控（主人）}
-\row{自动合并 [@某人] 关 | 审阅 | 文档 | 全部 | pi}{成员改动怎么进主线；带 @某人 只设他，默认 恢复用任务的}
-\row{网络 @某人 github.com … [3天]}{沙盒额外放行的网站（含子域名）；全部 = 任意（仍走代理、记审计）；关}
-\row{数据 @某人 /data/x … [7天]}{只读挂进他沙盒的本机目录；关}
-\row{范围 @某人 design/ docs/}{只能改这些路径；全部 = 取消}
-\row{额度 [@某人 30次 | 200万 | 不限 | 默认]}{每日用量（不带 @ 看所有人）}
-\row{权限 [@某人]}{一览范围、额度、网络、数据、自动合并}
-\row{审计 @某人}{他的 agent 做过的操作，私发给你}
-\note{自动合并 pi：交给驱动任务的 pi 合并并直接修好问题，不打回。}
+\row{automerge [@某人] off | review | docs | all | pi}{成员改动怎么进主线；带 @某人 只设他，default 恢复用任务的}
+\row{net @某人 github.com … [3d]}{沙盒额外放行的网站（含子域名）；all = 任意（仍走代理、记审计）；off}
+\row{data @某人 /data/x … [7d]}{只读挂进他沙盒的本机目录；off}
+\row{scope @某人 design/ docs/}{只能改这些路径；all = 取消}
+\row{quota [@某人 30req | 2m | unlimited | default]}{每日用量（不带 @ 看所有人）；token 写 500k、2m}
+\row{perms [@某人]}{一览范围、额度、网络、数据、自动合并}
+\row{audit @某人}{他的 agent 做过的操作，私发给你}
+\note{automerge pi：交给驱动任务的 pi 合并并直接修好问题，不打回。grant @某人 dev scope docs/ 授权时一起设范围。}
 
 \grp{飞书 · 成员能用的}
-\row{状态 / 日志 / 日报 / 帮助}{查看（所有成员）}
-\row{记下来}{协作及以上}
+\row{status / logs / report / help}{查看（所有成员）}
+\row{summarize}{协作及以上}
 \row{直接说要做的事}{问答：只读 agent 回答；开发：在自己的 worktree 里改、沙盒里跑命令，提交到 member/<名字>}
-\row{提交审阅}{开发：把改动交给主人审阅}
-\row{完成 N}{标记自己的分工已完成}
+\row{submit}{开发：把改动交给主人审阅}
+\row{done N}{标记自己的分工已完成}
 \note{置顶的“成员 agent 状态”卡显示谁在处理、第几步；请求有实时进度卡，做完变成回答。}
 
 \grp{飞书 · 卡片按钮与菜单}
 \row{审批卡【批准】【拒绝】}{运维类；研究类只能在 pi 里批}
 \row{提问卡（选项 / 表单）}{回答 pi 的 ask\_user\_question}
 \row{审阅卡【合并】【退回】}{只有主人能按；退回意见交给成员 agent}
-\row{交接卡【状态】【日报】【静音】}{/ao feishu 发出，只看这个任务}
+\row{交接卡【状态】【日报】【静音】}{/ao feishu 发出，只看这个任务（= status / report / mute 2h）}
 \row{单聊菜单}{event\_key：status、report、mute2h、unmute、help}
 
 \grp{pi 里 · /ao}
@@ -117,7 +117,7 @@
 \row{agent doctor [--probe]}{检查后台 agent 环境}
 \row{devices pair | list | revoke}{配对手机 / 执行节点}
 \row{gateway}{本机网关地址}
-\note{更新插件：pi update git:github.com/CrossStar/pi-always-on → ao stop / start → 飞书发 reload 全部。}
+\note{更新插件：pi update git:github.com/CrossStar/pi-always-on → ao stop / start → 飞书发 reload all。}
 
 \grp{配置 · \textasciitilde/.pi/always-on/config.json（hub.…）}
 \row{autoApprove}{stop.own、retry.infra、resume.checkpoint、submit.smoke / check / analysis / prep、docs.redo、docs.resume}
