@@ -124,6 +124,11 @@ interface SessionState {
   observer: boolean;
   /** 图形客户端（gateway.md §4.1）：观察者，不消费事件队列，但它在场时同一用户算在场。 */
   ui: boolean;
+  /**
+   * 助手会话（例如 pi 派出去的子 agent，session.hello 带 parentSession）：挂在主会话的任务下——作业、分享、通知都算这个任务的；
+   * 但不是主驾驶，不领任务的事件队列，在场状态也不影响任务。
+   */
+  helper?: boolean;
 }
 
 export type Scope = 'task' | 'session' | 'project' | 'all';
@@ -989,7 +994,7 @@ export class HubService implements WorkspaceHub {
   #consumersFor(sessionId: string): string[] {
     const st = this.#sessions.get(sessionId);
     const out = [`session:${sessionId}`];
-    if (st?.task !== undefined && !st.observer) out.push(`task:${st.task}`);
+    if (st?.task !== undefined && !st.observer && st.helper !== true) out.push(`task:${st.task}`);
     return out;
   }
 
@@ -2766,20 +2771,6 @@ export class HubService implements WorkspaceHub {
 
   readonly #subagentsPushedAt = new Map<string, number>();
 
-  /**
-   * ao_share 的归属：会话绑定了任务就是那个任务；没绑定时，如果会话的工作目录是（或在）某个进行中任务的项目目录里，并且只有一个这样的任务，
-   * 归到它——pi 派出去的子 agent 是独立会话、不绑定任务，它们分享的文件应该发到父任务的话题或项目群，而不是你的单聊。
-   */
-  #shareOwner(sessionId: string): string {
-    const owner = this.ownerFor(sessionId);
-    if (isTaskId(owner)) return owner;
-    const cwd = this.#sessions.get(sessionId)?.cwd;
-    if (cwd === undefined || cwd === '') return owner;
-    const inside = (dir: string | undefined): boolean => dir !== undefined && dir !== '' && (cwd === dir || cwd.startsWith(`${dir.replace(/\/+$/, '')}/`));
-    const hits = this.store.tasks('active').filter((t) => inside(t.project));
-    return hits.length === 1 ? hits[0]!.id : owner;
-  }
-
   /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
   #audience(task: string | undefined): { audience?: string } {
     if (task === undefined) return {};
@@ -3473,8 +3464,7 @@ export class HubService implements WorkspaceHub {
       if (name.length === 0 || data.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'name and data are required');
       const size = Math.floor((data.length * 3) / 4);
       if (size > SHARE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `file is about ${size} bytes; at most ${SHARE_MAX} can be shared`);
-      // 没绑定任务的会话（例如 pi 派出去的子 agent）在某个任务的项目目录里：分享归到那个任务（发到它的话题或项目群），只有一个任务对得上时
-      const owner = this.#shareOwner(id);
+      const owner = this.ownerFor(id);
       if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel (Feishu) is configured; nothing to share to');
       const asDoc = q.as === 'doc';
       // as=doc 时 Markdown 引用的本地图片（扩展已按路径规则筛过）：最多 SHARE_IMAGES_MAX 张、合计不超过 SHARE_MAX
@@ -3745,7 +3735,7 @@ export class HubService implements WorkspaceHub {
           const left = this.#sessions.get(sessionId);
           this.#sessions.delete(sessionId);
           this.#offlineSince.set(sessionId, Date.now());
-          if (left !== undefined && !left.observer) this.#notePresence(left.task, '会话断开');
+          if (left !== undefined && !left.observer && left.helper !== true) this.#notePresence(left.task, '会话断开');
         }
       });
       this.store.reassign(`digest:${sessionId}`, `session:${sessionId}`);
@@ -3753,6 +3743,16 @@ export class HubService implements WorkspaceHub {
       const { lastDigestSeq } = this.store.touchSession(sessionId, u, { name: state.name, cwd, host });
       const digest = this.digest(sessionId, lastDigestSeq);
       this.store.setDigestSeq(sessionId, this.store.latestSeq());
+      // 助手会话（子 agent）：挂到主会话的任务下，不抢主驾驶、不领任务的事件队列
+      const parentId = typeof (p as { parentSession?: unknown }).parentSession === 'string' ? String((p as { parentSession: string }).parentSession) : undefined;
+      const parentTask = parentId === undefined ? undefined : this.#sessions.get(parentId)?.task;
+      if (parentId !== undefined && parentTask !== undefined && this.store.task(parentTask)?.status === 'active') {
+        const st = this.#sessions.get(sessionId)!;
+        st.task = parentTask;
+        st.helper = true;
+        st.observer = false;
+        return { digest, pending: this.store.pendingCount(`session:${sessionId}`), task: { ...this.#taskView(this.store.task(parentTask)!), helper: true }, candidates: [], warnings };
+      }
       // 恢复上次的任务绑定（resume 同一会话）
       let task: Record<string, unknown> | undefined;
       const boundId = info?.task;
@@ -3781,7 +3781,7 @@ export class HubService implements WorkspaceHub {
         state.presence = presence;
         state.manualAway = presence === 'away';
       }
-      if (!state.observer) this.#notePresence(state.task);
+      if (!state.observer && state.helper !== true) this.#notePresence(state.task);
       return { presence: state.presence };
     });
     h.set('events.claim', (p, { peer }) => {

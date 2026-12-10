@@ -507,7 +507,7 @@ test('English-only commands: old Chinese spellings (状态, 批准, 静音 2小�
   }
 });
 
-test('ao_share from an unbound session (e.g. a subagent) inside a task project goes to that task, not the private chat; ambiguous or outside stays private', async () => {
+test('a helper session (subagent, hello with parentSession) belongs to the parent task: its shares go to the task; it does not take over driving or the task queue', async () => {
   const cards: Card[] = [];
   const channel: Channel = { name: 'feishu', remote: true, send: async (c) => (cards.push(c), undefined) };
   const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-subshare-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null } });
@@ -519,14 +519,24 @@ test('ao_share from an unbound session (e.g. a subagent) inside a task project g
   try {
     await h.get('session.hello')!({ sessionId: 'main', user: 'u', presence: 'present', cwd: '/w/proj' }, { peer: main });
     const t = (await h.get('tasks.create')!({ title: '项目', project: '/w/proj' }, { peer: main })) as { id: string };
-    await h.get('session.hello')!({ sessionId: 'sub', user: 'u', presence: 'present', cwd: '/w/proj/design' }, { peer: sub });
-    await h.get('session.hello')!({ sessionId: 'stray', user: 'u', presence: 'present', cwd: '/elsewhere' }, { peer: stray });
+    const r = (await h.get('session.hello')!({ sessionId: 'sub', user: 'u', presence: 'present', cwd: '/w/proj', parentSession: 'main' }, { peer: sub })) as { task?: { id: string; helper?: boolean } };
+    assert.equal(r.task?.id, t.id);
+    assert.equal(r.task?.helper, true);
+    await h.get('session.hello')!({ sessionId: 'stray', user: 'u', presence: 'present', cwd: '/w/proj' }, { peer: stray });
+    assert.equal(hub.ownerFor('sub'), t.id, "the subagent's jobs and shares belong to the task");
+    assert.equal(hub.ownerFor('stray'), 'stray', 'an unrelated session in the same folder is not bound');
+    assert.equal(hub.store.task(t.id)?.driver, 'main', 'the main session stays the driver');
     const data = Buffer.from('png').toString('base64');
     await h.get('session.share')!({ name: 'flow.png', data }, { peer: sub });
     await h.get('session.share')!({ name: 'other.png', data }, { peer: stray });
     await hub.tick(Date.now());
     assert.equal(cards.find((c) => c.title.includes('flow.png'))?.taskKey, t.id, "the subagent's file goes to the task's place");
-    assert.equal(cards.find((c) => c.title.includes('other.png'))?.taskKey, undefined, 'outside any project: private');
+    assert.equal(cards.find((c) => c.title.includes('other.png'))?.taskKey, undefined, 'unbound session: private');
+    // 任务的事件只给主会话领
+    hub.emit({ type: 'kernel.user.message', severity: 'info', subject: {}, owner: t.id, user: 'u', dedupeKey: 'x1', payload: { text: 'hi', via: 'feishu' } } as never);
+    const n = (r: unknown): number => JSON.stringify(r).split('"kernel.user.message"').length - 1;
+    assert.equal(n(await h.get('events.claim')!({}, { peer: sub })), 0);
+    assert.equal(n(await h.get('events.claim')!({}, { peer: main })), 1);
   } finally {
     await hub.close();
   }

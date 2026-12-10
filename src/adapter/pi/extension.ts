@@ -30,6 +30,17 @@ const MAX_IMAGES_PER_BATCH = 4;
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const VISION_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 
+/**
+ * 进程里的会话登记表：会话文件 → 会话 ID。pi-subagents 的子 agent 和主 pi 跑在同一个进程里，
+ * 子会话文件头部的 parentSession 是主会话文件的路径，据此找到主会话的 ID。
+ */
+function sessionFiles(): Map<string, string> {
+  const g = globalThis as Record<symbol, Map<string, string> | undefined>;
+  const key = Symbol.for('pi-always-on:session-files');
+  g[key] ??= new Map();
+  return g[key]!;
+}
+
 /** 会话里最近一条 agent 回答的第一句（交接卡的“最近在做”）。 */
 function lastAssistantLine(ctx: ExtensionContext): string | undefined {
   const entries = ctx.sessionManager.getEntries() as { type?: string; message?: { role?: string; content?: unknown } }[];
@@ -127,6 +138,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let pumpTimer: NodeJS.Timeout | undefined;
   let statusTimer: NodeJS.Timeout | undefined;
   let pumping = false;
+  /** 这个扩展实例跑在助手会话（子 agent）里。 */
+  let isHelper = false;
+  let myFile: string | undefined;
   const awaitingReceipt = new Map<string, { ids: string[]; sentAt: number }>();
 
   const user = (): string => {
@@ -424,7 +438,16 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     c.on('question-answer', (p: { toolCallId: string; requestId: string; answers: unknown[] }) => {
       (pi as { events?: { emit(channel: string, d: unknown): void } }).events?.emit(ASK_USER_ANSWER_EVENT, { toolCallId: p.toolCallId, requestId: p.requestId, answers: p.answers });
     });
-    void c.connect({ sessionId: ctx.sessionManager.getSessionId(), user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname() });
+    // 子 agent（会话文件头部有 parentSession，且父会话就在这个进程里）：连 hub 时带上主会话的 ID，
+    // hub 把它挂到主会话的任务下（作业、分享、通知都算这个任务的；不抢主驾驶，不领任务的事件）
+    const mine = ctx.sessionManager.getSessionId();
+    const sm = ctx.sessionManager as { getSessionFile?: () => string | undefined; getHeader?: () => { parentSession?: string } | null | undefined };
+    myFile = sm.getSessionFile?.();
+    const parentFile = sm.getHeader?.()?.parentSession;
+    const parentSession = parentFile === undefined ? undefined : sessionFiles().get(parentFile);
+    if (myFile !== undefined) sessionFiles().set(myFile, mine);
+    isHelper = parentSession !== undefined && parentSession !== mine;
+    void c.connect({ sessionId: mine, user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname(), ...(isHelper ? { parentSession } : {}) });
     pumpTimer = setInterval(() => void pump(), 5_000);
     pumpTimer.unref();
     statusTimer = setInterval(() => void refreshStatus(), 10_000);
@@ -452,6 +475,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   });
 
   pi.on('session_shutdown', async () => {
+    if (myFile !== undefined) sessionFiles().delete(myFile);
+    myFile = undefined;
     if (pumpTimer !== undefined) clearInterval(pumpTimer);
     if (statusTimer !== undefined) clearInterval(statusTimer);
     pumpTimer = undefined;
@@ -491,7 +516,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const aborted = (event as { aborted?: boolean }).aborted === true;
       const text = aborted ? '这一轮在 pi 里被中断了。' : lastAssistantText || '（agent 没有给出文字回复）';
       void client.call('session.reply', { text, aborted, messages: pending.messages }).catch(() => undefined);
-    } else if (!turnFromTerminal && lastAssistantText !== '' && feishuMode() && client?.state === 'connected' && (event as { aborted?: boolean }).aborted !== true) {
+    } else if (!isHelper && !turnFromTerminal && lastAssistantText !== '' && feishuMode() && client?.state === 'connected' && (event as { aborted?: boolean }).aborted !== true) {
       // 事件（作业结束、子 agent 完成等）叫醒的这一轮：你在用飞书时，把补充也发回飞书
       void client.call('session.reply', { text: `**后续进展**\n\n${lastAssistantText}` }).catch(() => undefined);
     }

@@ -103,6 +103,7 @@ function makeApi(): FakeApi {
 
 interface FakeCtx {
   ctx: ExtensionContext;
+  parentFile?: string | undefined;
   notes: { msg: string; level: string | undefined }[];
   statuses: string[];
   entries: unknown[];
@@ -116,15 +117,15 @@ interface FakeCtx {
 
 const plainTheme = { fg: (_c: string, t: string): string => t, bold: (t: string): string => t };
 
-function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => Promise<unknown>): FakeCtx {
-  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false, selects: [], pick: [] };
+function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => Promise<unknown>, parentFile?: string): FakeCtx {
+  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false, selects: [], pick: [], parentFile };
   const ctx = {
     cwd,
     mode: 'tui',
     hasUI: true,
     isIdle: () => state.idle,
     hasPendingMessages: () => state.pendingMessages,
-    sessionManager: { getSessionId: () => sessionId, getEntries: () => state.entries },
+    sessionManager: { getSessionId: () => sessionId, getEntries: () => state.entries, getSessionFile: () => `/sessions/${sessionId}.jsonl`, getHeader: () => (state.parentFile === undefined ? { id: sessionId } : { id: sessionId, parentSession: state.parentFile }) },
     ui: {
       notify: (msg: string, level?: string) => state.notes.push({ msg, level }),
       setStatus: (_key: string, text: string | undefined) => {
@@ -815,6 +816,32 @@ test('follow-ups in Feishu mode: after a Feishu-triggered turn, a turn woken by 
   assert.equal(replies().some((b) => b.includes('第二个也停了')), false);
   hub.notify = orig;
   await h6.emit('session_shutdown', {}, fc6.ctx);
+});
+
+test('a subagent session (session header parentSession = a live session in this process) is attached to the parent task as a helper; unrelated sessions are not', async () => {
+  const online = (id: string) => waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === id)?.online === true || undefined, 10_000, `${id} online`);
+  const hm = makeApi();
+  piAlwaysOn(hm.api);
+  const fm = makeCtx(cwd, 'harness-parent');
+  await hm.emit('session_start', {}, fm.ctx);
+  await online('harness-parent');
+  await hm.commands.get('ao')!.handler('task new 子agent归属', fm.ctx);
+  const task = (daemon.hub!.store.tasks('active') as { id: string; title: string }[]).find((t) => t.title === '子agent归属')!;
+  assert.ok(task);
+  const hs = makeApi();
+  piAlwaysOn(hs.api);
+  const fs = makeCtx(cwd, 'harness-sub', undefined, '/sessions/harness-parent.jsonl');
+  await hs.emit('session_start', {}, fs.ctx);
+  await online('harness-sub');
+  const ho = makeApi();
+  piAlwaysOn(ho.api);
+  const fo = makeCtx(cwd, 'harness-other');
+  await ho.emit('session_start', {}, fo.ctx);
+  await online('harness-other');
+  assert.equal(daemon.hub!.ownerFor('harness-sub'), task.id, "the subagent's jobs and shares belong to the parent task");
+  assert.equal(daemon.hub!.ownerFor('harness-other'), 'harness-other');
+  assert.equal(daemon.hub!.store.task(task.id)?.driver, 'harness-parent', 'the parent stays the driver');
+  for (const [h, f] of [[hs, fs], [ho, fo], [hm, fm]] as const) await h.emit('session_shutdown', {}, f.ctx);
 });
 
 test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {

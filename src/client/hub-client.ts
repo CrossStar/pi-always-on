@@ -18,6 +18,8 @@ export interface HelloParams {
   presence: 'present' | 'away';
   cwd: string;
   name?: string | undefined;
+  /** 助手会话（pi 派出去的子 agent）：主会话的 ID，hub 把它挂在主会话的任务下。 */
+  parentSession?: string | undefined;
   host?: string;
 }
 
