@@ -2870,6 +2870,10 @@ export class HubService implements WorkspaceHub {
     }
     // digest、submit、assign 等（member-collab.ts）
     if (await this.memberCollab.onGroupMessage({ task, user, owner: false, ...(context.role === undefined ? {} : { role: context.role }), name, text: t, mentions: context.mentions ?? [] })) return;
+    // 转告主人（问答、开发、只读成员的消息）：连同上一次 @ 之后的群聊讨论一起，否则主人的 pi 只看到孤零零一句“上面对话……”
+    const forward = (): void => {
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true, ...(context.history === undefined || context.history.length === 0 ? {} : { discussion: context.history }) }, owner: task, user });
+    };
     // 管理这个群（绑定、授权……）只属于主人
     if (/^(bind|unbind|grant|revoke|members)(\s|$)/i.test(t)) {
       reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
@@ -2886,7 +2890,7 @@ export class HubService implements WorkspaceHub {
     }
     // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
     if (context.role === 'qa' && this.agent !== undefined) {
-      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      forward();
       // 问答 agent 的模型看不了图片：只发了图片时直接说明
       const own = (inbound.media ?? []).filter((m) => m.fromDiscussion !== true);
       if (MEDIA_ONLY.test(t) && own.length > 0 && own.every((m) => m.kind === 'image')) {
@@ -2916,7 +2920,7 @@ export class HubService implements WorkspaceHub {
     }
     // 开发：在他自己的 git 工作树里改文件、在沙箱里运行命令（只在主人电脑上的任务）；同时转告主人，不叫醒
     if (context.role === 'dev' && this.agent !== undefined) {
-      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+      forward();
       const gate = this.memberControls.admit(task, user, name, 'dev', t);
       if (!gate.ok) {
         reply(gate.title, gate.message, 'answer', answers);
@@ -2953,7 +2957,7 @@ export class HubService implements WorkspaceHub {
       }
       return;
     }
-    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true }, owner: task, user });
+    forward();
     reply('已转告', '已经转告任务的主人；我不会按群成员的话去执行操作。', 'status');
   }
 

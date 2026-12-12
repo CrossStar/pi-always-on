@@ -426,6 +426,14 @@ test('group discussion: un-mentioned messages are only recorded; an @ carries th
     await say(ME, '再加个 warmup', ['ou_bot']);
     const ev2 = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
     assert.deepEqual((ev2.payload['discussion'] as { text: string }[]).map((d) => d.text), ['改完记得跑个 smoke']);
+    // 群成员 @ 机器人（转告主人）：转告的事件同样带上讨论，主人的 pi 才知道“上面对话”是什么
+    await say('ou_bob', '技术路线是本地 agent 加可视化知识库');
+    await say('ou_alice', '思考一下上面对话技术路线的可行性', ['ou_bot']);
+    const ev3 = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;
+    assert.equal(ev3.payload['member'], true);
+    assert.equal(ev3.payload['text'], '思考一下上面对话技术路线的可行性');
+    assert.deepEqual((ev3.payload['discussion'] as { name: string; text: string }[]).map((d) => `${d.name}:${d.text}`), ['小李:技术路线是本地 agent 加可视化知识库']);
+    assert.match(renderEventBatch('b', [ev3]), /<discussion [^>]*>[\s\S]*小李：技术路线是本地 agent[\s\S]*<\/discussion>/);
     // 没绑定的群里别人的消息：静默忽略，不记录
     await handlers!.onMessage({ senderOpenId: 'ou_z', messageId: 'mz', chatId: 'oc_other', chatType: 'group', messageType: 'text', text: '闲聊', rootId: undefined, threadId: undefined, mentionedIds: [], senderType: 'user' });
   } finally {
