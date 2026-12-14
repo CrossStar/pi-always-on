@@ -30,7 +30,7 @@ interface Tree {
   env: Record<string, string>;
 }
 
-function openTree(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; author?: unknown }): Tree {
+async function openTree(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; author?: unknown }): Promise<Tree> {
   if (typeof p.gitDir !== 'string' || !isAbsolute(p.gitDir) || typeof p.folder !== 'string' || !isAbsolute(p.folder) || typeof p.branch !== 'string' || !p.branch.startsWith('member/')) {
     throw new SandboxError('gitDir, folder and branch (member/…) are required');
   }
@@ -46,16 +46,16 @@ function openTree(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; aut
     GIT_COMMITTER_EMAIL: 'member@pi-always-on.invalid',
     GIT_MERGE_AUTOEDIT: 'no',
   };
-  const head = git([...SAFE, 'symbolic-ref', '-q', 'HEAD'], { cwd: p.folder, env });
+  const head = await git([...SAFE, 'symbolic-ref', '-q', 'HEAD'], { cwd: p.folder, env });
   if (head.out !== `refs/heads/${p.branch}`) throw new SandboxError(`工作树不在分支 ${p.branch} 上（${head.out || '分离的 HEAD'}）`);
   return { wt, folder: p.folder, branch: p.branch, env };
 }
 
-const run = (t: Tree, args: string[]): { status: number; out: string; err: string } => git([...SAFE, ...args], { cwd: t.folder, env: t.env });
+const run = (t: Tree, args: string[]): Promise<{ status: number; out: string; err: string }> => git([...SAFE, ...args], { cwd: t.folder, env: t.env });
 
 /** 工作树里有没有没提交的改动（.sandbox-home 不算）。 */
-function dirtyFiles(t: Tree): string[] {
-  const s = run(t, ['status', '--porcelain', '--untracked-files=all', '-z']);
+async function dirtyFiles(t: Tree): Promise<string[]> {
+  const s = await run(t, ['status', '--porcelain', '--untracked-files=all', '-z']);
   return s.out
     .split('\0')
     .filter((x) => x.length > 3)
@@ -64,36 +64,36 @@ function dirtyFiles(t: Tree): string[] {
 }
 
 /** 把主线 base 合并进成员分支（见文件头）。 */
-export function syncMemberWorktree(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; base?: unknown; author?: unknown }): SyncResult {
+export async function syncMemberWorktree(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; base?: unknown; author?: unknown }): Promise<SyncResult> {
   if (typeof p.base !== 'string' || p.base.trim() === '') return { status: 'no-base', message: '没有记录主线分支' };
   const base = p.base.trim();
-  const t = openTree(p);
-  if (base.startsWith('-') || run(t, ['check-ref-format', '--branch', base]).status !== 0) throw new SandboxError(`主线分支名不对：${base}`);
+  const t = await openTree(p);
+  if (base.startsWith('-') || (await run(t, ['check-ref-format', '--branch', base])).status !== 0) throw new SandboxError(`主线分支名不对：${base}`);
   const ref = `refs/heads/${base}`;
-  const baseSha = run(t, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+  const baseSha = await run(t, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
   if (baseSha.status !== 0) return { status: 'no-base', base, message: `主线分支 ${base} 不存在了` };
-  const headSha = (): string => run(t, ['rev-parse', '--short', 'HEAD']).out;
-  if (run(t, ['merge-base', '--is-ancestor', ref, 'HEAD']).status === 0) return { status: 'up-to-date', base, sha: headSha(), behind: 0 };
-  const behind = Number(run(t, ['rev-list', '--count', `HEAD..${ref}`]).out) || 0;
-  const dirty = dirtyFiles(t);
-  if (dirty.length > 0) return { status: 'dirty', base, behind, sha: headSha(), message: `工作树里有没提交的改动（${dirty.slice(0, 5).join('、')}${dirty.length > 5 ? ' …' : ''}），这次没有合并主线` };
-  const before = run(t, ['rev-parse', 'HEAD']).out;
-  if (run(t, ['merge-base', '--is-ancestor', 'HEAD', ref]).status === 0) {
-    const ff = run(t, ['merge', '--ff-only', '-q', ref]);
-    if (ff.status === 0) return { status: 'fast-forward', base, behind, sha: headSha() };
+  const headSha = async (): Promise<string> => (await run(t, ['rev-parse', '--short', 'HEAD'])).out;
+  if ((await run(t, ['merge-base', '--is-ancestor', ref, 'HEAD'])).status === 0) return { status: 'up-to-date', base, sha: await headSha(), behind: 0 };
+  const behind = Number((await run(t, ['rev-list', '--count', `HEAD..${ref}`])).out) || 0;
+  const dirty = await dirtyFiles(t);
+  if (dirty.length > 0) return { status: 'dirty', base, behind, sha: await headSha(), message: `工作树里有没提交的改动（${dirty.slice(0, 5).join('、')}${dirty.length > 5 ? ' …' : ''}），这次没有合并主线` };
+  const before = (await run(t, ['rev-parse', 'HEAD'])).out;
+  if ((await run(t, ['merge-base', '--is-ancestor', 'HEAD', ref])).status === 0) {
+    const ff = await run(t, ['merge', '--ff-only', '-q', ref]);
+    if (ff.status === 0) return { status: 'fast-forward', base, behind, sha: await headSha() };
     // 快进失败（例如未跟踪的文件挡路）：还原后按冲突处理
-    run(t, ['reset', '-q', '--hard', before]);
-    return { status: 'conflict', base, behind, sha: headSha(), conflicts: [], message: (ff.err || ff.out).slice(0, 300) };
+    await run(t, ['reset', '-q', '--hard', before]);
+    return { status: 'conflict', base, behind, sha: await headSha(), conflicts: [], message: (ff.err || ff.out).slice(0, 300) };
   }
-  const m = run(t, ['merge', '--no-ff', '--no-edit', '-q', '-m', `合并主线 ${base} 到 ${t.branch}`, ref]);
-  if (m.status === 0) return { status: 'merged', base, behind, sha: headSha() };
-  const conflicts = run(t, ['diff', '--name-only', '--diff-filter=U', '-z'])
-    .out.split('\0')
+  const m = await run(t, ['merge', '--no-ff', '--no-edit', '-q', '-m', `合并主线 ${base} 到 ${t.branch}`, ref]);
+  if (m.status === 0) return { status: 'merged', base, behind, sha: await headSha() };
+  const conflicts = (await run(t, ['diff', '--name-only', '--diff-filter=U', '-z'])).out
+    .split('\0')
     .filter((x) => x.length > 0);
-  const abort = run(t, ['merge', '--abort']);
+  const abort = await run(t, ['merge', '--abort']);
   // merge 没开始（例如未跟踪的文件会被覆盖）时 --abort 失败：确认 HEAD 没变即可
-  if (abort.status !== 0 && run(t, ['rev-parse', 'HEAD']).out !== before) run(t, ['reset', '-q', '--hard', before]);
-  return { status: 'conflict', base, behind, sha: headSha(), conflicts: conflicts.slice(0, 50), message: (m.err || m.out).split('\n').slice(0, 5).join('\n').slice(0, 500) };
+  if (abort.status !== 0 && (await run(t, ['rev-parse', 'HEAD'])).out !== before) await run(t, ['reset', '-q', '--hard', before]);
+  return { status: 'conflict', base, behind, sha: await headSha(), conflicts: conflicts.slice(0, 50), message: (m.err || m.out).split('\n').slice(0, 5).join('\n').slice(0, 500) };
 }
 
 /** 范围检查（与 hub/member-scopes.ts 的 inScopes 相同的规则；exec 侧不依赖 hub 模块）。 */
@@ -105,29 +105,30 @@ function inScopes(rel: string, scopes: readonly string[]): boolean {
 }
 
 /** 范围外的改动：不提交，还原成 HEAD（新文件删除）。返回被还原的文件。 */
-export function revertOutsideScopes(t: Tree, scopes: readonly string[]): string[] {
-  const add = run(t, ['add', '-A', '--', '.']);
+export async function revertOutsideScopes(t: Tree, scopes: readonly string[]): Promise<string[]> {
+  const add = await run(t, ['add', '-A', '--', '.']);
   if (add.status !== 0) throw new SandboxError(`git add 失败：${add.err.slice(0, 300)}`);
-  const names = run(t, ['diff', '--cached', '--name-only', '--no-renames', '-z']).out.split('\0').filter((x) => x.length > 0);
+  const names = (await run(t, ['diff', '--cached', '--name-only', '--no-renames', '-z'])).out.split('\0').filter((x) => x.length > 0);
   const outside = names.filter((f) => f !== SANDBOX_HOME_DIR && !f.startsWith(`${SANDBOX_HOME_DIR}/`) && !inScopes(f, scopes));
   if (outside.length === 0) return [];
   const lit = (f: string): string => `:(literal)${f}`;
   for (let i = 0; i < outside.length; i += 200) {
     const chunk = outside.slice(i, i + 200);
-    run(t, ['reset', '-q', '--', ...chunk.map(lit)]);
-    const tracked = chunk.filter((f) => run(t, ['cat-file', '-e', `HEAD:${f}`]).status === 0);
+    await run(t, ['reset', '-q', '--', ...chunk.map(lit)]);
+    const tracked: string[] = [];
+    for (const f of chunk) if ((await run(t, ['cat-file', '-e', `HEAD:${f}`])).status === 0) tracked.push(f);
     const fresh = chunk.filter((f) => !tracked.includes(f));
-    if (tracked.length > 0) run(t, ['checkout', '-q', 'HEAD', '--', ...tracked.map(lit)]);
-    if (fresh.length > 0) run(t, ['clean', '-f', '-q', '--', ...fresh.map(lit)]);
+    if (tracked.length > 0) await run(t, ['checkout', '-q', 'HEAD', '--', ...tracked.map(lit)]);
+    if (fresh.length > 0) await run(t, ['clean', '-f', '-q', '--', ...fresh.map(lit)]);
   }
   return outside;
 }
 
 /** 提交成员的改动；scopes 给出时先还原范围外的改动（见文件头）。 */
-export function commitMemberChanges(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; message?: unknown; author?: unknown; scopes?: unknown }): { committed: boolean; sha?: string; files?: number; reverted?: string[] } {
+export async function commitMemberChanges(p: { gitDir?: unknown; folder?: unknown; branch?: unknown; message?: unknown; author?: unknown; scopes?: unknown }): Promise<{ committed: boolean; sha?: string; files?: number; reverted?: string[] }> {
   const scopes = Array.isArray(p.scopes) ? p.scopes.filter((s): s is string => typeof s === 'string' && s.length > 0 && !s.split('/').includes('..')) : [];
   let reverted: string[] = [];
-  if (scopes.length > 0) reverted = revertOutsideScopes(openTree(p), scopes);
-  const c = commitMemberWorktree(p);
+  if (scopes.length > 0) reverted = await revertOutsideScopes(await openTree(p), scopes);
+  const c = await commitMemberWorktree(p);
   return reverted.length === 0 ? c : { ...c, reverted };
 }

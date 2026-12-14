@@ -27,7 +27,7 @@ import type { MemberAsk } from '../src/kernel/hub/interfaces.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 
 type Rec = Record<string, unknown>;
-const probe = defaultSandboxProbe();
+const probe = await defaultSandboxProbe();
 const NO_SANDBOX = probe.ok ? false : `bwrap sandbox unavailable here: ${probe.reason}`;
 const HAS_GIT = (() => {
   try {
@@ -112,7 +112,7 @@ test('egress proxy: CONNECT to an allowlisted host passes; other hosts, ports an
 // (b) 沙箱 + 出口
 
 async function run(shells: AgentShells, p: Rec): Promise<{ start: Rec; text: string; exitCode?: number; egress: Rec[] }> {
-  const start = shells.start(p) as Rec;
+  const start = (await shells.start(p)) as Rec;
   if (start['ok'] !== true) return { start, text: '', egress: [] };
   let text = '';
   const egress: Rec[] = [];
@@ -185,36 +185,36 @@ function gitRepo(): { repo: string; g: (...args: string[]) => string } {
   return { repo, g };
 }
 
-test('member branch: fast-forward and clean merges from the main line; a conflict aborts and leaves the tree as it was; scoped commits revert the rest', { skip: NO_GIT }, () => {
+test('member branch: fast-forward and clean merges from the main line; a conflict aborts and leaves the tree as it was; scoped commits revert the rest', { skip: NO_GIT }, async () => {
   const { repo, g } = gitRepo();
-  const w = prepareMemberWorktree({ project: repo, slug: 'alice' });
+  const w = await prepareMemberWorktree({ project: repo, slug: 'alice' });
   assert.equal(w.base, 'main');
   const p = { gitDir: w.gitDir, folder: w.folder, branch: w.branch, base: 'main', author: 'Alice' };
-  assert.equal(syncMemberWorktree(p).status, 'up-to-date');
+  assert.equal((await syncMemberWorktree(p)).status, 'up-to-date');
   // 主线前进：快进
   writeFileSync(join(repo, 'owner1.txt'), 'x\n');
   g('add', '.');
   g('commit', '-q', '-m', 'owner 1');
-  const ff = syncMemberWorktree(p);
+  const ff = await syncMemberWorktree(p);
   assert.equal(ff.status, 'fast-forward');
   assert.equal(ff.behind, 1);
   assert.ok(existsSync(join(w.folder, 'owner1.txt')));
   // 两边都有提交：合并提交
   writeFileSync(join(w.folder, 'mine.txt'), 'm\n');
-  assert.equal(commitMemberChanges({ ...p, message: 'mine' }).committed, true);
+  assert.equal((await commitMemberChanges({ ...p, message: 'mine' })).committed, true);
   writeFileSync(join(repo, 'owner2.txt'), 'y\n');
   g('add', '.');
   g('commit', '-q', '-m', 'owner 2');
-  const merged = syncMemberWorktree(p);
+  const merged = await syncMemberWorktree(p);
   assert.equal(merged.status, 'merged');
   assert.ok(existsSync(join(w.folder, 'owner2.txt')) && existsSync(join(w.folder, 'mine.txt')));
   // 冲突：中止，工作树与 HEAD 不变
   writeFileSync(join(w.folder, 'shared.txt'), 'member\n');
-  commitMemberChanges({ ...p, message: 'member edit' });
+  await commitMemberChanges({ ...p, message: 'member edit' });
   writeFileSync(join(repo, 'shared.txt'), 'owner\n');
   g('commit', '-q', '-am', 'owner edit');
   const head = g('rev-parse', 'member/alice');
-  const c = syncMemberWorktree(p);
+  const c = await syncMemberWorktree(p);
   assert.equal(c.status, 'conflict');
   assert.deepEqual(c.conflicts, ['shared.txt']);
   assert.equal(g('rev-parse', 'member/alice'), head);
@@ -223,12 +223,12 @@ test('member branch: fast-forward and clean merges from the main line; a conflic
   assert.equal(readFileSync(join(repo, 'shared.txt'), 'utf8'), 'owner\n', "owner's tree untouched");
   // 有未提交的改动时不合并
   writeFileSync(join(w.folder, 'wip.txt'), 'w\n');
-  assert.equal(syncMemberWorktree(p).status, 'dirty');
+  assert.equal((await syncMemberWorktree(p)).status, 'dirty');
   // 范围：只提交 docs/ 里的改动；范围外的新文件删除、改动恢复
   mkdirSync(join(w.folder, 'docs'), { recursive: true });
   writeFileSync(join(w.folder, 'docs', 'a.md'), 'doc\n');
   writeFileSync(join(w.folder, 'README.md'), 'changed\n');
-  const sc = commitMemberChanges({ ...p, message: 'scoped', scopes: ['docs/'] });
+  const sc = await commitMemberChanges({ ...p, message: 'scoped', scopes: ['docs/'] });
   assert.equal(sc.committed, true);
   assert.deepEqual([...(sc.reverted ?? [])].sort(), ['README.md', 'wip.txt']);
   assert.equal(readFileSync(join(w.folder, 'README.md'), 'utf8'), '# 项目\n');

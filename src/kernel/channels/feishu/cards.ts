@@ -49,8 +49,11 @@ const TEMPLATES: Record<CardKind, FeishuTemplate> = {
 
 export function templateFor(card: Card): FeishuTemplate {
   const kind = cardKind(card);
-  // 运维审批处理后：同意为绿，拒绝/过期为灰
-  if (kind === 'ops-approval' && card.approval !== undefined && card.approval.status !== 'pending') return card.approval.status === 'approved' ? 'green' : 'grey';
+  // 审批处理后：同意为绿（执行失败为红），拒绝/过期为灰
+  if ((kind === 'ops-approval' || kind === 'research-approval') && card.approval !== undefined && card.approval.status !== 'pending') {
+    if (card.approval.outcome?.startsWith('执行失败') === true) return 'red';
+    return card.approval.status === 'approved' ? 'green' : 'grey';
+  }
   return TEMPLATES[kind];
 }
 
@@ -98,6 +101,17 @@ export function truncateBody(body: string, maxLines = MAX_BODY_LINES, maxChars =
     cut = true;
   }
   return cut ? `${text}\n…（更多见 pi）` : text;
+}
+
+/** 审批卡正文：每行“标签：内容”，标签加粗（要做什么 / 为什么要你批 / 代价 / 不批会怎样）。 */
+function approvalBody(body: string): string {
+  return truncateBody(body, 12, 2_000)
+    .split('\n')
+    .map((line) => {
+      const i = line.indexOf('：');
+      return i > 0 && i <= 8 ? `**${escapeMd(line.slice(0, i))}**：${escapeMd(line.slice(i + 1))}` : escapeMd(line);
+    })
+    .join('\n');
 }
 
 function md(content: string): Record<string, unknown> {
@@ -357,29 +371,30 @@ export function linkCard(title: string, body: string, label: string, url: string
   };
 }
 
-/** 按钮是否应出现：只有运维审批、且仍待处理、且有按钮定义；提问与成员审阅卡按各自的状态。 */
+/** 按钮是否应出现：审批（运维类与研究类）仍待处理且有按钮定义；提问与成员审阅卡按各自的状态。 */
 export function wantsButtons(card: Card): boolean {
   if (card.question !== undefined) return card.question.status === 'open' && card.question.pending !== true;
   if (card.review !== undefined) return card.review.status === 'open';
-  return cardKind(card) === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending') && (card.actions?.length ?? 0) > 0;
+  const kind = cardKind(card);
+  return (kind === 'ops-approval' || kind === 'research-approval') && (card.approval === undefined || card.approval.status === 'pending') && (card.actions?.length ?? 0) > 0;
 }
 
 export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
-  const kind = cardKind(card);
   const elements: Record<string, unknown>[] = [];
   if (opts.migrated === true) elements.push(md('**已迁移**：此卡超过更新期限，后续状态见新卡。'));
   const resolved = card.approval === undefined ? undefined : resolvedLine(card.approval);
   if (resolved !== undefined) elements.push(md(`**${escapeMd(resolved)}**`));
+  if (card.approval?.outcome !== undefined) elements.push(md(card.approval.outcome.startsWith('执行失败') ? `<font color='red'>${escapeMd(card.approval.outcome)}</font>` : escapeMd(card.approval.outcome)));
   if (card.fields !== undefined && card.fields.length > 0) elements.push(...fieldRows(card.fields));
   if (card.question !== undefined) {
     elements.push(...questionElements(card.question, opts.token));
     return finish(card, elements);
   }
-  if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
+  if (card.approval !== undefined && card.body.trim().length > 0) elements.push(md(approvalBody(card.body)));
+  else if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
   elements.push(...chartElements(card.charts));
   (opts.imageKeys ?? []).forEach((k, i) => elements.push(imageElement(k, card.images?.[i]?.name ?? '图片')));
   if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text));
-  if (kind === 'research-approval') elements.push(md('研究类决定只能在 pi 终端中批准，飞书仅作通知。'));
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));
   if (card.review !== undefined) elements.push(...reviewElements(card.review, opts.migrated === true ? undefined : opts.token));

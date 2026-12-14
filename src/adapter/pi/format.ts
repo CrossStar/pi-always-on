@@ -57,6 +57,10 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
     if (p['reason'] !== undefined) body.push(`    <reason>${esc(p['reason'], 300)}</reason>`);
     if (p['title'] !== undefined) body.push(`    <title>${esc(p['title'], 200)}</title>`);
     if (p['status'] !== undefined && e.type.startsWith('kernel.approval')) body.push(`    <status>${esc(p['status'], 100)}</status>`);
+    // 审批的白话说明（与飞书卡片上的四行相同）
+    if (e.type === 'kernel.approval.request') {
+      for (const [k, tag] of [['what', 'what'], ['why', 'why'], ['cost', 'cost'], ['ifDenied', 'if-denied']] as const) if (typeof p[k] === 'string') body.push(`    <${tag}>${esc(p[k], 300)}</${tag}>`);
+    }
     if (p['msg'] !== undefined) body.push(`    <msg>${esc(p['msg'], 300)}</msg>`);
     // 你从飞书等渠道发来的留言：正文必须进事件，agent 才读得到
     // 群里的讨论（上一次 @ 机器人之后），放在这条指令前面

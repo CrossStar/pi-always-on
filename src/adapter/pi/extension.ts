@@ -10,6 +10,7 @@ import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
 import { defaultHome } from '../../kernel/common/config.ts';
 import { docImages, shareablePath } from '../../kernel/common/shareable.ts';
+import { approvalLines, APPROVAL_FIELD_MAX, APPROVAL_TITLE_MAX } from '../../kernel/hub/approval-text.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
 import { eventDetailText, eventOneLiner, renderEventBatch, renderJobDetail, renderJobList, statusLine, statusWidget, toolProgressText, type JobSummary, type Paint } from './format.ts';
 import { openPanel } from './panel.ts';
@@ -842,11 +843,72 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   pi.registerTool({
     name: 'ao_stop',
     label: 'ao stop',
-    description: 'Stop an always-on job. Local jobs stop immediately; Slurm jobs and tasks in an allocation require the user\'s approval (the request is queued). Watches only stop monitoring.',
+    description: "Stop an always-on job. Local jobs and jobs this task (or session) submitted stop immediately; stopping a scheduler job that someone else submitted needs the owner's approval (the request is queued). Watches only stop monitoring.",
     parameters: Type.Object({ id: Type.String() }),
     async execute(_id, params) {
       const r = await need().call<{ pendingApproval?: string; state?: string }>('job.stop', { id: (params as { id: string }).id });
       return text(r.pendingApproval !== undefined ? `Stopping needs the user's approval (${r.pendingApproval}).` : `Stop requested; state ${r.state ?? 'pending'}.`);
+    },
+  });
+
+  pi.registerTool({
+    name: 'ao_request_approval',
+    label: 'ao request approval',
+    description:
+      'Ask the owner to approve one important decision; the request appears as a Feishu card with 同意/拒绝 buttons (only the owner can answer) and in /ao approvals. The answer arrives later as a kernel.approval.answer event in <ao-events>; end the turn after asking. ' +
+      `Write every field in short plain Chinese for a person, never commands, paths, flags or formulas: title (≤ ${APPROVAL_TITLE_MAX} chars), what (要做什么), why (为什么要你批), ifDenied (不批会怎样), optional cost (代价, e.g. "2 张 GPU，约 10 小时"); each ≤ ${APPROVAL_FIELD_MAX} chars. ` +
+      'Optional submit: a job like ao_run (name, command, cwd, exec?, launcher?, sbatch?, category?, brief?, env?) that the hub submits as soon as the owner approves — do not submit it yourself. research=true marks a research decision.',
+    promptSnippet: 'Ask the owner to approve an important decision (plain-language card; optional job submitted on approval)',
+    promptGuidelines: [
+      'Use ao_request_approval only for important decisions: starting a new research direction, a clearly expensive new experiment, changing the evaluation protocol, or overturning a plan that was already decided.',
+      'Do not use ao_request_approval for fixing errors and resubmitting, adjusting parameters or resources, smoke/check/analysis/prep jobs, resuming or retrying, stopping your own jobs, or anything the owner already asked for — just do those.',
+    ],
+    parameters: Type.Object({
+      title: Type.String({ description: `Short plain-Chinese title, at most ${APPROVAL_TITLE_MAX} characters` }),
+      what: Type.String({ description: '要做什么: what will be done, in plain Chinese' }),
+      why: Type.String({ description: '为什么要你批: why this needs the owner, in plain Chinese' }),
+      ifDenied: Type.String({ description: '不批会怎样: what happens if the owner says no' }),
+      cost: Type.Optional(Type.String({ description: '代价: resources, time or money, in plain words' })),
+      research: Type.Optional(Type.Boolean({ description: 'A research decision (direction, protocol, conclusions) rather than an operational one' })),
+      submit: Type.Optional(
+        Type.Object(
+          {
+            name: Type.String(),
+            command: Type.Union([Type.String(), Type.Array(Type.String())]),
+            cwd: Type.Optional(Type.String()),
+            exec: Type.Optional(Type.String()),
+            launcher: Type.Optional(Type.String()),
+            launcherArgs: Type.Optional(Type.Record(Type.String(), Type.String())),
+            category: Type.Optional(lit(['prep', 'check', 'smoke', 'formal', 'analysis', 'explore'])),
+            sbatch: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+            env: Type.Optional(Type.Record(Type.String(), Type.String())),
+            brief: Type.Optional(Type.String()),
+          },
+          { description: 'Job to submit when approved (same fields as ao_run)' },
+        ),
+      ),
+    }),
+    async execute(_id, params, _signal, _onUpdate, ctx) {
+      const p = params as {
+        title: string;
+        what: string;
+        why: string;
+        ifDenied: string;
+        cost?: string;
+        research?: boolean;
+        submit?: { name: string; command: string | string[]; cwd?: string; exec?: string; launcher?: string; launcherArgs?: Record<string, string>; category?: string; sbatch?: Record<string, unknown>; env?: Record<string, string>; brief?: string };
+      };
+      const req: Record<string, unknown> = { title: p.title, what: p.what, why: p.why, ifDenied: p.ifDenied };
+      if (p.cost !== undefined) req['cost'] = p.cost;
+      if (p.research === true) req['research'] = true;
+      if (p.submit !== undefined) {
+        const j = p.submit;
+        const spec: Record<string, unknown> = { command: j.command, cwd: j.cwd ?? ctx.cwd, launcher: j.launcher ?? 'local' };
+        for (const k of ['launcherArgs', 'sbatch', 'env'] as const) if (j[k] !== undefined) spec[k] = j[k];
+        req['submit'] = { name: j.name, spec, ...(j.exec === undefined ? {} : { exec: j.exec }), ...(j.category === undefined ? {} : { category: j.category }), ...(j.brief === undefined ? {} : { brief: j.brief }) };
+      }
+      const r = await need().call<{ pendingApproval: string }>('session.requestApproval', req);
+      return text(`Asked the owner (${r.pendingApproval}).${p.submit === undefined ? '' : ' The job is submitted by the hub once approved; do not submit it yourself.'} End the turn; the answer arrives as a kernel.approval.answer event.`);
     },
   });
 
@@ -921,7 +983,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const bytes = readFileSync(file);
       const data = bytes.toString('base64');
       // 做成云文档时带上 Markdown 引用的本地图片；有问题的图片跳过并在结果里提醒，不影响分享
-      const imgs = p.as === 'doc' ? docImages(ctx.cwd, file, bytes.toString('utf8')) : { images: [], warnings: [] };
+      const imgs = p.as === 'doc' ? await docImages(ctx.cwd, file, bytes.toString('utf8')) : { images: [], warnings: [] };
       const r = await c.call<{ ok: boolean; place: string }>('session.share', {
         name: basename(file),
         data,
@@ -1124,8 +1186,10 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
             ctx.ui.notify('已移除', 'info');
             return;
           case 'approvals': {
-            const list = await c.call<{ id: string; kind: string; title: string; evidence: string[]; action?: unknown; ownerLabel?: string }[]>('approvals.list', { status: 'pending' });
-            const text = list.map((a) => `${a.id} [${a.kind === 'research' ? '研究' : '运维'}] ${a.title}${a.ownerLabel === undefined ? '' : `（${a.ownerLabel}）`}\n    ${a.evidence.join(' · ')}`).join('\n');
+            const list = await c.call<(Parameters<typeof approvalLines>[0] & { id: string; evidence: string[]; action?: unknown; ownerLabel?: string })[]>('approvals.list', { status: 'pending' });
+            // 白话四行（与飞书卡片相同）；证据（命令等）放在最后一行，pi 里可以看
+            const detail = (a: (typeof list)[number]): string => [...approvalLines(a), ...(a.evidence.length > 0 ? [`证据：${a.evidence.join(' · ')}`] : [])].join('\n    ');
+            const text = list.map((a) => `${a.id} [${a.kind === 'research' ? '研究' : '运维'}] ${a.title}${a.ownerLabel === undefined ? '' : `（${a.ownerLabel}）`}\n    ${detail(a)}`).join('\n');
             // 没有界面（打印模式）或没有待审批：只列出来；/ao approve <id> 或 /ao deny <id> 处理
             if (list.length === 0 || !ctx.hasUI) {
               ctx.ui.notify(list.length === 0 ? '没有待审批事项' : `${text}\n\n处理：/ao approve <id> 或 /ao deny <id>`, 'info');
@@ -1142,7 +1206,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
               act?.type === 'retry-or-resume'
                 ? [['续跑（从断点继续）', 'approved:resume'], ['重跑（从头开始）', 'approved:restart'], ['拒绝', 'denied']]
                 : [['批准', 'approved'], ['拒绝', 'denied']];
-            const how = await ctx.ui.select(`${a.title}\n${a.evidence.join(' · ')}`, [...choices.map((x) => x[0]), '先不处理']);
+            const how = await ctx.ui.select(`${a.title}\n${detail(a).replace(/\n {4}/g, '\n')}`, [...choices.map((x) => x[0]), '先不处理']);
             const decision = choices.find((x) => x[0] === how)?.[1];
             if (decision === undefined) return;
             const r = await c.call<{ status: string }>('approvals.answer', { id: a.id, decision });

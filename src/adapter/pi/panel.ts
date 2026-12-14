@@ -5,6 +5,7 @@ import { truncateToWidth } from '@earendil-works/pi-tui';
 import type { HubClient } from '../../client/hub-client.ts';
 import { compareJobs, duration, shortJob, type JobSummary } from './format.ts';
 import { renderTerminalText } from './term-render.ts';
+import { approvalLines } from '../../kernel/hub/approval-text.ts';
 import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, renderListView, rule, titleBar, type KeyHint } from './panel-view.ts';
 
 type View = 'list' | 'detail' | 'logs' | 'approvals';
@@ -17,6 +18,10 @@ interface ApprovalRow {
   evidence: string[];
   status: string;
   createdAt: number;
+  what?: string;
+  why?: string;
+  cost?: string;
+  ifDenied?: string;
 }
 
 interface Theme {
@@ -190,10 +195,12 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         const kind = a.kind === 'research' ? theme.fg('accent', '研究') : theme.fg('warning', '运维');
         body.push(`${sel ? theme.fg('accent', '›') : ' '} ${kind}  ${sel ? theme.bold(a.title) : a.title}  ${theme.fg('dim', debug ? a.id : shortJob(a.id))}`);
         if (sel) {
+          // 白话四行（与飞书卡片相同），再列证据
+          for (const line of approvalLines({ ...a, kind: a.kind === 'research' ? 'research' : 'ops', risk: a.risk as Parameters<typeof approvalLines>[0]['risk'] })) body.push(`      ${line}`);
           for (const ev of a.evidence.slice(0, 4)) body.push(`      ${theme.fg('muted', '证据')} ${ev}`);
           const choices = (a as unknown as { action?: { choices?: { label: string }[] } }).action?.choices ?? [];
           if (choices.length > 0) body.push(`      ${theme.fg('muted', '选项')} ${choices.map((c, k) => `${theme.fg('accent', String(k + 1))} ${c.label}`).join('   ')}`);
-          if (a.kind === 'research') body.push(`      ${theme.fg('muted', '研究类决定会改变实验结论或目标，请看清证据再批（飞书和手机上只能拒绝）')}`);
+          if (a.kind === 'research') body.push(`      ${theme.fg('muted', '研究类决定会改变实验结论或目标，请看清再批（手机上不能批研究类决定）')}`);
         }
       });
       const sel = approvals[approvalSel];

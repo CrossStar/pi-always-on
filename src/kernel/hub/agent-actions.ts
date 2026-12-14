@@ -916,7 +916,7 @@ export class WorkspaceActions {
       else note = problem;
     }
     if (via !== undefined) {
-      // 提交作业：在场或用户要求过也照样过准入（例如无人值守的正式作业仍要审批）
+      // 提交作业：在场或用户要求过也照样过领域包的准入（准入拒绝或要求审批时照办）
       if (plan.action['type'] === 'submit') {
         const request = plan.action['request'] as Record<string, unknown>;
         const d = this.#hub.admitFor('run.submit', { ...request, exec: plan.action['exec'] }, t.id);
@@ -955,7 +955,20 @@ export class WorkspaceActions {
   }
 
   async #ask(t: Task, plan: Plan, risk: Risk, title: string, kind: 'ops' | 'research'): Promise<WsActResult> {
-    const r = this.#hub.requestOps({ kind, risk, title, action: plan.action, evidence: plan.evidence.length > 0 ? plan.evidence : [title], requestedBy: 'agent', owner: t.id, user: t.user });
+    const why = kind === 'research' ? '这是要你拿主意的事，agent 不能自己定' : (ASK_WHY[risk] ?? '这件事比较重要，agent 不能自己定');
+    const r = this.#hub.requestOps({
+      kind,
+      risk,
+      title,
+      action: plan.action,
+      evidence: plan.evidence.length > 0 ? plan.evidence : [title],
+      requestedBy: 'agent',
+      owner: t.id,
+      user: t.user,
+      what: `后台 agent 要${title}`,
+      why,
+      ifDenied: '不做这件事，agent 会告诉你或换别的办法',
+    });
     if (r.grant !== undefined && r.done !== undefined) {
       const result = (await r.done) as { error?: unknown } | undefined;
       if (result !== null && typeof result === 'object' && 'error' in result && result.error !== undefined) {
@@ -970,6 +983,14 @@ export class WorkspaceActions {
     };
   }
 }
+
+/** 后台 agent 的动作为什么要你批（按风险）。 */
+const ASK_WHY: Partial<Record<Risk, string>> = {
+  spend: '会占用计算资源或花钱，你不在时要你点头',
+  irreversible: '做了以后撤不回来',
+  external: '会把东西发到外面（别人能看到）',
+  reversible: '会改变之后的做法',
+};
 
 /** 交付结果给 agent 的说明：被拦下时是 failed（列出不通过的项，便于改正后重新交付）。 */
 export function deliverText(d: DeliverResult, via: string): WsActResult {

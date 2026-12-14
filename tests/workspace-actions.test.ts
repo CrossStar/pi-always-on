@@ -186,7 +186,7 @@ test('irreversible (stop): present or cite do not count — approval unless a st
   }
 });
 
-test('run.submit: present → submitted with a job card; away with a cite still passes admission (unattended formal → approval)', async () => {
+test('run.submit: present → submitted with a job card; away with a cite → submitted too (formal runs no longer need approval because the user is away)', async () => {
   const s = await setup();
   try {
     await s.call(s.pi, 'session.presence', { presence: 'present' });
@@ -203,8 +203,8 @@ test('run.submit: present → submitted with a job card; away with a cite still 
     await s.call(s.pi, 'session.presence', { presence: 'away' });
     const msg = s.hub.say(s.task, 'user', '跑正式训练');
     const formal = await s.hub.workspace.act(s.task, { kind: 'run.submit', name: 'train', category: 'formal', command: 'python train.py' }, { message: msg.id, quote: '跑正式训练' });
-    assert.equal(formal.status, 'approval', 'unattended formal runs still need approval');
-    assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 1);
+    assert.equal(formal.status, 'done', 'no presence-based approval for formal runs');
+    assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 2);
   } finally {
     // 事件路由是异步的：等它跑完再关库
     await new Promise((res) => setTimeout(res, 50));

@@ -204,10 +204,10 @@ test('docImages: SVG uses a same-name PNG when present, otherwise converts to PN
   const text = '![a](ui/a.svg)\n![b](ui/b.svg)\n';
   writeFileSync(md, text);
   const converted: string[] = [];
-  const ok = docImages(root, md, text, { svgToPng: (f) => (converted.push(f), { png: Buffer.from('89504e47bb', 'hex') }) });
+  const ok = await docImages(root, md, text, { svgToPng: (f) => (converted.push(f), { png: Buffer.from('89504e47bb', 'hex') }) });
   assert.deepEqual(ok.images.map((i) => [i.ref, i.name, i.data.toString('hex')]), [['ui/a.svg', 'a.png', '89504e47aa'], ['ui/b.svg', 'b.png', '89504e47bb']]);
   assert.deepEqual(converted, [join(root, 'ui', 'b.svg')], 'only the SVG without a PNG is converted');
-  const none = docImages(root, md, text, { svgToPng: () => ({ error: 'rsvg-convert is not installed' }) });
+  const none = await docImages(root, md, text, { svgToPng: () => ({ error: 'rsvg-convert is not installed' }) });
   assert.deepEqual(none.images.map((i) => i.ref), ['ui/a.svg']);
   assert.match(none.warnings[0]!, /ui\/b\.svg skipped: rsvg-convert is not installed/);
 });
@@ -399,7 +399,7 @@ test('cheatsheet: "cheatsheet" (anyone who can talk to the bot) gets the PDF as 
   assert.deepEqual(calls, ['send:interactive']);
 });
 
-test('approvals by text and resurfacing: "approve" approves the only pending one, several are listed and picked by number, research ones are refused; a pi reply mentioning an approval re-posts its card with buttons', async () => {
+test('approvals by text and resurfacing: "approve" approves the only pending one, several are listed and picked by number, research ones can be approved too; a pi reply mentioning an approval re-posts its card (plain lines, buttons) at most once per 10 minutes and only for approvals older than 2 minutes', async () => {
   const sent: { content: string }[] = [];
   let handlers: { onMessage(e: unknown): Promise<void> } | undefined;
   const api = {
@@ -436,17 +436,27 @@ test('approvals by text and resurfacing: "approve" approves the only pending one
     sent.length = 0;
     await say('Approve');
     await hub.tick(Date.now());
-    assert.ok(sent.some((s) => s.content.includes('研究类审批只能在 pi 里批')));
-    assert.equal(hub.store.approval(a3.id)?.status, 'pending');
-    // pi 的回复提到审批：待审批卡重新发一张到下面（带按钮）
+    assert.ok(sent.some((s) => s.content.includes('已同意，正在执行')), sent.map((s) => s.content.slice(0, 120)).join('\n'));
+    assert.equal(hub.store.approval(a3.id)?.status, 'approved', 'research approvals can be answered in Feishu by the owner');
+    // pi 的回复提到审批：刚发的（不到 2 分钟）不重发
     const a4 = ask('停止 D');
     await hub.tick(Date.now());
     sent.length = 0;
     await h.get('session.reply')!({ text: '训练已经停了，需要你批准停止 D。' }, { peer });
     await hub.tick(Date.now());
-    const again = sent.find((s) => s.content.includes('待审批：停止 D'));
-    assert.ok(again !== undefined, sent.map((s) => s.content.slice(0, 80)).join('\n'));
-    assert.match(again.content, new RegExp(`"approval":"${a4.id}"`), 'the re-posted card has the approval buttons');
+    assert.equal(sent.filter((s) => s.content.includes(`"approval":"${a4.id}"`)).length, 0, 'not re-posted while the original card is fresh');
+    // 建立超过 2 分钟：重新发一张到下面（白话四行、带按钮）
+    hub.store.db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(Date.now() - 3 * 60_000, a4.id);
+    await h.get('session.reply')!({ text: '还在等你批准停止 D。' }, { peer });
+    await hub.tick(Date.now());
+    const again = sent.filter((s) => s.content.includes(`"approval":"${a4.id}"`));
+    assert.equal(again.length, 1, sent.map((s) => s.content.slice(0, 80)).join('\n'));
+    assert.ok(again[0]!.content.includes('【需要你批准】停止 D'));
+    assert.ok(again[0]!.content.includes('要做什么') && !again[0]!.content.includes('证据'));
+    // 10 分钟内再提到：不再重发
+    await h.get('session.reply')!({ text: '提醒一下，停止 D 还要你批准。' }, { peer });
+    await hub.tick(Date.now());
+    assert.equal(sent.filter((s) => s.content.includes(`"approval":"${a4.id}"`)).length, 1, 'at most once per 10 minutes');
   } finally {
     await hub.close();
   }

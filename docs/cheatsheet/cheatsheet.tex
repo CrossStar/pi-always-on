@@ -31,7 +31,7 @@
 \grp{飞书 · 随时可用（主人）}
 \row{help}{能做什么}
 \row{status}{作业、待审批；在任务话题里只看这个任务}
-\row{approve / deny [N | resume | restart]}{文字审批：一条直接处理，多条先列出（研究类只能在 pi 里批）}
+\row{approve / deny [N | resume | restart]}{文字审批（只有主人）：一条直接处理，多条先列出}
 \row{report}{马上要一份日报}
 \row{mute 2h / mute 30m / unmute}{暂停远程推送（错误、审批照发）}
 \row{btw <问题>}{旁问：只读子 agent 带着主会话上下文回答，不打断、不进主会话}
@@ -74,7 +74,7 @@
 \note{置顶的“成员 agent 状态”卡显示谁在处理、第几步；请求有实时进度卡，做完变成回答。}
 
 \grp{飞书 · 卡片按钮与菜单}
-\row{审批卡【批准】【拒绝】}{运维类；研究类只能在 pi 里批}
+\row{审批卡【同意】【拒绝】}{只有主人能按；四行白话，1 秒回复，执行完卡片更新}
 \row{提问卡（选项 / 表单）}{回答 pi 的 ask\_user\_question}
 \row{审阅卡【合并】【退回】}{只有主人能按；退回意见交给成员 agent}
 \row{交接卡【状态】【日报】【静音】}{/ao feishu 发出，只看这个任务（= status / report / mute 2h）}
@@ -106,7 +106,8 @@
 \grp{pi 里 · 工具（给 agent 用）}
 \row{ao\_run}{提交作业：local / sbatch / 已有分配；attach 跟踪 Slurm 作业}
 \row{ao\_inspect}{查作业、看日志}
-\row{ao\_stop}{停止（sbatch 需审批；自己的作业可自动批）}
+\row{ao\_stop}{停止（自己的作业直接停；别人的要审批）}
+\row{ao\_request\_approval}{只为重要的事请主人批（白话四行，可附作业）}
 \row{ao\_timer}{定时提醒 / 定时命令}
 \row{ao\_brief · ao\_autonomy}{交代单、夜间自主}
 \row{ao\_share}{把项目文件发到飞书；as=doc 做成云文档（嵌图，SVG 自动转 PNG）；图片直接显示}

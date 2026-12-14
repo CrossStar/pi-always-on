@@ -355,10 +355,28 @@ test('job.stop on a running local job and on a watch; run.attach', async () => {
   await main.call('job.stop', { id: a.job.id });
 });
 
-test('approvals: a formal submission while away asks; list, deny, approve', async () => {
-  const ask = await main.call<{ pendingApproval?: string }>('run.submit', { name: 'contract-formal-deny', category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' } });
-  assert.ok(ask.pendingApproval !== undefined, 'away + formal must ask');
-  const ask2 = await main.call<{ pendingApproval?: string }>('run.submit', { name: 'contract-formal-ok', category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' } });
+test('approvals: a formal submission while away goes straight through; approvals raised by the hub are listed, denied, approved', async () => {
+  const direct = await main.call<{ pendingApproval?: string; job?: { id: string } }>('run.submit', { name: 'contract-formal-direct', category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' } });
+  assert.equal(direct.pendingApproval, undefined, 'no presence-based approval');
+  assert.ok(direct.job !== undefined);
+  const raise = (name: string): { pendingApproval: string } => ({
+    pendingApproval: daemon.hub!.requestApproval({
+      kind: 'ops',
+      risk: 'spend',
+      title: `提交 ${name}`,
+      action: { type: 'submit', exec: 'local', request: { name, category: 'formal', spec: { command: node('0'), cwd, launcher: 'local' }, owner: taskId, user: 'me' } },
+      evidence: [],
+      requestedBy: 'test',
+      owner: taskId,
+      user: 'me',
+      what: `提交作业 ${name}`,
+      why: '测试',
+      ifDenied: '不提交',
+      askOwner: true,
+    }).id,
+  });
+  const ask = raise('contract-formal-deny');
+  const ask2 = raise('contract-formal-ok');
   const pending = await main.call<{ id: string }[]>('approvals.list', { status: 'pending' });
   assert.ok(pending.some((a) => a.id === ask.pendingApproval));
   await main.call('approvals.list', { scope: 'task' });

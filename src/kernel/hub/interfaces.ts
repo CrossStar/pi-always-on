@@ -24,6 +24,16 @@ export interface ApprovalRequest {
   onTimeout?: OnTimeout;
   /** 同 ttlMs（优先）。 */
   timeoutMs?: number;
+  /**
+   * 白话说明（飞书卡片上只显示这几行，不显示命令或证据）：要做什么、为什么要你批、代价（可省略）、不批会怎样。
+   * 省略时卡片用标题与风险等级补一句通用的说明。
+   */
+  what?: string;
+  why?: string;
+  cost?: string;
+  ifDenied?: string;
+  /** 总是问主人（不用常设授权、不按自动审批规则）：pi 主动请主人批准的事。 */
+  askOwner?: boolean;
 }
 
 /** 用掉一次授权时的说明：做了什么（中文短语，例如“原样重跑 train”）与涉及的对象。 */
@@ -280,14 +290,23 @@ export interface Card {
   body: string;
   /** 卡片类型；省略时按 severity 推断。 */
   kind?: CardKind;
-  /** 运维审批卡片上的按钮；研究类审批不带按钮。 */
+  /** 审批卡片上的按钮（运维类与研究类都有，只有主人能按）。 */
   actions?: { label: string; value: Record<string, unknown> }[];
   /** 可复制的 pi 命令。 */
   hint?: string;
   /** 所属任务（用于按任务组织话题）；省略表示总览类卡片。 */
   taskKey?: string;
   /** 审批卡对应的审批及其当前状态（用于处理后原地更新）。 */
-  approval?: { id: string; kind: 'ops' | 'research'; status: string; via?: string; answeredAt?: number; expiresAt?: number };
+  approval?: {
+    id: string;
+    kind: 'ops' | 'research';
+    status: string;
+    via?: string;
+    answeredAt?: number;
+    expiresAt?: number;
+    /** 批准后的执行情况（“正在执行…”“已执行：…”“执行失败：…”），白话、简短。 */
+    outcome?: string;
+  };
   /** 提示渠道这是重要事项（可加急）。 */
   urgent?: boolean;
   /** 并排显示的字段（机器、用时、退出码……）。 */

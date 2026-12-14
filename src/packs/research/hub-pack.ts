@@ -1,7 +1,7 @@
-// 科研包在 hub 上的钩子（design.md §8.2、§13.1）：准入、infra 失败重跑策略、审批后动作。
+// 科研包在 hub 上的钩子（design.md §8.2、§13.1）：infra 失败重跑策略、审批后动作。提交作业不再按在不在场要审批（docs/approvals.md）。
 
 import { EventTypes, type AoEvent } from '../../kernel/domain/event.ts';
-import type { AdmissionDecision, AdmissionRequest, CallerInfo, GrantMapping, HubPack, NoticeContent, NoticeTier, PackContext, PackHandler, ReportInput, WatchItem } from '../../kernel/hub/interfaces.ts';
+import type { CallerInfo, GrantMapping, HubPack, NoticeContent, NoticeTier, PackContext, PackHandler, ReportInput, WatchItem } from '../../kernel/hub/interfaces.ts';
 import type { Approval } from '../../kernel/hub/store.ts';
 import type { GrantActionDef } from '../../kernel/hub/grants.ts';
 import { grantSummary } from '../../kernel/hub/workspace.ts';
@@ -9,7 +9,6 @@ import { MatrixScheduler, type CellDef, type StageDef } from './matrix.ts';
 import { Autonomy, type AutonomyProfile } from './autonomy.ts';
 import { expandWatch, type WatchRule } from './domain/watch.ts';
 import { autoRetryAllowed, TERMINAL, type FailureClass, type JobCategory, type JobState, type RunSpec } from './domain/job.ts';
-import { inferCategory } from './exec/adapters.ts';
 import { formatJobNotice, formatOtherNotice, noticeTier, researchReport, type NextStep } from './notices.ts';
 
 export interface ResearchBriefFields {
@@ -32,10 +31,18 @@ export interface ResearchBriefFields {
  * 续跑策略（D26）：默认 ask，即使 retryInfra = auto；只有交代单 allowAutoResume = true 时自动。
  * overrides 留给 hub 的自主层（它的确认配置可以更严或更宽）；给出字段时优先于交代单。
  */
+/**
+ * 从 checkpoint 续跑的策略：默认自动（在每格次数上限内）；交代单明确写了 retryInfra: 'ask' 或 allowAutoResume: false 时先问你。
+ * overrides（自主模式）可以放开。
+ */
 export function resumePolicy(brief: { fields: Record<string, unknown> } | undefined, overrides?: { allowAutoResume?: boolean }): 'auto' | 'ask' {
-  const allowed = overrides?.allowAutoResume ?? (brief?.fields as ResearchBriefFields | undefined)?.allowAutoResume;
-  return allowed === true ? 'auto' : 'ask';
+  if (overrides?.allowAutoResume === true) return 'auto';
+  const f = (brief?.fields ?? {}) as ResearchBriefFields;
+  return f.allowAutoResume === false || f.retryInfra === 'ask' ? 'ask' : 'auto';
 }
+
+/** 默认的自动处理（没有交代单，或交代单没写 retryInfra）：时间线上的依据。 */
+const DEFAULT_VIA = { id: 'default:retry', label: '默认规则（基础设施失败自动重跑）' };
 
 /** 续跑/重跑二选一审批的选项（飞书卡片上各一个按钮，decision = approved:<value>）。 */
 export const RESUME_CHOICES = [
@@ -44,11 +51,6 @@ export const RESUME_CHOICES = [
 ] as const;
 
 const DEFAULT_MAX_RETRIES = 2;
-
-/** 无人值守（away 或离线）时哪些类别需要审批（design.md §13.1）。 */
-function unattendedNeedsApproval(category: JobCategory): boolean {
-  return category === 'formal' || category === 'smoke' || category === 'explore';
-}
 
 interface JobDetail {
   job: {
@@ -81,11 +83,11 @@ type RetryPlan = {
 
 /** 科研包增加的授权类别（retry.infra、resume.checkpoint、stop、submit.formal 由内核定义）。 */
 const RESEARCH_GRANT_ACTIONS: readonly GrantActionDef[] = [
-  { id: 'submit.smoke', label: '无人值守提交 smoke 作业' },
-  { id: 'submit.explore', label: '无人值守提交探索作业' },
-  { id: 'submit.check', label: '无人值守提交检查作业' },
-  { id: 'submit.analysis', label: '无人值守提交分析作业' },
-  { id: 'submit.prep', label: '无人值守提交准备作业' },
+  { id: 'submit.smoke', label: '后台 agent 提交 smoke 作业' },
+  { id: 'submit.explore', label: '后台 agent 提交探索作业' },
+  { id: 'submit.check', label: '后台 agent 提交检查作业' },
+  { id: 'submit.analysis', label: '后台 agent 提交分析作业' },
+  { id: 'submit.prep', label: '后台 agent 提交准备作业' },
 ];
 
 export class ResearchHubPack implements HubPack {
@@ -217,25 +219,6 @@ export class ResearchHubPack implements HubPack {
     return h;
   }
 
-  admit(req: AdmissionRequest): AdmissionDecision | undefined {
-    if (req.method !== 'run.submit') return undefined;
-    const spec = req.params['spec'] as RunSpec | undefined;
-    const category = (req.params['category'] as JobCategory | undefined) ?? (spec === undefined ? undefined : inferCategory(spec.command));
-    if (req.presence === 'present' || category === undefined) return { decision: 'allow' };
-    if (!unattendedNeedsApproval(category)) return { decision: 'allow' };
-    const name = String(req.params['name'] ?? 'job');
-    return {
-      decision: 'ask',
-      approval: {
-        kind: 'ops',
-        risk: category === 'formal' || category === 'explore' ? 'spend' : 'reversible',
-        title: `无人值守提交 ${name}（${category}）`,
-        evidence: [typeof spec?.command === 'string' ? spec.command : (spec?.command ?? []).join(' ')],
-        ...(typeof req.params['brief'] === 'string' ? { duty: req.params['brief'] } : {}),
-      },
-    };
-  }
-
   async onEvent(event: AoEvent, ctx: PackContext): Promise<void> {
     if (event.origin !== 'hub') {
       try {
@@ -303,10 +286,19 @@ export class ResearchHubPack implements HubPack {
       if (done?.stage !== undefined) this.matrices.advance(ctx);
     }
     if (plan?.mode === 'ask') {
+      // 只有交代单明确写了 retryInfra: 'ask'（或不许自动续跑）时才会走到这里
+      const resumeChoice = plan.action['type'] === 'retry-or-resume';
+      const used = typeof event.payload['durationMs'] === 'number' ? `，上次已经跑了约 ${Math.round(Number(event.payload['durationMs']) / 60_000)} 分钟` : '';
       ctx.requestApproval({
         kind: 'ops',
         risk: 'spend',
         title: this.#approvalTitle(plan, String(event.payload['name'] ?? plan.jobId)),
+        what: resumeChoice
+          ? `作业「${name}」因为机器或集群的问题失败了，从上次保存的进度接着跑，或者从头重跑（第 ${plan.attempt + 1} 次）`
+          : `作业「${name}」因为机器或集群的问题失败了，原样再跑一次（第 ${plan.attempt + 1} 次）`,
+        why: '这项工作的交代单要求失败后先问你再重跑',
+        cost: `会再占用一次同样的计算资源${used}`,
+        ifDenied: '不再重跑，这个作业就停在失败状态',
         action: plan.action,
         evidence: [
           String(event.payload['evidence'] ?? ''),
@@ -348,11 +340,11 @@ export class ResearchHubPack implements HubPack {
     const attempt = Number(p['attempt'] ?? 1);
     const max = fields.maxRetriesPerCell ?? DEFAULT_MAX_RETRIES;
     if (attempt > max) return { mode: 'limit', max };
-    if (event.subject.brief === undefined) return { mode: 'grant' };
     if (fields.retryInfra === 'auto') return { mode: 'auto', via: '交代单', attempt, max };
     if (this.autonomy.autoRetry()) return { mode: 'auto', via: '自主模式', attempt, max };
     void ctx;
-    return { mode: 'ask' };
+    if (fields.retryInfra === 'ask') return { mode: 'ask' };
+    return { mode: 'auto', via: '默认规则', attempt, max };
   }
 
   /** infra 失败的重跑策略（D20）：返回 auto / ask，或不处理。 */
@@ -372,12 +364,11 @@ export class ResearchHubPack implements HubPack {
       return undefined;
     }
     const action = { type: 'retry', exec: event.origin, jobId };
-    // 没有交代单的作业：只有适用的常设授权时才自动处理，否则只通知
-    if (brief === undefined) return { mode: 'grant', action, jobId, attempt, brief: undefined, failure };
-    // 自主窗口内（L1 起）infra 失败自动原样重跑，仍受每格次数上限约束
-    if (fields.retryInfra === 'auto') return { mode: 'auto', action, jobId, attempt, brief: brief.id, failure, via: { id: `brief:${brief.id}`, label: '交代单' } };
-    if (this.autonomy.autoRetry()) return { mode: 'auto', action, jobId, attempt, brief: brief.id, failure, via: { id: 'autonomy', label: '自主模式' } };
-    return { mode: 'ask', action, jobId, attempt, brief: brief.id, failure };
+    // 基础设施失败默认自动原样重跑（受每格次数上限约束），不再问你；交代单明确写了 retryInfra: 'ask' 时才先问
+    if (brief !== undefined && fields.retryInfra === 'auto') return { mode: 'auto', action, jobId, attempt, brief: brief.id, failure, via: { id: `brief:${brief.id}`, label: '交代单' } };
+    if (this.autonomy.autoRetry()) return { mode: 'auto', action, jobId, attempt, brief: brief?.id, failure, via: { id: 'autonomy', label: '自主模式' } };
+    if (brief !== undefined && fields.retryInfra === 'ask') return { mode: 'ask', action, jobId, attempt, brief: brief.id, failure };
+    return { mode: 'auto', action, jobId, attempt, brief: brief?.id, failure, via: DEFAULT_VIA };
   }
 
   executeAction(action: Record<string, unknown>, ctx: PackContext): Promise<unknown> | undefined {
@@ -493,11 +484,10 @@ export class ResearchHubPack implements HubPack {
       }
     }
     if (!resume) return plan;
-    // D26：续跑默认审批（即使 retryInfra = auto），审批里并列“续跑”与“从头原样重跑”
-    // 自主窗口内（L1 起）允许自动续跑（D28）；否则按交代单（D26，默认审批）
+    // 续跑默认自动（在次数上限内）；交代单明确要求先问（retryInfra: 'ask' 或 allowAutoResume: false）时，审批里并列“续跑”与“从头原样重跑”
     const overrides = this.autonomy.autoRetry() ? { allowAutoResume: true } : undefined;
     if (resumePolicy(duty, overrides) === 'auto') {
-      const via = overrides !== undefined ? { id: 'autonomy', label: '自主模式' } : { id: `brief:${plan.brief ?? ''}`, label: '交代单' };
+      const via = overrides !== undefined ? { id: 'autonomy', label: '自主模式' } : duty !== undefined && (duty.fields as ResearchBriefFields).allowAutoResume === true ? { id: `brief:${duty.id}`, label: '交代单' } : DEFAULT_VIA;
       return { ...plan, mode: 'auto', action: { type: 'resume', exec, jobId: plan.jobId }, via };
     }
     const { via: _via, ...rest } = plan;
@@ -647,8 +637,9 @@ export class ResearchHubPack implements HubPack {
     );
     if (grants.length > 0) return grants.map((g) => grantSummary(g)).join('；');
     const duty = brief === undefined ? undefined : ctx.store.duty(brief);
-    if (duty === undefined) return '失败时通知你';
-    return (duty.fields as ResearchBriefFields).retryInfra === 'auto' ? '基础设施失败：按交代单自动原样重跑' : '基础设施失败：先问你';
+    const f = (duty?.fields ?? {}) as ResearchBriefFields;
+    if (f.retryInfra === 'ask') return '基础设施失败：先问你';
+    return f.retryInfra === 'auto' ? '基础设施失败：按交代单自动重跑' : '基础设施失败：自动重跑或续跑（有次数上限）';
   }
 
   validateDuty(duty: { fields: Record<string, unknown> }): string[] {

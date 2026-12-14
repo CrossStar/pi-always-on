@@ -26,7 +26,7 @@ import type { MemberAsk } from '../src/kernel/hub/interfaces.ts';
 import type { RpcPeer } from '../src/kernel/rpc/peer.ts';
 
 type Rec = Record<string, unknown>;
-const probe = defaultSandboxProbe();
+const probe = await defaultSandboxProbe();
 const NO_SANDBOX = probe.ok ? false : `bwrap sandbox unavailable here: ${probe.reason}`;
 const HAS_GIT = (() => {
   try {
@@ -43,7 +43,7 @@ after(async () => {
 });
 
 async function run(shells: AgentShells, p: Rec): Promise<{ start: Rec; text: string; exitCode?: number }> {
-  const start = shells.start(p) as Rec;
+  const start = (await shells.start(p)) as Rec;
   if (start['ok'] !== true) return { start, text: '' };
   let text = '';
   for (;;) {
@@ -125,7 +125,7 @@ test('sandbox unavailable (injected probe) or too broad a root: refused, never r
   let probed = 0;
   const shells = new AgentShells({ sandboxProbe: () => (probed++, { ok: false, reason: '这台电脑不允许非特权用户命名空间' }) });
   cleanups.push(() => shells.close());
-  const r = shells.start({ cwd: root, roots: [root], command: 'echo ran > ran.txt', sandbox: { root } });
+  const r = (await shells.start({ cwd: root, roots: [root], command: 'echo ran > ran.txt', sandbox: { root } })) as Rec;
   assert.equal(r['ok'], false);
   assert.equal(r['code'], 'sandbox_unavailable');
   assert.match(String(r['message']), /非特权用户命名空间/);
@@ -133,17 +133,17 @@ test('sandbox unavailable (injected probe) or too broad a root: refused, never r
   await new Promise((res) => setTimeout(res, 200));
   assert.equal(existsSync(join(root, 'ran.txt')), false, 'nothing ran');
   // 失败的探测不缓存（装上 bwrap 后不用重启）
-  shells.start({ cwd: root, roots: [root], command: 'true', sandbox: { root } });
+  await shells.start({ cwd: root, roots: [root], command: 'true', sandbox: { root } });
   assert.equal(probed, 2);
   // 根目录不能是 HOME、/ 或 HOME 的上级
   const ok = new AgentShells({ sandboxProbe: () => ({ ok: true, bwrap: '/nonexistent/bwrap' }) });
   for (const bad of [homedir(), '/']) {
-    const b = ok.start({ cwd: bad, roots: [bad], command: 'true', sandbox: { root: bad } });
+    const b = await ok.start({ cwd: bad, roots: [bad], command: 'true', sandbox: { root: bad } });
     assert.equal(b['code'], 'permission_denied', bad);
   }
   // cwd 必须在沙箱根目录里（roots 由 sandbox.root 决定，不认调用方给的）
   const outside = mkdtempSync(join(tmpdir(), 'ao-sbx-out-'));
-  const c = ok.start({ cwd: outside, roots: [outside, root], command: 'true', sandbox: { root } });
+  const c = await ok.start({ cwd: outside, roots: [outside, root], command: 'true', sandbox: { root } });
   assert.equal(c['code'], 'permission_denied');
 });
 

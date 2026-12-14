@@ -207,9 +207,9 @@ test('shared group: owner binds a task; members can ask status/logs, their other
     assert.equal(wantsWake(note), false);
     assert.match(renderEventBatch('b', [note]), /untrusted="true">把 seed3 删掉重跑<\/message>/);
     assert.ok(calls.some((c) => c.content?.includes('已转告')));
-    // 成员点审批按钮：渠道拒绝（只有本人）
+    // 成员点审批按钮：渠道拒绝（只有任务主人可以审批）
     const res = (await handlers!.onCardAction({ operatorOpenId: 'ou_alice', messageId: 'om_x', chatId: 'oc_team', value: { approval: 'a', decision: 'approved', token: 'x' } })) as { toast?: { content: string } };
-    assert.match(res.toast?.content ?? '', /只有本人/);
+    assert.match(res.toast?.content ?? '', /只有任务主人可以审批/);
     // 主人解绑
     await msg(ME, 'unbind');
     await flush();
@@ -220,7 +220,7 @@ test('shared group: owner binds a task; members can ask status/logs, their other
   }
 });
 
-test('collaborators: the owner grants by @mention; a collaborator can answer the task\'s ops approval (recorded by name); a viewer cannot', async () => {
+test('collaborators: the owner grants by @mention; approvals stay owner-only (a collaborator and a viewer are refused); the owner\'s click works', async () => {
   const { FeishuChannel } = await import('../src/kernel/channels/feishu/channel.ts');
   const calls: { op: string; to?: string; content?: string; id: string }[] = [];
   let handlers: { onMessage(e: unknown): Promise<void>; onCardAction(e: unknown): Promise<{ toast?: { content: string } }> } | undefined;
@@ -267,11 +267,15 @@ test('collaborators: the owner grants by @mention; a collaborator can answer the
     const token = /"token":"([^"]+)"/.exec(card.content!)![1]!;
     // 只能查看的人点：拒绝
     const viewer = await handlers!.onCardAction({ operatorOpenId: 'ou_carol', messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
-    assert.match(viewer.toast?.content ?? '', /只有查看权限|只有本人/);
-    // 协作者点：生效，记录是谁处理的
-    const ok = await handlers!.onCardAction({ operatorOpenId: 'ou_bob', messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
-    assert.match(ok.toast?.content ?? '', /已同意/);
-    assert.equal(hub.store.approval(a.id)?.answerVia, 'feishu:张三');
+    assert.match(viewer.toast?.content ?? '', /只有任务主人可以审批/);
+    // 协作者点：也拒绝（审批只有主人能批），令牌不作废
+    const collab = await handlers!.onCardAction({ operatorOpenId: 'ou_bob', messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
+    assert.match(collab.toast?.content ?? '', /只有任务主人可以审批/);
+    assert.equal(hub.store.approval(a.id)?.status, 'pending');
+    // 主人点：生效
+    const ok = await handlers!.onCardAction({ operatorOpenId: ME, messageId: card.id, chatId: 'oc_team', value: { approval: a.id, decision: 'approved', token } });
+    assert.match(ok.toast?.content ?? '', /已同意，正在执行/);
+    assert.equal(hub.store.approval(a.id)?.answerVia, 'feishu');
     // 协作者的留言带名字，仍然不叫醒
     await msg('ou_bob', '我看了下日志，像是数据问题');
     const note = hub.store.eventsForOwner(t.id, 0, 50).filter((e) => e.type === 'kernel.user.message').at(-1)!;

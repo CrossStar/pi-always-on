@@ -219,7 +219,7 @@ export async function researchReport(input: ReportInput, ctx: Pick<PackContext, 
   const lines: string[] = [];
   if (input.pendingApprovals.length > 0) {
     lines.push('**需要你决定**');
-    for (const a of input.pendingApprovals.slice(0, 8)) lines.push(`· [${input.label(a.owner)}] ${a.title}${a.kind === 'research' ? '（研究类，需在 pi 中处理）' : ''}`);
+    for (const a of input.pendingApprovals.slice(0, 8)) lines.push(`· [${input.label(a.owner)}] ${a.title}${a.kind === 'research' ? '（研究类决定）' : ''}`);
     lines.push('');
   }
   const period = input.kind === 'weekly' ? '本周' : '过去 24 小时';

@@ -92,31 +92,43 @@ function infraTerminal(jobId: string, subject: Partial<AoEvent['subject']> = {},
 // ---------------------------------------------------------------------------
 // 续跑（D26）
 
-test('resumePolicy: ask by default, auto only with allowAutoResume, overrides win', () => {
-  assert.equal(resumePolicy(undefined), 'ask');
-  assert.equal(resumePolicy({ fields: { retryInfra: 'auto' } }), 'ask');
+test('resumePolicy: auto by default; ask only when the brief says retryInfra ask or allowAutoResume false; overrides win', () => {
+  assert.equal(resumePolicy(undefined), 'auto');
+  assert.equal(resumePolicy({ fields: { retryInfra: 'auto' } }), 'auto');
+  assert.equal(resumePolicy({ fields: { retryInfra: 'ask' } }), 'ask');
+  assert.equal(resumePolicy({ fields: { allowAutoResume: false } }), 'ask');
   assert.equal(resumePolicy({ fields: { allowAutoResume: true } }), 'auto');
-  assert.equal(resumePolicy({ fields: { allowAutoResume: true } }, { allowAutoResume: false }), 'ask');
-  assert.equal(resumePolicy({ fields: {} }, { allowAutoResume: true }), 'auto');
+  assert.equal(resumePolicy({ fields: { retryInfra: 'ask' } }, { allowAutoResume: true }), 'auto');
 });
 
-test('resume-capable project: infra failure asks retry-or-resume even when retryInfra = auto', async () => {
+test('resume-capable project: infra failure resumes from the checkpoint automatically (no approval); retryInfra ask asks retry-or-resume in plain words', async () => {
   const s = setup({ resume: true });
-  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { retryInfra: 'auto' } });
+  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: {} });
   s.seedJob('j_old', { brief: brief.id });
   await s.pack.onEvent(infraTerminal('j_old', { brief: brief.id }), s.ctx);
-  assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 0, 'no automatic resubmission');
-  assert.equal(s.approvals.length, 1);
-  const action = s.approvals[0]!.action;
-  assert.equal(action['type'], 'retry-or-resume');
-  assert.deepEqual((action['choices'] as { value: string }[]).map((c) => c.value), ['resume', 'restart']);
-  assert.ok(s.approvals[0]!.evidence.some((e) => e.includes('10 分钟')), 'elapsed time shown');
-  assert.equal(s.approvals[0]!.kind, 'ops');
+  assert.equal(s.approvals.length, 0);
+  const submit = s.calls.find((c) => c.method === 'exec.submit');
+  assert.equal((submit?.params['spec'] as { env: Record<string, string> }).env['AO_RESUME'], '1');
+
+  const s2 = setup({ resume: true });
+  const ask = s2.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { retryInfra: 'ask' } });
+  s2.seedJob('j_old', { brief: ask.id });
+  await s2.pack.onEvent(infraTerminal('j_old', { brief: ask.id }), s2.ctx);
+  assert.equal(s2.calls.filter((c) => c.method === 'exec.submit').length, 0, 'no automatic resubmission');
+  assert.equal(s2.approvals.length, 1);
+  const a = s2.approvals[0]!;
+  assert.equal(a.action['type'], 'retry-or-resume');
+  assert.deepEqual((a.action['choices'] as { value: string }[]).map((c) => c.value), ['resume', 'restart']);
+  assert.ok(a.cost?.includes('10 分钟'), 'elapsed time in the cost line');
+  assert.match(a.what ?? '', /接着跑，或者从头重跑/);
+  assert.match(a.why ?? '', /交代单要求/);
+  assert.ok(a.ifDenied !== undefined);
+  assert.equal(a.kind, 'ops');
 });
 
 test('brief field resume: true declares the capability without a project file', async () => {
   const s = setup({ resume: false });
-  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { resume: true } });
+  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { resume: true, retryInfra: 'ask' } });
   s.seedJob('j_old', { brief: brief.id });
   await s.pack.onEvent(infraTerminal('j_old', { brief: brief.id }), s.ctx);
   assert.equal(s.approvals[0]?.action['type'], 'retry-or-resume');
@@ -159,12 +171,29 @@ test('retry-or-resume action: choice restart re-runs unchanged and clears resume
   await assert.rejects(s.pack.executeAction({ type: 'retry-or-resume', exec: 'moon', jobId: 'j_old', choice: 'nope' }, s.ctx) as Promise<unknown>, /unknown choice/);
 });
 
-test('project without resume support keeps the plain D20 retry', async () => {
+test('project without resume support keeps the plain D20 retry: automatic by default (with or without a brief), asks with retryInfra ask', async () => {
   const s = setup({ resume: false });
   const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: {} });
   s.seedJob('j_old', { brief: brief.id });
   await s.pack.onEvent(infraTerminal('j_old', { brief: brief.id }), s.ctx);
-  assert.equal(s.approvals[0]?.action['type'], 'retry');
+  assert.equal(s.approvals.length, 0);
+  assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 1);
+  // 没有交代单：同样自动重跑
+  const s1 = setup({ resume: false });
+  s1.seedJob('j_old');
+  await s1.pack.onEvent(infraTerminal('j_old'), s1.ctx);
+  assert.equal(s1.approvals.length, 0);
+  assert.equal(s1.calls.filter((c) => c.method === 'exec.submit').length, 1);
+  // 超过次数上限：不再重跑
+  const s3 = setup({ resume: false });
+  s3.seedJob('j_old', { attempt: 3 });
+  await s3.pack.onEvent(infraTerminal('j_old', {}, { attempt: 3 }), s3.ctx);
+  assert.equal(s3.calls.filter((c) => c.method === 'exec.submit').length, 0);
+  const s2 = setup({ resume: false });
+  const ask = s2.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { retryInfra: 'ask' } });
+  s2.seedJob('j_old', { brief: ask.id });
+  await s2.pack.onEvent(infraTerminal('j_old', { brief: ask.id }), s2.ctx);
+  assert.equal(s2.approvals[0]?.action['type'], 'retry');
 });
 
 // ---------------------------------------------------------------------------
@@ -204,9 +233,9 @@ test('external: progress events mirror manifest cells; stale jobs are ignored; t
   assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 0);
 });
 
-test('external: infra failure with retryCell capability asks for retryCells (ask) and runs it (auto)', async () => {
+test('external: infra failure with retryCell capability asks for retryCells (retryInfra ask) and runs it (auto)', async () => {
   const s = setup({ retryCell: true });
-  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: {} });
+  const brief = s.store.createDuty({ pack: 'research', title: 'b', owner: 'o', user: 'u', fields: { retryInfra: 'ask' } });
   const m = externalMatrix(s, brief.id);
   await s.pack.onEvent(progress(m.id, 'j_mx', [{ key: '0', status: 'complete' }, { key: '1', status: 'failed' }]), s.ctx);
   await s.pack.onEvent(infraTerminal('j_mx', { brief: brief.id, matrix: m.id }), s.ctx);

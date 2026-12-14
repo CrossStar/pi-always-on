@@ -1,7 +1,7 @@
 // research-experiment-code 项目的能力（design.md §6.4）：gate —— 登记或补跑正式实验前的强制检查。
 // 只读：读 review/status.md、review/question.md、conf/matrix/、git 状态。
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -15,12 +15,13 @@ export interface GateResult {
   todo: Record<string, number>;
 }
 
-function git(cwd: string, args: string[]): string | undefined {
-  try {
-    return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000, windowsHide: true }).trim();
-  } catch {
-    return undefined;
-  }
+/** 运行 git（异步，exec 与 hub 同进程时不阻塞事件循环）；失败时 undefined。 */
+function git(cwd: string, args: string[]): Promise<string | undefined> {
+  return new Promise((resolveP) => {
+    execFile('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 15_000, windowsHide: true }, (error, stdout) => {
+      resolveP(error === null ? String(stdout).trim() : undefined);
+    });
+  });
 }
 
 export function isResearchTemplate(root: string): boolean {
@@ -60,15 +61,15 @@ export function parseStatus(text: string): { commit: string | undefined; allGree
 }
 
 /** 正式实验的 gate（design.md §6.4、§9.1）：任何一项不满足都返回 ok=false 和原因。 */
-export function checkGate(root: string, matrix?: string): GateResult {
+export async function checkGate(root: string, matrix?: string): Promise<GateResult> {
   if (!isResearchTemplate(root)) {
-    const commit = git(root, ['rev-parse', 'HEAD']);
+    const commit = await git(root, ['rev-parse', 'HEAD']);
     return { applicable: false, ok: true, reasons: [], commit, todo: {} };
   }
   const reasons: string[] = [];
-  const head = git(root, ['rev-parse', 'HEAD']);
+  const head = await git(root, ['rev-parse', 'HEAD']);
   if (head === undefined) reasons.push('not a git repository or no commits');
-  const dirty = git(root, ['status', '--porcelain', '--', 'src', 'conf', 'tools']);
+  const dirty = await git(root, ['status', '--porcelain', '--', 'src', 'conf', 'tools']);
   if (dirty !== undefined && dirty.length > 0) reasons.push(`uncommitted changes under src/conf/tools: ${dirty.split('\n').slice(0, 5).join('; ')}`);
   const statusPath = join(root, 'review', 'status.md');
   let todo: Record<string, number> = {};

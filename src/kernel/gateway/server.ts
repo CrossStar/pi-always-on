@@ -34,6 +34,8 @@ export interface GatewayOptions {
   home: string;
   /** local-ui 连接可调用的全部方法（与 pi 终端相同）。 */
   handlers: ReadonlyMap<string, Handler>;
+  /** 不在网关上提供的方法（只给 pi 终端经本机 socket 用，例如 session.requestApproval）。 */
+  exclude?: readonly string[];
   allowedOrigins?: readonly string[];
   /** 0 或不填：随机空闲端口。 */
   port?: number;
@@ -114,6 +116,7 @@ export async function startGateway(options: GatewayOptions): Promise<Gateway> {
 
   const fullHandlers = (): Map<string, Handler> => {
     const m = new Map(options.handlers);
+    for (const x of options.exclude ?? []) m.delete(x);
     // 没启用的包的占位方法（返回 -32004）不列出
     m.set('api.describe', () => describeApi([...availableMethods(m), 'auth.hello'], options.protocol));
     return m;

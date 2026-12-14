@@ -177,7 +177,7 @@ test('grants: a retry.infra grant auto-approves N infra retries, records kernel.
   }
 });
 
-test('grants: brief retryInfra auto is an implicit grant (recorded); a grant also covers an ops approval raised by admission (submit.formal while away)', async () => {
+test('grants: brief retryInfra auto is an implicit grant (recorded); a formal submission while away is submitted directly (no presence-based approval)', async () => {
   const s = await setup();
   try {
     const duty = await s.call<{ id: string }>(s.pi, 'duties.create', { title: '自动', fields: { retryInfra: 'auto' } });
@@ -188,17 +188,12 @@ test('grants: brief retryInfra auto is an implicit grant (recorded); a grant als
     assert.equal(used[0]!.payload['implicit'], true);
     assert.equal(used[0]!.payload['grant'], `brief:${duty.id}`);
 
-    // 离开时提交 formal：准入要审批；有 submit.formal 授权则直接提交，返回作业
+    // 离开时提交 formal：不再因为不在场要审批，直接提交
     await s.call(s.pi, 'session.presence', { presence: 'away' });
-    const asked = await s.call<{ pendingApproval?: string }>(s.pi, 'run.submit', { name: 'f1', category: 'formal', spec: { command: 'x', cwd: s.dir, launcher: 'local' } });
-    assert.ok(asked.pendingApproval !== undefined);
-    const g = await s.call<{ id: string }>(s.pi, 'grants.create', { action: 'submit.formal', maxUses: 1 });
-    const auto = await s.call<{ job?: { id: string }; hints: string[]; pendingApproval?: string }>(s.pi, 'run.submit', { name: 'f2', category: 'formal', spec: { command: 'x', cwd: s.dir, launcher: 'local' } });
-    assert.ok(auto.job !== undefined, JSON.stringify(auto));
-    assert.ok(auto.hints.some((x) => x.includes(g.id)));
-    const a = s.hub.store.approvals().find((x) => x.title.includes('f2'))!;
-    assert.equal(a.status, 'approved');
-    assert.equal(a.answerVia, `grant:${g.id}`);
+    const direct = await s.call<{ job?: { id: string }; pendingApproval?: string }>(s.pi, 'run.submit', { name: 'f1', category: 'formal', spec: { command: 'x', cwd: s.dir, launcher: 'local' } });
+    assert.equal(direct.pendingApproval, undefined);
+    assert.ok(direct.job !== undefined, JSON.stringify(direct));
+    assert.equal(s.hub.store.approvals('pending').length, 0);
   } finally {
     await s.hub.close();
   }
@@ -225,7 +220,7 @@ test('grants: remote-device cannot create or widen, but can narrow and revoke; e
     await assert.rejects(s.call(s.pi, 'grants.update', { id: g.id, maxUses: 9 }), /revoked/);
 
     // 已到期的授权不匹配：infra 失败照常发审批
-    const duty = await s.call<{ id: string }>(s.pi, 'duties.create', { title: 'd', fields: {} });
+    const duty = await s.call<{ id: string }>(s.pi, 'duties.create', { title: 'd', fields: { retryInfra: 'ask' } });
     s.hub.grants.create({ owner: s.task, action: 'retry.infra', scope: { task: s.task }, expiresAt: Date.now() - 1, createdBy: 'pi' });
     seed(s.jobs, 'j_a', s.task, { brief: duty.id });
     await s.hub.ingest('fake', [s.terminal('j_a', { state: 'failed', failure: 'infra', attempt: 1 }, { brief: duty.id })]);
@@ -508,6 +503,68 @@ test('auto-approve rules: submit.smoke approves short unattended jobs (formal st
     assert.equal(s.hub.store.approval(resume.approval.id)?.status, 'approved');
     const create = ask('新建批次', { type: 'docs.batch.create', request: {} });
     assert.equal(s.hub.store.approval(create.approval.id)?.status, 'pending', 'creating a batch still asks');
+  } finally {
+    await s.hub.close();
+  }
+});
+
+test('job.stop from pi: a job this task submitted stops at once (no approval); another task\'s job asks the owner with the four plain lines, no command on the card', async () => {
+  const s = await setup();
+  try {
+    seed(s.jobs, 'j_own', s.task, { state: 'running' });
+    seed(s.jobs, 'j_other', 't_someone_else', { state: 'running' });
+    const own = await s.call<{ pendingApproval?: string; ok?: boolean }>(s.pi, 'job.stop', { id: 'j_own' });
+    assert.equal(own.pendingApproval, undefined);
+    assert.ok(s.calls.some((c) => c.method === 'exec.stop' && c.params['id'] === 'j_own' && c.params['approved'] === true), 'stopped directly');
+    assert.equal(s.hub.store.approvals().length, 0, 'no approval record at all');
+
+    const other = await s.call<{ pendingApproval?: string }>(s.pi, 'job.stop', { id: 'j_other' });
+    assert.ok(other.pendingApproval !== undefined);
+    assert.ok(!s.calls.some((c) => c.method === 'exec.stop' && c.params['id'] === 'j_other'), 'not stopped yet');
+    const a = s.hub.store.approval(other.pendingApproval)!;
+    assert.match(a.what ?? '', /停止 fake 上正在跑的作业「train」/);
+    assert.match(a.why ?? '', /不是这个任务提交的/);
+    assert.ok(a.cost !== undefined && a.ifDenied !== undefined);
+    assert.ok(a.evidence.some((e) => e.includes('launcher sbatch')), 'evidence stays on the record');
+    await s.hub.tick(Date.now());
+    const card = s.sent.find((x) => x.title.includes('停止别人的作业'))!;
+    assert.ok(card !== undefined, s.sent.map((x) => x.title).join('\n'));
+    const lines = card.body.split('\n');
+    assert.deepEqual(lines.map((l) => l.split('：')[0]), ['要做什么', '为什么要你批', '代价', '不批会怎样']);
+    assert.ok(!card.body.includes('launcher') && !card.body.includes('sbatch'));
+    // 批准后才停
+    await s.hub.answerApproval(a.id, 'approved', 'pi');
+    assert.ok(s.calls.some((c) => c.method === 'exec.stop' && c.params['id'] === 'j_other'));
+  } finally {
+    await s.hub.close();
+  }
+});
+
+test('session.requestApproval (ao_request_approval): plain fields are required and bounded; it always asks (no grants or auto rules); approving runs the attached job; without a job the decision itself is the result', async () => {
+  const s = await setup({ autoApprove: ['submit.smoke'] });
+  try {
+    await assert.rejects(s.call(s.pi, 'session.requestApproval', { title: '换方向' }), /missing what, why, ifDenied/);
+    await assert.rejects(s.call(s.pi, 'session.requestApproval', { title: '换方向', what: 'a', why: 'b', ifDenied: 'c', cost: 'x'.repeat(201) }), /cost longer than 200/);
+    await assert.rejects(s.call(s.pi, 'session.requestApproval', { title: '换方向', what: 'a', why: 'b', ifDenied: 'c', submit: { name: 'x' } }), /submit needs name and spec/);
+    const job = { name: 'smoke-run', category: 'smoke', exec: 'fake', spec: { command: ['true'], cwd: s.dir, launcher: 'local' } };
+    const r = await s.call<{ pendingApproval: string }>(s.pi, 'session.requestApproval', { title: '试一个新方法', what: '先用小数据试一下新方法', why: '这是新的方向', ifDenied: '按原计划继续', submit: job });
+    assert.equal(s.hub.store.approval(r.pendingApproval)?.status, 'pending', 'auto rule submit.smoke does not apply to explicit requests');
+    assert.equal(s.calls.filter((c) => c.method === 'exec.submit').length, 0);
+    const done = await s.hub.answerApproval(r.pendingApproval, 'approved', 'pi');
+    assert.equal((done.result as { id?: string }).id, 'j_1');
+    const sub = s.calls.find((c) => c.method === 'exec.submit')!;
+    assert.equal(sub.params['name'], 'smoke-run');
+    assert.equal(sub.params['owner'], s.task);
+    assert.equal(s.hub.store.execForJob('j_1'), 'fake', 'the submitted job is indexed');
+    const answer = s.events(EventTypes.approvalAnswer).find((e) => e.subject.approval === r.pendingApproval)!;
+    assert.equal(answer.payload['status'], 'approved');
+    // 研究类、不带作业：结果就是主人的决定
+    const d = await s.call<{ pendingApproval: string }>(s.pi, 'session.requestApproval', { title: '改评测协议', what: '把评测从 5 次平均改成 10 次', why: '会改变结论的可比性', ifDenied: '保持 5 次', research: true });
+    assert.equal(s.hub.store.approval(d.pendingApproval)?.kind, 'research');
+    const req = s.events(EventTypes.approvalRequest).find((e) => e.subject.approval === d.pendingApproval)!;
+    assert.equal(req.payload['what'], '把评测从 5 次平均改成 10 次');
+    const ok = await s.hub.answerApproval(d.pendingApproval, 'denied', 'feishu');
+    assert.equal(ok.status, 'denied');
   } finally {
     await s.hub.close();
   }

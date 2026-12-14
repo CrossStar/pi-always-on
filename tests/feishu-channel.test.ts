@@ -103,7 +103,7 @@ const buttonsOf = (json: unknown): Record<string, unknown>[] => {
 
 const valueOf = (btn: Record<string, unknown>): Record<string, unknown> => ((btn['behaviors'] as { value: Record<string, unknown> }[])[0]!).value;
 
-test('card JSON 2.0 shape: schema, update_multi, colours, buttons only for ops approvals', () => {
+test('card JSON 2.0 shape: schema, update_multi, colours, buttons for ops and research approvals', () => {
   const ops = buildCard(opsCard(), { token: 'tk' });
   assert.equal(ops.schema, '2.0');
   assert.equal(ops.config.update_multi, true);
@@ -115,9 +115,10 @@ test('card JSON 2.0 shape: schema, update_multi, colours, buttons only for ops a
   assert.ok(JSON.stringify(ops).includes('/ao approve a_1'));
 
   const research: Card = { severity: 'approval', title: 'D12', body: '改 question.md', approval: { id: 'a_2', kind: 'research', status: 'pending' }, actions: [{ label: '同意', value: { approval: 'a_2', decision: 'approved' } }] };
-  const r = buildCard(research);
+  const r = buildCard(research, { token: 'tr' });
   assert.equal(r.header.template, 'purple');
-  assert.equal(buttonsOf(r).length, 0, 'research approvals never get buttons');
+  assert.equal(buttonsOf(r).length, 1, 'research approvals get buttons too (only the owner can press them)');
+  assert.ok(!JSON.stringify(r).includes('只能在 pi'));
 
   assert.equal(buildCard({ severity: 'error', title: 'x', body: '' }).header.template, 'red');
   assert.equal(buildCard({ severity: 'warn', title: 'x', body: '' }).header.template, 'yellow');
@@ -190,8 +191,8 @@ test('replies inside a task topic carry the task; @mentions are stripped', async
   assert.equal(ev.rootId, 'om_r');
 });
 
-test('approval button → hub callback → toast within 3 s → card patched to resolved state', async () => {
-  const { api, ch } = setup();
+test('approval button → hub callback → toast within 1 s; the channel does not patch the card itself (the hub does); one-time token; the time is logged', async () => {
+  const { api, ch, logs } = setup();
   const seen: { value: Record<string, unknown>; user: string }[] = [];
   ch.onAction(async (value, user) => {
     seen.push({ value, user });
@@ -202,33 +203,56 @@ test('approval button → hub callback → toast within 3 s → card patched to 
   const btn = buttonsOf(JSON.parse(api.of('send')[0]!.content))[0]!;
   const res = await api.click({ operatorOpenId: ME, messageId: ref, chatId: undefined, value: valueOf(btn) });
   assert.equal(res.toast?.type, 'success');
+  assert.equal(res.toast?.content, '已同意，正在执行');
   assert.deepEqual(seen, [{ value: { approval: 'a_1', decision: 'approved' }, user: ME }]);
+  assert.ok(logs.some((l) => /\[feishu\] card action approval answered in \d+ms/.test(l)));
   await new Promise((r) => setImmediate(r));
-  const patch = api.of('patch')[0]!;
-  assert.equal(patch.id, ref);
-  assert.ok(patch.content.includes('✓ 已同意'));
-  assert.equal(buttonsOf(JSON.parse(patch.content)).length, 0);
+  assert.equal(api.of('patch').length, 0, 'card updates come from the hub');
   // 令牌一次性：再次点击失效，不再回调 hub
   const again = await api.click({ operatorOpenId: ME, messageId: ref, chatId: undefined, value: valueOf(btn) });
   assert.equal(again.toast?.type, 'warning');
   assert.equal(seen.length, 1);
-  // hub 随后也发来同样的已处理状态：去重，不再更新
-  await ch.update(ref, { ...opsCard('a_1', 't_1'), approval: { id: 'a_1', kind: 'ops', status: 'approved', via: 'feishu', answeredAt: 5 } });
-  assert.equal(api.of('patch').length, 1);
+  // hub 更新：已同意（正在执行）→ 已执行；晚到的“正在执行”不会盖掉“已执行”；同一步不重复更新
+  const at = (outcome?: string): Card => ({ ...opsCard('a_1', 't_1'), approval: { id: 'a_1', kind: 'ops', status: 'approved', via: 'feishu', answeredAt: 5, ...(outcome === undefined ? {} : { outcome }) } });
+  await ch.update(ref, at('正在执行…'));
+  await ch.update(ref, at('已执行：作业 j_1 已提交'));
+  await ch.update(ref, at('正在执行…'));
+  await ch.update(ref, at('已执行：作业 j_1 已提交'));
+  const patches = api.of('patch');
+  assert.equal(patches.length, 2);
+  assert.ok(patches[0]!.content.includes('正在执行…') && patches[0]!.content.includes('✓ 已同意'));
+  assert.ok(patches[1]!.content.includes('已执行：作业 j_1 已提交'));
+  assert.equal(buttonsOf(JSON.parse(patches[1]!.content)).length, 0);
 });
 
-test('slow hub answers with a "processing" toast and patches later', async () => {
-  const { api, ch } = setup({}, { actionTimeoutMs: 20 });
+test('a slow hub callback still gets a toast within about 1 s (default actionTimeoutMs)', async () => {
+  const { api, ch } = setup();
   let resolve!: (s: string) => void;
   ch.onAction(() => new Promise((r) => (resolve = r)));
   await ch.start();
   const ref = (await ch.send(opsCard()))!;
   const btn = buttonsOf(JSON.parse(api.of('send')[0]!.content))[1]!;
+  const t0 = Date.now();
   const res = await api.click({ operatorOpenId: ME, messageId: ref, chatId: undefined, value: valueOf(btn) });
+  assert.ok(Date.now() - t0 < 1_500, `answered in ${Date.now() - t0}ms`);
   assert.equal(res.toast?.content, '已收到，正在处理');
   resolve('denied');
-  await new Promise((r) => setTimeout(r, 5));
-  assert.ok(api.of('patch')[0]!.content.includes('✗ 已拒绝'));
+});
+
+test('approval buttons are owner-only: a collaborator of the task gets "只有任务主人可以审批" and the hub is not called', async () => {
+  const { api, ch } = setup();
+  let actions = 0;
+  ch.onAction(async () => {
+    actions++;
+    return 'approved';
+  });
+  await ch.start();
+  const ref = (await ch.send(opsCard('a_1', 't_1')))!;
+  const btn = buttonsOf(JSON.parse(api.of('send')[0]!.content))[0]!;
+  const res = await api.click({ operatorOpenId: 'ou_colleague', messageId: ref, chatId: undefined, value: valueOf(btn) });
+  assert.equal(res.toast?.type, 'error');
+  assert.equal(res.toast?.content, '只有任务主人可以审批');
+  assert.equal(actions, 0);
 });
 
 test('non-whitelisted operators and senders are rejected', async () => {
@@ -337,45 +361,84 @@ test('feishuChannelFromConfig validates fields and reads credentials from env', 
   assert.equal(ch.config.urgent?.enabled, true);
 });
 
-test('hub integration: ops approval card has buttons, click answers it and the card is updated', async () => {
+test('hub integration: the card shows only the four plain lines (no command / evidence); the click returns within 1 s while a 5 s action runs in the background; the card then shows the result', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'ao-feishu-'));
   const { api, ch } = setup();
   const executed: unknown[] = [];
+  let finish!: () => void;
+  const slow = new Promise<void>((r) => (finish = r));
+  // 模拟在 moon 上提交作业要 5 秒：真的等 5 秒太慢，用一个手动完成的 promise，外加 5 秒兜底
+  const fallback = setTimeout(() => finish(), 5_000);
   const hub = new HubService({
     dbPath: join(dir, 'hub.db'),
     execs: {},
     defaultExec: 'none',
     channels: [ch],
-    packs: [{ name: 'test', executeAction: (a) => (a['type'] === 'noop' ? Promise.resolve(void executed.push(a)) : undefined) }],
+    packs: [{ name: 'test', executeAction: (a) => (a['type'] === 'slow' ? slow.then(() => (executed.push(a), { id: 'j_42' })) : a['type'] === 'noop' ? Promise.resolve(void executed.push(a)) : undefined) }],
     reports: { daily: null, weekly: null },
   });
   try {
     await ch.start();
-    const approval = hub.requestApproval({ kind: 'ops', risk: 'reversible', title: '重跑 seed 1', action: { type: 'noop' }, evidence: ['OOM at step 120'], requestedBy: 'rule', owner: 'sess', user: 'u' });
+    const approval = hub.requestApproval({
+      kind: 'ops',
+      risk: 'spend',
+      title: '重跑 seed 1',
+      action: { type: 'slow' },
+      evidence: ['sbatch --gres=gpu:2 train.py --seed 1', 'OOM at step 120'],
+      requestedBy: 'rule',
+      owner: 'sess',
+      user: 'u',
+      what: '把 seed 1 原样再跑一次',
+      why: '上次因为节点故障中断了',
+      cost: '2 张 GPU，最长约 4 小时',
+      ifDenied: '这一格就停在失败状态',
+    });
     const research = hub.requestApproval({ kind: 'research', risk: 'spend', title: 'D12 预算', action: { type: 'noop' }, evidence: [], requestedBy: 'agent', owner: 'sess', user: 'u' });
     await new Promise((r) => setImmediate(r));
     await hub.tick(new Date(2026, 0, 1, 12, 0).getTime());
     const sends = api.of('send');
     assert.equal(sends.length, 2);
-    const opsJson = JSON.parse(sends.find((s) => s.content.includes('重跑 seed 1'))!.content);
-    const resJson = JSON.parse(sends.find((s) => s.content.includes('D12'))!.content);
-    assert.equal(buttonsOf(resJson).length, 0);
+    const opsSend = sends.find((s) => s.content.includes('重跑 seed 1'))!;
+    const opsJson = JSON.parse(opsSend.content) as { header: { title: { content: string } } };
+    const resJson = JSON.parse(sends.find((s) => s.content.includes('D12'))!.content) as { header: { template: string; title: { content: string } } };
+    assert.equal(opsJson.header.title.content, '【需要你批准】重跑 seed 1');
+    const text = JSON.stringify(opsJson);
+    for (const line of ['要做什么**：把 seed 1 原样再跑一次', '为什么要你批**：上次因为节点故障中断了', '代价**：2 张 GPU，最长约 4 小时', '不批会怎样**：这一格就停在失败状态']) assert.ok(text.includes(line), line);
+    assert.ok(!text.includes('sbatch') && !text.includes('OOM'), 'no command or evidence on the card');
+    assert.ok(!text.includes('/ao approve'), 'no pi command on the card');
+    // 研究类也有按钮（紫色）
+    assert.equal(buttonsOf(resJson).length, 2);
     assert.equal(resJson.header.template, 'purple');
+    assert.ok(resJson.header.title.content.startsWith('【研究决定，需要你批准】'));
     const btn = buttonsOf(opsJson)[0]!;
     assert.equal(valueOf(btn)['approval'], approval.id);
-    assert.ok(JSON.stringify(opsJson).includes('OOM at step 120'));
-    const ref = sends.find((s) => s.content.includes('重跑 seed 1'))!.id;
-    const res = await api.click({ operatorOpenId: ME, messageId: ref, chatId: undefined, value: valueOf(btn) });
-    assert.equal(res.toast?.content, '已同意');
+    const t0 = Date.now();
+    const res = await api.click({ operatorOpenId: ME, messageId: opsSend.id, chatId: undefined, value: valueOf(btn) });
+    assert.ok(Date.now() - t0 < 1_000, `click answered in ${Date.now() - t0}ms`);
+    assert.equal(res.toast?.content, '已同意，正在执行');
     assert.equal(hub.store.approval(approval.id)?.status, 'approved');
     assert.equal(hub.store.approval(approval.id)?.answerVia, 'feishu');
-    assert.equal(executed.length, 1);
+    assert.equal(executed.length, 0, 'still executing in the background');
     await new Promise((r) => setTimeout(r, 10));
-    const patches = api.of('patch').filter((p) => p.id === ref);
-    assert.equal(patches.length, 1, 'hub refresh and channel follow-up patch are deduplicated');
-    assert.ok(patches[0]!.content.includes('✓ 已同意'));
-    assert.equal(hub.store.approval(research.id)?.status, 'pending');
+    let patches = api.of('patch').filter((p) => p.id === opsSend.id);
+    assert.equal(patches.length, 1);
+    assert.ok(patches[0]!.content.includes('✓ 已同意') && patches[0]!.content.includes('正在执行…'));
+    finish();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(executed.length, 1);
+    patches = api.of('patch').filter((p) => p.id === opsSend.id);
+    assert.equal(patches.length, 2);
+    assert.ok(patches[1]!.content.includes('已执行'));
+    assert.ok(JSON.parse(patches[1]!.content).header.title.content.startsWith('【已同意】'));
+    // 研究类从飞书按钮也能批
+    const rbtn = buttonsOf(resJson)[0]!;
+    const rres = await api.click({ operatorOpenId: ME, messageId: sends.find((s) => s.content.includes('D12'))!.id, chatId: undefined, value: valueOf(rbtn) });
+    assert.equal(rres.toast?.content, '已同意，正在执行');
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hub.store.approval(research.id)?.status, 'approved');
   } finally {
+    clearTimeout(fallback);
+    finish();
     await hub.close();
   }
 });

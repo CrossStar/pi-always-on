@@ -9,7 +9,8 @@ import { InstanceLock } from '../kernel/common/lock.ts';
 import { loadConfig, resolveExtensions, type AoConfig, configWarnings } from '../kernel/common/config.ts';
 import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy.ts';
 import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
-import { HubService } from '../kernel/hub/service.ts';
+import { HubService, PI_ONLY_METHODS } from '../kernel/hub/service.ts';
+import { startLoopLagMonitor } from './loop-lag.ts';
 import { KNOWN_EXTENSIONS, notEnabledError, REMOTE_COMPUTE } from '../kernel/hub/extensions.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
@@ -553,6 +554,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         const gw = await startGateway({
           home,
           handlers: hubHandlers,
+          exclude: PI_ONLY_METHODS,
           ...(config.gateway.port === undefined ? {} : { port: config.gateway.port }),
           ...(config.gateway.allowedOrigins === undefined ? {} : { allowedOrigins: config.gateway.allowedOrigins }),
           log,
@@ -607,6 +609,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
     throw error;
   }
 
+  // 事件循环卡顿监测：被同步调用卡住超过 1 秒时记一行（飞书按钮回调要在 3 秒内回应）
+  const stopLoopLag = startLoopLagMonitor(log);
   let stopping = false;
   const daemon: Daemon = {
     config,
@@ -615,6 +619,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       if (stopping) return;
       stopping = true;
       log(`[daemon] shutting down (${reason})`);
+      stopLoopLag();
       for (const s of servers) await s.close();
       await execNode?.close();
       await relay?.close();

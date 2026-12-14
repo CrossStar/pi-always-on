@@ -87,11 +87,9 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
 - 例外：早报、周报、你在飞书里主动要的回复总是推送；审批超时提醒在场也推。`/ao notify --present on` 让在场时也推送。
 - 安静时段内只有失败和审批立即推送，其余早上合并成一条。
 
-**审批**：有些动作需要你点头。分两类：
-- **运维类**（重跑基础设施故障的作业、停止 Slurm 作业、从 checkpoint 续跑）：可以在 pi 面板里按 `y`/`n`，也可以在飞书卡片上点按钮；
-- **研究类**（改实验结论、改交代单的目标）：只能在 pi 里批。
+**审批**：只有重要的事才要你点头，要不要批只看这件事本身，不看你在不在。会问你的：停止**别人**提交的作业（停自己任务的作业直接停）、pi 用 `ao_request_approval` 主动请你定的事（新的研究方向、明显很贵的新实验、改评测方式、推翻已经定好的计划）、后台 agent 的有风险命令和对外发送、工作规则提议、“仍然交付？”。提交作业、修错重跑、基础设施失败后的重跑与续跑都不再问。每张审批卡只有四行白话：要做什么、为什么要你批、代价、不批会怎样（命令和证据留在 `/ao approvals` 里）。只有你能批：pi 面板里按 `y`/`n`，或飞书卡片上点按钮（研究类也有按钮，紫色）。详细规则见 [docs/approvals.md](docs/approvals.md)。
 
-**交代单（brief）**：离开前告诉它“这批实验是干什么的、什么算成功、失败了怎么处理”。由 agent 用 `ao_brief` 创建，作业提交时带上 `brief=<id>`。离开期间 daemon 按交代单处理事件：基础设施故障按 `retryInfra: ask|auto` 处理，指标越界按监控规则告警。
+**交代单（brief）**：离开前告诉它“这批实验是干什么的、什么算成功、失败了怎么处理”。由 agent 用 `ao_brief` 创建，作业提交时带上 `brief=<id>`。基础设施故障默认在次数上限内自动重跑或从 checkpoint 续跑；交代单写 `retryInfra: "ask"` 时先问你，指标越界按监控规则告警。
 
 **定时器**：`ao_timer` 让 agent 在“2 小时后”或“每天 9 点”被叫醒检查某件事；也可以到点直接运行一条命令（例如每小时同步一次 Trackio），这时成功只记录、失败才叫醒 agent，上一次没跑完就跳过这一次。daemon 重启也不会丢。
 
@@ -158,7 +156,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 
 ### 4.5 飞书
 
-失败、审批、早报发到飞书；在飞书里能点按钮处理运维审批、发 `status` 查进度、在任务话题里留言。配置步骤和话题模式的用法见 **[docs/feishu.md](docs/feishu.md)**。
+失败、审批、早报发到飞书；在飞书里能点按钮处理审批（只有你能批）、发 `status` 查进度、在任务话题里留言。配置步骤和话题模式的用法见 **[docs/feishu.md](docs/feishu.md)**。
 
 ### 4.5.1 agent 的提问也能在飞书上回答
 
@@ -304,7 +302,7 @@ agent 就用同一个 OpenAI 兼容服务（provider 名 `ao-docs`），key 从�
 
 **模型与 thinking**（D46）。agent 默认沿用 docs 模型，可以单独选：`hub.agent.model { provider, model?, baseUrl?, thinking? }`，或在客户端设置里用 `agent.model.set`（本人级，手机不能改；在线的宿主用新配置重启）。`provider` 可以是 docs 的厂商（预设 `deepseek`、`qwen`、`doubao`、`kimi`、`zhipu`、`openai`、`anthropic`，或你在 docs 里自定义的厂商；接口格式、能否看图与 key `AO_LLM_API_KEY_<厂商>` 都同 docs，见 4.15）、`hub.agent.providers` 里的 id，或 docs 没有的 pi-ai 内置 provider（`google`、`openrouter`… 用它们自己的环境变量）；`provider: null` 回到 docs 模型。`thinking` 为 `off` / `minimal` / `low` / `medium` / `high`，不写时推理模型（deepseek-reasoner、o 系列与 gpt-5、Claude 4.x、qwen3 / qwq、glm-4.5+、kimi-k2-thinking 等；自己登记的模型可以写 `reasoning: true`）默认 `medium`，其余 `off`。pi 工具集下一轮最多 80 个工具回合；自己登记的模型默认上下文 128k、输出 16k。
 
-提交作业仍然过科研包的准入：无人值守的正式作业照样要审批。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
+提交作业不再因为你不在场要审批（科研包不再有这条准入规则）；其他包的准入照常。审批被批准后由 hub 直接执行，agent 不会重复申请。agent 自己设的提醒到点时会叫醒它。
 
 **做完接着做**（V2）。“把作文批改一下，做成成绩表”：agent 开始批量处理后结束这一轮；批次结束时 hub 把结果作为一条系统通知交给它（“[系统] 批量处理「作文批改」完成：3/3 份成功；批次 b_…；用 ws_batch get 读结果…”），它读结果、用 `ws_write` 写 `输出/成绩表.csv`，再告诉你。会叫醒它的只有它自己的事：
 
@@ -367,7 +365,7 @@ agent 发起的批量处理结束时，hub 在叫醒 agent **之前**把成功�
 | `docs` | 批量处理 | `docs.batch.*`、`docs.review.set`、`docs.files.*`，工作区 agent 的 `ws_batch` |
 
 - 没加载的包：它的方法返回 -32004 `包“…”（<名字>）未启用`，也不出现在 `api.describe` 里；它的 agent 工具不给工作区 agent（hub 在宿主配置里下发 `hiddenTools`）。
-- 不加载 `research` 时，客户端直接调 `run.submit` 不再按作业类别要求离开时审批（那是 research 包的 `admit` 规则，内核默认放行）；工作区 agent 的 `ws_run` 仍按自己的风险分级、授权与审批。
+- `run.submit` 不按在不在场或作业类别要求审批（research 包已经去掉这条准入规则）；工作区 agent 的 `ws_run` 仍按自己的风险分级、授权与审批。
 - **始终可用**（内核）：作业（`run.submit`、`jobs.*`，执行器实现仍在 `src/packs/research/exec/`）、模型设置 `docs.models.*`（agent 的模型也靠它；方法名保留 docs 前缀以兼容）、执行端的 `exec.docs.files.*`（工作区文件工具读文档用）。执行端总是注册全部包的执行端方法。
 - 结构：内核（`src/kernel`）不引用 `src/packs`（`tests/packs.test.ts` 检查）；daemon 只经 `src/packs/registry.ts` 认识包。新增一个包的做法见 ao-desk 仓库 `docs/new-pack.md`，可运行的骨架在 `examples/packs/coop/`（测试 `tests/example-pack.test.ts`）。
 
@@ -602,7 +600,8 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 |---|---|
 | `ao_run` | 提交作业（`launcher`: local / sbatch / 模板名），`attach` 跟踪已有 Slurm 作业，`matrix` 逐格提交 |
 | `ao_inspect` | 列出作业、看摘要（状态、判定、失败证据、指标）、读有界的日志片段 |
-| `ao_stop` | 停止作业（Slurm 作业和分配内任务需要你审批） |
+| `ao_stop` | 停止作业（自己任务的作业直接停；停别人提交的调度器作业要你审批） |
+| `ao_request_approval` | 请你批准一件重要的事（白话四行；可带一个作业，批准后由 hub 提交） |
 | `ao_brief` | 交代单：创建、更新、查看；`action=start` 启动多阶段流水线 |
 | `ao_timer` | 定时叫醒：`in: "2h"` 或 `cron: "0 9 * * *"`；加 `command` + `cwd`（可选 `exec`）则到点运行命令 |
 | `ao_autonomy` | 起草夜间自主配置（只起草，你确认后才生效） |

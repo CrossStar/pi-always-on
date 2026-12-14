@@ -43,6 +43,7 @@ import { sep } from 'node:path';
 import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
 import { parseDuration } from './member-grants.ts';
+import { approvalLines, approvalTextProblem, jobCostText, outcomeText } from './approval-text.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -172,6 +173,10 @@ export class HubService implements WorkspaceHub {
   readonly artifacts: ArtifactStore;
   /** 任务最近记下的在场状态（对话里的“你离开了 / 你回来了”去重）。 */
   readonly #taskPresence = new Map<string, 'present' | 'away'>();
+  /** 批准后正在后台执行动作的审批（卡片上显示“正在执行…”）。 */
+  readonly #executing = new Set<string>();
+  /** 每条审批上次重新发到回复下面的时间（同一条 10 分钟内最多一次）。 */
+  readonly #resurfacedAt = new Map<string, number>();
   /** 进程内信号：'agent.available'（有事件交给 agent）、'approval.answered'。 */
   readonly signals = new EventEmitter();
   /** 后台 agent（启用时由 daemon 注入）。 */
@@ -1081,9 +1086,11 @@ export class HubService implements WorkspaceHub {
   #notifyChannels(event: AoEvent, tier: NoticeTier = 'critical'): void {
     const p = event.payload;
     // 审批请求：一件事一张卡，dedupeKey 带审批 ID，便于发送时加按钮、处理后原地更新（§14.2）
+    // 卡片上只有白话的四行（要做什么 / 为什么要你批 / 代价 / 不批会怎样），命令与证据只留在审批记录里
     if (event.type === EventTypes.approvalRequest && event.subject.approval !== undefined) {
-      const evidence = Array.isArray(p['evidence']) ? p['evidence'].map((x) => `· ${String(x)}`) : [];
-      this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body: evidence.join('\n'), dedupeKey: `approval:${event.subject.approval}`, owner: event.owner, tier });
+      const a = this.store.approval(event.subject.approval);
+      const body = a === undefined ? '' : approvalLines(a).join('\n');
+      this.notify({ severity: 'approval', title: String(p['title'] ?? event.type), body, dedupeKey: `approval:${event.subject.approval}`, owner: event.owner, tier });
       return;
     }
     // 领域包可以为自己的事件写更完整的通知（中文状态、字段、日志末尾、建议）
@@ -1312,10 +1319,16 @@ export class HubService implements WorkspaceHub {
     const a = id === undefined ? undefined : this.store.approval(id);
     if (a === undefined) return card;
     card.kind = a.kind === 'ops' ? 'ops-approval' : 'research-approval';
+    // 标题与正文按审批记录重写（原卡与重新发到底部的副本一样）：白话四行，不放命令、证据
+    const head = a.status === 'pending' ? (a.kind === 'research' ? '【研究决定，需要你批准】' : '【需要你批准】') : a.status === 'approved' ? '【已同意】' : a.status === 'denied' ? '【已拒绝】' : '【已过期】';
+    card.title = `${head}${a.title}`;
+    card.body = approvalLines(a).join('\n');
     card.approval = { id: a.id, kind: a.kind, status: a.status, expiresAt: a.expiresAt };
     if (a.answerVia !== undefined) card.approval.via = a.answerVia;
     if (a.answeredAt !== undefined) card.approval.answeredAt = a.answeredAt;
-    if (a.kind === 'ops' && a.status === 'pending') {
+    const outcome = outcomeText(a, this.#executing.has(a.id));
+    if (outcome !== undefined) card.approval.outcome = outcome;
+    if (a.status === 'pending') {
       // 带选项的审批（例如“续跑 / 从头重跑”）：每个选项一个按钮，decision = approved:<value>
       const choices = approvalChoices(a.action);
       card.actions = [
@@ -1325,7 +1338,6 @@ export class HubService implements WorkspaceHub {
         { label: '拒绝', value: { approval: a.id, decision: 'denied' } },
       ];
     }
-    card.hint = a.kind === 'ops' ? `/ao approve ${a.id}` : '/ao approvals';
     return card;
   }
 
@@ -1470,8 +1482,11 @@ export class HubService implements WorkspaceHub {
    */
   #request(req: ApprovalRequest): { approval: Approval; grant?: Grant; done?: Promise<unknown> } {
     const policy = this.#timeoutPolicy(req);
-    const mapping = req.kind === 'ops' ? this.#grantMapping(req.action) : undefined;
+    // askOwner（pi 主动请你批准的事）：不用授权、不按自动规则，总是问你
+    const mapping = req.kind === 'ops' && req.askOwner !== true ? this.#grantMapping(req.action) : undefined;
     const candidate = mapping === undefined ? undefined : this.grants.match(this.#grantQuery(this.#mappingQuery(mapping, req.owner)));
+    // 提交作业的审批：没写代价时按作业的资源算一句（只显示，不作门槛）
+    const cost = req.cost ?? (req.action['type'] === 'submit' ? jobCostText(req.action['request'] as Record<string, unknown> | undefined) : undefined);
     const approval = this.store.createApproval({
       kind: req.kind,
       risk: req.risk,
@@ -1485,6 +1500,10 @@ export class HubService implements WorkspaceHub {
       expiresAt: Date.now() + policy.timeoutMs,
       onTimeout: policy.onTimeout,
       timeoutMs: policy.timeoutMs,
+      ...(req.what === undefined ? {} : { what: req.what }),
+      ...(req.why === undefined ? {} : { why: req.why }),
+      ...(cost === undefined ? {} : { cost }),
+      ...(req.ifDenied === undefined ? {} : { ifDenied: req.ifDenied }),
     });
     const subject: AoEvent['subject'] = { approval: approval.id };
     if (req.duty !== undefined) subject.brief = req.duty;
@@ -1518,21 +1537,23 @@ export class HubService implements WorkspaceHub {
   }
 
   /**
-   * pi 的回复提到了还在等的审批（写了“审批”或审批编号）：把这些审批卡重新发一张到回复下面（带按钮），免得原卡被长回复顶上去看不到。
-   * 只发运维类（研究类只能在 pi 里批），最多 3 张；之后批准或拒绝时所有副本一起更新。
+   * pi 的回复提到了还在等的审批（写了“审批 / 批准”或审批编号）：把这些审批卡重新发一张到回复下面（带按钮），免得原卡被长回复顶上去看不到。
+   * 只发建立超过 2 分钟的（刚发的卡就在眼前），最多 3 张；同一条 10 分钟内最多重发一次。之后批准或拒绝时所有副本一起更新。
    */
-  #resurfaceApprovals(owner: string, text: string): void {
+  #resurfaceApprovals(owner: string, text: string, now = Date.now()): void {
     if (!isTaskId(owner)) return;
-    const pending = this.store.approvals('pending').filter((a) => a.owner === owner && a.kind === 'ops');
+    const pending = this.store.approvals('pending').filter((a) => a.owner === owner && now - a.createdAt > RESURFACE_MIN_AGE_MS);
     const mentioned = pending.filter((a) => text.includes(a.id) || text.includes(a.id.slice(0, 10)) || /审批|批准/.test(text));
-    for (const a of mentioned.slice(0, 3)) {
-      this.notify({ severity: 'approval', title: `待审批：${a.title}`, body: `${a.evidence.join('\n')}\n（也可以直接回复“approve”或“deny”）`.trim(), dedupeKey: `approval:${a.id}#again:${Date.now()}`, owner, force: true });
+    for (const a of mentioned.filter((x) => now - (this.#resurfacedAt.get(x.id) ?? 0) >= RESURFACE_EVERY_MS).slice(0, 3)) {
+      this.#resurfacedAt.set(a.id, now);
+      this.notify({ severity: 'approval', title: a.title, body: approvalLines(a).join('\n'), dedupeKey: `approval:${a.id}#again:${now}`, owner, force: true });
     }
+    for (const [id, at] of this.#resurfacedAt) if (now - at >= RESURFACE_EVERY_MS) this.#resurfacedAt.delete(id);
   }
 
   /**
    * 你在飞书上用文字审批：“approve / deny [编号或 resume / restart]”。任务话题或项目群里只看这个任务的待审批，单聊里看全部。
-   * 只有一条时直接处理；多条时列出来，回复“approve 2”处理第 2 条。研究类只能在 pi 里批。
+   * 只有一条时直接处理；多条时列出来，回复“approve 2”处理第 2 条。批准后动作在后台执行，先回复“已同意，正在执行”。
    */
   async #textApproval(task: string | undefined, verb: string, arg: string, reply: (severity: Severity, title: string, body: string, key: string) => void): Promise<void> {
     const approve = !/^deny$/i.test(verb);
@@ -1546,18 +1567,16 @@ export class HubService implements WorkspaceHub {
     const target = n !== undefined ? pending[n - 1] : byId ?? (pending.length === 1 ? pending[0] : undefined);
     if (target === undefined) {
       const list = pending.slice(0, 10).map((a, i) => `${i + 1}. ${a.kind === 'research' ? '[研究] ' : ''}${a.title}（${this.label(a.owner)}）`);
-      reply('info', `有 ${pending.length} 条待审批`, `${list.join('\n')}\n\n回复“approve 2”或“deny 2”处理第 2 条（研究类只能在 pi 里批）。`, 'status');
-      return;
-    }
-    if (target.kind === 'research') {
-      reply('info', '研究类审批只能在 pi 里批', `「${target.title}」：在 pi 里 /ao approvals 处理。`, 'status');
+      reply('info', `有 ${pending.length} 条待审批`, `${list.join('\n')}\n\n回复“approve 2”或“deny 2”处理第 2 条。`, 'status');
       return;
     }
     const choice = /^resume$/i.test(arg) ? 'resume' : /^restart$/i.test(arg) ? 'restart' : undefined;
     const decision = !approve ? 'denied' : choice !== undefined && approvalChoices(target.action).some((c) => c.value === choice) ? (`approved:${choice}` as const) : 'approved';
     try {
-      const r = await this.answerApproval(target.id, decision, 'feishu', { owner: true });
-      reply('info', r.status === 'approved' ? '已批准' : r.status === 'denied' ? '已拒绝' : `已处理（${r.status}）`, `${target.title}${choice === undefined ? '' : `（${choice === 'resume' ? '续跑' : '从头重跑'}）`}`, 'status');
+      const r = this.#decide(target.id, decision, 'feishu', { owner: true });
+      void r.done.catch((error: unknown) => this.#log(`[approval] ${target.id} execution failed: ${error instanceof Error ? error.message : String(error)}`));
+      const status = r.approval.status;
+      reply('info', status === 'approved' ? '已同意，正在执行' : status === 'denied' ? '已拒绝' : `已处理（${status}）`, `${target.title}${choice === undefined ? '' : `（${choice === 'resume' ? '续跑' : '从头重跑'}）`}`, 'status');
     } catch (error) {
       reply('warn', '没能处理这条审批', `${target.title}：${error instanceof Error ? error.message : String(error)}`, 'status');
     }
@@ -1569,7 +1588,19 @@ export class HubService implements WorkspaceHub {
       severity: 'approval',
       dedupeKey: `approval:${approval.id}:request`,
       subject,
-      payload: { title: req.title, kind: req.kind, risk: req.risk, evidence: req.evidence, action: req.action, onTimeout: policy.onTimeout, expiresAt: approval.expiresAt },
+      payload: {
+        title: req.title,
+        kind: req.kind,
+        risk: req.risk,
+        evidence: req.evidence,
+        action: req.action,
+        onTimeout: policy.onTimeout,
+        expiresAt: approval.expiresAt,
+        ...(approval.what === undefined ? {} : { what: approval.what }),
+        ...(approval.why === undefined ? {} : { why: approval.why }),
+        ...(approval.cost === undefined ? {} : { cost: approval.cost }),
+        ...(approval.ifDenied === undefined ? {} : { ifDenied: approval.ifDenied }),
+      },
       owner: req.owner,
       user: req.user,
     });
@@ -2042,42 +2073,72 @@ export class HubService implements WorkspaceHub {
     return id;
   }
 
-  /** decision 为 `approved:<choice>` 时，choice 必须是动作声明的选项之一，并以 action.choice 传给执行。 */
-  /** owner：调用方是本人级（主设备，T1）——研究类决定除 pi 外也接受它。 */
+  /**
+   * 回答审批并等动作执行完（pi、手机等调用方要结果）。decision 为 `approved:<choice>` 时，choice 必须是动作声明的选项之一，
+   * 并以 action.choice 传给执行。飞书按钮不等执行（见 #decide）。
+   */
   async answerApproval(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string, options: { owner?: boolean } = {}): Promise<Approval> {
+    return this.#decide(id, decisionIn, via, options).done;
+  }
+
+  /**
+   * 记下决定（同步，立即返回 approval），动作在后台执行；done 在执行完、结果记好、kernel.approval.answer 发出后完成。
+   * 记下决定后卡片立即更新（批准的显示“正在执行…”），执行完再更新一次（“已执行：…”或“执行失败：…”）。
+   * 研究类决定：pi、飞书（只有主人能按）和本人级设备可以回答；其他设备（手机）不行。
+   */
+  #decide(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string, options: { owner?: boolean } = {}): { approval: Approval; done: Promise<Approval> } {
     const a = this.store.approval(id);
     if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown approval ${id}`);
-    if (a.kind === 'research' && via !== 'pi' && options.owner !== true) throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi');
+    if (a.kind === 'research' && via !== 'pi' && via !== 'feishu' && !via.startsWith('feishu:') && options.owner !== true) {
+      throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi or Feishu by the owner');
+    }
     const choice = decisionIn.startsWith('approved:') ? decisionIn.slice('approved:'.length) : undefined;
     const decision: 'approved' | 'denied' = decisionIn === 'denied' ? 'denied' : 'approved';
     if (decisionIn !== 'approved' && decisionIn !== 'denied' && choice === undefined) throw new RpcError(RpcErrorCode.invalidParams, `invalid decision ${decisionIn}`);
     if (choice !== undefined && !approvalChoices(a.action).some((c) => c.value === choice)) {
       throw new RpcError(RpcErrorCode.invalidParams, `approval ${id} has no choice ${choice}`);
     }
-    if (!this.store.answerApproval(id, decision, via)) return this.store.approval(id)!;
-    let result: unknown;
-    if (decision === 'approved') {
-      try {
-        result = await this.executeAction(choice === undefined ? a.action : { ...a.action, choice });
-      } catch (error) {
-        result = { error: error instanceof Error ? error.message : String(error) };
-      }
-      this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
+    if (!this.store.answerApproval(id, decision, via)) {
+      const current = this.store.approval(id)!;
+      return { approval: current, done: Promise.resolve(current) };
     }
-    this.signals.emit('approval.answered', { id, status: decision, result });
-    const subject: AoEvent['subject'] = { approval: id };
-    if (a.duty !== undefined) subject.brief = a.duty;
-    this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${id}:answer`, subject, payload: { title: a.title, status: decision, via, result }, owner: a.owner, user: a.user });
+    if (decision === 'approved') this.#executing.add(id);
+    this.feed.changed('approval', id);
     void this.#refreshApprovalCards(id);
-    const answered = this.store.approval(id)!;
-    for (const pack of this.#packs) {
-      try {
-        pack.onApprovalAnswered?.(answered, this.#ctx());
-      } catch (error) {
-        this.#log(`[pack] ${pack.name} onApprovalAnswered failed: ${error instanceof Error ? error.message : String(error)}`);
+    const decided = this.store.approval(id)!;
+    const done = (async (): Promise<Approval> => {
+      let result: unknown;
+      if (decision === 'approved') {
+        try {
+          result = await this.executeAction(choice === undefined ? a.action : { ...a.action, choice });
+          const r = result as { id?: unknown } | undefined;
+          if (a.action['type'] === 'submit' && typeof r?.id === 'string' && typeof a.action['exec'] === 'string') this.store.indexJob(r.id, this.resolveExec(a.action['exec']));
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          result = { error: message };
+          this.#log(`[approval] ${id} execution failed: ${message}`);
+        } finally {
+          this.#executing.delete(id);
+        }
+        if (this.#closed) return this.store.approval(id) ?? decided;
+        this.store.setApprovalResult(id, choice === undefined ? result : { choice, result });
       }
-    }
-    return answered;
+      this.signals.emit('approval.answered', { id, status: decision, result });
+      const subject: AoEvent['subject'] = { approval: id };
+      if (a.duty !== undefined) subject.brief = a.duty;
+      this.emit({ type: EventTypes.approvalAnswer, severity: 'info', dedupeKey: `approval:${id}:answer`, subject, payload: { title: a.title, status: decision, via, result }, owner: a.owner, user: a.user });
+      if (decision === 'approved') void this.#refreshApprovalCards(id);
+      const answered = this.store.approval(id)!;
+      for (const pack of this.#packs) {
+        try {
+          pack.onApprovalAnswered?.(answered, this.#ctx());
+        } catch (error) {
+          this.#log(`[pack] ${pack.name} onApprovalAnswered failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      return answered;
+    })();
+    return { approval: decided, done };
   }
 
   async executeAction(action: Record<string, unknown>): Promise<unknown> {
@@ -2197,6 +2258,9 @@ export class HubService implements WorkspaceHub {
         return { triggers: this.triggers.list(String(action['ws'])) };
       case 'trigger.remove':
         return this.#trigger(() => this.triggers.remove(String(action['id'])));
+      case DECISION_ACTION:
+        // pi 请主人定的事（ao_request_approval 不带要执行的动作）：没有要做的，结果就是主人的决定
+        return { ok: true };
       default:
         break;
     }
@@ -2256,6 +2320,9 @@ export class HubService implements WorkspaceHub {
       title: `新的工作规则：${text.length > 80 ? `${text.slice(0, 80)}…` : text}`,
       action: { type: RULE_ACCEPT, ws: task, rule: rule.id, text },
       evidence: [text, ...(scope === undefined ? [] : [`适用范围：${scope}`]), ...(reason === undefined ? [] : [`理由：${reason}`])],
+      what: `以后都按这条规则做：${text.length > 120 ? `${text.slice(0, 120)}…` : text}`,
+      why: `后台 agent 想把它记成长期规则${reason === undefined ? '' : `（${reason.length > 60 ? `${reason.slice(0, 60)}…` : reason}）`}，之后每次都会照做`,
+      ifDenied: '不记这条规则，agent 照旧做事',
       requestedBy: 'agent',
       owner: task,
       user: t.user,
@@ -2468,10 +2535,11 @@ export class HubService implements WorkspaceHub {
     const id = value['approval'];
     const decision = value['decision'];
     if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
-    // 协作者处理时，渠道带上 via = feishu:<名字>，记录和卡片上显示是谁处理的
+    // 飞书要求 3 秒内回应按钮：只记下决定就返回，动作在后台执行，执行完卡片再更新一次
     const via = typeof value['via'] === 'string' && value['via'].startsWith('feishu') ? value['via'] : 'feishu';
-    const a = await this.answerApproval(id, decision as 'approved' | 'denied' | `approved:${string}`, via);
-    return a.status;
+    const r = this.#decide(id, decision as 'approved' | 'denied' | `approved:${string}`, via, { owner: true });
+    void r.done.catch((error: unknown) => this.#log(`[approval] ${id} after-answer failed: ${error instanceof Error ? error.message : String(error)}`));
+    return r.approval.status;
   }
 
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
@@ -4120,18 +4188,29 @@ export class HubService implements WorkspaceHub {
     h.set('job.stop', async (p, { peer }) => {
       const { id: session, state } = this.#session(peer);
       const { exec, id } = await locate((p as { id: string }).id);
-      const detail = await this.callExec<{ job: { spec: { launcher?: string }; kind: string; name: string; brief?: string } }>(exec, 'exec.job', { id });
+      const detail = await this.callExec<{ job: { spec: { launcher?: string }; kind: string; name: string; brief?: string; owner?: string } }>(exec, 'exec.job', { id });
       const local = detail.job.kind === 'watch' || detail.job.spec.launcher === 'local';
       if (local) return this.callExec(exec, 'exec.stop', { id, approved: false });
+      const owner = this.ownerFor(session);
+      // 停自己（这个任务或会话）提交的作业：直接停，不用审批；别人的作业（或查不到是谁的）才请主人批准
+      if (detail.job.owner === owner) {
+        this.#log(`[job] ${id} stopped by its own ${isTaskId(owner) ? 'task' : 'session'} without approval`);
+        return this.callExec(exec, 'exec.stop', { id, approved: true });
+      }
+      const whose = detail.job.owner === undefined ? '不知道是谁提交的' : isTaskId(detail.job.owner) || this.store.task(detail.job.owner) !== undefined ? `属于任务「${this.label(detail.job.owner)}」` : '是别的会话提交的';
       const req: ApprovalRequest = {
         kind: 'ops',
         risk: 'irreversible',
-        title: `停止 ${detail.job.name}（${exec}）`,
+        title: `停止别人的作业 ${detail.job.name}`,
         action: { type: 'stop', exec, jobId: id },
-        evidence: [`launcher ${detail.job.spec.launcher ?? ''}`],
+        evidence: [`launcher ${detail.job.spec.launcher ?? ''}`, `job owner ${detail.job.owner ?? '?'}`],
         requestedBy: `session:${session}`,
-        owner: this.ownerFor(session),
+        owner,
         user: state.user,
+        what: `停止 ${exec} 上正在跑的作业「${detail.job.name}」`,
+        why: `这个作业不是这个任务提交的（${whose}），停掉会影响那边的工作`,
+        cost: '作业已经算的部分如果没有保存会丢掉',
+        ifDenied: '作业继续跑，不受影响',
       };
       if (detail.job.brief !== undefined) req.duty = detail.job.brief;
       return { pendingApproval: this.requestApproval(req).id };
@@ -4149,6 +4228,47 @@ export class HubService implements WorkspaceHub {
         .approvals(status)
         .filter((a) => allowed === undefined || allowed.has(a.owner))
         .map((a) => ({ ...a, ownerLabel: this.label(a.owner) }));
+    });
+    // pi 主动请主人批准（ao_request_approval）：只给 pi 用（不在网关上，见 PI_ONLY_METHODS）
+    h.set('session.requestApproval', (p, { peer }) => {
+      const { id, state } = this.#session(peer);
+      const q = (p ?? {}) as { title?: unknown; what?: unknown; why?: unknown; ifDenied?: unknown; cost?: unknown; research?: unknown; submit?: unknown };
+      const problem = approvalTextProblem(q);
+      if (problem !== undefined) throw new RpcError(RpcErrorCode.invalidParams, problem);
+      const owner = this.ownerFor(id);
+      let action: Record<string, unknown> = { type: DECISION_ACTION };
+      let duty: string | undefined;
+      if (q.submit !== undefined) {
+        if (typeof q.submit !== 'object' || q.submit === null) throw new RpcError(RpcErrorCode.invalidParams, 'submit must be a job request like ao_run (name, spec, exec?, category?, brief?)');
+        const params = q.submit as Record<string, unknown> & { exec?: string };
+        const spec = params['spec'] as { command?: unknown; cwd?: unknown } | undefined;
+        if (typeof params['name'] !== 'string' || spec === undefined || spec.command === undefined || typeof spec.cwd !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'submit needs name and spec { command, cwd, launcher }');
+        const exec = params.exec ?? this.config.defaultExec;
+        let request: Record<string, unknown> = { ...params, owner, user: state.user };
+        delete request['exec'];
+        for (const pack of this.#packs) if (pack.prepare !== undefined) request = pack.prepare('run.submit', request, this.#ctx());
+        action = { type: 'submit', exec, request };
+        if (typeof params['brief'] === 'string') duty = params['brief'];
+      }
+      const t = (v: unknown): string => String(v).trim();
+      const req: ApprovalRequest = {
+        kind: q.research === true ? 'research' : 'ops',
+        risk: action['type'] === 'submit' ? 'spend' : 'reversible',
+        title: t(q.title),
+        action,
+        evidence: action['type'] === 'submit' ? [commandText((action['request'] as { spec?: { command?: unknown } }).spec?.command)] : [],
+        requestedBy: `session:${id}`,
+        owner,
+        user: state.user,
+        what: t(q.what),
+        why: t(q.why),
+        ifDenied: t(q.ifDenied),
+        askOwner: true,
+      };
+      if (typeof q.cost === 'string' && q.cost.trim().length > 0) req.cost = q.cost.trim();
+      if (duty !== undefined) req.duty = duty;
+      const approval = this.requestApproval(req);
+      return { pendingApproval: approval.id };
     });
     h.set('approvals.answer', async (p, { peer }) => {
       this.#session(peer);
@@ -4544,6 +4664,17 @@ function userInitiated(dedupeKey: string): boolean {
 
 /** 临时静音（channel_kv 的命名空间）。 */
 const MUTE_KV = 'hub-mute';
+/** 只给 pi 终端用的方法（不在网关与协议 schema 里；daemon 不把它们交给网关）。 */
+export const PI_ONLY_METHODS: readonly string[] = ['session.requestApproval'];
+/** 主人的决定本身（没有要执行的动作）。 */
+export const DECISION_ACTION = 'decision';
+
+function commandText(command: unknown): string {
+  return Array.isArray(command) ? command.map(String).join(' ') : String(command ?? '');
+}
+/** 审批卡重新发到回复下面：只发建立超过 2 分钟的，同一条 10 分钟内最多一次。 */
+const RESURFACE_MIN_AGE_MS = 2 * 60_000;
+const RESURFACE_EVERY_MS = 10 * 60_000;
 /** 群日报开关：key = 任务，value = '1'。 */
 const DIGEST_KV = 'group-digest';
 /** summarize：把讨论记成结论。 */

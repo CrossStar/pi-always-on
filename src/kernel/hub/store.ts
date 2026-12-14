@@ -75,6 +75,8 @@ export const HUB_MIGRATIONS: readonly string[] = [
   `ALTER TABLE agent_messages ADD COLUMN attachments TEXT;`,
   // agent 回答的思考文字与耗时（JSON { text, ms }；旧消息为 NULL）
   `ALTER TABLE agent_messages ADD COLUMN thinking TEXT;`,
+  // 审批的白话说明（JSON { what, why, cost?, ifDenied }；旧审批为 NULL）：飞书卡片只显示这几行，不显示命令
+  `ALTER TABLE approvals ADD COLUMN explain TEXT;`,
 ];
 
 export interface Task {
@@ -138,7 +140,15 @@ export interface Approval {
   reminded: boolean;
   /** pause：超时的时间；之后保持 pending，等用户回来回答。 */
   timedOutAt: number | undefined;
+  /** 白话说明（卡片上的四行）：要做什么、为什么要你批、代价（可无）、不批会怎样。旧审批没有。 */
+  what?: string;
+  why?: string;
+  cost?: string;
+  ifDenied?: string;
 }
+
+/** 审批的白话说明字段。 */
+export const APPROVAL_TEXT_KEYS = ['what', 'why', 'cost', 'ifDenied'] as const;
 
 export interface Duty {
   id: string;
@@ -189,6 +199,18 @@ function rowToEvent(r: Row): AoEvent {
   };
 }
 
+function explainOf(raw: unknown): Pick<Approval, 'what' | 'why' | 'cost' | 'ifDenied'> {
+  if (typeof raw !== 'string' || raw.length === 0) return {};
+  try {
+    const j = JSON.parse(raw) as Record<string, unknown>;
+    const out: Pick<Approval, 'what' | 'why' | 'cost' | 'ifDenied'> = {};
+    for (const k of APPROVAL_TEXT_KEYS) if (typeof j[k] === 'string' && j[k].length > 0) out[k] = j[k];
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function rowToApproval(r: Row): Approval {
   return {
     id: s(r['id']),
@@ -211,6 +233,7 @@ function rowToApproval(r: Row): Approval {
     timeoutMs: o(r['timeout_ms'], Number),
     reminded: n(r['reminded']) === 1,
     timedOutAt: o(r['timed_out_at'], Number),
+    ...explainOf(r['explain']),
   };
 }
 
@@ -602,12 +625,30 @@ export class HubStore {
     a: Omit<Approval, 'id' | 'status' | 'answerVia' | 'result' | 'createdAt' | 'answeredAt' | 'onTimeout' | 'timeoutMs' | 'reminded' | 'timedOutAt'> & { onTimeout?: OnTimeout; timeoutMs?: number },
   ): Approval {
     const id = newId('a');
+    const explain: Record<string, string> = {};
+    for (const k of APPROVAL_TEXT_KEYS) if (typeof a[k] === 'string' && a[k].length > 0) explain[k] = a[k];
     this.#st
       .get(
-        `INSERT INTO approvals(id, kind, risk, title, action, evidence, requested_by, owner, user, duty, status, created_at, expires_at, on_timeout, timeout_ms)
-         VALUES(?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?)`,
+        `INSERT INTO approvals(id, kind, risk, title, action, evidence, requested_by, owner, user, duty, status, created_at, expires_at, on_timeout, timeout_ms, explain)
+         VALUES(?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?, ?, ?, ?)`,
       )
-      .run(id, a.kind, a.risk, a.title, JSON.stringify(a.action), JSON.stringify(a.evidence), a.requestedBy, a.owner, a.user, a.duty ?? null, Date.now(), a.expiresAt, a.onTimeout ?? 'deny', a.timeoutMs ?? null);
+      .run(
+        id,
+        a.kind,
+        a.risk,
+        a.title,
+        JSON.stringify(a.action),
+        JSON.stringify(a.evidence),
+        a.requestedBy,
+        a.owner,
+        a.user,
+        a.duty ?? null,
+        Date.now(),
+        a.expiresAt,
+        a.onTimeout ?? 'deny',
+        a.timeoutMs ?? null,
+        Object.keys(explain).length === 0 ? null : JSON.stringify(explain),
+      );
     return this.approval(id)!;
   }
 

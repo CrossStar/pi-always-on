@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 // 飞书渠道（design.md §14、D18、D33）：实现内核的 Channel 接口。
 // - 每个任务一个话题：任务的第一张卡作为话题根消息，之后用 reply_in_thread 回复；总览卡片发在话题外；
-// - 运维审批卡带按钮（一次性令牌），研究类审批只通知；处理后原地更新为“✓ 已同意 · via · 时间”；
-// - 只有白名单中的 open_id 能点按钮、发消息；
+// - 审批卡（运维类与研究类）带按钮（一次性令牌），只有主人能批；按钮回调 1 秒内回 toast，执行在 hub 后台进行，卡片随后原地更新；
+// - 只有白名单中的 open_id 能点审批按钮、发消息（协作者只能回答提问、处理审阅卡）；
 // - 按用户节流（≤5 次/秒），230020 退避重试；230071（会话不支持话题）回退为普通消息；
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
@@ -90,7 +90,11 @@ interface MsgMeta {
   taskKey?: string;
   hash?: string;
   token?: string;
-  resolved?: boolean;
+  /**
+   * 审批卡已处理到哪一步（resolvedStage）：true 为旧记录（等同 1）。之后只接受更靠后的一步的更新，
+   * 避免晚到的“正在执行…”盖掉“已执行：…”，也避免同一步重复更新。
+   */
+  resolved?: boolean | number;
   /** 被新卡接替后的新消息 ID。 */
   alias?: string;
   /** 卡片里的图片（原地更新时沿用）。 */
@@ -148,7 +152,6 @@ export class FeishuChannel implements Channel {
   readonly #actionTimeoutMs: number;
   readonly #maxRetries: number;
   /** 待处理的审批卡（按钮回调后据此生成已处理状态）。 */
-  readonly #cards = new Map<string, Card>();
   readonly #seenMessages = new Set<string>();
   readonly #mediaDir: string | undefined;
   readonly #transcode: (opus: Buffer) => Promise<Buffer | undefined>;
@@ -173,7 +176,7 @@ export class FeishuChannel implements Channel {
     this.#log = opts.log ?? (() => {});
     this.#allowed = new Set(config.allowedOpenIds ?? [config.userOpenId]);
     this.#intervalMs = 1000 / Math.min(5, Math.max(0.1, config.rateLimitPerSecond ?? 4));
-    this.#actionTimeoutMs = opts.actionTimeoutMs ?? 2500;
+    this.#actionTimeoutMs = opts.actionTimeoutMs ?? 1000;
     this.#maxRetries = opts.maxRetries ?? 4;
     this.#mediaDir = opts.mediaDir;
     this.#cheatsheet = opts.cheatsheet;
@@ -414,7 +417,6 @@ export class FeishuChannel implements Channel {
       this.#putToken(token, { approval: tokenRef(card), messageId: id, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
     }
     this.#putMeta(id, meta);
-    if (kind === 'ops-approval' && (card.approval === undefined || card.approval.status === 'pending')) this.#cards.set(id, card);
     await this.#maybeUrgent(kind, card, id);
     if (card.attachment !== undefined) await this.#sendAttachment(card);
     if (card.answers !== undefined && card.answers.length > 0) await this.#markDone(card.answers);
@@ -429,8 +431,10 @@ export class FeishuChannel implements Channel {
       meta = this.#meta(id);
     }
     const changedRef = (): string | undefined => (id === ref ? undefined : id);
-    const resolved = card.approval !== undefined && card.approval.status !== 'pending';
-    if (resolved && meta?.resolved === true) return changedRef();
+    const stage = resolvedStage(card);
+    const resolved = stage > 0;
+    const done = meta?.resolved === true ? 1 : typeof meta?.resolved === 'number' ? meta.resolved : 0;
+    if (resolved && stage <= done) return changedRef();
     // 令牌是一次性的：上一个已被用掉（例如问卷的回答被拒绝后重新显示按钮）就换一个新的
     const reuse = meta?.token !== undefined && this.#token(meta.token) !== undefined ? meta.token : undefined;
     const token = wantsButtons(card) ? (reuse ?? randomBytes(12).toString('base64url')) : undefined;
@@ -448,12 +452,9 @@ export class FeishuChannel implements Channel {
         next.token = token;
         this.#putToken(token, { approval: tokenRef(card), messageId: newId, expiresAt: card.approval?.expiresAt ?? this.#now() + DAY });
       }
-      if (resolved) next.resolved = true;
+      if (resolved) next.resolved = stage;
       this.#putMeta(newId, next);
       this.#putMeta(id, { ...meta, alias: newId });
-      const old = this.#cards.get(id);
-      this.#cards.delete(id);
-      if (old !== undefined && !resolved) this.#cards.set(newId, card);
       try {
         await this.#call(() => this.api.patchMessage(id, JSON.stringify(buildCard(card, { migrated: true }))));
       } catch (error) {
@@ -466,9 +467,8 @@ export class FeishuChannel implements Channel {
     const next: MsgMeta = { ...(meta ?? { sentAt: this.#now() }) };
     if (resolved) {
       // 先占位，避免 hub 刷新与按钮回调重复更新
-      next.resolved = true;
+      next.resolved = stage;
       this.#putMeta(id, next);
-      this.#cards.delete(id);
     }
     await this.#call(() => this.api.patchMessage(id, content));
     next.hash = hash(content);
@@ -675,8 +675,19 @@ export class FeishuChannel implements Channel {
   // -------------------------------------------------------------------------
   // 回调：按钮与消息
 
-  /** 卡片按钮回调；必须在 3 秒内返回。 */
+  /** 卡片按钮回调；必须在 3 秒内返回。每次都记一行用时（[feishu] card action <种类> answered in <ms>ms）。 */
   async handleCardAction(evt: CardActionEvent): Promise<CardActionResponse> {
+    const started = Date.now();
+    const v = evt.value;
+    const kind = typeof v['cmd'] === 'string' ? 'command' : v['approval'] !== undefined ? 'approval' : v['question'] !== undefined ? 'question' : v['review'] !== undefined ? 'review' : 'other';
+    try {
+      return await this.#cardAction(evt);
+    } finally {
+      this.#log(`[feishu] card action ${kind} answered in ${Date.now() - started}ms`);
+    }
+  }
+
+  async #cardAction(evt: CardActionEvent): Promise<CardActionResponse> {
     const owner = this.#allowed.has(evt.operatorOpenId);
     // 指令按钮（交接卡）：只有主人能点；按机器人菜单的方式执行，限在这张卡所属的任务
     if (typeof evt.value['cmd'] === 'string') {
@@ -687,9 +698,14 @@ export class FeishuChannel implements Channel {
       void this.#messageCb?.(evt.operatorOpenId, text, task === undefined ? {} : { task }).catch((error: unknown) => this.#log(`[feishu] command button failed: ${errText(error)}`));
       return { toast: { type: 'success', content: `已执行：${text}` } };
     }
+    // 审批按钮：只有主人能批（群里的协作者也不行）
+    if (evt.value['approval'] !== undefined && !owner) {
+      this.#log(`[feishu] rejected approval button from ${evt.operatorOpenId} (not the owner)`);
+      return { toast: { type: 'error', content: '只有任务主人可以审批' } };
+    }
     let actor: { name: string } | undefined;
     if (!owner) {
-      // 协作者：只能处理自己被授权的那个任务的运维审批和提问（研究类审批本来就没有按钮）
+      // 协作者：只能回答自己被授权的那个任务的提问、处理审阅卡
       const task = evt.messageId === undefined ? undefined : this.#meta(evt.messageId)?.taskKey;
       const role = task === undefined ? undefined : this.#role(task, evt.operatorOpenId);
       if (role === undefined || RANK[role] < RANK.collaborator) {
@@ -707,7 +723,7 @@ export class FeishuChannel implements Channel {
     this.store.set(`token:${token}`, undefined); // 一次性
     const cb = this.#actionCb;
     if (cb === undefined) return { toast: { type: 'error', content: 'hub 未就绪，请在 pi 中处理' } };
-    const messageId = evt.messageId ?? entry.messageId;
+    // 卡片的后续状态（已同意、正在执行、已执行）由 hub 原地更新；这里只回 toast
     const pending = cb(actor === undefined ? value : { ...value, via: `feishu:${actor.name}` }, evt.operatorOpenId);
     let timer: NodeJS.Timeout | undefined;
     const timeout = new Promise<'timeout'>((r) => {
@@ -716,15 +732,12 @@ export class FeishuChannel implements Channel {
     try {
       const status = await Promise.race([pending, timeout]);
       if (status === 'timeout') {
-        void pending.then(
-          (s) => this.#afterAction(messageId, s),
-          (error: unknown) => this.#log(`[feishu] action failed: ${errText(error)}`),
-        );
+        void pending.catch((error: unknown) => this.#log(`[feishu] action failed: ${errText(error)}`));
         return { toast: { type: 'info', content: '已收到，正在处理' } };
       }
-      void this.#afterAction(messageId, status);
-      if (status === 'approved') return { toast: { type: 'success', content: '已同意' } };
+      if (status === 'approved') return { toast: { type: 'success', content: '已同意，正在执行' } };
       if (status === 'denied') return { toast: { type: 'success', content: '已拒绝' } };
+      if (status === 'expired') return { toast: { type: 'warning', content: '这条审批已经过期或撤回' } };
       if (status === 'question:sent') return { toast: { type: 'success', content: '已提交，pi 收到后会更新这张卡片' } };
       if (status === 'question:closed') return { toast: { type: 'info', content: '这个问题已经回答过了' } };
       if (status === 'question:expired') return { toast: { type: 'warning', content: 'pi 会话已关闭，提问已失效' } };
@@ -737,20 +750,6 @@ export class FeishuChannel implements Channel {
       return { toast: { type: 'error', content: `处理失败：${errText(error).slice(0, 80)}` } };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-    }
-  }
-
-  /** 回调后把卡片原地更新为已处理状态（hub 也会更新；update 会去重）。 */
-  async #afterAction(messageId: string | undefined, status: string | undefined): Promise<void> {
-    if (messageId === undefined || status === undefined || status === 'pending') return;
-    const card = this.#cards.get(messageId);
-    if (card === undefined) return;
-    const approval = { ...(card.approval ?? { id: '', kind: 'ops' as const }), status, via: 'feishu', answeredAt: this.#now() };
-    const { actions: _actions, ...rest } = card;
-    try {
-      await this.update(messageId, { ...rest, approval });
-    } catch (error) {
-      this.#log(`[feishu] update after action failed: ${errText(error)}`);
     }
   }
 
@@ -1425,6 +1424,14 @@ function tokenRef(card: Card): string {
 }
 
 const RANK: Record<MemberRole, number> = { viewer: 0, collaborator: 1, qa: 2, dev: 3, full: 4 };
+
+/** 审批卡处理到哪一步：0 待处理（或不是审批卡）、1 已回答、2 正在执行、3 执行完（已执行 / 执行失败 / 已排队）。 */
+function resolvedStage(card: Card): number {
+  const a = card.approval;
+  if (a === undefined || a.status === 'pending') return 0;
+  if (a.outcome === undefined) return 1;
+  return a.outcome === '正在执行…' ? 2 : 3;
+}
 
 /** 机器人菜单的 event_key → 等价的文字指令（docs/feishu.md）。 */
 export const MENU_TEXT: Record<string, string> = { status: 'status', report: 'report', mute2h: 'mute 2h', unmute: 'unmute', help: 'help' };

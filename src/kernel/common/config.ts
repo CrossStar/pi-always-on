@@ -310,7 +310,8 @@ export function resolveExtensions(cfg: AoConfig, known: readonly string[]): Reco
 /**
  * 运维审批的自动批准规则（hub.autoApprove，所有任务）：
  *   stop.own 停止同一任务 / 会话自己提交的作业；retry.infra 基础设施失败后原样重跑；resume.checkpoint 从 checkpoint 续跑；
- *   submit.smoke / submit.check / submit.analysis / submit.prep 你不在时提交这类短小作业；
+ *   submit.smoke / submit.check / submit.analysis / submit.prep 后台 agent（工作区）在你不在时提交这类短小作业
+ *   （pi 提交作业已经不需要审批，这几条对 pi 不起作用）；
  *   docs.redo 文档批处理重做失败的条目；docs.resume 文档批处理整批续跑（不含新建批次）。
  */
 export const AUTO_APPROVE_RULES = ['stop.own', 'retry.infra', 'resume.checkpoint', 'submit.smoke', 'submit.check', 'submit.analysis', 'submit.prep', 'docs.redo', 'docs.resume'] as const;

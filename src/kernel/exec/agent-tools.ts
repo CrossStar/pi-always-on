@@ -549,10 +549,10 @@ export class AgentShells {
   }
 
   /** 沙箱探测结果（成功的缓存 10 分钟；失败的每次重探，装上 bwrap 后不用重启）。 */
-  sandbox(): SandboxProbeResult {
+  async sandbox(): Promise<SandboxProbeResult> {
     const c = this.#probed;
     if (c !== undefined && c.result.ok && Date.now() - c.at < 10 * 60_000) return c.result;
-    const result = this.#probe();
+    const result = await this.#probe();
     this.#probed = { at: Date.now(), result };
     return result;
   }
@@ -563,7 +563,7 @@ export class AgentShells {
     return this.#shell;
   }
 
-  start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown; sandbox?: unknown }): Record<string, unknown> | FsFail {
+  async start(p: { cwd?: unknown; roots?: unknown; command?: unknown; timeoutMs?: unknown; env?: unknown; sandbox?: unknown }): Promise<Record<string, unknown> | FsFail> {
     if (typeof p.command !== 'string' || p.command.trim().length === 0) return fsFail('invalid', 'command is required');
     // 沙箱（群成员的开发权限）：只有 bwrap 可用时才运行，绝不退回到不加沙箱的 shell
     let box: { root: string; readOnlyPaths: string[]; bwrap: string; egress?: { allowHosts?: string[]; env: Record<string, string> } } | undefined;
@@ -573,7 +573,7 @@ export class AgentShells {
       if (typeof s !== 'object' || s === null || typeof s.root !== 'string') return fsFail('invalid', 'sandbox.root is required');
       const bad = checkSandboxRoot(s.root);
       if (bad !== undefined) return fsFail('permission_denied', bad);
-      const probe = this.sandbox();
+      const probe = await this.sandbox();
       if (!probe.ok) return fsFail('sandbox_unavailable', probe.reason);
       const ro = Array.isArray(s.readOnlyPaths) ? s.readOnlyPaths.filter((x): x is string => typeof x === 'string' && isAbsolute(x)) : [];
       box = { root: s.root, readOnlyPaths: ro, bwrap: probe.bwrap };
@@ -777,9 +777,9 @@ export function agentToolHandlers(shells: AgentShells = new AgentShells()): Map<
   h.set('exec.agent.shell.poll', (p) => shells.poll((p ?? {}) as Record<string, unknown>));
   h.set('exec.agent.shell.kill', (p) => shells.kill((p ?? {}) as Record<string, unknown>));
   // 群成员的开发权限：成员的 git 工作树（建 / 复用、提交改动）与沙箱是否可用
-  const sandboxCall = <T>(fn: () => T): T => {
+  const sandboxCall = async <T>(fn: () => Promise<T>): Promise<T> => {
     try {
-      return fn();
+      return await fn();
     } catch (e) {
       if (e instanceof SandboxError) throw new RpcError(RpcErrorCode.invalidParams, e.message);
       throw e;

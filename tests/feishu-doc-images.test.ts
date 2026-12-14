@@ -179,7 +179,7 @@ test('imageSize reads PNG, GIF and JPEG headers; sameRef ignores ./ and URL enco
   assert.ok(!sameRef('a.png', 'b.png'));
 });
 
-test('docImages: local refs relative to the Markdown file, inside the working directory; http, ../ escapes, symlink escapes and non-images are skipped with warnings', () => {
+test('docImages: local refs relative to the Markdown file, inside the working directory; http, ../ escapes, symlink escapes and non-images are skipped with warnings', async () => {
   const root = mkdtempSync(join(tmpdir(), 'ao-docimg-'));
   const proj = join(root, 'proj');
   mkdirSync(join(proj, 'design', 'ui'), { recursive: true });
@@ -199,7 +199,7 @@ test('docImages: local refs relative to the Markdown file, inside the working di
     '```',
     '![重复](ui/p1.png)',
   ].join('\n');
-  const r = docImages(proj, join(proj, 'design', 'plan.md'), md);
+  const r = await docImages(proj, join(proj, 'design', 'plan.md'), md);
   assert.deepEqual(r.images.map((i) => [i.ref, i.name, i.data.byteLength]), [
     ['ui/p1.png', 'p1.png', 33],
     ['./arch.png', 'arch.png', 33],

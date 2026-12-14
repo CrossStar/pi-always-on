@@ -82,13 +82,28 @@ test('submit → terminal events delivered to the session as one batch, then ack
   assert.match(log.text, /hello/);
 });
 
-test('away session: formal submission needs approval; approving submits it', async () => {
+test('away session: a formal submission goes straight through (no presence-based approval); session.requestApproval asks in plain words and submits on approval', async () => {
   await client.call('session.presence', { presence: 'away' });
   const cwd = mkdtempSync(join(tmpdir(), 'ao-e2e-cwd-'));
-  const r = (await client.call('run.submit', { name: 'formal-run', category: 'formal', spec: { command: ['true'], cwd, launcher: 'local' } })) as { pendingApproval?: string };
-  assert.ok(r.pendingApproval);
-  const pending = (await client.call('approvals.list', { status: 'pending' })) as { id: string }[];
-  assert.ok(pending.some((p) => p.id === r.pendingApproval));
+  const direct = (await client.call('run.submit', { name: 'formal-direct', category: 'formal', spec: { command: ['true'], cwd, launcher: 'local' } })) as { job?: { id: string }; pendingApproval?: string };
+  assert.equal(direct.pendingApproval, undefined);
+  assert.ok(direct.job?.id.startsWith('j_'));
+  // pi 主动请主人批准（ao_request_approval）：字段缺失或太长时拒绝，提示改写成白话
+  await assert.rejects(client.call('session.requestApproval', { title: '新方向', what: '换一个方法' }), /missing why, ifDenied.*plain Chinese/);
+  await assert.rejects(client.call('session.requestApproval', { title: '这'.repeat(31), what: 'x', why: 'y', ifDenied: 'z' }), /title is longer than 30/);
+  await assert.rejects(client.call('session.requestApproval', { title: 't', what: 'x'.repeat(201), why: 'y', ifDenied: 'z' }), /what longer than 200/);
+  const r = (await client.call('session.requestApproval', {
+    title: '开始新的正式实验',
+    what: '用新的数据划分跑一组正式实验',
+    why: '这是新的研究方向，花的时间比较多',
+    ifDenied: '继续按原来的计划做',
+    submit: { name: 'formal-run', category: 'formal', spec: { command: ['true'], cwd, launcher: 'local', sbatch: { gres: 'gpu:a100:2', time: '0-12:00:00' } } },
+  })) as { pendingApproval: string };
+  const pending = (await client.call('approvals.list', { status: 'pending' })) as { id: string; what?: string; why?: string; cost?: string; ifDenied?: string }[];
+  const mine = pending.find((p) => p.id === r.pendingApproval);
+  assert.equal(mine?.what, '用新的数据划分跑一组正式实验');
+  assert.equal(mine?.ifDenied, '继续按原来的计划做');
+  assert.equal(mine?.cost, '2 张 GPU，最长约 12 小时', 'cost filled from the job spec (display only)');
   const answered = (await client.call('approvals.answer', { id: r.pendingApproval, decision: 'approved' })) as { status: string; result: { id?: string } };
   assert.equal(answered.status, 'approved');
   assert.ok(answered.result.id?.startsWith('j_'));

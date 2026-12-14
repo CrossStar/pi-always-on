@@ -1,6 +1,6 @@
 // exec 角色：提交、跟踪、交叉核对、失败分类、发出事件（design.md §7、§8）。
 
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -183,13 +183,13 @@ export class ExecService {
     if (secretEnv !== undefined && launcher.name === 'sbatch') throw new RpcError(RpcErrorCode.invalidParams, 'secretEnv needs a launcher that does not write the environment to disk (local or a template), not sbatch');
     if (!isAbsolute(req.spec.cwd)) throw new RpcError(RpcErrorCode.invalidParams, 'spec.cwd must be absolute');
     this.#requireDir(req.spec.cwd, 'spec.cwd');
-    if (category === 'formal' && onAgentBranch(req.spec.cwd)) {
+    if (category === 'formal' && (await onAgentBranch(req.spec.cwd))) {
       // D29：自主改代码只发生在 agent/* 分支；基于它的运行只能是探索实验
       throw new RpcError(RpcErrorCode.denied, 'runs from an agent/* branch can only be explore runs (D29); merge after review first');
     }
     if (category === 'formal') {
       // research-experiment-code 项目的 gate（design.md §6.4）；其他项目不适用
-      const gate = checkGate(req.spec.cwd, matrixNameFromCommand(req.spec.command));
+      const gate = await checkGate(req.spec.cwd, matrixNameFromCommand(req.spec.command));
       if (gate.applicable && !gate.ok) {
         throw new RpcError(RpcErrorCode.denied, `formal-run gate failed: ${gate.reasons.join('; ')}`, gate);
       }
@@ -903,13 +903,13 @@ export function subscribe(store: { eventsSince(seq: number, limit?: number): AoE
 }
 
 /** 工作目录当前 git 分支是否为 agent/*（自主改代码的独立分支，D29）。 */
-function onAgentBranch(cwd: string): boolean {
-  try {
-    const branch = execFileSync('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10_000, windowsHide: true }).trim();
-    return branch.startsWith('agent/');
-  } catch {
-    return false;
-  }
+function onAgentBranch(cwd: string): Promise<boolean> {
+  // 异步：exec 与 hub 同进程时不阻塞事件循环
+  return new Promise((resolveP) => {
+    execFile('git', ['-C', cwd, 'rev-parse', '--abbrev-ref', 'HEAD'], { encoding: 'utf8', timeout: 10_000, windowsHide: true }, (error, stdout) => {
+      resolveP(error === null && String(stdout).trim().startsWith('agent/'));
+    });
+  });
 }
 
 function cwdOf(job: StoredJob): string {
