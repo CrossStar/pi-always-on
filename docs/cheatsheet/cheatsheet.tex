@@ -113,6 +113,7 @@
 \row{ao\_share}{把项目文件发到飞书；as=doc 做成云文档（嵌图，SVG 自动转 PNG）；图片直接显示}
 
 \grp{命令行 · ao（pi-always-on）}
+\row{setup [--check | --add-scopes]}{扫一次码接好飞书 / 只检查 / 补权限}
 \row{start · stop · status}{启停 daemon、查看}
 \row{notify-test [文字] [--topic | --sample]}{测试推送}
 \row{agent doctor [--probe]}{检查后台 agent 环境}
@@ -129,7 +130,7 @@
 \row{channels.feishu.subagents}{card | off（子 agent 状态卡）}
 \row{channels.feishu.longAs}{file | doc（超长回复）}
 \row{notify.level · whenPresent}{推送层级、在场时是否推}
-\note{密钥在 secrets.env（权限 600）；飞书权限与菜单配置见 docs/feishu.md。}
+\note{密钥在 secrets.env（权限 600，ao setup 会写好）；手动配置飞书见 docs/feishu.md 附录 A。}
 
 \end{multicols}
 \end{document}

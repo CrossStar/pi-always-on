@@ -36,6 +36,8 @@ ao status      # 看 daemon 是否在跑
 
 以后更新：`pi update git:github.com/CrossStar/pi-always-on`，然后 `ao stop; ao start`。
 
+**接飞书（可选，一分钟）**：在运行 hub 的那台常开机器上运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书 App 扫一次码。它会新建一个专用的机器人应用（装了官方 `lark-cli` 时也可以复用它配置的应用），写好凭据和配置，建一个只有你和机器人的私有话题群，重启 daemon，最后发一条消息、等你回一句来验证收发。之后 `ao setup --check` 只检查不改，缺权限时 `ao setup --add-scopes` 再扫一次码补上。细节和手动配置见 [docs/feishu.md](docs/feishu.md)。
+
 > 和旧插件 pi-background-tasks 可以同时装：工具名不冲突（`ao_*` 与 `bg_*`）；旧插件占着 shift+down 时，新插件不抢，用 `/ao` 打开面板。
 
 ## 2. 五分钟上手
@@ -156,7 +158,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 
 ### 4.5 飞书
 
-失败、审批、早报发到飞书；在飞书里能点按钮处理审批（只有你能批）、发 `status` 查进度、在任务话题里留言。配置步骤和话题模式的用法见 **[docs/feishu.md](docs/feishu.md)**。
+失败、审批、早报发到飞书；在飞书里能点按钮处理审批（只有你能批）、发 `status` 查进度、在任务话题里留言。配置：`ao setup`（或 pi 里 `/ao setup`）扫一次码；默认建一个私有话题群，每个任务一个话题。话题模式的用法和手动配置见 **[docs/feishu.md](docs/feishu.md)**。
 
 ### 4.5.1 agent 的提问也能在飞书上回答
 
@@ -612,6 +614,7 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 
 ```bash
 ao status                 # 各角色是否在跑、连接了哪些 exec
+ao setup [--check | --add-scopes]   # 扫一次码接好飞书；--check 只检查不改；--add-scopes 补缺的权限
 ao start | stop           # 后台启动 / 停止（stop 会等进程退出）
 ao daemon                 # 前台运行（调试用）
 ao notify-test [文字] [--topic]   # 给所有通知渠道发一条测试消息
