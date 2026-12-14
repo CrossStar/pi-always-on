@@ -364,7 +364,8 @@ export class FeishuChannel implements Channel {
   }
 
   #topicMode(): 'thread' | 'group' | 'off' {
-    const mode = this.config.topics ?? 'thread';
+    // 默认：配了话题群（groupChatId）就用 group 模式，否则用单聊话题
+    const mode = this.config.topics ?? (this.config.groupChatId !== undefined && this.config.groupChatId.length > 0 ? 'group' : 'thread');
     // 230071 降级只针对单聊话题；改成 group 后不受之前的标记影响
     return mode === 'thread' && this.topicsUnsupported ? 'off' : mode;
   }

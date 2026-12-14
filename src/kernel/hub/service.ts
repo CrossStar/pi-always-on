@@ -595,7 +595,7 @@ export class HubService implements WorkspaceHub {
 
   /** 当前的通知设置（可在运行时由 settings.set 修改）。 */
   notifySettings(): { level: NotifyLevel; whenPresent: boolean } {
-    return { level: this.config.notify?.level ?? 'important', whenPresent: this.config.notify?.whenPresent ?? false };
+    return { level: this.config.notify?.level ?? 'important', whenPresent: this.config.notify?.whenPresent ?? true };
   }
 
   /** 临时静音：到 until 为止远程渠道不推（错误、审批与你主动要的回复除外），期间的消息结束后合成一条；undefined 取消。存在 hub.db，重启不丢。 */

@@ -140,6 +140,8 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 ### 6.2 消息去向
 
+不写 `topics` 时：配了 `groupChatId` 就是 `group`（默认，推荐），否则是 `thread`。
+
 | 消息 | `topics: "group"`（话题群） | `topics: "thread"`（单聊话题） | `topics: "off"` |
 |---|---|---|---|
 | 某个任务的失败、审批、进度 | 话题群里该任务的话题 | 单聊里该任务的话题 | 单聊，逐条 |

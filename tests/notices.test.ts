@@ -111,7 +111,7 @@ test('hub: one gate for every notice — tier vs level, presence for remote chan
     formatNotice: (e) => (e.type === EventTypes.jobTerminal ? { title: `T ${String(e.payload['name'])}`, body: 'B', fields: [{ label: '机器', value: e.origin }], details: { title: 'log', text: 'tail' } } : undefined),
     noticeTier: (e) => (e.payload['state'] === 'completed' ? (e.payload['category'] === 'formal' ? 'important' : 'activity') : undefined),
   };
-  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-notice-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [mk('feishu', true), mk('desktop', false)], packs: [pack], reports: { daily: null, weekly: null } });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-notice-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [mk('feishu', true), mk('desktop', false)], packs: [pack], reports: { daily: null, weekly: null }, notify: { whenPresent: false } });
   const noon = new Date(2026, 0, 1, 12, 0).getTime();
   const flush = async (): Promise<string[]> => {
     await new Promise((r) => setImmediate(r));
@@ -135,18 +135,18 @@ test('hub: one gate for every notice — tier vs level, presence for remote chan
     assert.deepEqual(sent[0]!.details, { title: 'log', text: 'tail' });
     sent.length = 0;
     // all：异动也推
-    hub.config.notify = { level: 'all' };
+    hub.config.notify = { level: 'all', whenPresent: false };
     done('smoke2', 'smoke');
     assert.deepEqual((await flush()).sort(), ['desktop:T smoke2', 'feishu:T smoke2']);
     // critical：只有失败和审批；早报和主动要的回复不受层级限制
-    hub.config.notify = { level: 'critical' };
+    hub.config.notify = { level: 'critical', whenPresent: false };
     done('formal3', 'formal');
     hub.notify({ severity: 'error', title: '炸了', body: '', dedupeKey: 'x1', owner: 'system' });
     hub.notify({ severity: 'info', title: '早报', body: '', dedupeKey: 'report:t:1', owner: 'system' });
     hub.notify({ severity: 'info', title: '回答', body: '', dedupeKey: 'answer:1', owner: 'system' });
     assert.deepEqual((await flush()).sort(), ['desktop:回答', 'desktop:早报', 'desktop:炸了', 'feishu:回答', 'feishu:早报', 'feishu:炸了']);
     // 在场：会话在线且在场时任何渠道都不推（控制台日志除外）；whenPresent 打开后照推；审批超时提醒在场也推
-    hub.config.notify = { level: 'important' };
+    hub.config.notify = { level: 'important', whenPresent: false };
     const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
     await hub.handlers().get('session.hello')!({ sessionId: 'sess', user: 'u', presence: 'present' }, { peer });
     done('formal4', 'formal');

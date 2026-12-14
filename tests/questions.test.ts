@@ -71,7 +71,7 @@ test('hub: pushed when away, answered from the channel, confirmed by pi; termina
     update: async (_ref, c) => void updates.push(c),
     onAction: (cb) => void (actionCb = cb),
   };
-  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-q-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null } });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-q-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel], packs: [], reports: { daily: null, weekly: null }, notify: { whenPresent: false } });
   const h = hub.handlers();
   const pi = fakePeer();
   const call = async (method: string, params: unknown): Promise<Record<string, unknown>> => (await h.get(method)!(params, { peer: pi.peer })) as Record<string, unknown>;

@@ -78,7 +78,7 @@ before(async () => {
   home = mkdtempSync(join(tmpdir(), 'ao-gw-feed-'));
   writeFileSync(
     join(home, 'config.json'),
-    JSON.stringify({ origin: 'local', roles: ['hub', 'exec'], exec: { tickMs: 100, settleMs: 100 }, hub: { channels: { console: false } }, gateway: { enabled: true } }),
+    JSON.stringify({ origin: 'local', roles: ['hub', 'exec'], exec: { tickMs: 100, settleMs: 100 }, hub: { channels: { console: false }, notify: { whenPresent: false } }, gateway: { enabled: true } }),
   );
   daemon = await startDaemon(home, () => {});
   info = JSON.parse(readFileSync(join(home, 'gateway.json'), 'utf8')) as GatewayInfoFile;

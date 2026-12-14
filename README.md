@@ -84,7 +84,7 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
   - `critical`：只推审批、失败和需要你处理的提醒；
   - `important`（默认）：再加正式实验成功、矩阵结束、批处理完成、触发器、agent 发给你的消息；
   - `all`：再加所有作业的开始和结束、监控告警（异动）。
-- 例外：早报、周报、你在飞书里主动要的回复总是推送；审批超时提醒在场也推。`/ao notify --present on` 让在场时也推送。
+- 例外：早报、周报、你在飞书里主动要的回复总是推送；审批超时提醒在场也推。默认在场时也推送（`whenPresent: true`）；`/ao notify --present off` 改成只在离开后推送。
 - 安静时段内只有失败和审批立即推送，其余早上合并成一条。
 
 **审批**：只有重要的事才要你点头，要不要批只看这件事本身，不看你在不在。会问你的：停止**别人**提交的作业（停自己任务的作业直接停）、pi 用 `ao_request_approval` 主动请你定的事（新的研究方向、明显很贵的新实验、改评测方式、推翻已经定好的计划）、后台 agent 的有风险命令和对外发送、工作规则提议、“仍然交付？”。提交作业、修错重跑、基础设施失败后的重跑与续跑都不再问。每张审批卡只有四行白话：要做什么、为什么要你批、代价、不批会怎样（命令和证据留在 `/ao approvals` 里）。只有你能批：pi 面板里按 `y`/`n`，或飞书卡片上点按钮（研究类也有按钮，紫色）。详细规则见 [docs/approvals.md](docs/approvals.md)。
@@ -660,7 +660,7 @@ ao exec status
     "reports": { "daily": "30 8 * * *", "weekly": "0 17 * * 5" }, // 早报、周报（cron），null 关闭
     "idleAwayMinutes": 30,                                     // 多久没输入视为离开（0 = 不自动离开）
     "workspaceDirName": "ao-desk",                             // 产品设置：没给文件夹的工作区建在 <用户目录>/<这个名字>/<标题>（默认 ao-desk）
-    "notify": { "level": "important", "whenPresent": false }, // 通知层级 critical / important / all；在场时是否也推送
+    "notify": { "level": "important", "whenPresent": true }, // 通知层级 critical / important / all；在场时是否也推送（默认 true）
     "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
     "agent": {
       "enabled": false,
