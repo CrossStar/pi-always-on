@@ -456,3 +456,11 @@ test('qr: the create-app link (built the way the SDK builds it) fits an 80-colum
   u.searchParams.set('createOnly', 'true');
   assert.ok(qrLines(u.toString(), 80) !== undefined, `QR for a ${u.toString().length}-byte link is wider than 80 columns`);
 });
+
+test('ao setup --check: an optional scope covered by a broader granted scope (reactions by im:message) is not reported missing', async () => {
+  const { w, deps } = world({ scopes: () => ({ granted: ALL.filter((s) => s !== 'im:message.reactions:write_only'), pending: [] }) });
+  writeFileSync(join(w.home, 'secrets.env'), 'FEISHU_APP_ID=cli_old\nFEISHU_APP_SECRET=sec_old\n', { mode: 0o600 });
+  const r = await runSetup(deps, { mode: 'add-scopes' });
+  assert.equal(r.exitCode, 0, JSON.stringify(r.checks));
+  assert.equal(w.registerOpts.length, 0, 'nothing missing: no scan');
+});

@@ -40,6 +40,8 @@ export const OPTIONAL_SCOPES = [
   'application:bot.menu:write',
   'speech_to_text:speech',
 ] as const;
+/** 被更大的权限覆盖的可选权限（已开通后者就不算缺）。 */
+export const SCOPE_COVERED_BY: Readonly<Record<string, readonly string[]>> = { 'im:message.reactions:write_only': ['im:message'] };
 /** 敏感权限：读群里所有消息。先问你，默认不申请（多半要管理员审批）。 */
 export const GROUP_MSG_SCOPE = 'im:message.group_msg';
 /** 需要管理员审批的高级权限：不自动申请，需要时到后台开。 */
@@ -858,7 +860,9 @@ class SetupRun {
     try {
       const st = await admin.scopes(appId);
       const have = new Set(st.granted);
-      return { missing: wanted.filter((s) => !have.has(s) && !st.pending.includes(s)), pending: st.pending.filter((s) => wanted.includes(s) || s === GROUP_MSG_SCOPE), source: 'api' };
+      // 已有更大的权限时不算缺：im:message 包含发表情回复
+      const covered = (x: string): boolean => (SCOPE_COVERED_BY[x] ?? []).some((y) => have.has(y));
+      return { missing: wanted.filter((s) => !have.has(s) && !covered(s) && !st.pending.includes(s)), pending: st.pending.filter((s) => wanted.includes(s) || s === GROUP_MSG_SCOPE), source: 'api' };
     } catch {
       const { text } = readLogFrom(this.logPath, Math.max(0, logSize(this.logPath) - LOG_TAIL_BYTES));
       const fromLog = scopesFromLog(text);
