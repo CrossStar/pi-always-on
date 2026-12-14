@@ -18,6 +18,7 @@ import { renderTerminalText } from './term-render.ts';
 import { packageRoot } from '../../runtime/paths.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
+import { piSetupCommand } from './setup-command.ts';
 
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
@@ -1050,7 +1051,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | cheatsheet | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）`;
+    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | cheatsheet | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）\n/ao setup [--check | --add-scopes]（扫一次码接好飞书）`;
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -1143,6 +1144,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       current = ctx;
       const [sub = '', ...rest] = args.trim().split(/\s+/).filter((x) => x.length > 0);
       try {
+        // 飞书配置：不需要已连上 hub（第一次配置时 daemon 可能还没跑）
+        if (sub === 'setup') {
+          await piSetupCommand(ctx, home, rest);
+          return;
+        }
         const c = need();
         switch (sub) {
           case '':

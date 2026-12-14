@@ -9,8 +9,47 @@ hub 通过**长连接**接收消息和按钮回调，只要能访问公网就行
 
 先说明几个前提：
 - 接入只在**运行 hub 的那台常开机器**上做，moon 这样的执行节点不需要改。
-- 需要一个**专用的企业自建应用**。飞书会把回调随机投给同一应用的某一条长连接，所以这个应用不要和其他程序共用。
-- 没有企业管理员权限时，可以在飞书客户端新建一个只有自己的团队（“创建团队”），这样你就是管理员，下文的发布审批由你自己通过。
+- 需要一个**专用的企业自建应用**（`ao setup` 会帮你建）。飞书会把回调随机投给同一应用的某一条长连接，所以这个应用不要和其他程序共用。
+- 没有企业管理员权限时，可以在飞书客户端新建一个只有自己的团队（“创建团队”），这样你就是管理员，需要审批的权限由你自己通过。
+
+---
+
+## 最快：运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书扫一次码
+
+```bash
+ao setup
+```
+
+在 pi 里输入 `/ao setup` 也一样（二维码显示在输入框上方，按 Esc 取消等待）。终端里会出现一个二维码和一条链接：**用飞书 App 扫码**（或在飞书里打开链接），在确认页点“创建”。剩下的它自己做，每一步一行进度：
+
+1. **准备**：没有 `~/.pi/always-on/config.json` 就建一个（`roles: ["hub", "exec"]`）；这台机器不是 hub 时直接说明、不改任何东西。
+2. **凭据**：`secrets.env` 里已有能用的凭据就沿用；否则用飞书官方 SDK 的“一键创建应用”（扫码）新建一个专用应用，名字是“你的名字 的 pi 助手”，机器人能力、权限、事件和回调都在确认页上预先勾好。装了官方飞书 CLI（`lark-cli`）并且已经配置过应用时，会问你要不要**复用那个应用**：复用的话同样扫一次码，给它补上需要的权限和事件。
+3. **写配置**：App ID / App Secret 写进 `secrets.env`（权限 600，保留文件里原有的其他行）；`hub.channels.feishu` 写进 `config.json`，`userOpenId` 就是扫码的你（不用再去日志里找 open_id）；`config.json` 里其他内容原样保留。两个文件改之前都先备份成 `<文件>.bak-<时间>`。`hub.notify.whenPresent` 没设置过时设为 `true`（你在电脑前时也推飞书）。
+4. **私有话题群（默认）**：建一个只有你和机器人的群“pi 任务”（消息形式为话题），写入 `groupChatId` 和 `topics: "group"`；之后每个任务一个话题（第 6 节）。建群失败时退回单聊里的话题（`topics: "thread"`），会直接告诉你原因和怎么补。
+5. **重启 daemon**，等日志里出现 `[feishu] connected`。
+6. **长连接**：一键创建的应用默认就用长连接接收事件和回调；复用的旧应用会尝试用接口切换。
+7. **机器人菜单**：给你设好“状态 / 今天的日报 / 静音 2 小时 / 取消静音 / 帮助”（第 10 节）。
+8. **验证**：机器人给你发一条“已接通”（建了话题群时群里也发一条），然后请你**在和机器人的单聊里回复一句 `status`**；收到就说明双向都通了。
+
+最后打印一张结果表，每项 ✓ / ✗ / !，没通过的一项一行修复办法；全部通过时退出码 0，否则 1（Ctrl+C 取消为 130）。
+
+**重复运行是安全的**：已经做好的步骤只检查、不重做（不再扫码、不再建群、配置没变就不重写也不重启）。换了电脑、凭据失效、群被解散时再跑一次就行。
+
+```bash
+ao setup --check          # 只检查，不改任何东西：配置、凭据、机器人、权限、话题群、daemon、有没有收到过你的消息
+ao setup --add-scopes     # 缺权限时：扫一次码，只为缺的那几个权限确认（应用不变）
+ao setup --yes --no-wait  # 不提问（复用 lark-cli 的应用、不申请读群消息），不等你回复，适合脚本
+ao setup --topics thread  # 不建话题群，用单聊里的话题
+ao setup --help           # 全部选项（--lark-cli use|skip、--group-msg、--no-menu、--qr-invert……）
+```
+
+**仍然需要你动手的地方**（以及原因）：
+
+- **扫码确认**：创建应用、给应用加权限都必须由你本人在飞书里确认，这是飞书的规定。
+- **需要管理员审批的权限**：`im:message.group_msg`（读群里所有消息，敏感权限）会先问你要不要，默认不申请；`im:message.urgent`（应用内加急，高级权限）不自动申请，需要时到开放平台开。你所在的企业要求审批时，等管理员通过（或像上面说的，自己建一个团队当管理员）。
+- **复用手工建的旧应用**：飞书的“更新应用开发配置”接口要应用有 `application:application:patch` 权限，而且只能改在开发者后台建的应用；切不了长连接时，`ao setup` 会给出那个应用的事件配置页链接，让你把事件和回调的订阅方式都选“长连接”（只这一步）。
+- **菜单接口失败**时（例如没有 `application:bot.menu:write`），菜单按第 10 节在后台手动加；不影响其他功能。
+- 终端背景是浅色时，加 `--qr-invert`；终端太窄放不下二维码时，直接打开打印出来的链接。
 
 下文命令里的 `ao` 指：
 
@@ -18,114 +57,9 @@ hub 通过**长连接**接收消息和按钮回调，只要能访问公网就行
 alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cli.mjs'
 ```
 
+`ao setup` 用不了（例如这台机器上不了飞书的开放平台、你想用自己手工建的应用）时，按文末的 [附录 A：手动配置](#附录-a手动配置) 一步步来。
+
 ---
-
-## 1. 创建应用
-
-1. 打开 [飞书开放平台](https://open.feishu.cn/app) → **创建企业自建应用**，名称随意，例如 “pi-always-on”。
-2. 进入应用 → **添加应用能力** → 添加 **机器人**。
-3. 打开 **凭证与基础信息**，记下 **App ID**（`cli_` 开头）和 **App Secret**。
-
-## 2. 开通权限
-
-进入 **权限管理** → **开通权限**，搜索并开通以下权限：
-
-| 权限 | 用途 | 必需 |
-|---|---|---|
-| `im:message:send_as_bot` 以应用的身份发消息 | 推送通知和卡片 | 是 |
-| `im:message` 获取与发送单聊、群组消息 | 回复消息、更新卡片 | 是 |
-| `im:message.p2p_msg:readonly` 读取用户发给机器人的单聊消息 | 在飞书里向 agent 提问 | 是 |
-| `im:message.group_at_msg:readonly` 获取群组中 @机器人 的消息 | 第 6 节的私有话题群 | 可选 |
-| `im:message.urgent` 发送应用内加急消息 | 安静时段内的严重故障加急 | 可选（高级权限） |
-| `im:resource` 获取与上传图片或文件资源 | 接收你发来的图片、文件、语音；超长回复作为文件发出 | 可选 |
-| `speech_to_text:speech` 语音识别 | 发语音给机器人（还需要 hub 所在机器装 ffmpeg） | 可选 |
-| `im:message.reactions:write_only` 发送、删除消息表情回复 | “处理中 / 完成”表情；已开通 `im:message` 时不用再开 | 可选 |
-| `im:message.group_msg` 获取群组中所有消息 | 读群里的讨论：@ 时带上讨论、summarize、群日报（第 6.6、9 节） | 可选（敏感权限） |
-| `im:chat.members:read` 获取群成员信息 | 讨论里显示名字 | 可选 |
-| `docx:document` 创建及编辑新版文档 | `longAs: "doc"`：长内容做成云文档 | 可选 |
-| `docx:document.block:convert` 文档块转换（Markdown 转文档块） | 同上，把 markdown 写进文档 | 可选 |
-| `docs:permission.member:create` 添加云文档协作者（或 `drive:drive`） | 同上，把文档共享给你和绑定群 | 可选 |
-| `drive:drive.metadata:readonly` 查看云空间文件元数据（或 `drive:drive:readonly`） | 同上，取文档的正式链接；没有时用 `https://feishu.cn/docx/<ID>` | 可选 |
-
-机器人自定义菜单（第 10 节）不需要权限，只要订阅事件。
-
-如果之后日志里出现权限错误（飞书错误码 99991672 等），报错信息会写出缺少哪个权限，补开后**重新发布版本**即可。
-
-## 3. 填写凭据和配置
-
-凭据写在 `~/.pi/always-on/secrets.env` 里。daemon 启动时会读取这个文件，也适用于 pi 在后台自动拉起 daemon 的情况：
-
-```bash
-mkdir -p ~/.pi/always-on
-cat > ~/.pi/always-on/secrets.env <<'EOF'
-FEISHU_APP_ID=cli_xxxxxxxxxxxx
-FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
-EOF
-chmod 600 ~/.pi/always-on/secrets.env   # 权限比 600 宽时 daemon 拒绝读取
-```
-
-然后编辑 `~/.pi/always-on/config.json`，在 `hub.channels` 里加上 `feishu`。这时还不知道自己的 open_id，`userOpenId` 先填一个占位值：
-
-```jsonc
-{
-  "roles": ["hub", "exec"],
-  "hub": {
-    "quietHours": { "start": "23:30", "end": "08:00" },
-    "channels": {
-      "console": true,
-      "feishu": {
-        "userOpenId": "ou_placeholder",
-        "topics": "thread"
-      }
-    }
-  }
-}
-```
-
-重启 daemon，确认长连接已经建立：
-
-```bash
-ao stop; ao start
-grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
-# 应看到：[feishu] connected (topics=thread)
-```
-
-## 4. 订阅事件和回调
-
-这一步必须在第 3 步之后做：飞书保存“长连接”订阅方式时会检查应用当前有没有在线连接，没有就保存失败。
-
-进入应用 → **事件与回调**：
-
-1. **事件配置**：
-   - 订阅方式选 **使用长连接接收事件**，保存；
-   - 添加事件 **接收消息 v2.0**（`im.message.receive_v1`）；
-   - 要用机器人菜单时再添加 **机器人自定义菜单**（`application.bot.menu_v6`，见第 10 节）。
-2. **回调配置**：
-   - 订阅方式选 **使用长连接接收回调**，保存；
-   - 添加回调 **卡片回传交互**（`card.action.trigger`）。
-   - 注意选新版回调。旧版的“消息卡片回传交互”不支持长连接。
-
-## 5. 发布应用并找到你的 open_id
-
-1. **版本管理与发布** → **创建版本**：
-   - **可用范围**只选你自己；
-   - 提交发布，由管理员（也就是你）在飞书里通过审批。
-2. 在飞书客户端搜索应用名，打开和机器人的单聊，随便发一句话。
-3. 白名单里还没有你，这条消息会被忽略，但日志会打印你的 open_id：
-
-   ```bash
-   grep "non-whitelisted" ~/.pi/always-on/logs/daemon.log | tail -1
-   # [feishu] ignored message from non-whitelisted ou_3f2a… (chat_type=p2p chat_id=oc_…)
-   ```
-
-4. 把 `ou_…` 填进 `userOpenId`，然后重启并发一条测试消息：
-
-   ```bash
-   ao stop; ao start
-   ao notify-test 你好
-   ```
-
-   飞书单聊里应该收到一张标题为“你好”的卡片。注意：安静时段内普通消息会推迟到早上发送；测试消息的级别是 warn，在安静时段内同样会被推迟。
 
 ## 6. 话题模式
 
@@ -146,9 +80,11 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 | 不属于任务的作业通知 | 单聊 | 单聊 | 单聊 |
 | 早报、周报、`status` 的回答、免打扰汇总 | 单聊 | 单聊 | 单聊 |
 
-建议用话题群：群聊里的话题回复已有多方验证。单聊话题能不能用取决于飞书客户端版本，不支持时 hub 会自动降级为普通消息，并在日志里提示。
+默认（`ao setup`）用话题群：群聊里的话题回复已有多方验证。单聊话题能不能用取决于飞书客户端版本，不支持时 hub 会自动降级为普通消息，并在日志里提示。
 
 ### 6.3 设置话题群
+
+`ao setup` 默认就会建好这个群（只有你和机器人，消息形式为话题）并写好配置；建群失败时退回 `topics: "thread"`，并告诉你原因。下面是手工的做法：
 
 1. 在飞书客户端新建群，**群模式选“话题”**；只拉你自己和机器人。
 2. 在群里发一条 **@机器人** 的消息（任意内容）。
@@ -172,7 +108,7 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
    群里应出现一个以“[t_channels_test] 话题测试”开头的话题，里面有第二条“话题内第二条”。
 
-需要第 2 节中可选的 `im:message.group_at_msg:readonly` 权限：机器人只能收到群里 **@它** 的消息。所以在话题里和它说话时，要先 @机器人。
+需要附录 A.2 中可选的 `im:message.group_at_msg:readonly` 权限：机器人只能收到群里 **@它** 的消息。所以在话题里和它说话时，要先 @机器人。
 
 ### 6.4 日常怎么用（一个完整的例子）
 
@@ -218,7 +154,7 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 想让组里同学也能看某个任务的进度时，单独拉一个群：
 
-先决条件：飞书应用的**可用范围**要包含这些同学。第 5 节发布时如果只选了自己，到开放平台 → 版本管理与发布 → 创建新版本，把可用范围加上他们（或整个部门），重新发布；不在可用范围里的人 @机器人，飞书不会把消息推给我们。
+先决条件：飞书应用的**可用范围**要包含这些同学。发布时（附录 A.5）如果可用范围只选了自己，到开放平台 → 版本管理与发布 → 创建新版本，把可用范围加上他们（或整个部门），重新发布；不在可用范围里的人 @机器人，飞书不会把消息推给我们。
 
 
 1. 在飞书里新建一个普通群，拉入机器人和同学；
@@ -465,7 +401,7 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 ## 10. 机器人菜单
 
-在与机器人的单聊输入框上放几个快捷按钮。配置（飞书没有创建菜单的接口，只能在后台配）：
+在与机器人的单聊输入框上放几个快捷按钮。`ao setup` 用“个性化菜单”接口（`bot/v3/bot_menu`，需要 `application:bot.menu:write`）给你一个人设好下表的 5 项，并订阅 `application.bot.menu_v6`。接口失败、或想让其他人也看到菜单时，在后台配：
 
 1. 开放平台 → 应用 → **应用能力 → 机器人** → **机器人自定义菜单**，点编辑，把菜单状态切到**开启**，展示形式选悬浮菜单或可切换菜单；
 2. 添加菜单项，响应动作选 **推送事件**，填 `event_key`：
@@ -488,8 +424,9 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 
 | 现象 | 检查 |
 |---|---|
+| `ao setup` 某一步没通过 | 结果表里每项都有一行修复办法；改好后再运行 `ao setup`（只补缺的），或 `ao setup --check` 只看不改 |
 | 日志里没有 `connected` | 确认 `secrets.env` 里的变量名和值正确、文件权限是 600，并且应用已添加机器人能力；日志里出现 `secrets.env ignored` 说明权限太宽 |
-| 保存长连接订阅失败 | 先完成第 3 步，确认 daemon 已连上再保存 |
+| 保存长连接订阅失败 | 先完成附录 A.3，确认 daemon 已连上再保存 |
 | 发消息没反应 | 应用是否已发布、你是否在可用范围内；看日志里是否出现 `non-whitelisted` |
 | 按钮点了提示失败 | 回调是否选了新版 **卡片回传交互**；看日志里的 `[feishu] action failed` |
 | 收不到推送 | 是否处在安静时段；用 `ao notify-test` 测试，并看日志里的 `[feishu]` 行 |
@@ -501,3 +438,118 @@ grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
 | 交付的图没显示 | 日志里的 `image upload failed`（开通 `im:resource`）或 `image skipped` |
 | `longAs: "doc"` 仍然发文件 | 日志里的 `cloud doc failed` 写了缺哪个权限；补开后重新发布版本 |
 | 菜单点了没反应 | 是否订阅了 `application.bot.menu_v6`、动作是否为“推送事件”、event_key 是否拼对；日志里有 `[feishu] menu …` |
+
+---
+
+## 附录 A：手动配置
+
+`ao setup` 做的事，手工一步步来就是下面这样。手工配完后可以运行 `ao setup --check` 核对，或者直接运行 `ao setup` 让它补上缺的部分（例如建话题群、设菜单；`userOpenId` 还是占位值时它会请你给机器人发一句话来拿到 open_id）。
+
+### A.1 创建应用
+
+1. 打开 [飞书开放平台](https://open.feishu.cn/app) → **创建企业自建应用**，名称随意，例如 “pi-always-on”。
+2. 进入应用 → **添加应用能力** → 添加 **机器人**。
+3. 打开 **凭证与基础信息**，记下 **App ID**（`cli_` 开头）和 **App Secret**。
+
+### A.2 开通权限
+
+进入 **权限管理** → **开通权限**，搜索并开通以下权限：
+
+| 权限 | 用途 | 必需 |
+|---|---|---|
+| `im:message:send_as_bot` 以应用的身份发消息 | 推送通知和卡片 | 是 |
+| `im:message` 获取与发送单聊、群组消息 | 回复消息、更新卡片 | 是 |
+| `im:message.p2p_msg:readonly` 读取用户发给机器人的单聊消息 | 在飞书里向 agent 提问 | 是 |
+| `im:message.group_at_msg:readonly` 获取群组中 @机器人 的消息 | 私有话题群（第 6 节） | 可选 |
+| `im:message.urgent` 发送应用内加急消息 | 安静时段内的严重故障加急 | 可选（高级权限） |
+| `im:resource` 获取与上传图片或文件资源 | 接收你发来的图片、文件、语音；超长回复作为文件发出 | 可选 |
+| `speech_to_text:speech` 语音识别 | 发语音给机器人（还需要 hub 所在机器装 ffmpeg） | 可选 |
+| `im:message.reactions:write_only` 发送、删除消息表情回复 | “处理中 / 完成”表情；已开通 `im:message` 时不用再开 | 可选 |
+| `im:message.group_msg` 获取群组中所有消息 | 读群里的讨论：@ 时带上讨论、summarize、群日报（第 6.6、9 节） | 可选（敏感权限） |
+| `im:chat.members:read` 获取群成员信息 | 讨论里显示名字 | 可选 |
+| `docx:document` 创建及编辑新版文档 | `longAs: "doc"`：长内容做成云文档 | 可选 |
+| `docx:document.block:convert` 文档块转换（Markdown 转文档块） | 同上，把 markdown 写进文档 | 可选 |
+| `docs:permission.member:create` 添加云文档协作者（或 `drive:drive`） | 同上，把文档共享给你和绑定群 | 可选 |
+| `drive:drive.metadata:readonly` 查看云空间文件元数据（或 `drive:drive:readonly`） | 同上，取文档的正式链接；没有时用 `https://feishu.cn/docx/<ID>` | 可选 |
+
+机器人自定义菜单可以在后台配（第 10 节，不需要权限，只要订阅事件）；`ao setup` 用接口给你单独设菜单，需要 `application:bot.menu:write`。
+
+`ao setup` 默认还申请 `im:chat:create`、`im:chat:read`、`im:chat:update`、`im:message.pins:write_only`（建话题群、群置顶、Pin）、`docs:document.media:upload`（云文档里的图片，第 9.2 节）和 `application:bot.menu:write`（菜单）；上表里只有 `im:message.urgent` 不自动申请、`im:message.group_msg` 先问你。
+
+如果之后日志里出现权限错误（飞书错误码 99991672 等），报错信息会写出缺少哪个权限，补开后**重新发布版本**即可（或运行 `ao setup --add-scopes` 扫码补上）。
+
+### A.3 填写凭据和配置
+
+凭据写在 `~/.pi/always-on/secrets.env` 里。daemon 启动时会读取这个文件，也适用于 pi 在后台自动拉起 daemon 的情况：
+
+```bash
+mkdir -p ~/.pi/always-on
+cat > ~/.pi/always-on/secrets.env <<'EOF'
+FEISHU_APP_ID=cli_xxxxxxxxxxxx
+FEISHU_APP_SECRET=xxxxxxxxxxxxxxxxxxxxxxxx
+EOF
+chmod 600 ~/.pi/always-on/secrets.env   # 权限比 600 宽时 daemon 拒绝读取
+```
+
+然后编辑 `~/.pi/always-on/config.json`，在 `hub.channels` 里加上 `feishu`。这时还不知道自己的 open_id，`userOpenId` 先填一个占位值：
+
+```jsonc
+{
+  "roles": ["hub", "exec"],
+  "hub": {
+    "quietHours": { "start": "23:30", "end": "08:00" },
+    "channels": {
+      "console": true,
+      "feishu": {
+        "userOpenId": "ou_placeholder",
+        "topics": "thread"
+      }
+    }
+  }
+}
+```
+
+重启 daemon，确认长连接已经建立：
+
+```bash
+ao stop; ao start
+grep feishu ~/.pi/always-on/logs/daemon.log | tail -3
+# 应看到：[feishu] connected (topics=thread)
+```
+
+### A.4 订阅事件和回调
+
+这一步必须在 A.3 之后做：飞书保存“长连接”订阅方式时会检查应用当前有没有在线连接，没有就保存失败。
+
+进入应用 → **事件与回调**：
+
+1. **事件配置**：
+   - 订阅方式选 **使用长连接接收事件**，保存；
+   - 添加事件 **接收消息 v2.0**（`im.message.receive_v1`）；
+   - 要用机器人菜单时再添加 **机器人自定义菜单**（`application.bot.menu_v6`，见第 10 节）。
+2. **回调配置**：
+   - 订阅方式选 **使用长连接接收回调**，保存；
+   - 添加回调 **卡片回传交互**（`card.action.trigger`）。
+   - 注意选新版回调。旧版的“消息卡片回传交互”不支持长连接。
+
+### A.5 发布应用并找到你的 open_id
+
+1. **版本管理与发布** → **创建版本**：
+   - **可用范围**只选你自己；
+   - 提交发布，由管理员（也就是你）在飞书里通过审批。
+2. 在飞书客户端搜索应用名，打开和机器人的单聊，随便发一句话。
+3. 白名单里还没有你，这条消息会被忽略，但日志会打印你的 open_id：
+
+   ```bash
+   grep "non-whitelisted" ~/.pi/always-on/logs/daemon.log | tail -1
+   # [feishu] ignored message from non-whitelisted ou_3f2a… (chat_type=p2p chat_id=oc_…)
+   ```
+
+4. 把 `ou_…` 填进 `userOpenId`，然后重启并发一条测试消息：
+
+   ```bash
+   ao stop; ao start
+   ao notify-test 你好
+   ```
+
+   飞书单聊里应该收到一张标题为“你好”的卡片。注意：安静时段内普通消息会推迟到早上发送；测试消息的级别是 warn，在安静时段内同样会被推迟。

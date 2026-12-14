@@ -1,15 +1,14 @@
 // pi-always-on 命令行：daemon / start / stop / status / bridge（design.md §16）。
 
-import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { connect } from 'node:net';
 import { defaultHome, expandHome, loadConfig } from '../kernel/common/config.ts';
-import { connectLocal, socketAddress, type RpcPeer } from '../kernel/rpc/peer.ts';
+import { socketAddress } from '../kernel/rpc/peer.ts';
 import { hhmmss, makeLogger, startDaemon } from './daemon.ts';
-import { currentBundleSha, runtimePaths } from './paths.ts';
-import { findNode } from './node-path.ts';
+import { currentBundleSha } from './paths.ts';
+import { ensureDaemon, pidAlive, tryConnect } from './daemon-control.ts';
 
 function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string> } {
   const positional: string[] = [];
@@ -27,36 +26,7 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
   return { positional, flags };
 }
 
-async function tryConnect(home: string, role: string): Promise<RpcPeer | undefined> {
-  try {
-    return await connectLocal(socketAddress(home, role));
-  } catch {
-    return undefined;
-  }
-}
-
-/** 确保 daemon 已运行（以分离进程启动），返回到指定角色的连接。 */
-export async function ensureDaemon(home: string, role: string, timeoutMs = 15_000): Promise<RpcPeer> {
-  const existing = await tryConnect(home, role);
-  if (existing !== undefined) return existing;
-  mkdirSync(join(home, 'logs'), { recursive: true, mode: 0o700 });
-  const out = openSync(join(home, 'logs', 'daemon.log'), 'a', 0o600);
-  const child = spawn(findNode(), ['--disable-warning=ExperimentalWarning', runtimePaths().cli, 'daemon', '--home', home], {
-    detached: true,
-    stdio: ['ignore', out, out],
-    windowsHide: true,
-    env: process.env,
-  });
-  child.unref();
-  closeSync(out); // 子进程已持有自己的副本
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 200));
-    const peer = await tryConnect(home, role);
-    if (peer !== undefined) return peer;
-  }
-  throw new Error(`daemon did not start within ${timeoutMs}ms; see ${join(home, 'logs', 'daemon.log')}`);
-}
+export { ensureDaemon };
 
 async function main(argv: string[]): Promise<number> {
   const { positional, flags } = parseFlags(argv);
@@ -189,6 +159,11 @@ async function main(argv: string[]): Promise<number> {
       const { agentCommand } = await import('./agent-cli.ts');
       return agentCommand(positional[1], flags, home);
     }
+    case 'setup': {
+      // 扫一次码接好飞书（docs/feishu.md 开头）
+      const { setupCommand } = await import('./setup/cli-setup.ts');
+      return setupCommand(home, flags);
+    }
     case 'exec':
       return execCommand(positional[1], positional.slice(2), flags, home);
     case 'bridge': {
@@ -231,6 +206,7 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(
         [
           'usage: pi-always-on <command> [--home DIR]',
+          '  setup [--check | --add-scopes]  connect Feishu with one QR scan (creates the app, writes secrets.env and config, private topic group); --check only checks; --help for options',
           '  daemon [--log [FILE]]  run roles in the foreground; --log appends output to FILE (default <home>/logs/daemon.log)',
           '  start    start the daemon in the background if needed',
           '  stop     ask the daemon to stop',
@@ -295,15 +271,6 @@ function redirectOutput(file: string): void {
       done?.();
       return true;
     }) as typeof stream.write;
-  }
-}
-
-function pidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 
