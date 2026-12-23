@@ -1,9 +1,9 @@
 name: ci
 
+# 默认不自动跑（推送、PR 都不触发）：本地 npm test 已经先做类型检查和全部测试。
+# 需要跨平台（Linux / macOS / Windows × Node 22 / 24）验证时手动触发：
+#   gh workflow run ci   或者 GitHub 网页 Actions → ci → Run workflow
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 jobs:
