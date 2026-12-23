@@ -76,7 +76,7 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 
 不写 `topics` 时：配了 `groupChatId` 就是 `group`（默认，推荐），否则是 `thread`。
 
-**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup --add-scopes --topics group`。切换前已有的任务不会自动建群：在驱动它的 pi 里运行 `/ao task chat`（或在它的话题里 `@机器人 chat`）补建，原来的话题留一句“已搬到专属群”后不再更新。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
+**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup --add-scopes --topics group`。切换前已有的任务不会自动建群：在驱动它的 pi 里运行 `/ao task chat`（或在它的话题里 `@机器人 chat`）补建，原来的话题留一句“已搬到专属群”后不再更新。专属群里只有你和机器人时，你说的话**不用 @** 就交给 pi；拉别人进群、有别人发过言后，按共享群处理，要 @ 机器人才触发（没 @ 的话只记作讨论）。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
 
 | 消息 | `topics: "group"`（话题群） | `topics: "thread"`（单聊话题） | `topics: "off"` |
 |---|---|---|---|

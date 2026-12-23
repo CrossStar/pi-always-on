@@ -561,7 +561,7 @@ export class FeishuChannel implements Channel {
     if (this.api.createChat === undefined) throw new Error('这个飞书连接不能建群');
     let chat: string;
     try {
-      chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：这个群里 @我 说话就是和驱动这个任务的 pi 对话；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
+      chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：在这个群里说话就是和驱动这个任务的 pi 对话（只有你和我时不用 @；有别人发言后要 @我）；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
     } catch (error) {
       throw new Error(`${isPermissionError(error) ? '缺建群权限 im:chat:create（在 pi 里运行 /ao setup --add-scopes 补上）：' : ''}${errText(error)}`);
     }
@@ -572,7 +572,7 @@ export class FeishuChannel implements Channel {
     this.bindChat(task, chat);
     this.store.set(`autochat:${chat}`, task);
     this.store.set(`chatname:${chat}`, title.slice(0, 50)); // 自动建的群：任务关闭时解散
-    await this.send({ severity: 'info', title: `[${title}] ${movedFromTopic ? '专属群' : '新任务'}`, body: `${intro}这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
+    await this.send({ severity: 'info', title: `[${title}] ${movedFromTopic ? '专属群' : '新任务'}`, body: `${intro}在这里直接说话就是和驱动这个任务的 pi 对话，不用 @ 我；拉别人进群、有人发言后，要 @ 我才会处理（免得你们的讨论打断 pi）。\n这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
     return chat;
   }
 
@@ -582,6 +582,7 @@ export class FeishuChannel implements Channel {
     if (chat === undefined || this.store.get(`autochat:${chat}`) !== task) return;
     this.unbindChat(task);
     this.store.set(`autochat:${chat}`, undefined);
+    this.store.set(`chatshared:${chat}`, undefined);
     try {
       if (this.api.deleteChat === undefined) throw new Error('this connection cannot delete chats');
       await this.#call(() => this.api.deleteChat!(chat));
@@ -842,9 +843,15 @@ export class FeishuChannel implements Channel {
     if (evt.senderType === 'app') return; // 机器人（包括我们自己）的消息
     // 绑定群里的成员：记下他属于哪些任务（机器人菜单里的“状态”只给他看这些任务）
     if (!owner && boundTask !== undefined) this.#noteMemberTask(evt.senderOpenId, boundTask);
+    // 自动建的任务专属群里有别人发言了：从此按共享群处理（要 @ 才触发）
+    const autoChat = evt.chatType === 'group' && boundTask !== undefined && this.store.get(`autochat:${evt.chatId}`) === boundTask;
+    if (autoChat && !owner && evt.senderType !== 'app' && this.store.get(`chatshared:${evt.chatId}`) === undefined) {
+      this.store.set(`chatshared:${evt.chatId}`, evt.senderOpenId);
+      this.#log(`[feishu] task chat ${evt.chatId}: someone else spoke, messages there now need an @ again`);
+    }
     // 群里没有 @ 机器人的消息：只记下来（已绑定任务的群、私人话题群），不触发
-    // 你自己的话题群（配置的 groupChatId，只有你和机器人）：你发的消息不用 @ 也处理；共享的项目群里必须 @
-    const privateGroup = evt.chatId === this.config.groupChatId && owner;
+    // 只有你和机器人的群（配置的 groupChatId；自动建的任务专属群，还没有别人发过言）：你发的消息不用 @ 也处理；共享的项目群里必须 @
+    const privateGroup = owner && (evt.chatId === this.config.groupChatId || (autoChat && this.store.get(`chatshared:${evt.chatId}`) === undefined));
     if (evt.chatType === 'group' && !privateGroup && !this.#mentionsUs(evt)) {
       if ((boundTask !== undefined || evt.chatId === this.config.groupChatId) && !this.#seenMessages.has(evt.messageId)) {
         this.#seenMessages.add(evt.messageId);

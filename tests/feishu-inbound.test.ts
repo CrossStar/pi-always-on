@@ -303,6 +303,28 @@ test('taskChat: an existing task in the topic group gets its own group (note lef
   assert.deepEqual(api.chats.at(-1), { op: 'delete', id: 'oc_new0' });
 });
 
+test('auto-created task chat: the owner needs no @ while only owner and bot are there; once someone else speaks, an @ is needed again', async () => {
+  const kv = new Map<string, string>();
+  const store = { get: (k: string) => kv.get(k), set: (k: string, v: string | undefined) => (v === undefined ? kv.delete(k) : kv.set(k, v), undefined), entries: () => [] as [string, string][] };
+  const { api, ch, got } = setup({ topics: 'chat', groupChatId: 'oc_g' }, { store });
+  await ch.start();
+  await ch.taskCreated('t_a', '训练 A', '项目：/x');
+  assert.equal(ch.boundChat('t_a'), 'oc_new0');
+  await api.message({ messageId: 'om_c1', chatId: 'oc_new0', chatType: 'group', messageType: 'text', text: '看一下日志', mentionedIds: [] });
+  assert.equal(got.length, 1, 'no @ needed');
+  assert.equal(got[0]!.ctx!.task, 't_a');
+  // 手动绑定的群：仍要 @
+  ch.bindChat('t_b', 'oc_manual');
+  await api.message({ messageId: 'om_c2', chatId: 'oc_manual', chatType: 'group', messageType: 'text', text: '随便说', mentionedIds: [] });
+  assert.equal(got.length, 1);
+  // 别人发言后：要 @
+  await api.message({ messageId: 'om_c3', chatId: 'oc_new0', chatType: 'group', senderOpenId: 'ou_wang', messageType: 'text', text: '我也看看', mentionedIds: [] });
+  await api.message({ messageId: 'om_c4', chatId: 'oc_new0', chatType: 'group', messageType: 'text', text: '我们先讨论', mentionedIds: [] });
+  assert.equal(got.length, 1, 'shared now: needs an @');
+  await api.message({ messageId: 'om_c5', chatId: 'oc_new0', chatType: 'group', messageType: 'text', text: '总结一下', mentionedIds: ['ou_bot'], mentionsBot: true });
+  assert.equal(got.length, 2);
+});
+
 test('group discussion: images posted without @ are recorded as [图片] and downloaded when the bot is @-mentioned', async () => {
   const { api, ch, got } = setup({ topics: 'group', groupChatId: 'oc_g' });
   await ch.start();
