@@ -1137,16 +1137,6 @@ export class HubService implements WorkspaceHub {
    * - 在场：你在场（任务的会话在场，或桌面客户端在前台）时不推（控制台日志除外），除非 whenPresent 打开；
    * - 例外：早报 / 周报、你主动要的回复（状态、提问、测试）总是推送；审批超时提醒在场也推。
    */
-  /** 发一段可能很长的文字：超长时分成几张卡依次发（标题加“（1/3）”）；answers 只挂在第一张上。 */
-  #notifyLong(m: Parameters<HubService['notify']>[0]): void {
-    const parts = splitLong(m.body);
-    if (parts.length === 1) return this.notify(m);
-    parts.forEach((body, i) => {
-      const { answers, ...rest } = m;
-      this.notify({ ...rest, ...(i === 0 && answers !== undefined ? { answers } : {}), title: `${m.title}（${i + 1}/${parts.length}）`, body, dedupeKey: `${m.dedupeKey}#${i + 1}` });
-    });
-  }
-
   notify(m: { severity: Severity; title: string; body: string; dedupeKey: string; owner: string; tier?: NoticeTier; force?: boolean; only?: string } & NoticeExtra): void {
     const title = m.owner === 'system' ? m.title : `[${this.label(m.owner)}] ${m.title}`;
     const extra: NoticeExtra = {};
@@ -2681,7 +2671,7 @@ export class HubService implements WorkspaceHub {
       if (await this.memberCollab.onGroupMessage({ task, user, owner: true, name: context.senderName ?? '任务主人', text: t, mentions: context.mentions ?? [] })) return;
       const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:members:${Date.now()}:${Math.random()}`, owner: task });
       // quota / scope / audit / net / data / perms（member-controls.ts）；“grant … dev scope …”设好范围后继续往下授权
-      const sayPrivate = (title: string, body: string): void => this.#notifyLong({ severity: 'info', title, body, dedupeKey: `status:members-private:${Date.now()}:${Math.random()}`, owner: task, privateToOwner: true });
+      const sayPrivate = (title: string, body: string): void => this.notify({ severity: 'info', title, ...longText(body, '审计'), dedupeKey: `status:members-private:${Date.now()}:${Math.random()}`, owner: task, privateToOwner: true });
       if (this.memberControls.ownerCommand(task, t, context, say, sayPrivate)) return;
       const grant = /^grant(\s|$)/i.test(t);
       const revoke = /^revoke(\s|$)/i.test(t);
@@ -2767,7 +2757,7 @@ export class HubService implements WorkspaceHub {
     const task = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
     const owner = task ?? 'system';
     const reply = (severity: Severity, title: string, body: string, key: string, answers?: string[]): void =>
-      this.#notifyLong({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }), ...(answers === undefined ? {} : { answers }) });
+      this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner, ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }), ...(answers === undefined ? {} : { answers }) });
     if (/^help$/i.test(t)) {
       reply(
         'info',
@@ -3096,7 +3086,7 @@ export class HubService implements WorkspaceHub {
     const ROLE_LABEL: Record<string, string> = { collaborator: '（协作者）', qa: '（问答）', dev: '（开发）', full: '（完全权限）' };
     const name = context.senderName ?? `群成员 ${user.slice(0, 10)}…`;
     const who = `${name}${ROLE_LABEL[context.role ?? ''] ?? ''}`;
-    const reply = (title: string, body: string, key = 'status', answers?: string[]): void => this.#notifyLong({ severity: 'info', title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) });
+    const reply = (title: string, body: string, key = 'status', answers?: string[]): void => this.notify({ severity: 'info', title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) });
     const inbound = this.#inboundOf(context, ch);
     const answers = inbound.messageId === undefined ? undefined : [inbound.messageId];
     const ack = (): void => {
@@ -3150,7 +3140,7 @@ export class HubService implements WorkspaceHub {
     }
     // 完全权限：和主人一样（进 pi 会话并叫醒、或由后台 agent 以主人的对话回答）
     if (context.role === 'full') {
-      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key, answers) => this.#notifyLong({ severity, title, body, dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) }), who, context.history, inbound);
+      return this.#ownerLikeMessage(user, t, task, (severity, title, body, key, answers) => this.notify({ severity, title, ...longText(body), dedupeKey: `${key}:${Date.now()}:${Math.random()}`, owner: task, ...(answers === undefined ? {} : { answers }) }), who, context.history, inbound);
     }
     // 问答：由只读的后台 agent 回答（这个任务独立的来宾对话，不能执行操作）；同时转告主人，不叫醒
     if (context.role === 'qa' && this.agent !== undefined) {
@@ -3730,11 +3720,11 @@ export class HubService implements WorkspaceHub {
       const title = q.aborted === true ? 'pi：已中断' : 'pi 的回复';
       if (shared && split.private !== undefined) {
         const pub = split.public.length > 0 ? split.public : '（已回复，详细内容单独发给了任务主人）';
-        this.#notifyLong({ severity: 'info', title, body: pub, dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
-        this.#notifyLong({ severity: 'info', title: 'pi（仅你可见）', body: split.private, dedupeKey: `answer:pi-private:${Date.now()}:${Math.random()}`, owner, privateToOwner: true });
+        this.notify({ severity: 'info', title, ...longText(pub, 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
+        this.notify({ severity: 'info', title: 'pi（仅你可见）', ...longText(split.private, 'pi-仅自己可见'), dedupeKey: `answer:pi-private:${Date.now()}:${Math.random()}`, owner, privateToOwner: true });
         return { ok: true, private: true };
       }
-      this.#notifyLong({ severity: 'info', title, body: split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
+      this.notify({ severity: 'info', title, ...longText(split.private === undefined ? text : `${split.public}\n\n${split.private}`.trim(), 'pi-回复'), dedupeKey: `answer:pi:${Date.now()}:${Math.random()}`, owner, ...(answers.length === 0 ? {} : { answers }) });
       this.#resurfaceApprovals(owner, text);
       return { ok: true };
     });
@@ -4972,52 +4962,12 @@ function withDiscussion(text: string, history: MessageContext['history']): strin
 }
 
 /** 超长文字（>30 行或 >2500 字）：卡片只放开头，全文作为 .md 附件（渠道能发文件时随卡片发出）。 */
-/** 一张回复卡最多放多少行、多少字（飞书卡片正文上限是 40 行、12000 字；留余量，手机上也好读）。 */
-const PART_LINES = 36;
-const PART_CHARS = 3_500;
-
-/**
- * 超长回复分成几段，各发一张卡（不再作为文件附件）：尽量在空行处断开；断在代码块中间时，
- * 前一段补上结尾的 ```，后一段重新开头，每段单独看都是完整的 markdown。
- */
-export function splitLong(text: string, maxLines = PART_LINES, maxChars = PART_CHARS): string[] {
+export function longText(text: string, prefix = '回答'): { body: string; attachment?: { name: string; text: string } } {
   const lines = text.split('\n');
-  if (lines.length <= maxLines && text.length <= maxChars) return [text];
-  const parts: string[] = [];
-  let cur: string[] = [];
-  let size = 0;
-  let fence: string | undefined; // 当前所在代码块的开头一行（```lang）
-  let fenceAtStart: string | undefined;
-  const flush = (upTo: number): void => {
-    const head = cur.slice(0, upTo);
-    const rest = cur.slice(upTo);
-    // 断点处是否在代码块里：从段首的状态往后数
-    let f = fenceAtStart;
-    for (const l of head) if (/^\s*```/.test(l)) f = f === undefined ? l.trim() : undefined;
-    const body = [...(fenceAtStart !== undefined ? [fenceAtStart] : []), ...head, ...(f !== undefined ? ['```'] : [])].join('\n').trim();
-    if (body.length > 0) parts.push(body);
-    fenceAtStart = f;
-    cur = rest;
-    size = rest.reduce((n, l) => n + l.length + 1, 0);
-  };
-  for (const raw of lines) {
-    // 单独一行就超长：硬切
-    const pieces = raw.length > maxChars ? raw.match(new RegExp(`[\\s\\S]{1,${maxChars}}`, 'g'))! : [raw];
-    for (const line of pieces) {
-      if (cur.length + 1 > maxLines || size + line.length + 1 > maxChars) {
-        // 优先在后半段的最后一个空行处断开
-        let at = -1;
-        for (let i = cur.length - 1; i >= Math.floor(cur.length / 2); i--) if (cur[i]!.trim() === '') { at = i + 1; break; }
-        flush(at > 0 ? at : cur.length);
-      }
-      cur.push(line);
-      size += line.length + 1;
-      if (/^\s*```/.test(line)) fence = fence === undefined ? line.trim() : undefined;
-    }
-  }
-  void fence;
-  flush(cur.length);
-  return parts;
+  if (lines.length <= 30 && text.length <= 2_500) return { body: text };
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  const head = lines.slice(0, 15).join('\n').slice(0, 1_500);
+  return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，完整内容见下方文件）`, attachment: { name: `${prefix}-${stamp}.md`, text } };
 }
 
 /** 渠道消息随文字带来的东西（见 #inboundOf）。 */
