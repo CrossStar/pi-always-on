@@ -4083,6 +4083,7 @@ export class HubService implements WorkspaceHub {
       const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw;
       this.store.setTaskStatus(tid, 'closed');
       this.feed.changed('task', tid);
+      for (const c of this.#channels) void c.taskClosed?.(tid).catch((error: unknown) => this.#log(`[channel] ${c.name} taskClosed failed: ${error instanceof Error ? error.message : String(error)}`));
       for (const [sid, st] of this.#sessions) {
         if (st.task === tid) {
           st.task = undefined;

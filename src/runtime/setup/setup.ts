@@ -30,6 +30,8 @@ export const OPTIONAL_SCOPES = [
   'im:chat:create',
   'im:chat:read',
   'im:chat:update',
+  'im:chat:delete',
+  'im:chat:operate_as_owner',
   'im:chat.members:read',
   'im:message.pins:write_only',
   'docx:document',

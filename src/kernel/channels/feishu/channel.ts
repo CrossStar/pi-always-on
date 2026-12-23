@@ -48,6 +48,11 @@ export interface FeishuConfig {
   allowedOpenIds?: string[];
   /** 话题组织方式：thread = 单聊内每个任务一个话题（默认）；group = 私有话题群；off = 不用话题。 */
   topics?: 'thread' | 'group' | 'off';
+  /**
+   * 每个新任务自动建一个普通群（你 + 机器人），任务的消息都发到那里（等于建好后自动 bind）；任务关闭时解散这个群。
+   * 没有任务的消息仍按 topics 发。需要 im:chat:create（建群）和 im:chat（解散）。
+   */
+  taskChats?: boolean;
   /** topics = group 时的话题群 chat_id。 */
   groupChatId?: string;
   /** 应用内加急：只对列出的卡片类型（或 card.urgent）生效，同一类每小时最多一次。 */
@@ -526,10 +531,47 @@ export class FeishuChannel implements Channel {
     return this.#call(() => this.api.sendMessage(type, id, msgType, content));
   }
 
-  /** 新任务：话题群模式下马上发一张卡片开出这个任务的话题（已经有话题或绑定了群时不发）。 */
+  /** 新任务：taskChats 时建一个普通群并绑定；话题群模式下马上发一张卡片开出这个任务的话题（已经有话题或绑定了群时不发）。 */
   async taskCreated(task: string, title: string, body: string): Promise<void> {
+    if (this.config.taskChats === true && this.store.get(`taskchat:${task}`) === undefined) {
+      if (this.api.createChat === undefined) {
+        this.#log('[feishu] taskChats: this connection cannot create chats');
+      } else {
+        try {
+          const chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：这个群里 @我 说话就是和驱动这个任务的 pi 对话；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
+          this.bindChat(task, chat);
+          this.store.set(`autochat:${chat}`, task);
+          this.store.set(`chatname:${chat}`, title.slice(0, 50)); // 自动建的群：任务关闭时解散
+          await this.send({ severity: 'info', title: `[${title}] 新任务`, body: `${body}\n这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
+          return;
+        } catch (error) {
+          this.#log(`[feishu] taskChats: creating a chat for ${task} failed${isPermissionError(error) ? ' (grant im:chat:create: ao setup --add-scopes)' : ''}: ${errText(error)}; falling back to topics`);
+        }
+      }
+    }
     if (this.#topicMode() !== 'group' || this.store.get(`topic:${task}`) !== undefined || this.store.get(`taskchat:${task}`) !== undefined) return;
     await this.send({ severity: 'info', title: `[${title}] 新任务`, body, taskKey: task });
+  }
+
+  /** 任务关闭：自动建的群（taskChats）解散；手动绑定的群不动。 */
+  async taskClosed(task: string): Promise<void> {
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined || this.store.get(`autochat:${chat}`) !== task) return;
+    this.unbindChat(task);
+    this.store.set(`autochat:${chat}`, undefined);
+    try {
+      if (this.api.deleteChat === undefined) throw new Error('this connection cannot delete chats');
+      await this.#call(() => this.api.deleteChat!(chat));
+      this.#log(`[feishu] task ${task} closed: chat ${chat} disbanded`);
+    } catch (error) {
+      this.#log(`[feishu] task ${task} closed but its chat ${chat} could not be disbanded${isPermissionError(error) ? ' (needs im:chat:delete and im:chat:operate_as_owner: ao setup --add-scopes)' : ''}: ${errText(error)}`);
+      // 解散不了：至少改名标记已结束
+      try {
+        await this.#call(() => this.api.renameChat?.(chat, `〔已结束〕${this.store.get(`chatname:${chat}`) ?? ''}`.slice(0, 60)) ?? Promise.resolve());
+      } catch {
+        // 忽略
+      }
+    }
   }
 
   /** 任务绑定了共享群时，描述谁能看到发给这个任务的回复（见 Channel.audience）。 */
@@ -1455,6 +1497,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
   if (asr !== undefined) {
     if (asr !== 'feishu' && asr !== 'local') throw new Error('feishu: asr must be "feishu" or "local"');
     config.asr = asr;
+  }
+  const taskChats = raw['taskChats'];
+  if (taskChats !== undefined) {
+    if (typeof taskChats !== 'boolean') throw new Error('feishu: taskChats must be true or false');
+    config.taskChats = taskChats;
   }
   const folder = str('docFolderToken');
   if (folder !== undefined && folder.length > 0) config.docFolderToken = folder;

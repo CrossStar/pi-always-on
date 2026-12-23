@@ -159,6 +159,12 @@ export interface FeishuApi {
   grantDoc?(documentId: string, memberType: DocMemberType, memberId: string, perm: 'view' | 'edit' | 'full_access'): Promise<void>;
   /** 把群里的一条消息设为群置顶（需要“更新群信息”类权限）。 */
   putTopNotice?(chatId: string, messageId: string): Promise<void>;
+  /** 建一个普通群（主人 + 机器人，机器人是管理员），返回 chat_id；需要 im:chat:create。uuid 防重复创建。 */
+  createChat?(p: { name: string; description: string; ownerOpenId: string; uuid: string }): Promise<string>;
+  /** 解散群（机器人是群主或管理员时；需要 im:chat 或 im:chat:delete 一类权限）。 */
+  deleteChat?(chatId: string): Promise<void>;
+  /** 改群名。 */
+  renameChat?(chatId: string, name: string): Promise<void>;
   /** Pin 一条消息（群置顶不可用时退而求其次）。 */
   pinMessage?(messageId: string): Promise<void>;
   /** 机器人自己的 open_id（GET /open-apis/bot/v3/info）。 */
@@ -373,6 +379,23 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
     async putTopNotice(chatId, messageId) {
       const c = await ready();
       await call(() => c.im.v1.chatTopNotice.putTopNotice({ path: { chat_id: chatId }, data: { chat_top_notice: [{ action_type: '1', message_id: messageId }] } }));
+    },
+    async createChat({ name, description, ownerOpenId, uuid }) {
+      const c = await ready();
+      const r = (await call(() =>
+        c.im.v1.chat.create({ params: { user_id_type: 'open_id', set_bot_manager: true, uuid }, data: { name, description, owner_id: ownerOpenId, user_id_list: [ownerOpenId], chat_mode: 'group', chat_type: 'private' } }),
+      )) as Loose;
+      const id = r?.data?.chat_id;
+      if (typeof id !== 'string' || id.length === 0) throw new Error('create chat returned no chat_id');
+      return id;
+    },
+    async deleteChat(chatId) {
+      const c = await ready();
+      await call(() => c.im.v1.chat.delete({ path: { chat_id: chatId } }));
+    },
+    async renameChat(chatId, name) {
+      const c = await ready();
+      await call(() => c.im.v1.chat.update({ path: { chat_id: chatId }, data: { name } }));
     },
     async pinMessage(messageId) {
       const c = await ready();

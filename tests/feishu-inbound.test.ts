@@ -26,6 +26,15 @@ interface Out {
 
 class FakeApi implements FeishuApi {
   out: Out[] = [];
+  chats: { op: 'create' | 'delete' | 'rename'; id: string; name?: string }[] = [];
+  async createChat(p: { name: string }): Promise<string> {
+    const id = `oc_new${this.chats.length}`;
+    this.chats.push({ op: 'create', id, name: p.name });
+    return id;
+  }
+  async deleteChat(id: string): Promise<void> {
+    this.chats.push({ op: 'delete', id });
+  }
   reactions: { op: 'add' | 'del'; msg: string; emoji?: string; id: string }[] = [];
   files = new Map<string, Buffer>();
   downloads: { messageId: string; key: string; type: string }[] = [];
@@ -253,6 +262,24 @@ test('voice: default asr is local; not installed → the first voice message get
   api.stt = new Error('feishu should not be called once local ASR is installed');
   await api.message({ messageId: 'om_h3', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
   assert.equal(got.at(-1)!.text, '（语音）本机识别');
+});
+
+test('taskChats: a new task gets its own normal group (bound, welcome card there); closing the task disbands only that auto-created group', async () => {
+  const kv = new Map<string, string>();
+  const store = { get: (k: string) => kv.get(k), set: (k: string, v: string | undefined) => (v === undefined ? kv.delete(k) : kv.set(k, v), undefined), entries: () => [] as [string, string][] };
+  const { api, ch } = setup({ topics: 'group', groupChatId: 'oc_g', taskChats: true }, { store });
+  await ch.start();
+  await ch.taskCreated('t_a', '训练 A', '项目：/x');
+  assert.deepEqual(api.chats[0], { op: 'create', id: 'oc_new0', name: '训练 A' });
+  assert.equal(ch.boundChat('t_a'), 'oc_new0');
+  assert.equal(api.out.at(-1)!.to, 'oc_new0', 'the welcome card goes to the new group');
+  // 手动绑定的群：关闭任务时不动
+  ch.bindChat('t_b', 'oc_manual');
+  await ch.taskClosed('t_b');
+  assert.equal(api.chats.filter((c) => c.op === 'delete').length, 0);
+  await ch.taskClosed('t_a');
+  assert.deepEqual(api.chats.at(-1), { op: 'delete', id: 'oc_new0' });
+  assert.equal(ch.boundChat('t_a'), undefined);
 });
 
 test('group discussion: images posted without @ are recorded as [图片] and downloaded when the bot is @-mentioned', async () => {
