@@ -282,6 +282,9 @@ function rowToSession(r: Row): SessionInfo {
   };
 }
 
+/** 去掉 extra 里附件的内容（data、text、images），留下文件名等。 */
+const STRIP_ATTACHMENT = `json_set(json_remove(extra, '$.attachment.data', '$.attachment.images'), '$.attachment.text', '')`;
+
 export class HubStore {
   readonly opened: OpenedDatabase;
   readonly db: DatabaseSync;
@@ -746,6 +749,35 @@ export class HubStore {
 
   markOutgoing(id: string, status: Outgoing['status'], ref?: string): void {
     this.#st.get('UPDATE outbox SET status = ?, ref = COALESCE(?, ref), sent_at = ? WHERE id = ?').run(status, ref ?? null, status === 'sent' ? Date.now() : null, id);
+    // 发出去以后附件内容就用不着了（更新卡片不重发附件）：只留文件名。否则每个渠道各存一份完整的 base64（一个视频就是几十 MB）
+    if (status === 'sent' || status === 'dropped') this.#st.get(`UPDATE outbox SET extra = ${STRIP_ATTACHMENT} WHERE id = ? AND extra LIKE '%"attachment"%'`).run(id);
+  }
+
+  /**
+   * 定期清理发件箱：已发出 / 丢弃的行去掉附件内容；超过 keepMs 的已发出 / 丢弃的行删除（之后不能再引用回复那么旧的卡片、也不再原地更新它们）。
+   * 返回去掉附件的行数和删除的行数。
+   */
+  pruneOutbox(now: number, keepMs: number): { stripped: number; deleted: number } {
+    const stripped = Number(
+      this.db
+        .prepare(`UPDATE outbox SET extra = ${STRIP_ATTACHMENT} WHERE status IN ('sent', 'dropped') AND extra LIKE '%"attachment"%'
+          AND (json_type(extra, '$.attachment.data') IS NOT NULL OR json_type(extra, '$.attachment.images') IS NOT NULL OR length(json_extract(extra, '$.attachment.text')) > 0)`)
+        .run().changes,
+    );
+    const deleted = Number(this.db.prepare(`DELETE FROM outbox WHERE status IN ('sent', 'dropped') AND created_at < ?`).run(now - keepMs).changes);
+    return { stripped, deleted };
+  }
+
+  /** 数据库文件里空闲页占的字节数（删除大量数据后可以 VACUUM 收回）。 */
+  freeBytes(): number {
+    const pages = (this.db.prepare('PRAGMA freelist_count').get() as { freelist_count: number }).freelist_count;
+    const size = (this.db.prepare('PRAGMA page_size').get() as { page_size: number }).page_size;
+    return pages * size;
+  }
+
+  /** 收回空闲空间（会锁住数据库，数据量小时很快）。 */
+  vacuum(): void {
+    this.db.exec('VACUUM');
   }
 
   /** 渠道里的消息 ID → 发出它的那条通知（引用回复时查标题、正文和字段）。 */

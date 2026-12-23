@@ -103,6 +103,10 @@ export interface HubConfig {
   /** 规则版报告的 cron（本地时区）；省略则用默认，设为 null 关闭。 */
   reports?: { daily?: string | null; weekly?: string | null };
   tickMs?: number;
+  /** 发件箱清理间隔（默认 1 小时）。 */
+  housekeepingMs?: number;
+  /** 已发出的通知在发件箱里保留几天（默认 30；之后不能再引用回复或原地更新那么旧的卡片）。 */
+  outboxKeepDays?: number;
   log?: (line: string) => void;
   /** 群成员的控制（hub.members）：每日额度、审计保留天数；每次读取（改配置不用重启）。 */
   memberControls?: () => MemberControlsConfig | undefined;
@@ -1158,6 +1162,29 @@ export class HubService implements WorkspaceHub {
 
   #ticking = false;
 
+  #lastHousekeeping = 0;
+
+  /**
+   * 每小时一次：发件箱里已发出的附件内容清掉、超过 30 天的已发出行删掉；空出大量空间时 VACUUM 收回。
+   * 曾经因为每个渠道各存一份附件 base64（视频几十 MB × 4 个渠道 × 多次），hub.db 涨到 1.9 GB。
+   */
+  #housekeeping(now: number): void {
+    if (now - this.#lastHousekeeping < (this.config.housekeepingMs ?? 3_600_000)) return;
+    this.#lastHousekeeping = now;
+    try {
+      const r = this.store.pruneOutbox(now, (this.config.outboxKeepDays ?? 30) * 86_400_000);
+      const free = this.store.freeBytes();
+      if (r.stripped + r.deleted > 0) this.#log(`[housekeeping] outbox: stripped ${r.stripped} attachment(s), deleted ${r.deleted} old row(s); ${(free / 1e6).toFixed(1)} MB free in hub.db`);
+      if (free > 64 * 1024 * 1024) {
+        const t0 = Date.now();
+        this.store.vacuum();
+        this.#log(`[housekeeping] VACUUM reclaimed ${(free / 1e6).toFixed(1)} MB in ${Date.now() - t0} ms`);
+      }
+    } catch (error) {
+      this.#log(`[housekeeping] failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   async tick(now = Date.now()): Promise<void> {
     // 不可重入：两次 tick 重叠会让矩阵补位重复提交；关闭后不再访问数据库
     if (this.#ticking || this.#closed) return;
@@ -1170,6 +1197,7 @@ export class HubService implements WorkspaceHub {
   }
 
   async #tick(now: number): Promise<void> {
+    this.#housekeeping(now);
     // 子 agent 状态板的滚动刷新
     this.#refreshSubagents(now);
     // agent 宿主离线提醒（§16.4）；提醒后交给 agent 的事件改进摘要
@@ -1290,7 +1318,9 @@ export class HubService implements WorkspaceHub {
     if (m.extra?.fields !== undefined) card.fields = m.extra.fields;
     if (m.extra?.details !== undefined) card.details = m.extra.details;
     if (m.extra?.replyTo !== undefined) card.replyTo = m.extra.replyTo;
-    if (m.extra?.attachment !== undefined) card.attachment = m.extra.attachment;
+    // 已发出的行里附件内容已清掉（只剩文件名）：不再带上
+    const att = m.extra?.attachment;
+    if (att !== undefined && (att.data !== undefined || att.text.length > 0 || att.images !== undefined)) card.attachment = att;
     if (m.extra?.commands !== undefined) card.commands = m.extra.commands;
     if (m.extra?.answers !== undefined) card.answers = m.extra.answers;
     if (m.extra?.charts !== undefined) card.charts = m.extra.charts;
