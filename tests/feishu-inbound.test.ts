@@ -264,10 +264,10 @@ test('voice: default asr is local; not installed → the first voice message get
   assert.equal(got.at(-1)!.text, '（语音）本机识别');
 });
 
-test('taskChats: a new task gets its own normal group (bound, welcome card there); closing the task disbands only that auto-created group', async () => {
+test('topics=chat: a new task gets its own normal group (bound, welcome card there); closing the task disbands only that auto-created group', async () => {
   const kv = new Map<string, string>();
   const store = { get: (k: string) => kv.get(k), set: (k: string, v: string | undefined) => (v === undefined ? kv.delete(k) : kv.set(k, v), undefined), entries: () => [] as [string, string][] };
-  const { api, ch } = setup({ topics: 'group', groupChatId: 'oc_g', taskChats: true }, { store });
+  const { api, ch } = setup({ topics: 'chat', groupChatId: 'oc_g' }, { store });
   await ch.start();
   await ch.taskCreated('t_a', '训练 A', '项目：/x');
   assert.deepEqual(api.chats[0], { op: 'create', id: 'oc_new0', name: '训练 A' });

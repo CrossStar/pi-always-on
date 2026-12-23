@@ -76,7 +76,7 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 
 不写 `topics` 时：配了 `groupChatId` 就是 `group`（默认，推荐），否则是 `thread`。
 
-**每个任务一个普通群**（`"taskChats": true`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`（`ao setup --add-scopes` 补上）。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
+**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`（`ao setup --add-scopes` 补上）。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
 
 | 消息 | `topics: "group"`（话题群） | `topics: "thread"`（单聊话题） | `topics: "off"` |
 |---|---|---|---|

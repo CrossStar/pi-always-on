@@ -601,7 +601,8 @@ class SetupRun {
     const topics = await this.#decideTopics(admin, feishu, ownerOpenId, appId);
 
     // 6. 写配置
-    feishu = { ...feishu, userOpenId: ownerOpenId, topics: topics.mode };
+    // 已经选了“每个任务一个群”（topics = chat）：保留，话题群只用来放不属于任务的消息
+    feishu = { ...feishu, userOpenId: ownerOpenId, topics: feishu['topics'] === 'chat' ? 'chat' : topics.mode };
     if (topics.groupChatId !== undefined) feishu['groupChatId'] = topics.groupChatId;
     raw = this.#withFeishu(raw, feishu);
     const hub = raw.hub!;
