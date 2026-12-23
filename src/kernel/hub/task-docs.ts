@@ -12,7 +12,6 @@ export interface StatusJob {
 
 export interface StatusInput {
   title: string;
-  project?: string;
   exec?: string;
   driver?: string;
   driverOnline: boolean;
@@ -46,8 +45,9 @@ const cell = (s: string): string => s.replace(/\|/g, '\\|').replace(/\s*\n\s*/g,
  * 不含“更新于”这种每次都变的内容之外的易变字段（运行时长按分钟取整），内容没变就不用重写文档。
  */
 export function statusMarkdown(s: StatusInput): string {
-  const out: string[] = [`# ${s.title} · 任务状态`, ''];
-  const where = [s.exec === undefined ? undefined : `机器 ${s.exec}`, s.project === undefined ? undefined : `项目 \`${s.project}\``, s.driver === undefined ? '没有 pi 在驱动' : `pi ${s.driverOnline ? '在线' : '离线'}（${s.driver}）`].filter((x) => x !== undefined);
+  // 文档标题已经是“任务名 · 任务状态”，正文不再重复；群成员能看到这篇文档，不写本机路径
+  const out: string[] = [];
+  const where = [s.exec === undefined ? undefined : `机器 ${s.exec}`, s.driver === undefined ? '没有 pi 在驱动' : `pi ${s.driverOnline ? '在线' : '离线'}（${s.driver}）`].filter((x) => x !== undefined);
   out.push(where.join(' · '), '');
   const running = s.jobs.filter((j) => j.state === 'running' || j.state === 'admitting');
   out.push(`## 正在运行（${running.length}）`, '');
@@ -65,7 +65,7 @@ export function statusMarkdown(s: StatusInput): string {
   const ended = s.jobs.filter((j) => j.endedAt !== undefined).sort((a, b) => (b.endedAt ?? 0) - (a.endedAt ?? 0)).slice(0, 10);
   if (ended.length > 0) {
     out.push('## 最近结束', '', '| 结果 | 作业 | 结束于 | 原因 |', '| --- | --- | --- | --- |');
-    for (const j of ended) out.push(`| ${STATE[j.state] ?? j.state} | ${cell(j.name)} | ${stamp(j.endedAt!)} | ${cell(j.failure ?? '')} |`);
+    for (const j of ended) out.push(`| ${STATE[j.state] ?? j.state} | ${cell(j.name)} | ${stamp(j.endedAt!)} | ${cell(j.failure === undefined || j.failure === 'unknown' ? '' : j.failure)} |`);
     out.push('');
   }
   if (s.members.length > 0) {

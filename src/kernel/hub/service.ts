@@ -1208,7 +1208,6 @@ export class HubService implements WorkspaceHub {
     const driver = t.driver === undefined ? undefined : this.label(t.driver);
     return statusMarkdown({
       title: t.title,
-      ...(t.project === undefined ? {} : { project: t.project }),
       ...(this.workspaceExec(t.id) === undefined ? {} : { exec: this.workspaceExec(t.id)! }),
       ...(driver === undefined ? {} : { driver }),
       driverOnline: t.driver !== undefined && this.#sessions.has(t.driver),

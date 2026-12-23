@@ -119,7 +119,6 @@ test('status markdown: running jobs, approvals, recent ends with reasons, member
   const now = new Date(2026, 0, 2, 12, 0).getTime();
   const input = {
     title: '训练 A',
-    project: '/p',
     exec: 'moon',
     driver: 'pi@desk',
     driverOnline: true,
@@ -133,7 +132,9 @@ test('status markdown: running jobs, approvals, recent ends with reasons, member
     now,
   };
   const md = statusMarkdown(input);
-  assert.match(md, /# 训练 A · 任务状态/);
+  assert.doesNotMatch(md, /# 训练 A/, 'the doc title already names it');
+  assert.doesNotMatch(md, /\/p\b/, 'no local paths');
+  assert.match(md, /^机器 moon · pi 在线（pi@desk）/);
   assert.match(md, /\| seed1 \\\| lr \| moon \| 1 小时 30 分 \|/);
   assert.match(md, /## 待审批（1）\n\n- 停止 seed1（10 分钟前）/);
   assert.match(md, /✗ 失败 \| seed2 \| .* \| OOM \|/);

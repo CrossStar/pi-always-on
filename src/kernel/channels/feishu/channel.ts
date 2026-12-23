@@ -607,7 +607,7 @@ export class FeishuChannel implements Channel {
       }
     }
     if (rec === undefined) {
-      const head = kind === 'status' ? markdown : `# ${title} · 结论\n\n群里“summarize”记下的结论按时间追加在这里；任务关闭、群解散后这篇文档仍然保留。\n\n${markdown}`;
+      const head = kind === 'status' ? markdown : `群里“summarize”记下的结论按时间追加在这里；任务关闭、群解散后这篇文档仍然保留。\n\n${markdown}`;
       const doc = await this.#call(() => api.createDoc!(`${title} · ${name}`.slice(0, 200), head, this.config.docFolderToken));
       await applyDocShare(api, doc.documentId, { userOpenId: this.config.userOpenId, mode: this.config.docShare ?? 'chat', chat }, (line) => this.#log(line), (fn) => this.#call(fn));
       this.#rememberDoc(doc.documentId, `${title} · ${name}`, chat);
