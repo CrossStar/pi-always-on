@@ -673,9 +673,17 @@ export class FeishuChannel implements Channel {
     }
   }
 
+  /** 为这个任务自动建的专属群，且除了主人还没有别人在里面说过话（chatshared 未设）：当作私密场合（免 @、回复不拆“仅自己可见”）。 */
+  #privateTaskChat(chat: string, task: string): boolean {
+    return this.store.get(`autochat:${chat}`) === task && this.store.get(`chatshared:${chat}`) === undefined;
+  }
+
   /** 任务绑定了共享群时，描述谁能看到发给这个任务的回复（见 Channel.audience）。 */
   audience(task: string): string | undefined {
-    if (this.store.get(`taskchat:${task}`) === undefined) return undefined;
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined) return undefined;
+    // 自动建的专属群，还没有别人说过话：只有主人和机器人，不算共享群（与免 @ 用同一个判断）
+    if (this.#privateTaskChat(chat, task)) return undefined;
     const members = Object.keys(JSON.parse(this.store.get(`member:${task}`) ?? '{}') as Record<string, unknown>).length;
     const everyone = this.store.get(`defaultrole:${task}`) !== undefined;
     return `the shared Feishu project group (everyone in the group sees it${members > 0 ? `; ${members} members have roles` : ''}${everyone ? '; all members have a default role' : ''})`;
@@ -926,7 +934,7 @@ export class FeishuChannel implements Channel {
     }
     // 群里没有 @ 机器人的消息：只记下来（已绑定任务的群、私人话题群），不触发
     // 只有你和机器人的群（配置的 groupChatId；自动建的任务专属群，还没有别人发过言）：你发的消息不用 @ 也处理；共享的项目群里必须 @
-    const privateGroup = owner && (evt.chatId === this.config.groupChatId || (autoChat && this.store.get(`chatshared:${evt.chatId}`) === undefined));
+    const privateGroup = owner && (evt.chatId === this.config.groupChatId || (boundTask !== undefined && this.#privateTaskChat(evt.chatId, boundTask)));
     if (evt.chatType === 'group' && !privateGroup && !this.#mentionsUs(evt)) {
       if ((boundTask !== undefined || evt.chatId === this.config.groupChatId) && !this.#seenMessages.has(evt.messageId)) {
         this.#seenMessages.add(evt.messageId);
