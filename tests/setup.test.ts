@@ -480,15 +480,15 @@ test('ao setup --add-scopes --topics chat: writes topics=chat, and after grantin
   const before = w.restarts;
   const r = await runSetup(deps, { mode: 'add-scopes', topics: 'chat' });
   assert.equal(r.exitCode, 0, JSON.stringify(r.checks));
-  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: Record<string, unknown> } } }).hub.channels.feishu.topics, 'chat');
-  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: Record<string, unknown> } } }).hub.channels.feishu.groupChatId, 'oc_g', 'other fields kept');
+  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: { topics?: string; groupChatId?: string } } } }).hub.channels.feishu.topics, 'chat');
+  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: { topics?: string; groupChatId?: string } } } }).hub.channels.feishu.groupChatId, 'oc_g', 'other fields kept');
   assert.equal(w.restarts, before + 1, 'restarted once');
   // 什么都不缺，只改 topics：不扫码，照样写配置并重启
   const scans = w.registerOpts.length;
   const r2 = await runSetup(deps, { mode: 'add-scopes', topics: 'group' });
   assert.equal(r2.exitCode, 0, JSON.stringify(r2.checks));
   assert.equal(w.registerOpts.length, scans);
-  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: Record<string, unknown> } } }).hub.channels.feishu.topics, 'group');
+  assert.equal((readJson(join(w.home, 'config.json')) as { hub: { channels: { feishu: { topics?: string; groupChatId?: string } } } }).hub.channels.feishu.topics, 'group');
   assert.equal(w.restarts, before + 2);
   // 没有变化：不重启
   await runSetup(deps, { mode: 'add-scopes', topics: 'group' });
