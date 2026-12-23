@@ -307,6 +307,21 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 
 **语音**（需要 `im:resource` 和 `speech_to_text:speech`，以及 hub 所在机器的 PATH 里有 `ffmpeg`；只在单聊里有效，群里的语音没法 @机器人）：飞书的语音是 opus，语音识别接口只收 16k PCM，所以先用 ffmpeg 转码（最多 55 秒），识别出的文字加上“（语音）”前缀，当作你发的一句话交给 pi 或 agent（因为有前缀，`status`、`help` 这类固定指令要打字发）。没有 ffmpeg、没开权限或识别不出文字时，回一张小卡片说明原因，这条语音不交出去。飞书语音识别免费版不可用。
 
+**飞书语音识别限流时用本地识别兜底**：飞书语音识别有调用频率限制，同一租户的所有应用共用每秒 20 次；超限时返回错误码 99991400。hub 会先等待 1、2、4 秒重试，仍然失败就改用本地识别。启用本地识别：
+
+```bash
+uv venv ~/.pi/always-on/asr/venv && VIRTUAL_ENV=~/.pi/always-on/asr/venv uv pip install faster-whisper
+```
+
+然后在 `hub.channels.feishu` 里加上：
+
+```jsonc
+"asrCommand": ["~/.pi/always-on/asr/venv/bin/python", "<pi-always-on 安装目录>/scripts/asr-whisper.py"],
+"asr": "feishu"   // 默认：先用飞书识别，失败再用本地识别；"local"：只用本地识别
+```
+
+本地识别用 faster-whisper 的 small 模型（约 460 MB，第一次运行时下载），在 CPU 上运行，识别 15 秒的语音约 1～3 秒。可以用环境变量 `AO_ASR_MODEL` 换成别的模型，比如 `medium`，识别更准但更慢。
+
 **引用回复**：在飞书里对一条消息点“回复”再说话。被引用的是机器人发的卡片时，卡片的标题、正文和字段（作业 ID 等）随这句话一起交出去；所以对一张作业失败卡回复“重跑一下”，agent 知道是哪个作业。引用的是别人的消息时，带上它的文字。话题里不点“回复”直接说的话不算引用。
 
 **处理进度**：消息交给 pi 或 agent 后，机器人给你的消息加一个“马上就做”表情（OnIt），回复发出后换成“完成”（DONE）。配置 `"progress": "card"` 时，交给 pi 的消息还会在同一个地方出现一张“pi 处理中…”卡片，显示正在做的一步（例如“运行 squeue -u me”，至少隔 3 秒更新一次），回复直接替换这张卡片（超长回复照样另发文件）。绑定群里所有人都看得到这些步骤（含命令开头），不想公开就保持默认的 `reaction`。后台 agent 的回答只有表情。

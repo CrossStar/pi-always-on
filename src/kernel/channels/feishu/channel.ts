@@ -37,6 +37,8 @@ export class MemoryFeishuStore implements FeishuStore {
 }
 
 export interface FeishuConfig {
+  /** 语音识别：feishu（默认；失败时有本地识别就兜底）或 local（只用本地识别，见 asrCommand）。 */
+  asr?: 'feishu' | 'local';
   /** 存放 App ID / App Secret 的环境变量名（密钥不写进配置文件）。 */
   appIdEnv?: string;
   appSecretEnv?: string;
@@ -83,6 +85,11 @@ export interface FeishuChannelOptions {
   cheatsheet?: string;
   /** 语音（opus）→ 16k PCM；返回 undefined 表示不能转码（没有 ffmpeg）。默认用 PATH 里的 ffmpeg。 */
   transcode?: (opus: Buffer) => Promise<Buffer | undefined>;
+  /**
+   * 本地语音识别（16k 单声道 16 位 PCM → 文字），例如 daemon 按 hub.channels.feishu.asrCommand 调用本机 whisper。
+   * 给出时：飞书语音识别限流或失败后用它兜底；asr = 'local' 时只用它。
+   */
+  localAsr?: (pcm: Buffer) => Promise<string>;
 }
 
 interface MsgMeta {
@@ -155,6 +162,7 @@ export class FeishuChannel implements Channel {
   readonly #seenMessages = new Set<string>();
   readonly #mediaDir: string | undefined;
   readonly #transcode: (opus: Buffer) => Promise<Buffer | undefined>;
+  readonly #localAsr: ((pcm: Buffer) => Promise<string>) | undefined;
   /** 加了“处理中”表情的消息 → reaction_id。 */
   readonly #reactions = new Map<string, string>();
   /** 交出去的消息在哪里（进度卡发到同一个地方）。 */
@@ -181,6 +189,7 @@ export class FeishuChannel implements Channel {
     this.#mediaDir = opts.mediaDir;
     this.#cheatsheet = opts.cheatsheet;
     this.#transcode = opts.transcode ?? defaultTranscode;
+    this.#localAsr = opts.localAsr;
     if (opts.api !== undefined) {
       this.api = opts.api;
     } else {
@@ -643,9 +652,9 @@ export class FeishuChannel implements Channel {
       try {
         return await fn();
       } catch (error) {
-        if (error instanceof FeishuApiError && error.code === FeishuCodes.rateLimited && attempt < this.#maxRetries) {
+        if (error instanceof FeishuApiError && (error.code === FeishuCodes.rateLimited || error.code === FeishuCodes.frequencyLimit) && attempt < this.#maxRetries) {
           const backoff = 1000 * 2 ** attempt;
-          this.#log(`[feishu] rate limited (230020); retry ${attempt + 1}/${this.#maxRetries} in ${backoff}ms`);
+          this.#log(`[feishu] rate limited (${error.code}); retry ${attempt + 1}/${this.#maxRetries} in ${backoff}ms`);
           await this.#sleep(backoff);
           continue;
         }
@@ -933,7 +942,8 @@ export class FeishuChannel implements Channel {
 
   /** 语音消息 → 文字：下载 opus，转成 16k PCM（ffmpeg），飞书语音识别。 */
   async #transcribe(messageId: string, key: string): Promise<{ text: string } | { error: string }> {
-    if (this.api.downloadResource === undefined || this.api.speechToText === undefined) return { error: '这个连接不支持语音识别，请改发文字。' };
+    const localOnly = this.config.asr === 'local' && this.#localAsr !== undefined;
+    if (this.api.downloadResource === undefined || (this.api.speechToText === undefined && this.#localAsr === undefined)) return { error: '这个连接不支持语音识别，请改发文字。' };
     let opus: Buffer;
     try {
       opus = (await this.#call(() => this.api.downloadResource!(messageId, key, 'file', MAX_MEDIA_BYTES))).data;
@@ -952,12 +962,26 @@ export class FeishuChannel implements Channel {
       this.#log('[feishu] voice message needs ffmpeg on PATH (opus → 16k PCM for speech_to_text); install ffmpeg on the hub machine');
       return { error: '识别语音需要 hub 所在的机器装有 ffmpeg（在 PATH 里）；现在请改发文字。' };
     }
+    const local = async (why: string): Promise<{ text: string } | { error: string }> => {
+      try {
+        const text = (await this.#localAsr!(pcm)).trim();
+        this.#log(`[feishu] voice recognized locally (${why}): ${text.length} chars`);
+        return text.length === 0 ? { error: '没有识别出文字，请重说一次或改发文字。' } : { text };
+      } catch (error) {
+        this.#log(`[feishu] local asr failed: ${errText(error)}`);
+        return { error: `本地语音识别失败：${errText(error).slice(0, 120)}` };
+      }
+    };
+    if (localOnly || this.api.speechToText === undefined) return local('asr=local');
     try {
       const text = (await this.#call(() => this.api.speechToText!(pcm))).trim();
       if (text.length === 0) return { error: '没有识别出文字，请重说一次或改发文字。' };
       return { text };
     } catch (error) {
       this.#log(`[feishu] speech_to_text failed${isPermissionError(error) ? ' (grant "语音识别" speech_to_text:speech)' : ''}: ${errText(error)}`);
+      // 飞书识别不可用（限流、权限、免费版）：有本地识别就用它
+      if (this.#localAsr !== undefined) return local(error instanceof FeishuApiError ? `feishu ${error.code}` : 'feishu failed');
+      if (error instanceof FeishuApiError && error.code === FeishuCodes.frequencyLimit) return { error: '飞书语音识别现在太忙（调用频率超限），请过一会儿再发，或改发文字。' };
       return { error: isPermissionError(error) ? '需要给应用开通“语音识别”权限（speech_to_text:speech），发布新版本后生效。' : `语音识别失败：${errText(error).slice(0, 120)}` };
     }
   }
@@ -1408,6 +1432,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
   if (longAs !== undefined) {
     if (longAs !== 'file' && longAs !== 'doc') throw new Error('feishu: longAs must be "file" or "doc"');
     config.longAs = longAs;
+  }
+  const asr = raw['asr'];
+  if (asr !== undefined) {
+    if (asr !== 'feishu' && asr !== 'local') throw new Error('feishu: asr must be "feishu" or "local"');
+    config.asr = asr;
   }
   const folder = str('docFolderToken');
   if (folder !== undefined && folder.length > 0) config.docFolderToken = folder;

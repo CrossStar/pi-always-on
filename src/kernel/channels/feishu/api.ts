@@ -20,6 +20,8 @@ export class FeishuApiError extends Error {
 export const FeishuCodes = {
   /** 发送频率超限。 */
   rateLimited: 230020,
+  /** 开放平台通用的调用频率超限（例如语音识别 speech_to_text）。 */
+  frequencyLimit: 99991400,
   /** 该会话不支持话题回复。 */
   threadUnsupported: 230071,
 } as const;

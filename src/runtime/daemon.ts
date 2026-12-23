@@ -11,6 +11,7 @@ import { ensureRemoteBundle, remoteBridgeCommand } from '../kernel/common/deploy
 import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcServer } from '../kernel/rpc/peer.ts';
 import { HubService, PI_ONLY_METHODS } from '../kernel/hub/service.ts';
 import { startLoopLagMonitor } from './loop-lag.ts';
+import { localAsrFromCommand } from '../kernel/channels/feishu/local-asr.ts';
 import { KNOWN_EXTENSIONS, notEnabledError, REMOTE_COMPUTE } from '../kernel/hub/extensions.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
@@ -215,6 +216,10 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
               log,
               // 飞书发来的图片、文件：存在 hub 数据目录下（只保存，不执行）
               mediaDir: join(home, 'inbox-media'),
+              // 本地语音识别（飞书语音识别限流时兜底；asr = "local" 时只用它）：hub.channels.feishu.asrCommand
+              ...(Array.isArray(config.hub.channels.feishu['asrCommand']) && (config.hub.channels.feishu['asrCommand'] as unknown[]).length > 0 && (config.hub.channels.feishu['asrCommand'] as unknown[]).every((x) => typeof x === 'string')
+                ? { localAsr: localAsrFromCommand(config.hub.channels.feishu['asrCommand'] as string[]) }
+                : {}),
               ...(cheatsheetPath() === undefined ? {} : { cheatsheet: cheatsheetPath()! }),
               store: {
                 get: (key) => hubRef?.store.kvGet('feishu', key),

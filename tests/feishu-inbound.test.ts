@@ -188,6 +188,54 @@ test('voice: opus → PCM (injected transcoder) → speech_to_text; prefixed （
   assert.match(api.hints().at(-1)!, /speech_to_text:speech/);
 });
 
+test('voice: feishu speech_to_text frequency limit (99991400) is retried, then falls back to local ASR; asr=local uses only local; no local ASR → a clear busy hint', async () => {
+  const opus = Buffer.from('OggS fake opus');
+  const limited = (): FeishuApiError => new FeishuApiError(99991400, 'request trigger frequency limit');
+  // 重试后飞书识别成功
+  {
+    const { api, ch, got } = setup();
+    await ch.start();
+    api.files.set('au_1', opus);
+    let calls = 0;
+    api.speechToText = async () => (++calls < 2 ? Promise.reject(limited()) : '重试后识别出来了');
+    await api.message({ messageId: 'om_r1', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+    assert.equal(got.at(-1)!.text, '（语音）重试后识别出来了');
+    assert.equal(calls, 2);
+  }
+  // 一直限流：用本地识别
+  {
+    const localIn: Buffer[] = [];
+    const { api, ch, got, logs } = setup({}, { localAsr: async (pcm) => (localIn.push(pcm), '本地识别的结果') });
+    await ch.start();
+    api.files.set('au_1', opus);
+    api.stt = limited();
+    await api.message({ messageId: 'om_r2', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+    assert.equal(got.at(-1)!.text, '（语音）本地识别的结果');
+    assert.equal(localIn.length, 1);
+    assert.ok(logs.some((l) => /recognized locally \(feishu 99991400\)/.test(l)), logs.join('\n'));
+  }
+  // asr = local：不调飞书
+  {
+    const { api, ch, got } = setup({ asr: 'local' }, { localAsr: async () => '只用本地' });
+    await ch.start();
+    api.files.set('au_1', opus);
+    api.stt = new Error('should not be called');
+    await api.message({ messageId: 'om_r3', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+    assert.equal(got.at(-1)!.text, '（语音）只用本地');
+    assert.equal(api.sttInput, undefined);
+  }
+  // 没有本地识别：说明是飞书太忙
+  {
+    const { api, ch, got } = setup();
+    await ch.start();
+    api.files.set('au_1', opus);
+    api.stt = limited();
+    await api.message({ messageId: 'om_r4', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+    assert.equal(got.length, 0);
+    assert.match(api.hints().at(-1)!, /太忙/);
+  }
+});
+
 test('group discussion: images posted without @ are recorded as [图片] and downloaded when the bot is @-mentioned', async () => {
   const { api, ch, got } = setup({ topics: 'group', groupChatId: 'oc_g' });
   await ch.start();
