@@ -145,7 +145,7 @@ export interface SetupOptions {
   /** 申请“读群里所有消息”（敏感）。默认问；--yes 时不申请。 */
   groupMsg?: boolean;
   /** 话题方式：默认 group（建私有话题群，失败时退回 thread）。 */
-  topics?: 'group' | 'thread' | 'off';
+  topics?: 'group' | 'chat' | 'thread' | 'off';
   /** 设机器人菜单，默认 true。 */
   menu?: boolean;
   /** 发欢迎消息后等你回一句，默认 true。 */
@@ -602,7 +602,9 @@ class SetupRun {
 
     // 6. 写配置
     // 已经选了“每个任务一个群”（topics = chat）：保留，话题群只用来放不属于任务的消息
-    feishu = { ...feishu, userOpenId: ownerOpenId, topics: feishu['topics'] === 'chat' ? 'chat' : topics.mode };
+    // 命令行给了 --topics 就用它；没给时保留已经选的 chat
+    const chat = this.#o.topics === 'chat' || (this.#o.topics === undefined && feishu['topics'] === 'chat');
+    feishu = { ...feishu, userOpenId: ownerOpenId, topics: chat ? 'chat' : topics.mode };
     if (topics.groupChatId !== undefined) feishu['groupChatId'] = topics.groupChatId;
     raw = this.#withFeishu(raw, feishu);
     const hub = raw.hub!;
@@ -613,7 +615,7 @@ class SetupRun {
     }
     const current = existsSync(this.configPath) ? readFileSync(this.configPath, 'utf8') : before;
     configChanged = this.#writeConfig(raw, current);
-    this.#check('配置', 'ok', `${configChanged ? '已写入' : '已是最新'} hub.channels.feishu（topics=${topics.mode}${topics.groupChatId === undefined ? '' : `，groupChatId=${topics.groupChatId}`}）`);
+    this.#check('配置', 'ok', `${configChanged ? '已写入' : '已是最新'} hub.channels.feishu（topics=${String(feishu['topics'])}${topics.groupChatId === undefined ? '' : `，groupChatId=${topics.groupChatId}`}）`);
 
     // 7. 重启 daemon，等长连接
     const needRestart = configChanged || credsChanged || !(await this.#d.daemon.running()) || !this.#recentlyConnected();
@@ -688,7 +690,9 @@ class SetupRun {
   }
 
   async #decideTopics(admin: FeishuAdmin, feishu: Record<string, unknown>, owner: string, appId: string): Promise<{ mode: 'group' | 'thread' | 'off'; groupChatId?: string }> {
-    const want = this.#o.topics ?? (feishu['topics'] === 'off' ? 'off' : 'group');
+    // chat（每个任务一个群）也建私有话题群：放不属于任务的消息
+    const asked = this.#o.topics === 'chat' ? 'group' : this.#o.topics;
+    const want = asked ?? (feishu['topics'] === 'off' ? 'off' : 'group');
     if (want !== 'group') {
       this.#check('话题群', 'skip', `按设置使用 topics=${want}，不建话题群`);
       return { mode: want };
@@ -910,6 +914,7 @@ class SetupRun {
     if (this.#o.groupMsg === true && !missing.includes(GROUP_MSG_SCOPE)) missing = [...missing, GROUP_MSG_SCOPE];
     if (missing.length === 0) {
       this.#check('权限', 'ok', '需要的权限都已开通，不用扫码');
+      await this.#applyTopicsAndRestart(raw ?? {}, false);
       return;
     }
     this.#log('权限', `要补的权限：${missing.join(', ')}`);
@@ -925,5 +930,33 @@ class SetupRun {
     if (after === undefined || after.source === 'log') this.#check('权限', 'ok', `已确认开通：${missing.join(', ')}`, undefined);
     else if (after.missing.length === 0) this.#check('权限', 'ok', `已开通：${missing.join(', ')}`);
     else this.#check('权限', 'warn', `还缺：${after.missing.join(', ')}（可能要等版本发布或管理员审批）`, `看 ${consoleUrl.auth(appId, after.missing)}`);
+    await this.#applyTopicsAndRestart(this.#readConfig() ?? {}, true);
+  }
+
+  /**
+   * --add-scopes 之后：给了 --topics 就写进配置；配置改了或刚开通了权限（daemon 拿到的旧令牌没有新权限）就重启 daemon，等飞书重新连上。
+   * chat 需要私有话题群放不属于任务的消息：没有 groupChatId 时提示运行一次 ao setup。
+   */
+  async #applyTopicsAndRestart(raw: RawConfig, granted: boolean): Promise<void> {
+    let changed = false;
+    const want = this.#o.topics;
+    if (want !== undefined) {
+      const feishu = this.#feishuOf(raw);
+      if (feishu['topics'] !== want) {
+        if (want === 'group' && (typeof feishu['groupChatId'] !== 'string' || feishu['groupChatId'] === '')) {
+          this.#check('配置', 'warn', 'topics=group 需要私有话题群，还没有建', '运行 ao setup（不加 --add-scopes）会自动建群');
+        } else {
+          const before = existsSync(this.configPath) ? readFileSync(this.configPath, 'utf8') : undefined;
+          changed = this.#writeConfig(this.#withFeishu(raw, { ...feishu, topics: want }), before);
+          this.#check('配置', 'ok', `topics 改成 ${want}${want === 'chat' ? '：之后新建的任务各自自动建一个群，关闭任务时解散' : ''}`);
+        }
+      } else this.#check('配置', 'ok', `topics 已经是 ${want}`);
+    }
+    if (!changed && !granted) return;
+    if (!(await this.#d.daemon.running())) {
+      this.#check('daemon', 'skip', 'daemon 没在运行；下次启动时生效');
+      return;
+    }
+    await this.#restartAndConnect();
   }
 }

@@ -19,7 +19,7 @@ export const SETUP_USAGE = [
   '  --yes         不提问，全部按默认（复用 lark-cli 的应用、不申请读群消息）',
   '  --lark-cli use|skip   复用 / 不复用 lark-cli 已配置的应用',
   '  --group-msg | --no-group-msg   申请 / 不申请“读群里所有消息”（敏感权限）',
-  '  --topics group|thread|off      话题方式（默认 group：建私有话题群，失败时退回 thread）',
+  '  --topics group|chat|thread|off  消息方式（默认 group：建私有话题群；chat：每个任务自动建一个普通群）',
   '  --no-menu     不设机器人菜单      --no-wait   不等你在飞书里回复',
   '  --qr-invert   浅色背景的终端用（二维码反色）',
 ].join('\n');
@@ -121,7 +121,7 @@ export function setupOptionsFromFlags(flags: Record<string, string>): SetupOptio
   if (flags['no-group-msg'] === 'true') opts.groupMsg = false;
   const t = flags['topics'];
   if (t !== undefined) {
-    if (t !== 'group' && t !== 'thread' && t !== 'off') return '--topics 只能是 group、thread 或 off';
+    if (t !== 'group' && t !== 'chat' && t !== 'thread' && t !== 'off') return '--topics 只能是 group、chat、thread 或 off';
     opts.topics = t;
   }
   if (flags['no-menu'] === 'true') opts.menu = false;

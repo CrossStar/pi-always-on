@@ -8,7 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-a
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
 import { HubClient } from '../../client/hub-client.ts';
-import { defaultHome } from '../../kernel/common/config.ts';
+import { defaultHome, loadClientConfig } from '../../kernel/common/config.ts';
 import { docImages, shareablePath } from '../../kernel/common/shareable.ts';
 import { approvalLines, APPROVAL_FIELD_MAX, APPROVAL_TITLE_MAX } from '../../kernel/hub/approval-text.ts';
 import { wantsWake, type AoEvent } from '../../kernel/domain/event.ts';
@@ -19,6 +19,7 @@ import { packageRoot } from '../../runtime/paths.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 import { piSetupCommand } from './setup-command.ts';
+import { localDaemon } from '../../runtime/setup/cli-setup.ts';
 
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
@@ -1147,6 +1148,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         // 飞书配置：不需要已连上 hub（第一次配置时 daemon 可能还没跑）
         if (sub === 'setup') {
           await piSetupCommand(ctx, home, rest);
+          return;
+        }
+        // 重启 daemon：连不上 hub 时也能用（本机 hub：停掉再拉起，等它回来）
+        if (sub === 'restart' && (client === undefined || client.state !== 'connected')) {
+          if (loadClientConfig(home).hub !== undefined) throw new Error('这台电脑连的是远程 hub，到那台机器上重启 daemon');
+          ctx.ui.notify('ao: 连不上 daemon，正在本机重新拉起…', 'info');
+          await localDaemon(home).restart();
+          ctx.ui.notify('ao: daemon 已重新启动，几秒内自动重连', 'info');
           return;
         }
         const c = need();
