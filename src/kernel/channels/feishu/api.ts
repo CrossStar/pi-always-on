@@ -111,6 +111,15 @@ export interface MenuEvent {
   eventKey: string;
 }
 
+/** 群顶部的一个标签页（message 是自带的“消息”标签）。 */
+export interface ChatTab {
+  id: string;
+  name: string;
+  type: string;
+  /** doc / url 标签指向的链接。 */
+  url?: string;
+}
+
 /** 云文档协作者：用户（open_id）或群（chat_id）。 */
 export type DocMemberType = 'openid' | 'openchat';
 
@@ -155,6 +164,14 @@ export interface FeishuApi {
    * 两种都让可阅读的人能评论，只有可管理的人能再分享。
    */
   setDocPublic?(documentId: string, mode: 'tenant' | 'anyone'): Promise<void>;
+  /** 用 markdown 整篇替换已有云文档的正文（删掉根块下的全部块再插入；不处理图片）。 */
+  rewriteDoc?(documentId: string, markdown: string): Promise<void>;
+  /** 在已有云文档末尾追加 markdown（不处理图片）。 */
+  appendDoc?(documentId: string, markdown: string): Promise<void>;
+  /** 群标签页：列出（普通群才有；话题群返回 232050）。 */
+  listChatTabs?(chatId: string): Promise<ChatTab[]>;
+  /** 群标签页：加一个指向云文档的标签，返回 tab_id。 */
+  addDocTab?(chatId: string, name: string, docUrl: string): Promise<string>;
   /** 给云文档加协作者（用户或群）。 */
   grantDoc?(documentId: string, memberType: DocMemberType, memberId: string, perm: 'view' | 'edit' | 'full_access'): Promise<void>;
   /** 把群里的一条消息设为群置顶（需要“更新群信息”类权限）。 */
@@ -422,6 +439,28 @@ export function sdkApi(appId: string, appSecret: string, log: (line: string) => 
     async createDoc(title, markdown, folderToken, images) {
       return createDocWith(await ready(), title, markdown, folderToken, images, log);
     },
+    async rewriteDoc(documentId, markdown) {
+      const c = await ready();
+      const n = await docChildCount(c, documentId);
+      if (n > 0) await call(() => c.docx.v1.documentBlockChildren.batchDelete({ path: { document_id: documentId, block_id: documentId }, data: { start_index: 0, end_index: n } }));
+      await insertMarkdown(c, documentId, markdown, 0);
+    },
+    async appendDoc(documentId, markdown) {
+      const c = await ready();
+      await insertMarkdown(c, documentId, markdown, await docChildCount(c, documentId));
+    },
+    async listChatTabs(chatId) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.chatTab.listTabs({ path: { chat_id: chatId } }))) as Loose;
+      return chatTabs(r);
+    },
+    async addDocTab(chatId, name, docUrl) {
+      const c = await ready();
+      const r = (await call(() => c.im.v1.chatTab.create({ path: { chat_id: chatId }, data: { chat_tabs: [{ tab_name: name, tab_type: 'doc', tab_content: { doc: docUrl } }] } }))) as Loose;
+      const tab = chatTabs(r).find((t) => t.name === name && t.url === docUrl);
+      if (tab === undefined) throw new Error('chat tab create returned no matching tab');
+      return tab.id;
+    },
     async setDocPublic(documentId, mode) {
       const c = await ready();
       await call(() => c.drive.v1.permissionPublic.patch({ path: { token: documentId }, params: { type: 'docx' }, data: docPublicSettings(mode) }));
@@ -581,6 +620,38 @@ export async function createDocWith(
   const created = (await call(() => c.docx.v1.document.create({ data: { title: title.slice(0, 200), ...(folderToken === undefined ? {} : { folder_token: folderToken }) } }))) as Loose;
   const documentId = created?.data?.document?.document_id;
   if (typeof documentId !== 'string') throw new Error(`document.create returned no document_id: ${JSON.stringify(created).slice(0, 200)}`);
+  const { conv, firsts, blocks, byId, realId } = await insertMarkdown(c, documentId, markdown, 0);
+  const imageUrls = new Map<string, string>();
+  for (const m of (conv?.data?.block_id_to_image_urls ?? []) as Loose[]) if (typeof m?.block_id === 'string') imageUrls.set(m.block_id, String(m.image_url ?? ''));
+  const imageBlocks = blocks.filter((b) => b?.block_type === BLOCK_IMAGE).map((b) => String(b.block_id));
+  const result = imageBlocks.length === 0 ? undefined : await fillDocImages(c, documentId, firsts, byId, realId, imageBlocks, imageUrls, images ?? [], log, sleep);
+  let url = `https://feishu.cn/docx/${documentId}`;
+  try {
+    const meta = (await c.drive.v1.meta.batchQuery({ data: { request_docs: [{ doc_token: documentId, doc_type: 'docx' }], with_url: true } })) as Loose;
+    const u = meta?.data?.metas?.[0]?.url;
+    if (typeof u === 'string' && u.startsWith('https://')) url = u;
+  } catch (error) {
+    log(`[feishu] doc url lookup failed (using ${url}): ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return { documentId, url, ...(result === undefined ? {} : { images: result }) };
+}
+
+/** 文档根块下的顶层块数（追加时插在最后、整篇替换时全部删掉）。 */
+async function docChildCount(c: Loose, documentId: string): Promise<number> {
+  const r = (await call(() => c.docx.v1.documentBlock.get({ path: { document_id: documentId, block_id: documentId } }))) as Loose;
+  return ((r?.data?.block?.children ?? []) as unknown[]).length;
+}
+
+function chatTabs(r: Loose): ChatTab[] {
+  return ((r?.data?.chat_tabs ?? []) as Loose[]).map((t) => {
+    const content = (t?.tab_content ?? {}) as Loose;
+    const url = typeof content.doc === 'string' ? content.doc : typeof content.url === 'string' ? content.url : undefined;
+    return { id: String(t?.tab_id ?? ''), name: String(t?.tab_name ?? ''), type: String(t?.tab_type ?? ''), ...(url === undefined ? {} : { url }) };
+  });
+}
+
+/** markdown → 文档块（document.convert），从根块的第 index 个位置起分批插入。返回转换结果和临时块 ID → 真实块 ID。 */
+export async function insertMarkdown(c: Loose, documentId: string, markdown: string, startIndex: number): Promise<{ conv: Loose; firsts: string[]; blocks: Loose[]; byId: Map<string, Loose>; realId: Map<string, string> }> {
   const conv = (await call(() => c.docx.v1.document.convert({ data: { content_type: 'markdown', content: markdown } }))) as Loose;
   const firsts: string[] = conv?.data?.first_level_block_ids ?? [];
   // 表格块的 merge_info 是只读字段，插入前要去掉
@@ -599,7 +670,7 @@ export async function createDocWith(
   };
   // 临时块 ID → 插入后的真实块 ID
   const realId = new Map<string, string>();
-  let index = 0;
+  let index = startIndex;
   let batch: { ids: string[]; blocks: Loose[] } = { ids: [], blocks: [] };
   const flush = async (): Promise<void> => {
     if (batch.ids.length === 0) return;
@@ -617,19 +688,7 @@ export async function createDocWith(
     batch.blocks.push(...tree);
   }
   await flush();
-  const imageUrls = new Map<string, string>();
-  for (const m of (conv?.data?.block_id_to_image_urls ?? []) as Loose[]) if (typeof m?.block_id === 'string') imageUrls.set(m.block_id, String(m.image_url ?? ''));
-  const imageBlocks = blocks.filter((b) => b?.block_type === BLOCK_IMAGE).map((b) => String(b.block_id));
-  const result = imageBlocks.length === 0 ? undefined : await fillDocImages(c, documentId, firsts, byId, realId, imageBlocks, imageUrls, images ?? [], log, sleep);
-  let url = `https://feishu.cn/docx/${documentId}`;
-  try {
-    const meta = (await c.drive.v1.meta.batchQuery({ data: { request_docs: [{ doc_token: documentId, doc_type: 'docx' }], with_url: true } })) as Loose;
-    const u = meta?.data?.metas?.[0]?.url;
-    if (typeof u === 'string' && u.startsWith('https://')) url = u;
-  } catch (error) {
-    log(`[feishu] doc url lookup failed (using ${url}): ${error instanceof Error ? error.message : String(error)}`);
-  }
-  return { documentId, url, ...(result === undefined ? {} : { images: result }) };
+  return { conv, firsts, blocks, byId, realId };
 }
 
 /** 逐个处理图片块（顺序进行，限流 / 5xx 时退避重试）：上传并替换，或换成文字占位。 */

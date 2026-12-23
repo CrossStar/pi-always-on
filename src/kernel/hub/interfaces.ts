@@ -241,6 +241,9 @@ export interface Attachment {
   images?: { ref: string; name: string; data: string }[];
 }
 
+/** 任务群的文档标签页：status 每次整篇替换，notes 每次追加。 */
+export type TaskDocKind = 'status' | 'notes';
+
 /** 一张折线图：每条线是 [x, y] 点列（x 一般是步数）。渠道自行降采样。 */
 export interface CardChart {
   title: string;
@@ -470,6 +473,11 @@ export interface Channel {
    * 已经绑定了群时返回 { chat, created: false }；建不了时抛出原因。
    */
   taskChat?(task: string, title: string): Promise<{ chat: string; created: boolean }>;
+  /**
+   * 任务群顶部的文档标签页（飞书普通群）：status = “任务状态”（整篇替换），notes = “结论”（追加）。
+   * 第一次写时建文档、给群阅读权限并挂成标签。任务没有绑定能挂标签的群时返回 false（不做任何事）。
+   */
+  taskDoc?(task: string, kind: TaskDocKind, title: string, markdown: string): Promise<boolean>;
   /** 任务的消息发到哪里、谁能看到：绑定了共享群时返回描述（pi 据此按“面向全群”写回复）；只有主人能看到时返回 undefined。 */
   audience?(task: string): string | undefined;
   discussion?(chat: string, cursor: string, opts?: { root?: string; maxAgeMs?: number; advance?: boolean }): { name: string; text: string; at: number }[];

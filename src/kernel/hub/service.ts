@@ -44,6 +44,8 @@ import type { Attachment, NoticeImage, SubagentItem } from './interfaces.ts';
 import { MemberControls, type MemberControlsConfig } from './member-controls.ts';
 import { parseDuration } from './member-grants.ts';
 import { approvalLines, approvalTextProblem, jobCostText, outcomeText } from './approval-text.ts';
+import { notesMarkdown, statusMarkdown } from './task-docs.ts';
+import { recentDecisions } from './member-context.ts';
 
 export interface HubConfig {
   dbPath: string;
@@ -103,6 +105,8 @@ export interface HubConfig {
   /** 规则版报告的 cron（本地时区）；省略则用默认，设为 null 关闭。 */
   reports?: { daily?: string | null; weekly?: string | null };
   tickMs?: number;
+  /** 任务群“任务状态”文档的刷新间隔（默认 1 分钟；内容没变不重写）。 */
+  taskDocsMs?: number;
   /** 发件箱清理间隔（默认 1 小时）。 */
   housekeepingMs?: number;
   /** 已发出的通知在发件箱里保留几天（默认 30；之后不能再引用回复或原地更新那么旧的卡片）。 */
@@ -1163,6 +1167,58 @@ export class HubService implements WorkspaceHub {
   #ticking = false;
 
   #lastHousekeeping = 0;
+  #lastTaskDocs = 0;
+  #taskDocsBusy = false;
+  /** 每个任务上次写进“任务状态”文档的内容（没变就不重写）。 */
+  readonly #taskDocText = new Map<string, string>();
+
+  /**
+   * 每分钟一次：有文档标签页的任务群，“任务状态”文档内容变了就整篇重写。
+   * 放在后台做（不挡住 tick），一次只跑一轮。
+   */
+  #refreshTaskDocs(now: number): void {
+    if (this.#taskDocsBusy || now - this.#lastTaskDocs < (this.config.taskDocsMs ?? 60_000)) return;
+    const chans = this.#channels.filter((c) => c.taskDoc !== undefined);
+    if (chans.length === 0) return;
+    this.#lastTaskDocs = now;
+    this.#taskDocsBusy = true;
+    void (async () => {
+      for (const t of this.store.tasks('active')) {
+        const md = await this.taskStatusMarkdown(t.id, now);
+        if (this.#taskDocText.get(t.id) === md) continue;
+        for (const ch of chans) {
+          try {
+            if (await ch.taskDoc!(t.id, 'status', t.title, md)) this.#taskDocText.set(t.id, md);
+          } catch (error) {
+            this.#log(`[taskdoc] ${ch.name} status of ${t.id} failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+    })()
+      .catch((error: unknown) => this.#log(`[taskdoc] refresh failed: ${error instanceof Error ? error.message : String(error)}`))
+      .finally(() => {
+        this.#taskDocsBusy = false;
+      });
+  }
+
+  /** “任务状态”文档的内容。 */
+  async taskStatusMarkdown(task: string, now = Date.now()): Promise<string> {
+    const t = this.store.task(task)!;
+    const jobs = await this.#taskJobs(task);
+    const driver = t.driver === undefined ? undefined : this.label(t.driver);
+    return statusMarkdown({
+      title: t.title,
+      ...(t.project === undefined ? {} : { project: t.project }),
+      ...(this.workspaceExec(t.id) === undefined ? {} : { exec: this.workspaceExec(t.id)! }),
+      ...(driver === undefined ? {} : { driver }),
+      driverOnline: t.driver !== undefined && this.#sessions.has(t.driver),
+      jobs,
+      approvals: this.store.pendingApprovalsFor(task).map((a) => ({ title: a.title, createdAt: a.createdAt })),
+      members: this.memberWorkspaces.list(task).map((w) => ({ name: w.name, branch: w.branch })),
+      decisions: recentDecisions(this.store.db, task, 3),
+      now,
+    });
+  }
 
   /**
    * 每小时一次：发件箱里已发出的附件内容清掉、超过 30 天的已发出行删掉；空出大量空间时 VACUUM 收回。
@@ -1198,6 +1254,7 @@ export class HubService implements WorkspaceHub {
 
   async #tick(now: number): Promise<void> {
     this.#housekeeping(now);
+    this.#refreshTaskDocs(now);
     // 子 agent 状态板的滚动刷新
     this.#refreshSubagents(now);
     // agent 宿主离线提醒（§16.4）；提醒后交给 agent 的事件改进摘要
@@ -3118,7 +3175,17 @@ export class HubService implements WorkspaceHub {
       });
     }
     ch.discussion(chat, 'notes', { ...opts, advance: true });
-    reply(summary === undefined ? '已原样记下' : '已记下', `${text}${task === undefined ? '\n\n（这里不属于任何任务，没有存进任务记录）' : ''}`, 'answer');
+    // 追加到群顶部的“结论”文档（有的话），状态文档下一轮刷新时带上最近的结论
+    let inDoc = false;
+    if (task !== undefined && ch.taskDoc !== undefined) {
+      try {
+        inDoc = await ch.taskDoc(task, 'notes', this.store.task(task)?.title ?? task, notesMarkdown(Date.now(), who, lines.length, text));
+      } catch (error) {
+        this.#log(`[taskdoc] notes of ${task} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      this.#taskDocText.delete(task);
+    }
+    reply(summary === undefined ? '已原样记下' : '已记下', `${text}${task === undefined ? '\n\n（这里不属于任何任务，没有存进任务记录）' : inDoc ? '\n\n（已追加到群顶部的“结论”标签页）' : ''}`, 'answer');
   }
 
   /** 群成员的开发工作区（ID 以 mw_ 开头；宿主的工具带着它调 hub）。 */

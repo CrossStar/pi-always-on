@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 // - 卡片超过 13 天不再原地更新，补发新卡接替；重要事项应用内加急，同一类每小时最多一次。
 
 import { createHash, randomBytes } from 'node:crypto';
-import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, SubagentItem, TaskMember } from '../../hub/interfaces.ts';
+import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, SubagentItem, TaskDocKind, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
 import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type DocImagesResult, type FeishuApi, type MenuEvent, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
 import { buildCard, cardKind, linkCard, wantsButtons } from './cards.ts';
@@ -66,6 +66,11 @@ export interface FeishuConfig {
   longAs?: 'file' | 'doc';
   /** longAs = doc 时云文档建在哪个文件夹（folder_token）；省略时建在应用自己的空间。 */
   docFolderToken?: string;
+  /**
+   * 任务群顶部的文档标签页（“任务状态”“结论”）：auto（默认）= 只在自动建的任务专属群里挂；all = 手动 bind 的项目群也挂；off = 不挂。
+   * 话题群不支持标签页。
+   */
+  tabs?: 'auto' | 'all' | 'off';
   /** 云文档的可阅读范围：chat = 只有链接卡片所在的群和你（默认）；tenant = 再加组织内获得链接的人；anyone = 获得链接的任何人（群里有外部成员时需要）。 */
   docShare?: DocShareMode;
 }
@@ -574,6 +579,76 @@ export class FeishuChannel implements Channel {
     this.store.set(`chatname:${chat}`, title.slice(0, 50)); // 自动建的群：任务关闭时解散
     await this.send({ severity: 'info', title: `[${title}] ${movedFromTopic ? '专属群' : '新任务'}`, body: `${intro}在这里直接说话就是和驱动这个任务的 pi 对话，不用 @ 我；拉别人进群、有人发言后，要 @ 我才会处理（免得你们的讨论打断 pi）。\n这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
     return chat;
+  }
+
+  /**
+   * 任务群的文档标签页。文档和标签记在 kv：taskdoc:<task>:<kind> = {doc, url, chat, tab}。
+   * 群换了（重新绑定）就在新群重新挂标签；标签被人删了也重新挂。写入失败（文档被删）时建一篇新的。
+   * 话题群不支持标签页：只在绑定了普通群的任务上做。
+   */
+  async taskDoc(task: string, kind: TaskDocKind, title: string, markdown: string): Promise<boolean> {
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined || chat === this.config.groupChatId) return false;
+    const mode = this.config.tabs ?? 'auto';
+    if (mode === 'off' || (mode === 'auto' && this.store.get(`autochat:${chat}`) !== task)) return false;
+    const api = this.api;
+    if (api.createDoc === undefined || api.grantDoc === undefined || api.addDocTab === undefined || api.rewriteDoc === undefined || api.appendDoc === undefined) return false;
+    if (this.store.get(`tabsoff:${chat}`) !== undefined) return false;
+    const key = `taskdoc:${task}:${kind}`;
+    const name = kind === 'status' ? '任务状态' : '结论';
+    let rec = this.#taskDocRec(key);
+    if (rec !== undefined) {
+      try {
+        if (kind === 'status') await this.#call(() => api.rewriteDoc!(rec!.doc, markdown));
+        else await this.#call(() => api.appendDoc!(rec!.doc, markdown));
+      } catch (error) {
+        this.#log(`[feishu] ${name} doc ${rec.doc} of ${task} could not be written, creating a new one: ${errText(error)}`);
+        rec = undefined;
+      }
+    }
+    if (rec === undefined) {
+      const head = kind === 'status' ? markdown : `# ${title} · 结论\n\n群里“summarize”记下的结论按时间追加在这里；任务关闭、群解散后这篇文档仍然保留。\n\n${markdown}`;
+      const doc = await this.#call(() => api.createDoc!(`${title} · ${name}`.slice(0, 200), head, this.config.docFolderToken));
+      await applyDocShare(api, doc.documentId, { userOpenId: this.config.userOpenId, mode: this.config.docShare ?? 'chat', chat }, (line) => this.#log(line), (fn) => this.#call(fn));
+      this.#rememberDoc(doc.documentId, `${title} · ${name}`, chat);
+      rec = { doc: doc.documentId, url: doc.url, chat };
+    }
+    // 标签：没有、换了群、或者被人删了时挂上
+    if (rec.chat !== chat || rec.tab === undefined || !(await this.#tabExists(chat, rec.tab))) {
+      if (rec.chat !== chat) await this.#call(() => api.grantDoc!(rec!.doc, 'openchat', chat, 'view')).catch((error: unknown) => this.#log(`[feishu] could not grant chat ${chat} view on ${rec!.doc}: ${errText(error)}`));
+      try {
+        rec = { ...rec, chat, tab: await this.#call(() => api.addDocTab!(chat, name, rec!.url)) };
+        this.#log(`[feishu] task ${task}: "${name}" tab added to chat ${chat}`);
+      } catch (error) {
+        // 话题群（232050）等不支持标签页的群：记下，不再试
+        if (error instanceof FeishuApiError && error.code === 232050) this.store.set(`tabsoff:${chat}`, '1');
+        this.#log(`[feishu] task ${task}: could not add the "${name}" tab to chat ${chat}${isPermissionError(error) ? ' (needs im:chat or im:chat.tabs:write_only)' : ''}: ${errText(error)}`);
+        const { tab: _tab, ...rest } = rec;
+        rec = { ...rest, chat };
+      }
+    }
+    this.store.set(key, JSON.stringify(rec));
+    return true;
+  }
+
+  #taskDocRec(key: string): { doc: string; url: string; chat: string; tab?: string } | undefined {
+    const raw = this.store.get(key);
+    if (raw === undefined) return undefined;
+    try {
+      return JSON.parse(raw) as { doc: string; url: string; chat: string; tab?: string };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 标签还在不在（列不出来时当作在，免得重复挂）。 */
+  async #tabExists(chat: string, tab: string): Promise<boolean> {
+    if (this.api.listChatTabs === undefined) return true;
+    try {
+      return (await this.#call(() => this.api.listChatTabs!(chat))).some((t) => t.id === tab);
+    } catch {
+      return true;
+    }
   }
 
   /** 任务关闭：自动建的群（topics = chat）解散；手动绑定的群不动。 */
@@ -1512,6 +1587,11 @@ export function feishuChannelFromConfig(raw: Record<string, unknown>, opts: Feis
   if (subagents !== undefined) {
     if (subagents !== 'card' && subagents !== 'off') throw new Error('feishu: subagents must be "card" or "off"');
     config.subagents = subagents;
+  }
+  const tabs = raw['tabs'];
+  if (tabs !== undefined) {
+    if (tabs !== 'auto' && tabs !== 'all' && tabs !== 'off') throw new Error('feishu: tabs must be "auto", "all" or "off"');
+    config.tabs = tabs;
   }
   const progress = raw['progress'];
   if (progress !== undefined) {
