@@ -19,8 +19,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "build": "node scripts/build.mjs",
+    "pretest": "npm run typecheck",
     "test": "tsx --test --import ./tests/support/tmp.ts \"tests/**/*.test.ts\"",
-    "check": "npm run typecheck && npm run test",
+    "check": "npm test",
     "prepare": "node scripts/build.mjs --quiet"
   },
   "pi": {
