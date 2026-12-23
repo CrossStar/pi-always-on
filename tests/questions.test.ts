@@ -301,13 +301,15 @@ test('session.reply: the agent\'s answer to a Feishu message is posted back to t
     const long = Array.from({ length: 50 }, (_, i) => `第 ${i} 行`).join('\n');
     await h.get('session.reply')!({ text: long }, { peer: pi.peer });
     await hub.tick(Date.now());
-    assert.equal(sent.length, 2);
+    assert.equal(sent.length, 3);
     assert.equal(sent[0]!.taskKey, t.id, 'goes to the task topic / bound group');
     assert.match(sent[0]!.title, /pi 的回复/);
     assert.equal(sent[0]!.body, '训练在第 812 步，loss 0.41。');
-    assert.match(sent[1]!.body, /完整内容见下方文件/);
-    assert.equal(sent[1]!.attachment?.text, long, 'full text travels as an attachment');
-    assert.match(sent[1]!.attachment!.name, /^pi-回复-\d{12}\.md$/);
+    // 超长回复：分成几张卡依次发，不再作为文件
+    assert.equal(sent[1]!.attachment, undefined);
+    assert.match(sent[1]!.title, /pi 的回复（1\/2）/);
+    assert.match(sent[2]!.title, /pi 的回复（2\/2）/);
+    assert.equal(`${sent[1]!.body}\n${sent[2]!.body}`, long, 'nothing lost');
     assert.doesNotMatch(sent[1]!.body, /<font/);
   } finally {
     await hub.close();
@@ -472,4 +474,21 @@ test('feishu attachment: uploaded as a file and posted to the same place after t
   await ch.send(card);
   assert.deepEqual(calls.map((c) => `${c.op}:${c.type ?? ''}`), ['send:interactive', 'send:interactive']);
   assert.match(calls[1]!.content, /获取与上传图片或文件资源/);
+});
+
+test('splitLong: short text is one part; long text breaks at blank lines; a code block cut in two is closed and reopened', async () => {
+  const { splitLong } = await import('../src/kernel/hub/service.ts');
+  assert.deepEqual(splitLong('短'), ['短']);
+  const paras = Array.from({ length: 12 }, (_, i) => `段 ${i} 第一行\n段 ${i} 第二行\n`).join('\n');
+  const parts = splitLong(paras, 10, 10_000);
+  assert.ok(parts.length > 1);
+  for (const p of parts) assert.ok(p.split('\n').length <= 11 && /^段 \d+ 第一行/.test(p), `starts at a paragraph: ${p.slice(0, 12)}`);
+  const code = ['说明', '```python', ...Array.from({ length: 20 }, (_, i) => `x${i} = ${i}`), '```', '结束'].join('\n');
+  const c = splitLong(code, 10, 10_000);
+  assert.ok(c.length >= 3);
+  for (const p of c) assert.equal((p.match(/^```/gm) ?? []).length % 2, 0, `balanced fences:\n${p}`);
+  assert.match(c[1]!, /^```python\n/);
+  const one = splitLong('a'.repeat(9_000), 36, 3_500);
+  assert.equal(one.join(''), 'a'.repeat(9_000));
+  assert.ok(one.every((p) => p.length <= 3_500));
 });
