@@ -12,6 +12,7 @@ import { listen, RpcError, RpcErrorCode, socketAddress, type Handler, type RpcSe
 import { HubService, PI_ONLY_METHODS } from '../kernel/hub/service.ts';
 import { startLoopLagMonitor } from './loop-lag.ts';
 import { localAsrFromCommand } from '../kernel/channels/feishu/local-asr.ts';
+import { ASR_INSTALL_COMMAND, asrInstalled, asrPaths, defaultAsrCommand } from './asr.ts';
 import { KNOWN_EXTENSIONS, notEnabledError, REMOTE_COMPUTE } from '../kernel/hub/extensions.ts';
 import { startGateway, type Gateway } from '../kernel/gateway/server.ts';
 import { DesktopChannel } from '../kernel/gateway/desktop-channel.ts';
@@ -216,10 +217,9 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
               log,
               // 飞书发来的图片、文件：存在 hub 数据目录下（只保存，不执行）
               mediaDir: join(home, 'inbox-media'),
-              // 本地语音识别（飞书语音识别限流时兜底；asr = "local" 时只用它）：hub.channels.feishu.asrCommand
-              ...(Array.isArray(config.hub.channels.feishu['asrCommand']) && (config.hub.channels.feishu['asrCommand'] as unknown[]).length > 0 && (config.hub.channels.feishu['asrCommand'] as unknown[]).every((x) => typeof x === 'string')
-                ? { localAsr: localAsrFromCommand(config.hub.channels.feishu['asrCommand'] as string[]) }
-                : {}),
+              // 本地语音识别（默认 asr = local）：hub.channels.feishu.asrCommand；没写时用 `ao asr install` 装好的 faster-whisper。
+              // 每条语音检查一次装好没有，装好后不用重启；没装时第一次收到语音提示安装命令
+              ...localAsrOptions(config.hub.channels.feishu['asrCommand'], home),
               ...(cheatsheetPath() === undefined ? {} : { cheatsheet: cheatsheetPath()! }),
               store: {
                 get: (key) => hubRef?.store.kvGet('feishu', key),
@@ -645,6 +645,22 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
 }
 
 /** 包里的命令速查表 PDF（docs/cheatsheet/cheatsheet.pdf）；远端只装了 bundle、没有包目录时为 undefined。 */
+/** 飞书渠道的本地语音识别选项：配置里的 asrCommand，或 `ao asr install` 装好的默认命令。 */
+function localAsrOptions(raw: unknown, home: string): { localAsr: (pcm: Buffer) => Promise<string>; localAsrReady: () => boolean; asrInstallHint: string } {
+  const custom = Array.isArray(raw) && raw.length > 0 && raw.every((x) => typeof x === 'string') ? (raw as string[]) : undefined;
+  if (custom !== undefined) return { localAsr: localAsrFromCommand(custom), localAsrReady: () => true, asrInstallHint: ASR_INSTALL_COMMAND };
+  const run = localAsrFromCommand(defaultAsrCommand(home));
+  const models = asrPaths(home).models;
+  return {
+    localAsr: (pcm) => {
+      process.env['AO_ASR_MODELS'] ??= models;
+      return run(pcm);
+    },
+    localAsrReady: () => asrInstalled(home),
+    asrInstallHint: ASR_INSTALL_COMMAND,
+  };
+}
+
 function cheatsheetPath(): string | undefined {
   try {
     const p = join(packageRoot(), 'docs', 'cheatsheet', 'cheatsheet.pdf');

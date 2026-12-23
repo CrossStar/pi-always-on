@@ -205,7 +205,7 @@ test('voice: feishu speech_to_text frequency limit (99991400) is retried, then f
   // 一直限流：用本地识别
   {
     const localIn: Buffer[] = [];
-    const { api, ch, got, logs } = setup({}, { localAsr: async (pcm) => (localIn.push(pcm), '本地识别的结果') });
+    const { api, ch, got, logs } = setup({ asr: 'feishu' }, { localAsr: async (pcm) => (localIn.push(pcm), '本地识别的结果') });
     await ch.start();
     api.files.set('au_1', opus);
     api.stt = limited();
@@ -234,6 +234,25 @@ test('voice: feishu speech_to_text frequency limit (99991400) is retried, then f
     assert.equal(got.length, 0);
     assert.match(api.hints().at(-1)!, /太忙/);
   }
+});
+
+test('voice: default asr is local; not installed → the first voice message gets the install command once and is recognized by feishu meanwhile; once installed, local only', async () => {
+  const opus = Buffer.from('OggS fake opus');
+  let installed = false;
+  const kv = new Map<string, string>();
+  const { api, ch, got } = setup({}, { localAsr: async () => '本机识别', localAsrReady: () => installed, asrInstallHint: 'ao asr install', store: { get: (k) => kv.get(k), set: (k, v) => (v === undefined ? kv.delete(k) : kv.set(k, v), undefined), entries: () => [] } });
+  await ch.start();
+  api.files.set('au_1', opus);
+  await api.message({ messageId: 'om_h1', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+  assert.equal(got.at(-1)!.text, '（语音）把 seed3 重跑一下', 'recognized by feishu meanwhile');
+  assert.match(api.hints().at(-1)!, /ao asr install/);
+  const hints = api.hints().length;
+  await api.message({ messageId: 'om_h2', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+  assert.equal(api.hints().length, hints, 'hinted only once');
+  installed = true;
+  api.stt = new Error('feishu should not be called once local ASR is installed');
+  await api.message({ messageId: 'om_h3', messageType: 'audio', resources: [{ kind: 'audio', key: 'au_1' }] });
+  assert.equal(got.at(-1)!.text, '（语音）本机识别');
 });
 
 test('group discussion: images posted without @ are recorded as [图片] and downloaded when the bot is @-mentioned', async () => {

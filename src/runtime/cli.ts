@@ -159,6 +159,13 @@ async function main(argv: string[]): Promise<number> {
       const { agentCommand } = await import('./agent-cli.ts');
       return agentCommand(positional[1], flags, home);
     }
+    case 'asr': {
+      // 本地语音识别（飞书语音默认在本机识别）：ao asr install [--model small|medium]
+      const { installAsr, asrInstalled, asrPaths } = await import('./asr.ts');
+      if (positional[1] === 'install') return installAsr(home, flags['model'] ?? 'small');
+      process.stdout.write(`本地语音识别：${asrInstalled(home) ? `已装（${asrPaths(home).dir}）` : '没装；运行 ao asr install'}\n`);
+      return 0;
+    }
     case 'setup': {
       // 扫一次码接好飞书（docs/feishu.md 开头）
       const { setupCommand } = await import('./setup/cli-setup.ts');

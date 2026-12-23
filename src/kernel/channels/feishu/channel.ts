@@ -37,7 +37,7 @@ export class MemoryFeishuStore implements FeishuStore {
 }
 
 export interface FeishuConfig {
-  /** 语音识别：feishu（默认；失败时有本地识别就兜底）或 local（只用本地识别，见 asrCommand）。 */
+  /** 语音识别：local（默认：本地识别；没装时先用飞书识别，并提示安装命令）或 feishu（飞书识别，失败时有本地识别就兜底）。 */
   asr?: 'feishu' | 'local';
   /** 存放 App ID / App Secret 的环境变量名（密钥不写进配置文件）。 */
   appIdEnv?: string;
@@ -90,6 +90,10 @@ export interface FeishuChannelOptions {
    * 给出时：飞书语音识别限流或失败后用它兜底；asr = 'local' 时只用它。
    */
   localAsr?: (pcm: Buffer) => Promise<string>;
+  /** 本地识别现在能不能用（例如装好了没有）；省略时只看 localAsr 有没有给。每条语音检查一次，装好后不用重启。 */
+  localAsrReady?: () => boolean;
+  /** 本地识别没装时，第一次收到语音提示的安装命令（daemon 给 “ao asr install”）。 */
+  asrInstallHint?: string;
 }
 
 interface MsgMeta {
@@ -163,6 +167,8 @@ export class FeishuChannel implements Channel {
   readonly #mediaDir: string | undefined;
   readonly #transcode: (opus: Buffer) => Promise<Buffer | undefined>;
   readonly #localAsr: ((pcm: Buffer) => Promise<string>) | undefined;
+  readonly #asrInstallHint: string | undefined;
+  readonly #localAsrReady: () => boolean;
   /** 加了“处理中”表情的消息 → reaction_id。 */
   readonly #reactions = new Map<string, string>();
   /** 交出去的消息在哪里（进度卡发到同一个地方）。 */
@@ -190,6 +196,8 @@ export class FeishuChannel implements Channel {
     this.#cheatsheet = opts.cheatsheet;
     this.#transcode = opts.transcode ?? defaultTranscode;
     this.#localAsr = opts.localAsr;
+    this.#asrInstallHint = opts.asrInstallHint;
+    this.#localAsrReady = opts.localAsrReady ?? (() => opts.localAsr !== undefined);
     if (opts.api !== undefined) {
       this.api = opts.api;
     } else {
@@ -942,8 +950,18 @@ export class FeishuChannel implements Channel {
 
   /** 语音消息 → 文字：下载 opus，转成 16k PCM（ffmpeg），飞书语音识别。 */
   async #transcribe(messageId: string, key: string): Promise<{ text: string } | { error: string }> {
-    const localOnly = this.config.asr === 'local' && this.#localAsr !== undefined;
-    if (this.api.downloadResource === undefined || (this.api.speechToText === undefined && this.#localAsr === undefined)) return { error: '这个连接不支持语音识别，请改发文字。' };
+    const haveLocal = this.#localAsr !== undefined && this.#localAsrReady();
+    const localOnly = (this.config.asr ?? 'local') === 'local' && haveLocal;
+    // 默认用本地识别但还没装：第一次收到语音时提示安装命令（只提示一次），这次先用飞书识别
+    if ((this.config.asr ?? 'local') === 'local' && !haveLocal && this.#asrInstallHint !== undefined && this.store.get('asr:hinted') !== '1') {
+      this.store.set('asr:hinted', '1');
+      await this.#hint(
+        messageId,
+        '语音识别：建议装本地识别',
+        `这台机器还没装本地语音识别，这条先用飞书的识别（它有调用频率限制，忙的时候会失败）。\n在 hub 所在的机器上运行一次：\n\`${this.#asrInstallHint}\`\n装好后语音都在本机识别（约 500 MB，CPU 即可），不用重启。`,
+      );
+    }
+    if (this.api.downloadResource === undefined || (this.api.speechToText === undefined && !haveLocal)) return { error: '这个连接不支持语音识别，请改发文字。' };
     let opus: Buffer;
     try {
       opus = (await this.#call(() => this.api.downloadResource!(messageId, key, 'file', MAX_MEDIA_BYTES))).data;
@@ -980,7 +998,7 @@ export class FeishuChannel implements Channel {
     } catch (error) {
       this.#log(`[feishu] speech_to_text failed${isPermissionError(error) ? ' (grant "语音识别" speech_to_text:speech)' : ''}: ${errText(error)}`);
       // 飞书识别不可用（限流、权限、免费版）：有本地识别就用它
-      if (this.#localAsr !== undefined) return local(error instanceof FeishuApiError ? `feishu ${error.code}` : 'feishu failed');
+      if (haveLocal) return local(error instanceof FeishuApiError ? `feishu ${error.code}` : 'feishu failed');
       if (error instanceof FeishuApiError && error.code === FeishuCodes.frequencyLimit) return { error: '飞书语音识别现在太忙（调用频率超限），请过一会儿再发，或改发文字。' };
       return { error: isPermissionError(error) ? '需要给应用开通“语音识别”权限（speech_to_text:speech），发布新版本后生效。' : `语音识别失败：${errText(error).slice(0, 120)}` };
     }
