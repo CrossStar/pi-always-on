@@ -7,6 +7,7 @@ import { FeishuSetupError, type FeishuAdmin, type ScopeStatus } from '../src/run
 import { OPTIONAL_SCOPES, REQUIRED_SCOPES, runSetup, scopesFromLog, type DaemonControl, type LarkCli, type RegisterAppOptions, type RegisterAppResult, type SetupOptions, type SetupUi } from '../src/runtime/setup/setup.ts';
 import { blockLayout, byteCapacity, dataModuleOrder, encodeQr, formatBits, functionModules, maskApplies, renderQr, rsSyndrome, versionBits } from '../src/runtime/setup/qr.ts';
 import { parseSetupArgs } from '../src/adapter/pi/setup-command.ts';
+import { visibleWidth } from '@earendil-works/pi-tui';
 import { setupOptionsFromFlags } from '../src/runtime/setup/cli-setup.ts';
 
 const ALL = [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES] as string[];
@@ -493,4 +494,15 @@ test('ao setup --add-scopes --topics chat: writes topics=chat, and after grantin
   // 没有变化：不重启
   await runSetup(deps, { mode: 'add-scopes', topics: 'group' });
   assert.equal(w.restarts, before + 2);
+});
+
+test('/ao setup widget is a component, so a QR code taller than pi\'s 10-line string widget limit is shown whole; lines are clipped to the terminal width', async () => {
+  const { setupWidget, SETUP_LOG_LINES } = await import('../src/adapter/pi/setup-command.ts');
+  const qr = Array.from({ length: 30 }, (_, i) => `${'█'.repeat(20)}${i}`);
+  const log = Array.from({ length: 20 }, (_, i) => `12:00:0${i} [权限] 第 ${i} 行`);
+  const lines = setupWidget('ao setup', qr, log)(undefined, undefined).render(200);
+  assert.equal(lines.length, 1 + 30 + SETUP_LOG_LINES);
+  assert.equal(lines[1], qr[0]);
+  assert.equal(lines.at(-1), log.at(-1));
+  for (const l of setupWidget('标题很长很长很长', [], [])(undefined, undefined).render(6)) assert.ok(visibleWidth(l) <= 6, l);
 });

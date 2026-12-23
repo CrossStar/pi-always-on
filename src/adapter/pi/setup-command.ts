@@ -1,6 +1,7 @@
 // `/ao setup`：在 pi 里跑和 `ao setup` 相同的流程。二维码和进度显示在编辑框上方的小部件里，Esc 取消等待。
 
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { truncateToWidth } from '@earendil-works/pi-tui';
 import { loadClientConfig, loadConfig } from '../../kernel/common/config.ts';
 import { fetchVia } from '../../kernel/net/proxy.ts';
 import { larkCliRunner, localDaemon, qrLines, sdkRegisterApp, setupOptionsFromFlags, summaryLines, SETUP_USAGE } from '../../runtime/setup/cli-setup.ts';
@@ -20,6 +21,21 @@ export function parseSetupArgs(args: string[]): Record<string, string> {
     else flags[k] = 'true';
   }
   return flags;
+}
+
+/** 字符串数组形式的 widget 最多显示 10 行（pi 的 MAX_WIDGET_LINES），二维码会被截掉：用组件形式，不受这个限制。 */
+export const SETUP_LOG_LINES = 6;
+
+/**
+ * /ao setup 的小部件：标题、二维码（整块，不截断）、最近几行日志。组件形式的 widget 不受字符串数组的 10 行限制。
+ * 行宽超过窗口时截断（二维码放不下时 showQr 已经换成提示和链接）。
+ */
+export function setupWidget(title: string, qr: readonly string[], log: readonly string[]): (tui: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } {
+  const lines = [title, ...qr, ...log.slice(-SETUP_LOG_LINES)];
+  return () => ({
+    render: (width: number) => lines.map((l) => (width > 0 ? truncateToWidth(l, width, '') : l)),
+    invalidate: () => undefined,
+  });
 }
 
 export async function piSetupCommand(ctx: ExtensionContext, home: string, args: string[]): Promise<void> {
@@ -46,7 +62,7 @@ export async function piSetupCommand(ctx: ExtensionContext, home: string, args: 
   const ctl = new AbortController();
   const render = (): void => {
     if (!ctx.hasUI) return;
-    ctx.ui.setWidget('ao-setup', [`ao setup${opts.mode === 'setup' ? '' : ` --${opts.mode}`}（Esc 取消等待）`, ...qr, ...log.slice(-10)]);
+    ctx.ui.setWidget('ao-setup', setupWidget(`ao setup${opts.mode === 'setup' ? '' : ` --${opts.mode}`}（Esc 取消等待）`, qr, log));
   };
   const stopInput = ctx.hasUI
     ? ctx.ui.onTerminalInput((data) => {
