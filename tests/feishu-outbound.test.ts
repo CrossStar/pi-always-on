@@ -336,3 +336,36 @@ test('bot menu: owner mutes remote pushes for 2 hours and unmutes; status and re
     await hub.close();
   }
 });
+
+test('tasks.chat (pi) and "chat" in a task topic (Feishu) give an existing task its own group; second time reuses it; closed or unknown tasks are refused', async () => {
+  const { api, calls, handlers } = fakeApi();
+  const ME = 'ou_owner';
+  (api as Record<string, unknown>)['createChat'] = async (o: { name: string }) => (calls.push({ op: 'createChat', content: o.name }), `oc_new${calls.filter((c) => c.op === 'createChat').length}`);
+  const ch = new FeishuChannel({ userOpenId: ME, topics: 'group', groupChatId: 'oc_g' }, { api: api as never, log: () => undefined });
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-taskchat-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [ch], packs: [], reports: { daily: null, weekly: null } });
+  try {
+    await hub.start();
+    const pi = fakePeer();
+    const h = hub.handlers();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'away' }, { peer: pi });
+    const a = (await h.get('tasks.create')!({ title: '任务 A', project: '/tmp' }, { peer: pi })) as { id: string };
+    const r = (await h.get('tasks.chat')!({}, { peer: pi })) as { chat: string; created: boolean; title: string };
+    assert.deepEqual([r.chat, r.created, r.title], ['oc_new1', true, '任务 A']);
+    assert.equal(ch.boundChat(a.id), 'oc_new1');
+    assert.equal(((await h.get('tasks.chat')!({ task: a.id }, { peer: pi })) as { created: boolean }).created, false);
+    // 飞书：在另一个任务的话题里发 chat
+    const b = (await h.get('tasks.create')!({ title: '任务 B', project: '/tmp' }, { peer: pi })) as { id: string };
+    for (let i = 0; i < 20 && calls.filter((c) => c.op === 'send' && c.to === 'oc_g').length < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+    const root = calls.findIndex((c) => c.op === 'send' && c.to === 'oc_g' && c.content.includes('任务 B'));
+    assert.ok(root >= 0, `task B opened a topic in the topic group: ${JSON.stringify(calls.map((c) => [c.op, c.to, c.content.slice(0, 60)]))}`);
+    await handlers().onMessage({ senderOpenId: ME, messageId: 'm1', chatId: 'oc_g', chatType: 'group', messageType: 'text', text: 'chat', rootId: `om_${root + 1}`, threadId: undefined, mentionedIds: ['ou_bot'], mentionsBot: true, senderType: 'user' } as never);
+    for (let i = 0; i < 5 && ch.boundChat(b.id) === undefined; i += 1) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(ch.boundChat(b.id), 'oc_new2', 'chat in the task topic created its group');
+    assert.ok(calls.some((c) => c.content.includes('已搬到专属群')), 'note left in the old topic');
+    await h.get('tasks.close')!({ task: b.id }, { peer: pi });
+    await assert.rejects(Promise.resolve(h.get('tasks.chat')!({ task: b.id }, { peer: pi })), /已关闭/);
+    await assert.rejects(Promise.resolve(h.get('tasks.chat')!({ task: 'nope' }, { peer: pi })), /没有任务/);
+  } finally {
+    await hub.close();
+  }
+});

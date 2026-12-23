@@ -2542,6 +2542,20 @@ export class HubService implements WorkspaceHub {
     return r.approval.status;
   }
 
+  /** 给任务补建专属群：交给第一个支持的渠道（飞书）。 */
+  async #taskChat(raw: string): Promise<{ task: string; title: string; chat: string; created: boolean }> {
+    const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? this.store.tasks().find((t) => t.title === raw)?.id;
+    const t = tid === undefined ? undefined : this.store.task(tid);
+    if (t === undefined) throw new RpcError(RpcErrorCode.invalidParams, `没有任务「${raw}」`);
+    if (t.status === 'closed') throw new RpcError(RpcErrorCode.invalidParams, `任务「${t.title}」已关闭`);
+    const ch = this.#channels.find((c) => c.taskChat !== undefined);
+    if (ch === undefined) throw new RpcError(RpcErrorCode.invalidParams, '没有能建群的渠道（需要配置飞书）');
+    const r = await ch.taskChat!(t.id, t.title);
+    this.feed.changed('task', t.id);
+    this.#log(`[hub] task ${t.id} chat ${r.created ? 'created' : 'already bound'}: ${r.chat}`);
+    return { task: t.id, title: t.title, ...r };
+  }
+
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
     if (context?.member === true) return this.#onMemberMessage(user, t, context, ch);
@@ -2628,6 +2642,18 @@ export class HubService implements WorkspaceHub {
         return;
       }
     }
+    // 主人在任务的话题里说“chat”：给这个任务补建专属群
+    if (/^chat$/i.test(t) && context?.task !== undefined && this.store.task(context.task) !== undefined) {
+      const task = context.task;
+      const say = (title: string, body: string): void => this.notify({ severity: 'info', title, body, dedupeKey: `status:chat:${Date.now()}`, owner: task, ...(context.replyTo === undefined ? {} : { replyTo: context.replyTo }) });
+      try {
+        const r = await this.#taskChat(task);
+        if (!r.created) say('已经有专属群', '这个任务已经绑定了一个群，消息都发在那里。');
+      } catch (error) {
+        say('没能建群', error instanceof Error ? error.message : String(error));
+      }
+      return;
+    }
     if (/^unbind$/i.test(t) && context?.task !== undefined && ch?.unbindChat !== undefined && ch.boundChat?.(context.task) !== undefined) {
       const task = context.task;
       this.notify({ severity: 'info', title: '已解除绑定', body: '这个群不再收到这个任务的通知，群成员也不能再查询它。', dedupeKey: `status:unbind:${Date.now()}`, owner: task });
@@ -2652,6 +2678,7 @@ export class HubService implements WorkspaceHub {
           'approve / deny [编号 | resume | restart]：用文字处理运维类审批（也可以直接点卡片按钮；研究类只能在 pi 里处理）',
           'model [名字] [effort 级别] / effort 级别 / reload [all]：查看或切换驱动任务的 pi 的模型、思考级别，重新加载 pi',
           'btw <问题>：旁问驱动任务的 pi（不打断它手上的事）',
+          'chat：在任务话题里发送，给这个任务建一个专属群（之后消息都发到那里，任务关闭时解散）',
           '项目群（主人）：bind / unbind、grant / revoke、members、digest、board、assign / done、review、automerge、scope、quota、net、data、perms、audit',
           '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
           'cheatsheet：所有命令的速查表（PDF）',
@@ -4076,6 +4103,13 @@ export class HubService implements WorkspaceHub {
       this.feed.changed('task', tid);
       return this.#taskView(this.store.task(tid)!);
     });
+    // 给当前（或指定）任务补建专属群：只给 pi 用（不在网关上，见 PI_ONLY_METHODS）
+    h.set('tasks.chat', async (p, { peer }) => {
+      const { state } = this.#session(peer);
+      const raw = (p as { task?: string } | undefined)?.task ?? state.task;
+      if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, '本会话没有绑定任务：先 /ao task use <任务>，或写出任务 ID');
+      return this.#taskChat(raw);
+    });
     h.set('tasks.close', (p, { peer }) => {
       const { state } = this.#session(peer);
       const raw = (p as { task?: string } | undefined)?.task ?? state.task;
@@ -4666,7 +4700,7 @@ function userInitiated(dedupeKey: string): boolean {
 /** 临时静音（channel_kv 的命名空间）。 */
 const MUTE_KV = 'hub-mute';
 /** 只给 pi 终端用的方法（不在网关与协议 schema 里；daemon 不把它们交给网关）。 */
-export const PI_ONLY_METHODS: readonly string[] = ['session.requestApproval'];
+export const PI_ONLY_METHODS: readonly string[] = ['session.requestApproval', 'tasks.chat'];
 /** 主人的决定本身（没有要执行的动作）。 */
 export const DECISION_ACTION = 'decision';
 

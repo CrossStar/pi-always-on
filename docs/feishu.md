@@ -76,7 +76,7 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 
 不写 `topics` 时：配了 `groupChatId` 就是 `group`（默认，推荐），否则是 `thread`。
 
-**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup --add-scopes --topics group`。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
+**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup --add-scopes --topics group`。切换前已有的任务不会自动建群：在驱动它的 pi 里运行 `/ao task chat`（或在它的话题里 `@机器人 chat`）补建，原来的话题留一句“已搬到专属群”后不再更新。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
 
 | 消息 | `topics: "group"`（话题群） | `topics: "thread"`（单聊话题） | `topics: "off"` |
 |---|---|---|---|
@@ -344,7 +344,7 @@ ao asr install --model medium   # 想更准时（更慢）
 
 ## 8. 飞书上能做什么，不能做什么
 
-**文字指令只认英文**（大小写都行，整条消息就是指令；群里先 @机器人）：help、status、logs、report、mute 2h / mute 30m / unmute、approve / deny、model / effort / reload、btw、bind / unbind、grant / revoke、members、digest、board、daily on / off、summarize、submit、review、assign / done、automerge、scope、quota、audit、net、data、perms、names、alias / unalias、cheatsheet。有效期写 `3d`、`12h`、`30m`。以前的中文写法（“状态”“批准”“授权 @某人 开发”等）不再是指令，按普通消息处理（交给 pi 或 agent）。完整列表见 `@机器人 cheatsheet`。
+**文字指令只认英文**（大小写都行，整条消息就是指令；群里先 @机器人）：help、status、logs、report、mute 2h / mute 30m / unmute、approve / deny、model / effort / reload、btw、chat、bind / unbind、grant / revoke、members、digest、board、daily on / off、summarize、submit、review、assign / done、automerge、scope、quota、audit、net、data、perms、names、alias / unalias、cheatsheet。有效期写 `3d`、`12h`、`30m`。以前的中文写法（“状态”“批准”“授权 @某人 开发”等）不再是指令，按普通消息处理（交给 pi 或 agent）。完整列表见 `@机器人 cheatsheet`。
 
 - **能做**：
   - 收到通知、早报（默认 08:30）和周报（默认周五 17:00）；

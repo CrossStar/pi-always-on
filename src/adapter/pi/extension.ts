@@ -1126,6 +1126,12 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         void refreshStatus();
         return;
       }
+      case 'chat': {
+        // 给当前任务补建专属飞书群（和 topics = chat 下新建任务时一样）
+        const r = await c.call<{ title: string; chat: string; created: boolean }>('tasks.chat', words[0] === undefined ? {} : { task: words.join(' ') });
+        ctx.ui.notify(r.created ? `ao: 已为任务「${r.title}」建好专属飞书群；之后它的消息都发到那里，任务关闭时群会解散` : `ao: 任务「${r.title}」已经绑定了一个群（${r.chat}），没有再建`, 'info');
+        return;
+      }
       case 'close':
         await c.call('tasks.close', words[0] === undefined ? {} : { task: words[0] });
         if (words[0] === undefined || words[0] === task?.id) task = undefined;

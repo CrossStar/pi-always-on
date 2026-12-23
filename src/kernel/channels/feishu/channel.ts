@@ -536,23 +536,44 @@ export class FeishuChannel implements Channel {
   /** 新任务：topics = chat 时建一个普通群并绑定；话题群模式下马上发一张卡片开出这个任务的话题（已经有话题或绑定了群时不发）。 */
   async taskCreated(task: string, title: string, body: string): Promise<void> {
     if (this.config.topics === 'chat' && this.store.get(`taskchat:${task}`) === undefined) {
-      if (this.api.createChat === undefined) {
-        this.#log('[feishu] topics=chat: this connection cannot create chats');
-      } else {
-        try {
-          const chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：这个群里 @我 说话就是和驱动这个任务的 pi 对话；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
-          this.bindChat(task, chat);
-          this.store.set(`autochat:${chat}`, task);
-          this.store.set(`chatname:${chat}`, title.slice(0, 50)); // 自动建的群：任务关闭时解散
-          await this.send({ severity: 'info', title: `[${title}] 新任务`, body: `${body}\n这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
-          return;
-        } catch (error) {
-          this.#log(`[feishu] topics=chat: creating a chat for ${task} failed${isPermissionError(error) ? ' (grant im:chat:create: ao setup --add-scopes)' : ''}: ${errText(error)}; this task's messages go to ${this.config.groupChatId === undefined ? 'the private chat' : 'the topic group'}`);
-        }
+      try {
+        await this.#createTaskChat(task, title, `${body}\n`);
+        return;
+      } catch (error) {
+        this.#log(`[feishu] topics=chat: creating a chat for ${task} failed: ${errText(error)}; this task's messages go to ${this.config.groupChatId === undefined ? 'the private chat' : 'the topic group'}`);
       }
     }
     if (this.#topicMode() !== 'group' || this.store.get(`topic:${task}`) !== undefined || this.store.get(`taskchat:${task}`) !== undefined) return;
     await this.send({ severity: 'info', title: `[${title}] 新任务`, body, taskKey: task });
+  }
+
+  /** 给已有任务补建专属群（/ao task chat、飞书里的 chat）；已经绑定了群就返回那个群。 */
+  async taskChat(task: string, title: string): Promise<{ chat: string; created: boolean }> {
+    const bound = this.store.get(`taskchat:${task}`);
+    if (bound !== undefined) return { chat: bound, created: false };
+    const topic = this.store.get(`topic:${task}`) !== undefined;
+    const chat = await this.#createTaskChat(task, title, topic ? '这个任务之后的消息都发到这个群；话题群里原来的话题保留，不再更新。\n' : '', topic);
+    return { chat, created: true };
+  }
+
+  /** 建一个普通群（主人 + 机器人）并绑定到任务；任务关闭时解散。原来的话题（有的话）里留一句“已搬到新群”。 */
+  async #createTaskChat(task: string, title: string, intro: string, movedFromTopic = false): Promise<string> {
+    if (this.api.createChat === undefined) throw new Error('这个飞书连接不能建群');
+    let chat: string;
+    try {
+      chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：这个群里 @我 说话就是和驱动这个任务的 pi 对话；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
+    } catch (error) {
+      throw new Error(`${isPermissionError(error) ? '缺建群权限 im:chat:create（在 pi 里运行 /ao setup --add-scopes 补上）：' : ''}${errText(error)}`);
+    }
+    if (movedFromTopic) {
+      // 先在原话题里留一句，再绑定（绑定后这个任务的消息就都去新群了）
+      await this.send({ severity: 'info', title: `[${title}] 已搬到专属群`, body: `这个任务之后的消息都发到群「${title.slice(0, 60)}」；这个话题不再更新。`, taskKey: task }).catch(() => undefined);
+    }
+    this.bindChat(task, chat);
+    this.store.set(`autochat:${chat}`, task);
+    this.store.set(`chatname:${chat}`, title.slice(0, 50)); // 自动建的群：任务关闭时解散
+    await this.send({ severity: 'info', title: `[${title}] ${movedFromTopic ? '专属群' : '新任务'}`, body: `${intro}这个群是为这个任务自动建的；任务关闭（/ao task close）时会自动解散，群里的聊天记录也会一起删掉（要保留的结论先让我“summarize”或存成文档）。`, taskKey: task });
+    return chat;
   }
 
   /** 任务关闭：自动建的群（topics = chat）解散；手动绑定的群不动。 */

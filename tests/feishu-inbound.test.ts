@@ -282,6 +282,27 @@ test('topics=chat: a new task gets its own normal group (bound, welcome card the
   assert.equal(ch.boundChat('t_a'), undefined);
 });
 
+test('taskChat: an existing task in the topic group gets its own group (note left in the old topic first, then bound; disbanded on close); a second call reuses it', async () => {
+  const kv = new Map<string, string>();
+  const store = { get: (k: string) => kv.get(k), set: (k: string, v: string | undefined) => (v === undefined ? kv.delete(k) : kv.set(k, v), undefined), entries: () => [] as [string, string][] };
+  const { api, ch } = setup({ topics: 'group', groupChatId: 'oc_g' }, { store });
+  await ch.start();
+  await ch.taskCreated('t_a', 'Pi AO', '项目：/x');
+  assert.ok(kv.get('topic:t_a') !== undefined, 'started as a topic in the topic group');
+  const n = api.out.length;
+  const r = await ch.taskChat('t_a', 'Pi AO');
+  assert.deepEqual(r, { chat: 'oc_new0', created: true });
+  const sent = api.out.slice(n);
+  assert.match(JSON.stringify(sent[0]), /已搬到专属群/);
+  assert.notEqual(sent[0]!.to, 'oc_new0', 'the move note goes to the old topic');
+  assert.equal(sent.at(-1)!.to, 'oc_new0', 'the welcome card goes to the new group');
+  assert.equal(ch.boundChat('t_a'), 'oc_new0');
+  assert.deepEqual(await ch.taskChat('t_a', 'Pi AO'), { chat: 'oc_new0', created: false });
+  assert.equal(api.chats.filter((c) => c.op === 'create').length, 1);
+  await ch.taskClosed('t_a');
+  assert.deepEqual(api.chats.at(-1), { op: 'delete', id: 'oc_new0' });
+});
+
 test('group discussion: images posted without @ are recorded as [图片] and downloaded when the bot is @-mentioned', async () => {
   const { api, ch, got } = setup({ topics: 'group', groupChatId: 'oc_g' });
   await ch.start();

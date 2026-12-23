@@ -465,6 +465,11 @@ export interface Channel {
   taskCreated?(task: string, title: string, body: string): Promise<void>;
   /** 任务关闭了：渠道可以收尾（例如解散为这个任务自动建的群）。 */
   taskClosed?(task: string): Promise<void>;
+  /**
+   * 给已有任务补建一个专属群（和 topics = chat 下新建任务时一样：建群、绑定、任务关闭时解散）。
+   * 已经绑定了群时返回 { chat, created: false }；建不了时抛出原因。
+   */
+  taskChat?(task: string, title: string): Promise<{ chat: string; created: boolean }>;
   /** 任务的消息发到哪里、谁能看到：绑定了共享群时返回描述（pi 据此按“面向全群”写回复）；只有主人能看到时返回 undefined。 */
   audience?(task: string): string | undefined;
   discussion?(chat: string, cursor: string, opts?: { root?: string; maxAgeMs?: number; advance?: boolean }): { name: string; text: string; at: number }[];
