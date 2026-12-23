@@ -94,3 +94,56 @@ test('hub subagent board streams: every progress report (step, activity, tokens)
     await hub.close();
   }
 });
+
+test('task board card: approvals, subagents, running jobs and members in one card; title sums them up', async () => {
+  const { memberBoardCard } = await import('../src/kernel/hub/service.ts');
+  const now = 10_000_000;
+  const c = memberBoardCard('t_x', {
+    now,
+    approvals: [{ title: '停止 seed1', createdAt: now - 120_000 }],
+    subagents: [
+      { id: 'a', state: 'running', description: '写测试', startedAt: now - 90_000, steps: 4, activity: '运行 npm test', lastActivityAt: now },
+      { id: 'b', state: 'failed', description: '查日志', startedAt: now - 60_000, endedAt: now, error: '429' },
+    ],
+    jobs: [{ name: 'train-seed1', startedAt: now - 3_600_000 }],
+    rows: [],
+  });
+  assert.equal(c.title, '任务状态：1 项待审批 · 1 个子 agent · 1 个作业');
+  assert.match(c.body, /\*\*⚠ 待审批（1）\*\*\n· 停止 seed1（2 分 0 秒前）/);
+  assert.match(c.body, /\*\*子 agent（1 个运行中）\*\*\n⏳ 写测试 · 已运行 1 分 30 秒 · 第 4 步\n　最近：运行 npm test\n❌ 查日志 · 用时 1 分 0 秒\n　原因：429/);
+  assert.match(c.body, /\*\*作业（1 个运行中）\*\*\n· train-seed1 · 已运行 1 小时 0 分/);
+  assert.equal(memberBoardCard('t_x', { now, rows: [] }).title, '任务状态：都空闲');
+});
+
+test('hub: a task bound to a normal group gets subagents in the pinned board (no separate subagent card); failures and a finished long batch also post a message once', async () => {
+  const boards: { title: string; body: string }[] = [];
+  const sub: unknown[] = [];
+  const notes: string[] = [];
+  const channel = {
+    name: 'feishu',
+    remote: true,
+    send: async (c: { title: string }) => (notes.push(c.title), 'om_x'),
+    subagents: async (...a: unknown[]) => void sub.push(a),
+    memberBoard: async (_t: string, card: { title: string; body: string }) => void boards.push(card),
+    boardChat: () => 'oc_team',
+    hasBoard: () => boards.length > 0,
+  };
+  const hub = new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-tb-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [channel as never], packs: [], reports: { daily: null, weekly: null } });
+  const h = hub.handlers();
+  const peer = { state: new Map<string, unknown>(), notify: () => undefined, once: () => peer, on: () => peer, isClosed: false } as unknown as RpcPeer;
+  try {
+    await hub.start();
+    await h.get('session.hello')!({ sessionId: 's1', user: 'u', presence: 'away' }, { peer });
+    await h.get('tasks.create')!({ title: '群', project: '/tmp' }, { peer });
+    await h.get('session.subagent')!({ id: 'a', state: 'running', description: '甲' }, { peer });
+    assert.equal(sub.length, 0, 'no separate subagent card');
+    assert.match(boards.at(-1)!.title, /1 个子 agent/);
+    await h.get('session.subagent')!({ id: 'a', state: 'failed', description: '甲', error: 'boom' }, { peer });
+    await h.get('session.subagent')!({ id: 'a', state: 'failed', description: '甲', error: 'boom' }, { peer });
+    await hub.tick(Date.now());
+    assert.equal(notes.filter((t) => t.includes('子 agent 失败：甲')).length, 1, 'failure posted once');
+    assert.match(boards.at(-1)!.body, /❌ 甲/);
+  } finally {
+    await hub.close();
+  }
+});

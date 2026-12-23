@@ -224,7 +224,7 @@ test('member board: one row per member (working / auto review / waiting for revi
       { name: '张三', reviewing: false, today: 0, last: { at: now - 3_600_000, text: '把架构图改成两张' } },
     ],
   });
-  assert.equal(card.title, '成员 agent 状态：1 个处理中');
+  assert.equal(card.title, '任务状态：1 个成员处理中');
   assert.match(card.body, /🟢 \*\*林雨生\*\* 处理中：「补充电商场景」\n　已用 2 分 5 秒 · 第 3 步 · 修改 design\/INTRODUCTION\.md/);
   assert.match(card.body, /🔁 \*\*顾晨曦\*\* 改动已交给 pi：合并并修正中/);
   assert.match(card.body, /📝 \*\*用户709105\*\* 等任务主人审阅/);

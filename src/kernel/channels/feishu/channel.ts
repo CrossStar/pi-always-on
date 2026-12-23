@@ -1308,6 +1308,17 @@ export class FeishuChannel implements Channel {
 
   readonly #memberBoards = new Map<string, { pending: Card | undefined; renew: boolean; busy: boolean; at: number }>();
 
+  /** 任务状态卡置顶在哪个群：绑定了普通群（不是话题群）时就是那个群；子 agent、作业、待审批都合进这张卡。 */
+  boardChat(task: string): string | undefined {
+    const chat = this.store.get(`taskchat:${task}`);
+    if (chat === undefined || chat === this.config.groupChatId) return undefined;
+    return chat;
+  }
+
+  hasBoard(task: string): boolean {
+    return this.store.get(`memberboard:${task}`) !== undefined;
+  }
+
   /** 群置顶；不行就 Pin；都不行记日志（缺权限时写明）。 */
   async #pinBoard(chat: string, ref: string): Promise<void> {
     try {

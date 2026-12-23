@@ -688,6 +688,20 @@ export class HubStore {
     ).c;
   }
 
+  /** owner 名下已开始、还没有结束事件的作业（状态板用；只看 hub 的事件表）：作业 ID、名字、开始时间。 */
+  runningJobs(owner: string, limit = 20): { job: string; name: string; startedAt: number }[] {
+    const rows = this.#st
+      .get(
+        `SELECT json_extract(s.subject, '$.job') AS job, json_extract(s.payload, '$.name') AS name, s.created_at AS at FROM events s
+           WHERE s.owner = ? AND s.type = 'research.job.started'
+             AND NOT EXISTS (SELECT 1 FROM events t WHERE t.owner = s.owner AND t.type = 'research.job.terminal'
+               AND json_extract(t.subject, '$.job') = json_extract(s.subject, '$.job'))
+           ORDER BY s.seq DESC LIMIT ?`,
+      )
+      .all(owner, limit) as { job: string | null; name: string | null; at: number }[];
+    return rows.filter((r) => r.job !== null).map((r) => ({ job: String(r.job), name: r.name ?? String(r.job), startedAt: Number(r.at) }));
+  }
+
   /** owner 名下 createdAt ≥ sinceMs 的事件（离开期间的摘要）。 */
   eventsForOwnerSinceTime(owner: string, sinceMs: number, limit = 2_000): AoEvent[] {
     return (this.#st.get('SELECT * FROM events WHERE owner = ? AND created_at >= ? ORDER BY seq LIMIT ?').all(owner, sinceMs, limit) as Row[]).map(rowToEvent);

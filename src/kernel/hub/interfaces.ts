@@ -458,6 +458,10 @@ export interface Channel {
   progress?(messageId: string, text: string, opts?: { force?: boolean; title?: string }): Promise<void>;
   /** 共享群里各成员 agent 的状态板：一张置顶、原地更新的卡片（渠道不支持时忽略）。 */
   memberBoard?(task: string, card: Card, opts?: { renew?: boolean }): Promise<void>;
+  /** 任务的状态卡会置顶在哪个群（绑定了普通群时）；没有时 undefined，子 agent 等状态照旧各发各的卡片。 */
+  boardChat?(task: string): string | undefined;
+  /** 这个任务已经发过置顶状态卡。 */
+  hasBoard?(task: string): boolean;
   /** 驱动这个任务的 pi 会话里子 agent 的状态（一张原地更新的卡片；渠道不支持时忽略）。 */
   subagents?(task: string, items: readonly SubagentItem[]): Promise<void>;
   /**

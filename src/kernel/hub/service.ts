@@ -217,7 +217,10 @@ export class HubService implements WorkspaceHub {
     this.config = config;
     this.store = new HubStore(config.dbPath);
     this.feed = new ClientFeed(this.store);
-    this.signals.on('approval.answered', (a: { id: string }) => this.feed.changed('approval', a.id));
+    this.signals.on('approval.answered', (a: { id: string }) => {
+      this.feed.changed('approval', a.id);
+      this.#approvalBoard(a.id);
+    });
     this.#packs = config.packs ?? [];
     this.extensions = new Extensions(config.extensions ?? 'all');
     this.#channels = config.channels ?? [];
@@ -1022,6 +1025,8 @@ export class HubService implements WorkspaceHub {
     this.store.addDelivery(event.id, consumer);
     if (consumer.startsWith('session:') || consumer.startsWith('task:')) this.#driverPeer(event.owner)?.notify('events.available', { count: this.store.pendingCount(consumer) });
     if (consumer === 'agent') this.signals.emit('agent.available');
+    // 作业开始、结束：群置顶的任务状态卡马上重画
+    if (isTaskId(event.owner) && (event.type === EventTypes.jobStarted || event.type === EventTypes.jobTerminal) && this.#channels.some((c) => c.boardChat?.(event.owner) !== undefined)) this.#memberBoardChanged(event.owner);
     // 推不推、推到哪些渠道，由 notify() 按通知层级与在场状态统一决定
     const tier = this.#eventTier(event);
     if (tier !== undefined) this.#notifyChannels(event, tier);
@@ -1592,6 +1597,7 @@ export class HubService implements WorkspaceHub {
       ...(req.ifDenied === undefined ? {} : { ifDenied: req.ifDenied }),
     });
     const subject: AoEvent['subject'] = { approval: approval.id };
+    queueMicrotask(() => this.#approvalBoard(approval.id));
     if (req.duty !== undefined) subject.brief = req.duty;
     const used = candidate === undefined ? undefined : this.grants.consume(candidate.id);
     if (used !== undefined && mapping !== undefined) {
@@ -2938,8 +2944,66 @@ export class HubService implements WorkspaceHub {
       return;
     }
     this.#subagentsPushedAt.set(owner, now);
-    const items = [...board.values()].sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || b.startedAt - a.startedAt).slice(0, 12);
-    for (const c of this.#channels) void c.subagents?.(owner, items).catch((error: unknown) => this.#log(`[channel] ${c.name} subagents failed: ${error instanceof Error ? error.message : String(error)}`));
+    const items = this.#subagentItems(owner, now);
+    // 绑定了普通群的任务：合进群置顶的任务状态卡；其余（话题、单聊）照旧发子 agent 卡
+    let boarded = false;
+    for (const c of this.#channels) {
+      if (c.boardChat?.(owner) !== undefined) {
+        boarded = true;
+        continue;
+      }
+      void c.subagents?.(owner, items).catch((error: unknown) => this.#log(`[channel] ${c.name} subagents failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
+    if (boarded) this.#memberBoardChanged(owner);
+    this.#subagentAlerts(owner, items, now);
+  }
+
+  /** 审批出现或处理完：它所属任务的群置顶状态卡重画。 */
+  #approvalBoard(id: string): void {
+    if (this.#closed) return;
+    const owner = this.store.approval(id)?.owner;
+    if (owner !== undefined && isTaskId(owner) && this.#channels.some((c) => c.boardChat?.(owner) !== undefined)) this.#memberBoardChanged(owner);
+  }
+
+  /** 任务的子 agent（结束超过 2 小时的已去掉，最多 12 个，运行中的在前）。 */
+  #subagentItems(owner: string, _now: number): SubagentItem[] {
+    const board = this.#subagents.get(owner);
+    if (board === undefined) return [];
+    return [...board.values()].sort((a, b) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || b.startedAt - a.startedAt).slice(0, 12);
+  }
+
+  /** 已经提醒过的子 agent 事件（失败、卡住、一批跑完），避免重复。 */
+  readonly #subagentAlerted = new Set<string>();
+
+  /**
+   * 状态卡只原地更新、不会让你注意到；这几种情况另发一条消息：子 agent 失败；运行中超过 5 分钟没有动静；
+   * 跑了 10 分钟以上的一批全部结束。只对绑定了普通群的任务（其余的子 agent 卡本来就是新消息）。
+   */
+  #subagentAlerts(owner: string, items: readonly SubagentItem[], now: number): void {
+    if (!this.#channels.some((c) => c.boardChat?.(owner) !== undefined)) return;
+    const once = (key: string): boolean => {
+      if (this.#subagentAlerted.has(key)) return false;
+      this.#subagentAlerted.add(key);
+      if (this.#subagentAlerted.size > 2_000) this.#subagentAlerted.delete(this.#subagentAlerted.values().next().value as string);
+      return true;
+    };
+    for (const x of items) {
+      if (x.state === 'failed' && once(`failed:${owner}:${x.id}`)) {
+        this.notify({ severity: 'warn', title: `子 agent 失败：${x.description}`, body: x.error ?? '没有给出原因。', dedupeKey: `subagent:failed:${owner}:${x.id}`, owner });
+      }
+      if (x.state === 'running' && x.lastActivityAt !== undefined && now - x.lastActivityAt > 5 * 60_000 && once(`quiet:${owner}:${x.id}:${x.lastActivityAt}`)) {
+        this.notify({ severity: 'warn', title: `子 agent 可能卡住了：${x.description}`, body: `已经 ${Math.round((now - x.lastActivityAt) / 60_000)} 分钟没有动静（也可能是 pi 会话关了）。`, dedupeKey: `subagent:quiet:${owner}:${x.id}:${x.lastActivityAt}`, owner });
+      }
+    }
+    const running = items.some((x) => x.state === 'running');
+    const first = Math.min(...items.map((x) => x.startedAt));
+    if (!running && items.length > 0 && now - first > 10 * 60_000) {
+      const last = Math.max(...items.map((x) => x.endedAt ?? 0));
+      if (once(`batch:${owner}:${last}`)) {
+        const failed = items.filter((x) => x.state === 'failed').length;
+        this.notify({ severity: 'info', title: `子 agent 都结束了（${items.length} 个${failed > 0 ? `，${failed} 个失败` : ''}）`, body: items.map((x) => `${x.state === 'failed' ? '❌' : '✅'} ${x.description}`).join('\n'), dedupeKey: `subagent:batch:${owner}:${last}`, owner, tier: 'activity' });
+      }
+    }
   }
 
   /** 有子 agent 在运行的任务：每 SUBAGENT_REFRESH_MS 重画一次（用时、token、多久没动静随之更新）。 */
@@ -2948,9 +3012,18 @@ export class HubService implements WorkspaceHub {
       if (![...board.values()].some((x) => x.state === 'running')) continue;
       if (now - (this.#subagentsPushedAt.get(owner) ?? 0) >= SUBAGENT_REFRESH_MS) this.#pushSubagents(owner, now);
     }
+    // 有作业在跑的任务群：状态卡每 30 秒重画（已运行时长往前走）；作业开始、结束、审批变化时另外马上重画
+    if (now - this.#boardRepaintAt >= SUBAGENT_REFRESH_MS) {
+      this.#boardRepaintAt = now;
+      for (const t of this.store.tasks('active')) {
+        if (this.#subagents.has(t.id)) continue;
+        if (this.#channels.some((c) => c.boardChat?.(t.id) !== undefined) && this.store.runningJobCount(t.id) > 0) this.#memberBoardChanged(t.id);
+      }
+    }
   }
 
   readonly #subagentsPushedAt = new Map<string, number>();
+  #boardRepaintAt = 0;
 
   /** 任务的回复会发到哪里（共享群时有描述），放进交给 pi 的消息。 */
   #audience(task: string | undefined): { audience?: string } {
@@ -3241,14 +3314,22 @@ export class HubService implements WorkspaceHub {
     };
   }
 
-  /** 群里置顶的成员 agent 状态板：每个有工作树的成员一行（处理中 / 自动审阅 / 等审阅 / 空闲），加上正在处理的问答成员。 */
+  /**
+   * 群里置顶的任务状态卡：子 agent、正在运行的作业、待审批、成员 agent（每个有工作树的成员一行，加上正在处理的问答成员）。
+   * 只发给绑定了普通群的任务（渠道自己判断）；什么都没有时不发（renew 除外）。
+   */
   #memberBoardChanged(task: string, renew = false): void {
     if (!this.#channels.some((c) => c.memberBoard !== undefined)) return;
     const workspaces = this.memberWorkspaces.list(task);
     const active = [...this.#memberProgress.values()].filter((p) => p.task === task);
-    if (workspaces.length === 0 && active.length === 0 && !renew) return;
+    const subagents = this.#subagentItems(task, Date.now());
+    const jobs = this.store.runningJobs(task);
+    const approvals = this.store.pendingApprovalsFor(task);
     const card = memberBoardCard(task, {
       now: Date.now(),
+      subagents,
+      jobs: jobs.map((j) => ({ name: j.name, startedAt: j.startedAt })),
+      approvals: approvals.map((a) => ({ title: a.title, createdAt: a.createdAt })),
       rows: [
         ...workspaces.map((mw) => {
           const last = this.memberCollab.requests.last(task, mw.member);
@@ -3264,7 +3345,12 @@ export class HubService implements WorkspaceHub {
         ...active.filter((p) => p.key.startsWith('guest:')).map((p) => ({ name: `${p.name}（问答）`, progress: p, reviewing: false, today: 0 })),
       ],
     });
-    for (const c of this.#channels) void c.memberBoard?.(task, card, { renew }).catch((error: unknown) => this.#log(`[channel] ${c.name} member board failed: ${error instanceof Error ? error.message : String(error)}`));
+    // 什么都没有：第一次不发（已经发过的那张照常更新成“都空闲”）
+    const empty = workspaces.length === 0 && active.length === 0 && subagents.length === 0 && jobs.length === 0 && approvals.length === 0;
+    for (const c of this.#channels) {
+      if (empty && !renew && c.hasBoard?.(task) !== true) continue;
+      void c.memberBoard?.(task, card, { renew }).catch((error: unknown) => this.#log(`[channel] ${c.name} task board failed: ${error instanceof Error ? error.message : String(error)}`));
+    }
   }
 
   #pushMemberProgress(p: MemberProgress): void {
@@ -5062,6 +5148,9 @@ export function memberBoardCard(
   task: string,
   b: {
     now: number;
+    subagents?: readonly SubagentItem[];
+    jobs?: readonly { name: string; startedAt: number }[];
+    approvals?: readonly { title: string; createdAt: number }[];
     rows: { name: string; progress?: { request: string; startedAt: number; steps: number; last?: string | undefined } | undefined; auto?: { round: number; waitingPi: boolean } | undefined; reviewing: boolean; today: number; last?: { at: number; text: string } }[];
   },
 ): Card {
@@ -5081,11 +5170,34 @@ export function memberBoardCard(
     return `⚪ **${r.name}** 空闲 · 今天 ${r.today} 次请求${last}`;
   });
   const busy = b.rows.filter((r) => r.progress !== undefined).length;
-  const footer = `更新于 ${new Date(b.now).toTimeString().slice(0, 8)}${busy > 0 ? '（处理中每 30 秒刷新）' : ''} · @我 board 可重新置顶`;
+  const subs = b.subagents ?? [];
+  const jobs = b.jobs ?? [];
+  const approvals = b.approvals ?? [];
+  const subRunning = subs.filter((x) => x.state === 'running').length;
+  const sections: string[] = [];
+  if (approvals.length > 0) sections.push(`**⚠ 待审批（${approvals.length}）**\n${approvals.slice(0, 5).map((a) => `· ${excerpt(a.title, 40)}（${dur(b.now - a.createdAt)}前）`).join('\n')}`);
+  if (subs.length > 0) {
+    const icon = { running: '⏳', completed: '✅', failed: '❌' } as const;
+    sections.push(
+      `**子 agent（${subRunning > 0 ? `${subRunning} 个运行中` : '都已结束'}）**\n${subs
+        .map((x) => {
+          const quiet = x.state === 'running' && x.lastActivityAt !== undefined && b.now - x.lastActivityAt > 5 * 60_000 ? ' · ⚠ 没有动静' : '';
+          const meta = x.state === 'running' ? `已运行 ${dur(b.now - x.startedAt)}${x.steps !== undefined && x.steps > 0 ? ` · 第 ${x.steps} 步` : ''}${quiet}` : `用时 ${dur(x.durationMs ?? (x.endedAt ?? b.now) - x.startedAt)}`;
+          const doing = x.state === 'running' && x.activity !== undefined ? `\n　最近：${excerpt(x.activity, 60)}` : x.error !== undefined ? `\n　原因：${excerpt(x.error, 80)}` : '';
+          return `${icon[x.state]} ${excerpt(x.description, 40)} · ${meta}${doing}`;
+        })
+        .join('\n')}`,
+    );
+  }
+  if (jobs.length > 0) sections.push(`**作业（${jobs.length} 个运行中）**\n${jobs.slice(0, 8).map((j) => `· ${excerpt(j.name, 40)} · 已运行 ${dur(b.now - j.startedAt)}`).join('\n')}${jobs.length > 8 ? `\n· 另 ${jobs.length - 8} 个` : ''}`);
+  if (lines.length > 0) sections.push(`**成员 agent**\n${lines.join('\n\n')}`);
+  const live = busy > 0 || subRunning > 0;
+  const footer = `更新于 ${new Date(b.now).toTimeString().slice(0, 8)}${live ? '（运行中每 30 秒刷新）' : ''} · @我 board 可重新置顶`;
+  const parts = [approvals.length > 0 ? `${approvals.length} 项待审批` : undefined, subRunning > 0 ? `${subRunning} 个子 agent` : undefined, jobs.length > 0 ? `${jobs.length} 个作业` : undefined, busy > 0 ? `${busy} 个成员处理中` : undefined].filter((x) => x !== undefined);
   return {
     severity: 'info',
-    title: busy > 0 ? `成员 agent 状态：${busy} 个处理中` : '成员 agent 状态：都空闲',
-    body: `${lines.join('\n\n') || '还没有成员用过机器人干活。'}\n\n${footer}`,
+    title: parts.length > 0 ? `任务状态：${parts.join(' · ')}` : '任务状态：都空闲',
+    body: `${sections.join('\n\n') || '现在没有子 agent、作业或待审批。'}\n\n${footer}`,
     taskKey: task,
   };
 }
