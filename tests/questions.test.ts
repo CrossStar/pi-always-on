@@ -305,7 +305,8 @@ test('session.reply: the agent\'s answer to a Feishu message is posted back to t
     assert.equal(sent[0]!.taskKey, t.id, 'goes to the task topic / bound group');
     assert.match(sent[0]!.title, /pi 的回复/);
     assert.equal(sent[0]!.body, '训练在第 812 步，loss 0.41。');
-    assert.match(sent[1]!.body, /完整内容见下方文件/);
+    assert.match(sent[1]!.body, /全文见下方/);
+    assert.equal(sent[1]!.attachment?.as, 'inline', 'the channel folds it into the card, no file');
     assert.equal(sent[1]!.attachment?.text, long, 'full text travels as an attachment');
     assert.match(sent[1]!.attachment!.name, /^pi-回复-\d{12}\.md$/);
     assert.doesNotMatch(sent[1]!.body, /<font/);

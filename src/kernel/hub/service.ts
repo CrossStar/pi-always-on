@@ -4962,12 +4962,12 @@ function withDiscussion(text: string, history: MessageContext['history']): strin
 }
 
 /** 超长文字（>30 行或 >2500 字）：卡片只放开头，全文作为 .md 附件（渠道能发文件时随卡片发出）。 */
-export function longText(text: string, prefix = '回答'): { body: string; attachment?: { name: string; text: string } } {
+export function longText(text: string, prefix = '回答'): { body: string; attachment?: { name: string; text: string; as: 'inline' } } {
   const lines = text.split('\n');
   if (lines.length <= 30 && text.length <= 2_500) return { body: text };
   const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
   const head = lines.slice(0, 15).join('\n').slice(0, 1_500);
-  return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，完整内容见下方文件）`, attachment: { name: `${prefix}-${stamp}.md`, text } };
+  return { body: `${head}\n\n……（共 ${lines.length} 行、${text.length} 字，全文见下方）`, attachment: { name: `${prefix}-${stamp}.md`, text, as: 'inline' } };
 }
 
 /** 渠道消息随文字带来的东西（见 #inboundOf）。 */

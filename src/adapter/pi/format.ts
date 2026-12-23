@@ -82,6 +82,10 @@ export function renderEventBatch(batchId: string, events: readonly AoEvent[]): s
           : `    <message via="${esc(p['via'] ?? 'channel', 20)}">${esc(p['text'], 4_000)}</message>`,
       );
     }
+    // 手机上看的回复：先给结论，尽量一屏读完（长回复在卡片里折叠，只露出开头）
+    if (e.type === 'kernel.user.message' && p['text'] !== undefined && p['member'] !== true && p['via'] !== undefined && p['via'] !== 'terminal') {
+      body.push('    <reply-style>Your reply is read on a phone, in a chat card that shows only the first ~15 lines (the rest is folded). Lead with the answer or conclusion, keep it to about one screen, and put details after.</reply-style>');
+    }
     // 回复会发到共享群：按面向全群的方式写；只给主人的内容放进“仅自己可见：”；不主动改动仓库
     if (e.type === 'kernel.user.message' && typeof p['audience'] === 'string') {
       body.push(

@@ -231,12 +231,15 @@ export interface NoticeExtra {
   images?: NoticeImage[];
 }
 
-/** 附件：文字（text，例如超长回复的全文）或二进制文件（data，base64；例如 ao_share 分享的文件）。as：doc = 做成云文档，file = 文件；省略时按渠道配置。 */
+/**
+ * 附件：文字（text，例如超长回复的全文）或二进制文件（data，base64；例如 ao_share 分享的文件）。
+ * as：doc = 做成云文档，file = 文件，inline = 能折叠显示的渠道把全文折叠放进卡片本身（放不下时做成云文档），不发文件；省略时按渠道配置。
+ */
 export interface Attachment {
   name: string;
   text: string;
   data?: string;
-  as?: 'file' | 'doc';
+  as?: 'file' | 'doc' | 'inline';
   /** as = doc 时 markdown 里引用的本地图片（ref 是 markdown 里写的路径原文，data 为 base64）：渠道建云文档时上传并替换对应的图片块。 */
   images?: { ref: string; name: string; data: string }[];
 }
@@ -315,7 +318,7 @@ export interface Card {
   /** 并排显示的字段（机器、用时、退出码……）。 */
   fields?: { label: string; value: string }[];
   /** 可折叠的详情（例如最后几行日志）。 */
-  details?: { title: string; text: string };
+  details?: { title: string; text: string; format?: 'code' | 'markdown' };
   /** 回复到渠道里的这条消息（话题里），而不是另发一条。 */
   replyTo?: string;
   /** 附件：渠道能发文件时随卡片发出（全文）。 */

@@ -10,7 +10,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Card, CardKind, Channel, InboundMedia, MemberRole, MessageContext, SubagentItem, TaskDocKind, TaskMember } from '../../hub/interfaces.ts';
 import type { Outgoing } from '../../hub/store.ts';
 import { FeishuApiError, FeishuCodes, isPermissionError, parseText, ResourceTooLargeError, sdkApi, type CardActionEvent, type CardActionResponse, type DocImagesResult, type FeishuApi, type MenuEvent, type MessageEvent, type MessageResource, type ReceiveIdType } from './api.ts';
-import { buildCard, cardKind, linkCard, wantsButtons } from './cards.ts';
+import { buildCard, cardKind, foldLong, linkCard, MAX_CARD_BYTES, wantsButtons } from './cards.ts';
 import { applyDocShare, type DocShareMode } from './doc-share.ts';
 import { defaultTranscode, extForMime, fmtSize, MAX_MEDIA_BYTES, safeFileName, saveMedia, sniffMime } from './media.ts';
 
@@ -402,7 +402,22 @@ export class FeishuChannel implements Channel {
   // -------------------------------------------------------------------------
   // 发送与更新
 
-  async send(card: Card, _message?: Outgoing): Promise<string | undefined> {
+  /**
+   * as = inline 的文字附件（超长回复）：全文折叠进卡片本身（开头作正文，其余放进“展开全文”面板），不发文件；
+   * 卡片放不下（> MAX_CARD_BYTES）时卡片只放开头，全文做成云文档发链接卡片；云文档也不行时才发 .md 文件。
+   */
+  #foldInline(card: Card): Card {
+    const a = card.attachment;
+    if (a === undefined || a.as !== 'inline' || a.data !== undefined) return card;
+    const f = foldLong(a.text);
+    const { attachment: _a, ...rest } = card;
+    const folded: Card = { ...rest, body: f.body, details: { title: `展开全文（其余 ${f.restLines} 行）`, text: f.rest, format: 'markdown' } };
+    if (Buffer.byteLength(JSON.stringify(buildCard(folded, { token: 'x'.repeat(16) }))) <= MAX_CARD_BYTES) return folded;
+    return { ...card, attachment: { ...a, as: 'doc' } };
+  }
+
+  async send(original: Card, _message?: Outgoing): Promise<string | undefined> {
+    const card = this.#foldInline(original);
     // 回答收到的消息：有进度卡时把它更新成回答；之后把那些消息的表情换成“完成”
     if (card.answers !== undefined && card.answers.length > 0) {
       const replaced = await this.#replaceProgress(card);
@@ -1386,7 +1401,7 @@ export class FeishuChannel implements Channel {
       this.#progress.delete(id);
       await p.sending;
       if (p.ref === undefined) continue;
-      const { answers: _answers, attachment: _attachment, ...rest } = card;
+      const { answers: _answers, attachment: _attachment, ...rest } = this.#foldInline(card);
       try {
         return (await this.update(p.ref, rest)) ?? p.ref;
       } catch (error) {

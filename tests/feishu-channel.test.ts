@@ -464,3 +464,36 @@ test('rich-text (post) messages are read; own group topics carry replyTo; replie
   assert.equal(reply.root, 'om_root');
   assert.equal(reply.inThread, true);
 });
+
+test('long reply (attachment as inline): folded into the same card (head + collapsed "展开全文" panel), no file; too big for a card → cloud doc link; code fences stay balanced', async () => {
+  const { foldLong } = await import('../src/kernel/channels/feishu/cards.ts');
+  const f = foldLong(['结论：可以。', '', ...Array.from({ length: 10 }, (_, i) => `要点 ${i}`), '```', 'a = 1', 'b = 2', '```', '尾'].join('\n'), 13);
+  assert.match(f.body, /^结论：可以。/);
+  assert.equal((f.body.match(/^```/gm) ?? []).length % 2, 0);
+  assert.equal((f.rest.match(/^```/gm) ?? []).length % 2, 0);
+
+  const docs: string[] = [];
+  const uploads: string[] = [];
+  const { api, ch } = setup();
+  Object.assign(api, {
+    uploadFile: async (name: string) => (uploads.push(name), 'file_1'),
+    createDoc: async (title: string) => (docs.push(title), { documentId: 'doc1', url: 'https://x/doc1' }),
+    grantDoc: async () => undefined,
+  });
+  const text = Array.from({ length: 60 }, (_, i) => `第 ${i} 行`).join('\n');
+  await ch.send({ severity: 'info', title: 'pi 的回复', body: '截断的', attachment: { name: 'pi-回复.md', text, as: 'inline' } });
+  assert.equal(api.calls.length, 1, 'one message only');
+  const json = JSON.parse((api.calls[0] as { content: string }).content) as unknown;
+  const s = JSON.stringify(json);
+  assert.ok(s.includes('第 0 行') && s.includes('第 59 行'), 'whole text is in the card');
+  assert.ok(s.includes('collapsible_panel') && s.includes('展开全文'));
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(docs, []);
+
+  // 卡片放不下：卡片 + 云文档链接，仍不发文件
+  const huge = Array.from({ length: 3_000 }, (_, i) => `很长的第 ${i} 行内容`).join('\n');
+  await ch.send({ severity: 'info', title: 'pi 的回复', body: '截断的', attachment: { name: 'pi-回复.md', text: huge, as: 'inline' } });
+  assert.deepEqual(docs, ['pi-回复']);
+  assert.deepEqual(uploads, []);
+  assert.ok(api.calls.slice(1).every((c) => Buffer.byteLength((c as { content: string }).content) < 30_000));
+});

@@ -137,9 +137,9 @@ function fieldRows(fields: readonly { label: string; value: string }[]): Record<
   return rows;
 }
 
-/** 可折叠的详情（默认收起），内容按代码块显示，例如最后几行日志。 */
-function detailsPanel(title: string, text: string): Record<string, unknown> {
-  const body = text.replace(/```/g, "'''").split('\n').slice(-40).join('\n').slice(-4_000);
+/** 可折叠的详情（默认收起）：code = 按代码块显示末尾 40 行（例如日志）；markdown = 原样显示全部（例如超长回复的其余部分）。 */
+function detailsPanel(title: string, text: string, format: 'code' | 'markdown' = 'code'): Record<string, unknown> {
+  const content = format === 'markdown' ? escapeMd(text) : `\`\`\`\n${text.replace(/```/g, "'''").split('\n').slice(-40).join('\n').slice(-4_000)}\n\`\`\``;
   return {
     tag: 'collapsible_panel',
     expanded: false,
@@ -150,8 +150,26 @@ function detailsPanel(title: string, text: string): Record<string, unknown> {
       icon_expanded_angle: -180,
     },
     border: { color: 'grey', corner_radius: '5px' },
-    elements: [md(`\`\`\`\n${body}\n\`\`\``)],
+    elements: [md(content)],
   };
+}
+
+/** 一张卡片 JSON 最多多少字节：飞书卡片消息体上限约 30 KB，留出余量。 */
+export const MAX_CARD_BYTES = 28_000;
+
+/**
+ * 超长文字折叠进卡片：正文放开头（到第一个合适的段落结尾，不超过 headLines 行），其余放进默认收起的“展开全文”面板。
+ * 断在代码块中间时，两边各自补全代码块。
+ */
+export function foldLong(text: string, headLines = 15): { body: string; rest: string; restLines: number } {
+  const lines = text.split('\n');
+  let cut = Math.min(headLines, lines.length);
+  for (let i = cut; i >= Math.ceil(headLines / 2); i--) if (lines[i - 1]?.trim() === '') { cut = i; break; }
+  let fence: string | undefined;
+  for (const l of lines.slice(0, cut)) if (/^\s*```/.test(l)) fence = fence === undefined ? l.trim() : undefined;
+  const head = lines.slice(0, cut).join('\n').trimEnd();
+  const tail = lines.slice(cut).join('\n').replace(/^\n+/, '');
+  return { body: fence === undefined ? head : `${head}\n\`\`\``, rest: fence === undefined ? tail : `${fence}\n${tail}`, restLines: lines.length - cut };
 }
 
 const Q_VIA: Record<string, string> = { feishu: '飞书', relay: '手机', terminal: '终端', 'session-closed': 'pi 会话已关闭' };
@@ -394,7 +412,7 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   else if (card.body.trim().length > 0) elements.push(md(escapeMd(truncateBody(card.body))));
   elements.push(...chartElements(card.charts));
   (opts.imageKeys ?? []).forEach((k, i) => elements.push(imageElement(k, card.images?.[i]?.name ?? '图片')));
-  if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text));
+  if (card.details !== undefined && card.details.text.trim().length > 0) elements.push(detailsPanel(card.details.title, card.details.text, card.details.format));
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));
   if (card.review !== undefined) elements.push(...reviewElements(card.review, opts.migrated === true ? undefined : opts.token));
