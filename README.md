@@ -36,6 +36,15 @@ ao status      # 看 daemon 是否在跑
 
 以后更新：`pi update git:github.com/CrossStar/pi-always-on`，然后 `ao stop; ao start`。
 
+**依赖的其他 pi 插件**：下面两项飞书功能直接对接另外两个插件的接口，需要把它们装在同一个 pi 里。没装时这两项功能不可用，其余功能照常：
+
+| 插件 | 安装 | 用到它的功能 | 没装时 |
+| --- | --- | --- | --- |
+| [CrossStar/pi-subagents](https://github.com/CrossStar/pi-subagents) | `pi install git:github.com/CrossStar/pi-subagents` | pi 正忙时把飞书消息交给并行子 agent、飞书 `btw` 旁问、子 agent 状态卡（调用它的 `subagents:rpc:*`、生命周期事件和 `Symbol.for('pi-subagents:manager')`） | 飞书消息排队等主 pi，没有子 agent 状态卡 |
+| [@juicesharp/rpiv-ask-user-question](https://www.npmjs.com/package/@juicesharp/rpiv-ask-user-question) | `pi install npm:@juicesharp/rpiv-ask-user-question` | 在飞书上回答 agent 的提问（§4.5.1，使用它的 `rpiv:ask-user:*` 事件和答案格式） | agent 不会把提问转到飞书 |
+
+这两个插件改动对应接口时，pi-always-on 可能需要同步更新。
+
 **接飞书（可选，一分钟）**：在运行 hub 的那台常开机器上运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书 App 扫一次码。它会新建一个专用的机器人应用（装了官方 `lark-cli` 时也可以复用它配置的应用），写好凭据和配置，建一个只有你和机器人的私有话题群，重启 daemon，最后发一条消息、等你回一句来验证收发。之后 `ao setup --check` 只检查不改，缺权限时 `ao setup --add-scopes` 再扫一次码补上。细节和手动配置见 [docs/feishu.md](docs/feishu.md)。
 
 > 和旧插件 pi-background-tasks 的工具名不冲突（`ao_*` 与 `bg_*`）。两者都绑定 shift+down，如果同时装，在 `~/.pi/always-on/` 下建一个空文件 `no-shortcut` 关掉本插件的快捷键，改用 `/ao` 打开面板。
@@ -163,7 +172,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 
 ### 4.5.1 agent 的提问也能在飞书上回答
 
-agent 用 `ask_user_question`（插件 @juicesharp/rpiv-ask-user-question）提问时，pi-always-on 会把问题转给 hub：你在场时只在终端里弹出；你离开后（或一直没回答而进入离开状态时）飞书上会出现一张“agent 在等你回答”的卡片：
+需要安装插件 @juicesharp/rpiv-ask-user-question（见 §1 依赖）。agent 用它的 `ask_user_question` 提问时，pi-always-on 会把问题转给 hub：你在场时只在终端里弹出；你离开后（或一直没回答而进入离开状态时）飞书上会出现一张“agent 在等你回答”的卡片：
 - 只有一道单选题：每个选项一个按钮，点一下就提交；
 - 多道题、多选题：卡片里是表单（下拉选择、可选的文字回答），一次提交；
 - 先答者胜：终端里先回答，卡片自动变成“已在终端处理”；飞书上回答后，终端里的对话框会自动关闭，agent 继续；
