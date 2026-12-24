@@ -173,6 +173,7 @@ export class ResearchHubPack implements HubPack {
     h.set('research.matrix.create', (p, caller: CallerInfo) => {
       if ((p as { mode?: string }).mode === 'external') return this.#createExternal(p, caller, ctx);
       const q = p as { name: string; exec?: string; category?: JobCategory; spec: RunSpec; cells: CellDef[]; concurrency?: number; brief?: string };
+      if (q.spec !== undefined && q.spec.cwd === undefined && ctx.defaultCwd !== undefined) q.spec = { ...q.spec, cwd: ctx.defaultCwd(q.exec ?? ctx.defaultExec, caller.cwd) };
       if (q.spec === undefined || typeof q.spec.cwd !== 'string') throw new Error('matrix needs spec with an absolute cwd');
       const m = this.matrices.create({
         name: q.name,
@@ -425,6 +426,7 @@ export class ResearchHubPack implements HubPack {
 
   async #createExternal(p: unknown, caller: CallerInfo, ctx: PackContext): Promise<unknown> {
     const q = p as { name: string; exec?: string; spec: Partial<RunSpec> & { cwd: string }; concurrency?: number; brief?: string; queued?: boolean };
+    if (q.spec !== undefined && q.spec.cwd === undefined && ctx.defaultCwd !== undefined) q.spec = { ...q.spec, cwd: ctx.defaultCwd(q.exec ?? ctx.defaultExec, caller.cwd) };
     if (q.spec === undefined || typeof q.spec.cwd !== 'string') throw new Error('matrix needs spec with an absolute cwd');
     const m = this.matrices.createExternal({
       name: q.name,

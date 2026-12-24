@@ -707,7 +707,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     parameters: Type.Object({
       name: Type.String({ description: 'Short human-readable job name' }),
       command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'argv array, or a shell string (run with bash -c)' })),
-      cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host; defaults to the session cwd' })),
+      cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host. Omitted: the session cwd for the local exec; for a remote exec, that machine\'s configured default directory (an error if none is configured). Pass the remote path explicitly when it differs' })),
       exec: Type.Optional(Type.String({ description: 'Exec name (a configured machine); "local" is the machine the hub runs on. Omit to use the hub default. cwd must exist on that machine. If the name is unknown the error lists the configured execs; only the user can add a machine (/ao peers add <name> --ssh <host>), so ask them instead of editing config files.' })),
       launcher: Type.Optional(Type.String({ description: 'local (default), sbatch, or a registered template name' })),
       launcherArgs: Type.Optional(Type.Record(Type.String(), Type.String())),
@@ -743,7 +743,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         ),
       ),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, _signal, _onUpdate, _ctx) {
       const p = params as {
         name: string;
         command?: string | string[];
@@ -762,7 +762,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       const c = need();
       if (p.matrix !== undefined) {
         if (p.command === undefined && p.matrix.cells.some((x) => x.command === undefined)) throw new Error('matrix needs a base command or a command per cell');
-        const spec: Record<string, unknown> = { command: p.command ?? [], cwd: p.cwd ?? ctx.cwd, launcher: p.launcher ?? 'local' };
+        // cwd 省略时由 hub 决定：本机用会话目录，远端用该机器配置的目录（不拿本机目录去远端）
+        const spec: Record<string, unknown> = { command: p.command ?? [], launcher: p.launcher ?? 'local', ...(p.cwd === undefined ? {} : { cwd: p.cwd }) };
         for (const k of ['launcherArgs', 'sbatch', 'env', 'logs'] as const) if (p[k] !== undefined) spec[k] = p[k];
         const m = await c.call<{ id: string; counts: Record<string, number> }>('research.matrix.create', {
           name: p.name,
@@ -784,7 +785,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         return text(`Attached ${r.job.id} on ${r.exec} to Slurm job ${p.attach.slurmJobId}. The terminal state will arrive as an <ao-events> message.${warn}`);
       }
       if (p.command === undefined) throw new Error('command is required unless attach is given');
-      const spec: Record<string, unknown> = { command: p.command, cwd: p.cwd ?? ctx.cwd, launcher: p.launcher ?? 'local' };
+      const spec: Record<string, unknown> = { command: p.command, launcher: p.launcher ?? 'local', ...(p.cwd === undefined ? {} : { cwd: p.cwd }) };
       for (const k of ['launcherArgs', 'sbatch', 'env', 'logs'] as const) if (p[k] !== undefined) spec[k] = p[k];
       const req: Record<string, unknown> = { name: p.name, spec, exec: p.exec };
       if (p.category !== undefined) req['category'] = p.category;
@@ -877,7 +878,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         ),
       ),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, _signal, _onUpdate, _ctx) {
       const p = params as {
         title: string;
         what: string;
@@ -892,7 +893,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       if (p.research === true) req['research'] = true;
       if (p.submit !== undefined) {
         const j = p.submit;
-        const spec: Record<string, unknown> = { command: j.command, cwd: j.cwd ?? ctx.cwd, launcher: j.launcher ?? 'local' };
+        const spec: Record<string, unknown> = { command: j.command, launcher: j.launcher ?? 'local', ...(j.cwd === undefined ? {} : { cwd: j.cwd }) };
         for (const k of ['launcherArgs', 'sbatch', 'env'] as const) if (j[k] !== undefined) spec[k] = j[k];
         req['submit'] = { name: j.name, spec, ...(j.exec === undefined ? {} : { exec: j.exec }), ...(j.category === undefined ? {} : { category: j.category }), ...(j.brief === undefined ? {} : { brief: j.brief }) };
       }
@@ -999,11 +1000,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       tz: Type.Optional(Type.String()),
       id: Type.Optional(Type.String()),
       command: Type.Optional(Type.Union([Type.String(), Type.Array(Type.String())], { description: 'Run this (shell string via bash -c, or argv) when the timer fires instead of waking the agent' })),
-      cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host (required with command)' })),
+      cwd: Type.Optional(Type.String({ description: 'Absolute working directory on the exec host; same default as ao_run cwd' })),
       exec: Type.Optional(Type.String({ description: 'Exec to run the command on; "local" is the hub machine itself; defaults to the hub default' })),
       category: Type.Optional(lit(['prep', 'check', 'analysis'])),
     }),
-    async execute(_id, params, _signal, _onUpdate, ctx) {
+    async execute(_id, params, _signal, _onUpdate, _ctx) {
       const p = params as { action?: string; text?: string; in?: string; cron?: string; tz?: string; id?: string; command?: string | string[]; cwd?: string; exec?: string; category?: string };
       const c = need();
       if (p.action === 'list') {
@@ -1021,7 +1022,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       if (p.text === undefined) throw new Error('text is required');
       const req: Record<string, unknown> = { text: p.text, in: p.in, cron: p.cron, tz: p.tz };
       if (p.command !== undefined) {
-        const command: Record<string, unknown> = { command: p.command, cwd: p.cwd ?? ctx.cwd };
+        const command: Record<string, unknown> = { command: p.command, ...(p.cwd === undefined ? {} : { cwd: p.cwd }) };
         if (p.exec !== undefined) command['exec'] = p.exec;
         if (p.category !== undefined) command['category'] = p.category;
         req['command'] = command;
@@ -1431,11 +1432,13 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
                 return i < 0 ? undefined : rest[i + 1];
               };
               const ssh = flag('--ssh') ?? name;
-              if (name === undefined || name.startsWith('--')) throw new Error('用法：/ao peers add <名字> [--ssh <主机或别名>] [--home <远端目录>] [--default]');
+              if (name === undefined || name.startsWith('--')) throw new Error('用法：/ao peers add <名字> [--ssh <主机或别名>] [--home <远端目录>] [--cwd <远端默认工作目录>] [--default]');
               ctx.ui.notify(`ao: 正在部署并连接 ${name}（ssh ${ssh}），可能需要一分钟…`, 'info');
               const params: Record<string, unknown> = { name, ssh, makeDefault: rest.includes('--default') };
               const h = flag('--home');
               if (h !== undefined) params['home'] = h;
+              const wd = flag('--cwd');
+              if (wd !== undefined) params['cwd'] = wd;
               const r = await c.call<{ ok: boolean; error?: string; default?: boolean }>('peers.add', params, 180_000);
               ctx.ui.notify(r.ok ? `ao: 已添加 ${name}${r.default === true ? '，并设为默认机器' : ''}；已写入 config.json` : `ao: 添加 ${name} 失败：${r.error ?? '未知原因'}`, r.ok ? 'info' : 'error');
               return;

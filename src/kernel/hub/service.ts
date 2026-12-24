@@ -54,6 +54,8 @@ export interface HubConfig {
   /** exec 的连接方式（peers.list 的 kind；省略时本机为 local，其余为 ssh）。relay 的 exec 由 registerExec 登记。 */
   execKinds?: Record<string, ExecKind>;
   defaultExec: string;
+  /** 各 exec 的默认工作目录（hub.peers.<名字>.cwd）；只用于远端 exec，本机 exec 用 pi 会话的目录。 */
+  execCwds?: Record<string, string>;
   /** hub 所在机器上的 exec 名（同进程 exec）。exec 名 "local" 是它的别名。 */
   localExec?: string;
   packs?: HubPack[];
@@ -527,6 +529,31 @@ export class HubService implements WorkspaceHub {
     return this.isLocalExec(name) || this.execKind(name) === 'relay';
   }
 
+  /**
+   * 没给 cwd 时作业在 exec 上的工作目录。本机 exec：pi 会话的目录（会话就在这台机器上）。
+   * 其他 exec：配置的 hub.peers.<名字>.cwd；没配置就报错——会话的目录在 hub 这台机器上，拿去远端会指向错误的位置。
+   */
+  defaultCwd(execIn: string, sessionCwd: string | undefined): string {
+    const exec = this.resolveExec(execIn);
+    if (this.isLocalExec(exec)) {
+      if (sessionCwd !== undefined && sessionCwd !== '') return sessionCwd;
+      throw new RpcError(RpcErrorCode.invalidParams, `cwd is required: this session did not report a working directory; pass an absolute path on ${exec}`);
+    }
+    const configured = this.config.execCwds?.[exec];
+    if (configured !== undefined && configured !== '') return configured;
+    throw new RpcError(
+      RpcErrorCode.invalidParams,
+      `cwd is required for exec "${exec}": the session's folder is on this computer, not on ${exec}. Pass an absolute path on ${exec}, or set hub.peers.${exec}.cwd in ~/.pi/always-on/config.json (or /ao peers add ${exec} --cwd <path>)`,
+    );
+  }
+
+  /** request.spec 没有 cwd 时补上 defaultCwd（不改原对象）。 */
+  #withCwd<T extends Record<string, unknown>>(request: T, exec: string, sessionCwd: string | undefined): T {
+    const spec = request['spec'] as Record<string, unknown> | undefined;
+    if (spec === undefined || typeof spec !== 'object' || spec['cwd'] !== undefined) return request;
+    return { ...request, spec: { ...spec, cwd: this.defaultCwd(exec, sessionCwd) } };
+  }
+
   /** exec 是主动连出的电脑并且此刻离线（派发类工作该排队）。 */
   execOffline(name: string): boolean {
     const exec = this.resolveExec(name);
@@ -718,6 +745,8 @@ export class HubService implements WorkspaceHub {
       cursor: () => this.store.cursor(name),
       onEvents: (events) => void this.ingest(name, events),
       onState: (state, error) => {
+        // close() 之后连接还会报告断开：数据库已关闭，不再记录
+        if (this.#closed) return;
         this.store.setPeerState(name, state, error);
         this.#log(`[peer] ${name} ${state}${error === undefined ? '' : ` (${error})`}`);
         this.feed.changed('peer', name);
@@ -3492,6 +3521,7 @@ export class HubService implements WorkspaceHub {
     return {
       store: this.store,
       defaultExec: this.config.defaultExec,
+      defaultCwd: (exec, sessionCwd) => this.defaultCwd(exec, sessionCwd),
       call: (exec, method, params) => this.callExec(exec, method, params),
       requestApproval: (req) => this.requestApproval(req),
       withdrawApprovals: (match, reason) => this.withdrawApprovals(match, reason),
@@ -4316,7 +4346,7 @@ export class HubService implements WorkspaceHub {
       const params = p as Record<string, unknown> & { exec?: string };
       const exec = params.exec ?? this.config.defaultExec;
       const owner = this.ownerFor(id);
-      let request: Record<string, unknown> = { ...params, owner, user: state.user };
+      let request: Record<string, unknown> = this.#withCwd({ ...params, owner, user: state.user }, exec, state.cwd);
       delete request['exec'];
       for (const pack of this.#packs) if (pack.prepare !== undefined) request = pack.prepare('run.submit', request, this.#ctx());
       const hints: string[] = [];
@@ -4459,9 +4489,9 @@ export class HubService implements WorkspaceHub {
         if (typeof q.submit !== 'object' || q.submit === null) throw new RpcError(RpcErrorCode.invalidParams, 'submit must be a job request like ao_run (name, spec, exec?, category?, brief?)');
         const params = q.submit as Record<string, unknown> & { exec?: string };
         const spec = params['spec'] as { command?: unknown; cwd?: unknown } | undefined;
-        if (typeof params['name'] !== 'string' || spec === undefined || spec.command === undefined || typeof spec.cwd !== 'string') throw new RpcError(RpcErrorCode.invalidParams, 'submit needs name and spec { command, cwd, launcher }');
+        if (typeof params['name'] !== 'string' || spec === undefined || spec.command === undefined || (spec.cwd !== undefined && typeof spec.cwd !== 'string')) throw new RpcError(RpcErrorCode.invalidParams, 'submit needs name and spec { command, cwd?, launcher }');
         const exec = params.exec ?? this.config.defaultExec;
-        let request: Record<string, unknown> = { ...params, owner, user: state.user };
+        let request: Record<string, unknown> = this.#withCwd({ ...params, owner, user: state.user }, exec, state.cwd);
         delete request['exec'];
         for (const pack of this.#packs) if (pack.prepare !== undefined) request = pack.prepare('run.submit', request, this.#ctx());
         action = { type: 'submit', exec, request };
@@ -4815,6 +4845,7 @@ export class HubService implements WorkspaceHub {
       const q = p as { in?: string; at?: number; cron?: string; tz?: string; text: string; command?: TimerCommand };
       if (typeof q.text !== 'string' || q.text.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'timer text is required');
       if (q.command !== undefined) {
+        if (q.command.cwd === undefined) q.command = { ...q.command, cwd: this.defaultCwd(q.command.exec ?? this.config.defaultExec, state.cwd) };
         const c = q.command;
         if ((typeof c.command !== 'string' && !Array.isArray(c.command)) || c.command.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command must be a non-empty string or argv array');
         if (typeof c.cwd !== 'string' || c.cwd.length === 0) throw new RpcError(RpcErrorCode.invalidParams, 'command timers need an absolute cwd');

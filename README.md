@@ -117,10 +117,12 @@ agent 会调用 `ao_run` 提交作业并结束这一轮，不会傻等。作业�
   "roles": ["hub", "exec"],
   "hub": {
     "defaultExec": "moon",                                   // 不指定 exec 时默认去 moon
-    "peers": { "moon": { "ssh": "moon", "home": "~/.pi/always-on" } }
+    "peers": { "moon": { "ssh": "moon", "home": "~/.pi/always-on", "cwd": "/mnt/home/me/Workspace/Projects/watermark" } }
   }
 }
 ```
+
+`cwd` 是这台机器上的默认工作目录：提交作业、矩阵、定时命令没给 `cwd` 时用它。pi 会话的目录在本机，不能拿去远端用，所以远端机器没配 `cwd` 时，没给 `cwd` 的提交会直接报错，提示你给出远端路径；本机作业仍默认用 pi 会话的目录。`/ao peers add moon --ssh moon --cwd <路径>` 可以在添加时一起设置。
 
 `ssh moon` 需要能免密登录。hub 第一次连 moon 时会自动通过 ssh 把运行时部署到 moon 的 `~/.pi/always-on/runtime/`，并在登录节点上拉起 exec（只负责提交和跟踪，不在登录节点跑计算）。
 
@@ -668,7 +670,7 @@ ao exec status
   },
   "hub": {
     "defaultExec": "moon",
-    "peers": { "moon": { "ssh": "moon", "home": "~/.pi/always-on" } },
+    "peers": { "moon": { "ssh": "moon", "home": "~/.pi/always-on", "cwd": "/mnt/home/me/project" } }, // cwd：没给 cwd 的作业在这台机器上的目录
     "quietHours": { "start": "23:30", "end": "08:00" },        // 期间只发失败和审批，其余早上合并成一条
     "reports": { "daily": "30 8 * * *", "weekly": "0 17 * * 5" }, // 早报、周报（cron），null 关闭
     "idleAwayMinutes": 30,                                     // 多久没输入视为离开（0 = 不自动离开）

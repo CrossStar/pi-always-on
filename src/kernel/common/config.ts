@@ -31,6 +31,11 @@ export interface PeerConfig {
   socket?: string;
   /** peer 担任的角色，默认 ['exec']；['agent'] 表示 agent 宿主（模式 A：hub 连 agent，§16.4）。 */
   roles?: string[];
+  /**
+   * 这台机器上的默认工作目录（绝对路径）：作业、矩阵、command 定时器没给 cwd 时用它。
+   * pi 会话的目录在 hub 这台机器上，不能当作远端的目录；远端没配置时，没给 cwd 的提交直接报错。
+   */
+  cwd?: string;
 }
 
 export interface AoConfig {

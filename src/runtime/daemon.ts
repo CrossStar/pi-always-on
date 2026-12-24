@@ -175,9 +175,11 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         execs[config.origin] = inProcessOpener(execHandlers, config.origin);
         execKinds[config.origin] = 'local';
       }
+      const execCwds: Record<string, string> = {};
       for (const [name, peer] of Object.entries(config.hub.peers)) {
         // agent 宿主（模式 A）不是 exec：在 hub 启动后单独连接
         if (peer.roles !== undefined && !peer.roles.includes('exec')) continue;
+        if (typeof peer.cwd === 'string' && peer.cwd !== '') execCwds[name] = peer.cwd;
         if (peer.ssh !== undefined) {
           execs[name] = sshExecOpener(name, { ssh: peer.ssh, ...(peer.home === undefined ? {} : { home: peer.home }), ...(peer.node === undefined ? {} : { node: peer.node }) }, log);
           execKinds[name] = 'ssh';
@@ -259,6 +261,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         dbPath: join(home, 'hub.db'),
         execs,
         execKinds,
+        execCwds,
         defaultExec: config.hub.defaultExec,
         workspaceDirName: config.hub.workspaceDirName,
         ...(exec === undefined ? {} : { localExec: config.origin }),
@@ -404,18 +407,23 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
       hub.signals.on('agent.message', (m: unknown) => relayForMessages.broadcast('agent.message', m));
       // /ao peers add：运行时加入远端 exec，先部署并连通，成功后才写进 config.json
       const peersAdd: Handler = async (p) => {
-        const q = (p ?? {}) as { name?: unknown; ssh?: unknown; home?: unknown; node?: unknown; makeDefault?: unknown };
+        const q = (p ?? {}) as { name?: unknown; ssh?: unknown; home?: unknown; node?: unknown; cwd?: unknown; makeDefault?: unknown };
         const name = String(q.name ?? '');
         const ssh = String(q.ssh ?? '');
         if (!/^[A-Za-z0-9_.-]{1,40}$/.test(name)) throw new RpcError(RpcErrorCode.invalidParams, 'peer name must be 1–40 letters, digits, . _ -');
         if (!/^[A-Za-z0-9_.@:-]+$/.test(ssh) || ssh.startsWith('-')) throw new RpcError(RpcErrorCode.invalidParams, 'ssh must be an ssh host alias or user@host');
         // ssh 机器属于“远程计算”扩展（V4）
         if (!hubForPeers.extensionEnabled(REMOTE_COMPUTE)) throw notEnabledError(REMOTE_COMPUTE);
-        const spec: { ssh: string; home?: string; node?: string } = { ssh };
+        if (q.cwd !== undefined && (typeof q.cwd !== 'string' || !q.cwd.startsWith('/'))) throw new RpcError(RpcErrorCode.invalidParams, 'cwd must be an absolute path on that machine');
+        const spec: { ssh: string; home?: string; node?: string; cwd?: string } = { ssh };
         if (typeof q.home === 'string') spec.home = q.home;
         if (typeof q.node === 'string') spec.node = q.node;
-        const r = await hubForPeers.addExec(name, sshExecOpener(name, spec, log));
+        const r = await hubForPeers.addExec(name, sshExecOpener(name, { ssh: spec.ssh, ...(spec.home === undefined ? {} : { home: spec.home }), ...(spec.node === undefined ? {} : { node: spec.node }) }, log));
         if (!r.ok) return { ok: false, error: r.error, saved: false };
+        if (typeof q.cwd === 'string') {
+          spec.cwd = q.cwd;
+          hubForPeers.config.execCwds = { ...(hubForPeers.config.execCwds ?? {}), [name]: q.cwd };
+        }
         writeConfig((rawCfg) => {
           const raw = rawCfg as { hub?: { peers?: Record<string, unknown>; defaultExec?: string } };
           raw.hub ??= {};

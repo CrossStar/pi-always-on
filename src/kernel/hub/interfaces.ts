@@ -77,6 +77,8 @@ export interface WatchItem {
 export interface PackContext {
   readonly store: HubStore;
   readonly defaultExec: string;
+  /** spec 没给 cwd 时在 exec 上的默认工作目录（规则见 HubService.defaultCwd）；无法确定时抛错。 */
+  defaultCwd?(exec: string, sessionCwd: string | undefined): string;
   /** 调用某个 exec peer。 */
   call<T = unknown>(exec: string, method: string, params?: unknown): Promise<T>;
   requestApproval(req: ApprovalRequest): Approval;
