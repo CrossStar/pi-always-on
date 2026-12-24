@@ -38,7 +38,7 @@ ao status      # 看 daemon 是否在跑
 
 **接飞书（可选，一分钟）**：在运行 hub 的那台常开机器上运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书 App 扫一次码。它会新建一个专用的机器人应用（装了官方 `lark-cli` 时也可以复用它配置的应用），写好凭据和配置，建一个只有你和机器人的私有话题群，重启 daemon，最后发一条消息、等你回一句来验证收发。之后 `ao setup --check` 只检查不改，缺权限时 `ao setup --add-scopes` 再扫一次码补上。细节和手动配置见 [docs/feishu.md](docs/feishu.md)。
 
-> 和旧插件 pi-background-tasks 可以同时装：工具名不冲突（`ao_*` 与 `bg_*`）；旧插件占着 shift+down 时，新插件不抢，用 `/ao` 打开面板。
+> 和旧插件 pi-background-tasks 的工具名不冲突（`ao_*` 与 `bg_*`）。两者都绑定 shift+down，如果同时装，在 `~/.pi/always-on/` 下建一个空文件 `no-shortcut` 关掉本插件的快捷键，改用 `/ao` 打开面板。
 
 ## 2. 五分钟上手
 
@@ -582,7 +582,7 @@ ao-desk 的 Windows 安装包自带引擎（hub + exec + 网关），不需要 W
 ### pi 命令
 
 ```
-/ao                                    面板（shift+down 也可以，旧插件不在时）
+/ao                                    面板（也可以按 shift+down；建 <home>/no-shortcut 可关掉快捷键）
 /ao list [all] · show <id> · logs <id> [源] · stop <id> · forget <id>
 /ao approvals · approve <id> [选项] · deny <id>
 /ao matrix [<id> [pause|resume]]
@@ -639,7 +639,7 @@ ao exec status
 | `bg_schedule` | `ao_timer` 的 `command` 模式 |
 | `bg_forget` | `/ao forget <id>` |
 | `<background-task-notification>` | `<ao-events>`：结束事件作为消息送回对话，失败时叫醒 agent |
-| shift+down 面板 | `/ao`；旧插件卸载后 shift+down 自动交给 ao |
+| shift+down 面板 | `/ao` 或 shift+down（卸载旧插件，或建 `<home>/no-shortcut` 关掉 ao 的快捷键） |
 
 旧插件的 resource_session 任务监视暂不迁移，等 resource_session 改成 ao 的运行目录契约后再接入。
 

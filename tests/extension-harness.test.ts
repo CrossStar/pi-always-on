@@ -14,7 +14,7 @@ import { startDaemon, type Daemon } from '../src/runtime/daemon.ts';
 import { connectLocal, socketAddress, type RpcPeer } from '../src/kernel/rpc/peer.ts';
 import type { AoEvent } from '../src/kernel/domain/event.ts';
 import type { HubClient } from '../src/client/hub-client.ts';
-import piAlwaysOn, { oldPluginInstalled } from '../src/adapter/pi/extension.ts';
+import piAlwaysOn from '../src/adapter/pi/extension.ts';
 import { duration, eventOneLiner, renderEventBatch, statusLine, statusWidget } from '../src/adapter/pi/format.ts';
 import { openPanel } from '../src/adapter/pi/panel.ts';
 
@@ -205,33 +205,22 @@ const aoEvents = (): Sent[] => h.sent.filter((s) => s.message.customType === 'ao
 
 // ---------------------------------------------------------------------------
 
-test('factory registers tools, command, renderers; shift+down depends on old plugin', () => {
+test('factory registers tools, command, renderers; shift+down unless <home>/no-shortcut', () => {
   for (const t of ['ao_run', 'ao_inspect', 'ao_stop', 'ao_brief']) assert.ok(h.tools.has(t), t);
   assert.ok(h.commands.has('ao'));
   assert.ok(h.renderers.has('ao-events'));
   assert.ok(h.renderers.has('ao-digest'));
   for (const e of ['session_start', 'session_shutdown', 'agent_settled', 'input']) assert.ok(h.handlers.has(e), e);
-  // agentDir 没有 settings.json：绑定快捷键
-  assert.equal(oldPluginInstalled(agentDir), false);
   assert.ok(h.shortcuts.has('shift+down'));
-
-  // 旧插件在 settings.json 中：不绑定
+  // Another extension's presence is never detected: a settings.json listing pi-background-tasks changes nothing.
   const withOld = mkdtempSync(join(tmpdir(), 'ao-ext-agent-old-'));
-  writeFileSync(join(withOld, 'settings.json'), JSON.stringify({ packages: ['npm:pi-background-tasks@1.2.3', { source: 'other' }] }));
-  assert.equal(oldPluginInstalled(withOld), true);
-  const without = mkdtempSync(join(tmpdir(), 'ao-ext-agent-new-'));
-  writeFileSync(join(without, 'settings.json'), JSON.stringify({ packages: ['npm:something-else'] }));
-  assert.equal(oldPluginInstalled(without), false);
+  writeFileSync(join(withOld, 'settings.json'), JSON.stringify({ packages: ['npm:pi-background-tasks@1.2.3'] }));
   const prev = process.env['PI_CODING_AGENT_DIR'];
   try {
     process.env['PI_CODING_AGENT_DIR'] = withOld;
     const h2 = makeApi();
     piAlwaysOn(h2.api);
-    assert.equal(h2.shortcuts.has('shift+down'), false);
-    process.env['PI_CODING_AGENT_DIR'] = without;
-    const h3 = makeApi();
-    piAlwaysOn(h3.api);
-    assert.equal(h3.shortcuts.has('shift+down'), true);
+    assert.equal(h2.shortcuts.has('shift+down'), true);
   } finally {
     if (prev === undefined) delete process.env['PI_CODING_AGENT_DIR'];
     else process.env['PI_CODING_AGENT_DIR'] = prev;

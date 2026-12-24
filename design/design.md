@@ -1202,7 +1202,7 @@ ao-desk 的工作区（design/workspace.md）= 一个任务。用户在工作区
 - hub 连接 exec 或 agent 宿主时，先比较 bundle 的 sha256；不一致就通过同一条连接推送到 `<serviceRoot>/runtime/<sha256>/` 并校验。
 - 对端角色进程不存在时，由 bridge 以分离进程（`setsid`）启动，进程不依赖 SSH 连接存活。
 - 远端 Node 路径按 peer 配置；默认通过 `bash -lc` 解析（moon 上是 `~/.local/node/bin/node`）。
-- transport 可插拔：`{ open(peer): Duplex }`。默认用系统 ssh；sydney-kit 等可以注册替代实现。
+- transport 可插拔：`{ open(peer): Duplex }`。默认用系统 ssh；接口通用，不为任何特定扩展设计。
 - 不使用 pi-env：它会在连接断开时杀掉自己启动的所有进程，和“断线后任务继续运行”的要求相反；它的 SSH 策略也和 D13 冲突。
 
 ### 16.3 按需读取

@@ -16,7 +16,7 @@
 | D10（Q4） | 提交审批分层：交互会话内 agent 提交直接执行；timer、headless 等无人值守路径触发的提交走 `ask` 审批 | 两种路径都受活动作业数上限（moon 默认 8）硬约束 |
 | D11（Q9） | moon 登录节点 Node v24.16.0（`~/.local/node/bin/node`），`node:sqlite` 可用；远端 bundle 不自带 Node | `~` 在 BeeGFS 上，按 D3 用 DELETE + EXCLUSIVE；2026-12-05 实测 |
 | D12（Q3） | 提交模式的运行目录默认在 daemon 的 `runsRoot`（默认 `<serviceRoot>/runs/<runId>/`），可单独配置，单次调用可用 `runDir` 覆盖 | `runsRoot` 必须在执行节点可见的共享盘；保留策略与 job 元数据分开；目录权限 700 |
-| D13（Q6） | SSH 长连接默认使用系统 `ssh`（遵循 `~/.ssh/config`、agent、ControlMaster；Windows 用自带 OpenSSH）；transport 可插拔，sydney-kit 等可注册替代实现 | 本插件不保存凭据 |
+| D13（Q6） | SSH 长连接默认使用系统 `ssh`（遵循 `~/.ssh/config`、agent、ControlMaster；Windows 用自带 OpenSSH）；transport 可插拔（接口通用，不为任何特定扩展设计） | 本插件不保存凭据 |
 | D14（Q7） | 日志库覆盖 Python 与 Bash，单文件零依赖，随 runtime bundle 分发并安装到 service root；Python 项目可用 `uv add <本地路径>` 引入，不发 PyPI | 提交模式注入 `PI_AO_LOG_LIB` 等变量 |
 | D15（Q8） | 不做 attestation，也不预留专用钩子 | 旧 `bg_run_pi_attested` 不带入 |
 | D16（Q5） | 集群提交模型不依赖 resource_session：插件定义运行目录契约 `ao.run.v1` 与 `ao-exec` 包装器，并通过通用 launcher 把命令送进执行环境；内置 `local`、`sbatch` 两个 launcher，其他由用户注册命令模板 | 两层分开：分配（slot）只做存活检查，不包 ao-exec，不收 holder 日志；任务（run）用 ao-exec 包装。resource_session 只需提供一次性的 `rs-run <jobId> [--cwd D] -- argv`（改动另行授权）。插件不再读取 `last_task.json` |
@@ -35,7 +35,7 @@
 | D29 | 夜间允许自主改代码，但只能由 away 状态的终端 pi 在独立 git worktree / 分支上进行；基于该分支的运行只算探索实验；合并由你早上审阅决定 | 后台 agent 仍然没有写代码的工具 |
 | D30 | 所有 LLM 参与点都支持更换模型：后台 agent 按角色（triage / ledger / report / chat / explore / compaction）配置 `provider/model` 加 thinking 等级，带回退链与自主窗口覆盖；终端 pi 仍由 pi 自己管理模型，可选在 away 时切换 | 更换在下一次运行生效；切换前校验可用性与能力；每个判断都记录所用模型 |
 | D31 | 设计分为通用内核与领域包；现在只实现科研包。内核预留 6 个扩展接口：EventSource、Channel、Client、DutySchema、ToolPack，以及按风险等级的权限（read / notify / reversible / spend / irreversible / external） | 事件类型带包名前缀；在场状态属于用户；外部服务凭据只存引用（系统钥匙串）；表结构预留 `user` 字段；kernel 不得依赖任何 pack |
-| D32 | pi 中的展示分层：状态栏始终显示；编辑器上方小部件有事才显示（最多 3 行）；会话中的事件批次默认折叠；`/ao` 面板快捷键沿用 shift+down（检测到被占用时不绑定并提示，可在设置中改）；内部调试信息默认隐藏，在面板中按 `?` 显示 | 详见 design.md §18.3；凭据与环境变量值永不显示 |
+| D32 | pi 中的展示分层：状态栏始终显示；编辑器上方小部件有事才显示（最多 3 行）；会话中的事件批次默认折叠；`/ao` 面板快捷键沿用 shift+down（不检测其他扩展；冲突时用户建 `<home>/no-shortcut` 关掉）；内部调试信息默认隐藏，在面板中按 `?` 显示 | 详见 design.md §18.3；凭据与环境变量值永不显示 |
 | D33 | 飞书侧：与机器人单聊，每个委托一个话题；卡片原地更新；收紧权限可在飞书做，放宽只能在 pi 做；睡前提醒只能一键复用已在 pi 确认过的自主配置；飞书对话可以问答，也可以由 agent 生成运维审批卡（你点同意才执行）；重要事项在安静时段内用应用内加急提醒（每类每小时最多一次） | 详见 design.md §14；研究决定在飞书只通知不批准；只有白名单中的 open_id 能操作。2026-12-06 按官方文档核实（§14.7）：长连接回调、卡片更新、图表、加急均支持；单聊话题未确认，备选为私有话题群；需要专用企业自建应用 |
 | D34 | 多会话并行：用户会同时开多个 pi（同一或不同文件夹），各做一个任务。hub 登记每个会话的名字、目录、主机、在线/在场状态；状态栏、小部件、面板、`ao_inspect` 默认只看本会话，可切到全部会话；通知卡片带任务标签（会话名 · 目录）；新增 `/ao sessions`；8 个作业上限由所有会话共享 | 归属离线时的跨会话处理、fork 规则暂不处理 |
 | D35 | 管理单位是**任务（工作线）**：任务 → 交代单 → 作业。会话绑定任务（`/ao task new/use`），事件发给当前绑定该任务的会话；同一任务同一时刻只有一个主驾驶会话，后来者接管时先前的会话变为只读观察；同一文件夹并行多个任务时 git worktree 可选（`--worktree`），共用工作树时提醒；未绑定任务的会话可以提交作业（归属会话），提交正式实验时提示先建任务；后台 agent 对话与飞书话题按任务划分 | 细化 D34：默认视图从“本会话”改为“本任务”，可切换到本项目、全部 |

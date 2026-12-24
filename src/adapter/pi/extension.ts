@@ -2,7 +2,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir, hostname, userInfo } from 'node:os';
+import { hostname, userInfo } from 'node:os';
 import { basename, dirname, join, relative } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
@@ -101,24 +101,11 @@ function text(value: string): { content: { type: 'text'; text: string }[]; detai
   return { content: [{ type: 'text', text: value }], details: undefined };
 }
 
-/**
- * 旧插件 pi-background-tasks 是否也在加载（并存期间它占用 shift+down）。
- * pi 的配置目录可由 PI_CODING_AGENT_DIR 覆盖（docs/environment-variables.md），默认 ~/.pi/agent。
- */
 /** @juicesharp/rpiv-ask-user-question 的公开事件名（rpiv:* 命名空间，名称不会改变）。 */
 const ASK_USER_PROMPT_EVENT = 'rpiv:ask-user:prompt';
 const ASK_USER_BLOCKED_EVENT = 'rpiv:ask-user:blocked';
 const ASK_USER_ANSWER_EVENT = 'rpiv:ask-user:answer';
 const ASK_USER_ANSWER_RESULT_EVENT = 'rpiv:ask-user:answer-result';
-
-export function oldPluginInstalled(agentDir: string = process.env['PI_CODING_AGENT_DIR'] ?? join(homedir(), '.pi', 'agent')): boolean {
-  try {
-    const settings = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8')) as { packages?: unknown[] };
-    return (settings.packages ?? []).some((p) => JSON.stringify(p).includes('pi-background-tasks'));
-  } catch {
-    return false;
-  }
-}
 
 export default function piAlwaysOn(pi: ExtensionAPI): void {
   const home = defaultHome();
@@ -1476,8 +1463,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     },
   });
 
-  // 快捷键：旧插件并存期间它占用 shift+down，此时不绑定（D32）
-  if (!oldPluginInstalled() && !existsSync(join(home, 'no-shortcut'))) {
+  // 快捷键 shift+down 打开面板；<home>/no-shortcut 存在时不绑定（例如与其他扩展的快捷键冲突时，由用户自己关掉）。
+  // 不检测其他扩展是否安装（解耦：不按名称识别其他插件）。
+  if (!existsSync(join(home, 'no-shortcut'))) {
     pi.registerShortcut('shift+down', {
       description: 'Open the pi-always-on panel',
       handler: async (ctx) => {
