@@ -16,11 +16,11 @@ pi install git:github.com/CrossStar/pi-always-on    # 然后在 pi 里 /reload
 
 ### 1. 一个常开的 hub，你随时来去
 
-![架构：你从 pi、飞书、客户端连到常开的 hub，hub 连接各处的 exec 和可选的后台 agent](docs/images/architecture.svg)
+![架构：你从 pi 或飞书连到常开的 hub，hub 连接各处的 exec 和可选的后台 agent](docs/images/architecture.svg)
 
 - **hub** 跑在一台常开的机器上，保存所有作业、任务、审批和事件。它不需要模型，只做确定的事；状态都在 SQLite 里，重启不丢。
-- **exec** 负责真正跑作业：本机、moon 的登录节点（提交 Slurm），或者经中继主动连出的你自己的电脑。
-- **你**从任何地方连进来：笔记本或 moon 上的 pi、飞书、ao-desk 客户端看到的是同一套状态。
+- **exec** 负责真正跑作业：本机、moon 的登录节点（提交 Slurm），或其他能免密 ssh 的机器（hub 首次连接时自动部署）。
+- **你**从任何地方连进来：笔记本或 moon 上的 pi、飞书看到的是同一套状态。
 - **后台 agent**（可选）在你不在时接手判断类的工作，它的每个动作都要经过 hub 的审查。
 
 同一份代码，每台机器在配置里声明自己担任哪些角色。
@@ -78,7 +78,7 @@ pi install git:github.com/CrossStar/pi-always-on    # 然后在 pi 里 /reload
 | [docs/feishu.md](docs/feishu.md) | 飞书接入、话题模式、项目群与成员、卡片与云文档 |
 | [docs/feishu-member-guide.md](docs/feishu-member-guide.md) | 给项目群成员看的说明 |
 | [docs/approvals.md](docs/approvals.md) | 审批的完整规则 |
-| [docs/engine.md](docs/engine.md) | 给 ao-desk 客户端用的引擎能力：文档批处理、手机中继、工作区与工作区 agent、插件、数据集、Windows 本机模式 |
+| [docs/engine.md](docs/engine.md) | 经本机网关调用的引擎能力：文档批处理、工作区与工作区 agent、插件、数据集等 |
 | [docs/status.md](docs/status.md) | 各里程碑的实现与验证状态 |
 | [design/](design/) | 设计方案（`design.md`）与决策记录（`decisions.md`） |
 

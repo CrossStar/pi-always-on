@@ -25,17 +25,13 @@
   <text x="790" y="34" text-anchor="middle" class="s">作业在哪里跑</text>
 
   <!-- you -->
-  <rect x="20" y="52" width="180" height="70" rx="10" class="you"/>
-  <text x="110" y="82" text-anchor="middle" class="h">pi 终端</text>
-  <text x="110" y="104" text-anchor="middle" class="s">笔记本 / 台式机 / moon</text>
+  <rect x="20" y="82" width="180" height="70" rx="10" class="you"/>
+  <text x="110" y="112" text-anchor="middle" class="h">pi 终端</text>
+  <text x="110" y="134" text-anchor="middle" class="s">笔记本 / 台式机 / moon</text>
 
-  <rect x="20" y="142" width="180" height="70" rx="10" class="you"/>
-  <text x="110" y="172" text-anchor="middle" class="h">飞书</text>
-  <text x="110" y="194" text-anchor="middle" class="s">通知、审批按钮、对话</text>
-
-  <rect x="20" y="232" width="180" height="70" rx="10" class="you"/>
-  <text x="110" y="262" text-anchor="middle" class="h">ao-desk 客户端</text>
-  <text x="110" y="284" text-anchor="middle" class="s">桌面 / 手机（可选）</text>
+  <rect x="20" y="202" width="180" height="70" rx="10" class="you"/>
+  <text x="110" y="232" text-anchor="middle" class="h">飞书</text>
+  <text x="110" y="254" text-anchor="middle" class="s">通知、审批按钮、对话</text>
 
   <!-- hub -->
   <rect x="300" y="52" width="300" height="250" rx="14" class="hub"/>
@@ -59,8 +55,8 @@
   <text x="790" y="194" text-anchor="middle" class="s">登录节点，提交 Slurm</text>
 
   <rect x="700" y="232" width="180" height="70" rx="10" class="exec"/>
-  <text x="790" y="262" text-anchor="middle" class="h">你的电脑</text>
-  <text x="790" y="284" text-anchor="middle" class="s">经中继主动连出（可选）</text>
+  <text x="790" y="262" text-anchor="middle" class="h">其他 SSH 机器</text>
+  <text x="790" y="284" text-anchor="middle" class="s">免密 ssh，自动部署</text>
 
   <!-- agent -->
   <rect x="300" y="350" width="300" height="72" rx="12" class="agent"/>
@@ -68,10 +64,9 @@
   <text x="450" y="403" text-anchor="middle" class="s">你不在时读日志、判断原因、写记录</text>
 
   <!-- links you<->hub -->
-  <path d="M202,87 L298,120" class="ln"/>
-  <path d="M202,177 L298,177" class="ln"/>
-  <path d="M202,267 L298,234" class="ln"/>
-  <text x="250" y="166" text-anchor="middle" class="lab">连接</text>
+  <path d="M202,117 L298,140" class="ln"/>
+  <path d="M202,237 L298,214" class="ln"/>
+  <text x="250" y="182" text-anchor="middle" class="lab">连接</text>
   <!-- hub<->exec -->
   <path d="M602,120 L698,87" class="ln"/>
   <path d="M602,177 L698,177" class="ln"/>
