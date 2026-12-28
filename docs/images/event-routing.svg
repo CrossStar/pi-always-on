@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" width="900" height="430" font-family="'Source Han Sans SC','Noto Sans CJK SC','PingFang SC','Microsoft YaHei',sans-serif">
+  <style>
+    .t { font-size: 14px; fill: #1f2937; }
+    .h { font-size: 16px; font-weight: 700; fill: #111827; }
+    .s { font-size: 12.5px; fill: #4b5563; }
+    .src { fill: #f3f4f6; stroke: #9ca3af; stroke-width: 1.2; }
+    .log { fill: #ecfdf5; stroke: #059669; stroke-width: 2; }
+    .q { fill: #fefce8; stroke: #ca8a04; stroke-width: 2; }
+    .here { fill: #eef2ff; stroke: #6366f1; stroke-width: 1.5; }
+    .away { fill: #fff7ed; stroke: #ea580c; stroke-width: 1.5; }
+    .ln { stroke: #6b7280; stroke-width: 1.6; fill: none; marker-end: url(#a); }
+    .yes { font-size: 13px; font-weight: 700; fill: #4f46e5; }
+    .no { font-size: 13px; font-weight: 700; fill: #c2410c; }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#6b7280"/>
+    </marker>
+  </defs>
+  <rect width="900" height="430" rx="14" fill="#ffffff"/>
+
+  <!-- sources -->
+  <text x="90" y="34" text-anchor="middle" class="s">事件来源</text>
+  <rect x="20" y="48"  width="140" height="36" rx="8" class="src"/><text x="90" y="71"  text-anchor="middle" class="t">作业结束</text>
+  <rect x="20" y="94"  width="140" height="36" rx="8" class="src"/><text x="90" y="117" text-anchor="middle" class="t">监控告警</text>
+  <rect x="20" y="140" width="140" height="36" rx="8" class="src"/><text x="90" y="163" text-anchor="middle" class="t">定时器到期</text>
+  <rect x="20" y="186" width="140" height="36" rx="8" class="src"/><text x="90" y="209" text-anchor="middle" class="t">审批被回答</text>
+  <rect x="20" y="232" width="140" height="36" rx="8" class="src"/><text x="90" y="255" text-anchor="middle" class="t">飞书里的留言</text>
+
+  <path d="M162,66 C190,66 190,150 210,156" class="ln"/>
+  <path d="M162,112 C185,112 190,152 210,158" class="ln"/>
+  <path d="M162,158 L210,158" class="ln"/>
+  <path d="M162,204 C185,204 190,164 210,160" class="ln"/>
+  <path d="M162,250 C190,250 190,166 210,162" class="ln"/>
+
+  <!-- log -->
+  <rect x="212" y="112" width="170" height="92" rx="12" class="log"/>
+  <text x="297" y="142" text-anchor="middle" class="h">① 先写进事件日志</text>
+  <text x="297" y="164" text-anchor="middle" class="s">每条带递增序号</text>
+  <text x="297" y="184" text-anchor="middle" class="s">消费者按游标认领，不丢不重</text>
+
+  <path d="M384,158 L428,158" class="ln"/>
+
+  <!-- decision -->
+  <polygon points="520,98 610,158 520,218 430,158" class="q"/>
+  <text x="520" y="152" text-anchor="middle" class="h">② 你在场吗？</text>
+  <text x="520" y="174" text-anchor="middle" class="s">底栏 ● 在线 / ○ 离开</text>
+
+  <!-- present -->
+  <path d="M520,96 L520,60 L636,60" class="ln"/>
+  <text x="530" y="82" class="yes">在场</text>
+  <rect x="640" y="30" width="240" height="62" rx="10" class="here"/>
+  <text x="760" y="56" text-anchor="middle" class="h">直接进 pi 对话</text>
+  <text x="760" y="78" text-anchor="middle" class="s">合并成一条 &lt;ao-events&gt;，agent 接着处理</text>
+
+  <!-- away -->
+  <path d="M520,220 L520,262" class="ln"/>
+  <text x="530" y="246" class="no">离开</text>
+  <path d="M520,262 L636,140" class="ln"/>
+  <path d="M520,262 L636,230" class="ln"/>
+  <path d="M520,262 L636,320" class="ln"/>
+
+  <rect x="640" y="112" width="240" height="58" rx="10" class="away"/>
+  <text x="760" y="136" text-anchor="middle" class="h">需要你：推到飞书</text>
+  <text x="760" y="157" text-anchor="middle" class="s">失败、审批；按通知层级再多推一些</text>
+
+  <rect x="640" y="200" width="240" height="58" rx="10" class="away"/>
+  <text x="760" y="224" text-anchor="middle" class="h">有交代单：后台 agent 处理</text>
+  <text x="760" y="245" text-anchor="middle" class="s">在你给的规则和授权内行事</text>
+
+  <rect x="640" y="290" width="240" height="58" rx="10" class="away"/>
+  <text x="760" y="314" text-anchor="middle" class="h">其余：攒成摘要</text>
+  <text x="760" y="335" text-anchor="middle" class="s">你回来时一次送到，08:30 早报里也有</text>
+
+  <text x="450" y="392" text-anchor="middle" class="s">pi 会话关掉、daemon 重启、网络断开都不会丢事件：投递只有“写日志 → 认领 → 确认”这一条路径</text>
+  <text x="450" y="412" text-anchor="middle" class="s">安静时段里只有失败和审批立即推送，其余早上合并成一条</text>
+</svg>

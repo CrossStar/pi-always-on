@@ -26,7 +26,7 @@
 | pi 主动请你批（`ao_request_approval`） | pi 认为重要：新的研究方向、明显很贵的新实验、改评测方式、推翻已经定好的计划。可以带一个作业，批准后 hub 提交 | `submit` 或 `decision` |
 | 作业失败后的处理（`research.retry`） | **只有交代单明确写了 `retryInfra: "ask"`**（或 `allowAutoResume: false`）时；默认在次数上限内自动重跑或从 checkpoint 续跑 | `retry` / `resume` / `retry-or-resume` / `retryCells` |
 | 自主模式 | 窗口开始前 10 分钟，问要不要按上次的配置重新开启（30 分钟有效） | `autonomy.rearm` |
-| 后台 agent 的工作区动作（`ws_act`） | 按动作的风险和工作区规则判断（见 README 的工作区一节）；标为“主人决定”的发研究类 | 各种 |
+| 后台 agent 的工作区动作（`ws_act`） | 按动作的风险和工作区规则判断（见 [engine.md 的工作区 agent 一节](engine.md#4-工作区-agent说完就走用自己的国内模型-key)）；标为“主人决定”的发研究类 | 各种 |
 | 后台 agent 运行有风险的命令 | 删除、推送、安装、对外连接（按 `hub.agent.toolPolicy` 的设置） | `shell` |
 | 后台 agent 提议新的工作规则（7 天有效） | 每次提议 | `rule.accept` |
 | 交付前检查关卡没通过 | 问“仍然交付「X」？” | `artifact.deliver` |

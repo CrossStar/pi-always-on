@@ -53,7 +53,7 @@ export function customProvider(spec: CustomProviderConfig): Provider {
       // 推理模型（D46）：配置里没写时按模型名认出常见的推理模型，默认打开 thinking
       reasoning: o.reasoning ?? isReasoningModelId(o.id),
       input: vision ? ['text', 'image'] : ['text'],
-      // 单价未知：花费按 0 记（每日预算只对报告了花费的 provider 生效，见 README）
+      // 单价未知：花费按 0 记（每日预算只对报告了花费的 provider 生效，见 docs/engine.md）
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: o.contextWindow ?? 128_000,
       maxTokens: o.maxTokens ?? 16_384,

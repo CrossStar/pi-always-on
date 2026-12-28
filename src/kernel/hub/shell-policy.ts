@@ -2,7 +2,7 @@
 // 用户不在时，命中“破坏性 / 不可逆 / 对外”清单的命令先走审批（或授权 shell.risky），其余直接运行。
 // 这是一个分级器，不是沙箱：它按词法看命令（拆分 ; && || | & 与换行，展开 bash -c / sh -c 与 $( ) ` ` 里的命令，
 // 跳过 env / nohup / time / nice / xargs 等前缀），看不懂的写法（eval、解释器里的代码、变量拼出的命令）只能按字面判断。
-// 真正的边界是：命令在工作区所在的机器上以 daemon 用户的权限运行、cwd 为工作区文件夹；README 写明了这些限制。
+// 真正的边界是：命令在工作区所在的机器上以 daemon 用户的权限运行、cwd 为工作区文件夹；docs/engine.md 写明了这些限制。
 // Windows 上没有 Git Bash 时命令由 PowerShell 运行（kernel/exec/shell.ts）：shell = 'powershell' 时按 PowerShell 的词法拆分
 // （反引号转义、\ 是路径分隔符、{ } 脚本块里的命令也要看），命令名不分大小写并展开常用别名（rm → Remove-Item、iex、iwr …）；
 // PowerShell 与 Windows 自带命令（Remove-Item -Recurse、Stop-Process、Invoke-Expression、Set-ExecutionPolicy、reg、format、
