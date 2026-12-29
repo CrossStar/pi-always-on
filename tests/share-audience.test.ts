@@ -37,6 +37,9 @@ test('shareablePath: inside the working directory only, no secrets, no symlink e
   assert.throws(() => shareablePath(proj, '.env'), /secret/);
   assert.throws(() => shareablePath(proj, 'server.pem'), /secret/);
   assert.throws(() => shareablePath(proj, 'nope.md'), /no such file/);
+  // 报错里是实际查找的绝对路径和工作目录（相对路径按 cwd 解析）
+  assert.throws(() => shareablePath(proj, 'sub/nope.pdf'), { message: `no such file: ${join(proj, 'sub', 'nope.pdf')} (cwd: ${proj})` });
+  assert.throws(() => shareablePath(proj, join(proj, 'abs.pdf')), { message: `no such file: ${join(proj, 'abs.pdf')} (cwd: ${proj})` });
   assert.throws(() => shareablePath(proj, 'design'), /not a regular file/);
 });
 

@@ -14,11 +14,13 @@ export const SECRET_PATH_RE = /(^|[\\/])(\.env[^\\/]*|\.ssh|\.git|\.aws|\.gnupg|
 /** root 里能分享的文件：返回解析符号链接后的真实路径；越界、密钥类、不是普通文件、超过 20 MB 时抛错。 */
 export function shareablePath(cwd: string, path: string): string {
   const root = realpathSync(cwd);
+  // 报错带上实际查找的绝对路径和工作目录：相对路径按错的根目录解析时一眼能看出来
+  const wanted = isAbsolute(path) ? path : resolve(cwd, path);
   let file: string;
   try {
-    file = realpathSync(isAbsolute(path) ? path : resolve(cwd, path));
+    file = realpathSync(wanted);
   } catch {
-    throw new Error(`no such file: ${path}`);
+    throw new Error(`no such file: ${wanted} (cwd: ${cwd})`);
   }
   const rel = relative(root, file);
   if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) throw new Error(`only files inside the working directory (${root}) can be shared`);
