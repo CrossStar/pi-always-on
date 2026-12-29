@@ -25,6 +25,7 @@ const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
 /** 已在离开期间摘要里提过的待审批（按进程记；见 hello 处理）。 */
 const digestedApprovals = new Set<string>();
+/** 交给 pi 的一批事件多久没出现在会话里就当作丢了（只在 pi 空闲、没有排队消息时才算：忙时它在队列里等，不是丢了）。 */
 const RECEIPT_TIMEOUT_MS = 120_000;
 /** 进度上报的最小间隔。 */
 const PROGRESS_INTERVAL_MS = 3_000;
@@ -149,6 +150,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   let isHelper = false;
   let myFile: string | undefined;
   const awaitingReceipt = new Map<string, { ids: string[]; sentAt: number }>();
+  /**
+   * pi 正忙时领下来、但不交给 pi 的事件（定时器、作业事件等；按事件 ID）：等空闲时一次交给 pi。
+   * hub 认领超时后会把它们再给一次，按 ID 去重，所以忙得再久也只投递一次。
+   */
+  const held = new Map<string, AoEvent>();
 
   const user = (): string => {
     try {
@@ -290,17 +296,26 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         if (receiptSeen(ctx, batchId)) {
           await c.call('events.ack', { ids: b.ids });
           awaitingReceipt.delete(batchId);
-        } else if (Date.now() - b.sentAt > RECEIPT_TIMEOUT_MS) {
-          awaitingReceipt.delete(batchId); // hub 会在认领超时后重新投递
+        } else if (ctx.isIdle() && !ctx.hasPendingMessages() && Date.now() - b.sentAt > RECEIPT_TIMEOUT_MS) {
+          // 空闲、没有排队消息却仍不在会话里：真丢了，hub 会在认领超时后重新投递。
+          // 忙时不算超时：followUp 排在队列里，这一轮做完才写进会话（否则每 2 分钟会多排一份副本）
+          awaitingReceipt.delete(batchId);
         }
       }
       if (awaitingReceipt.size > 0) return;
-      // pi 正忙：没装 pi-subagents 时照旧等它空闲；装了的话先把事件领下来，你从飞书发来的消息交给子 agent 马上并行处理
+      // pi 正忙：没装 pi-subagents 时照旧等它空闲；装了的话先把事件领下来，你从飞书发来的消息交给子 agent 马上并行处理，
+      // 其余的（定时器、作业事件……）留在 held，等空闲再交给 pi
       const busy = !ctx.isIdle() || ctx.hasPendingMessages();
       if (busy && !subagentsReady) return;
       const claimed = await c.call<{ batchId: string; events: AoEvent[] }>('events.claim', { limit: 20 });
       const batchId = claimed.batchId;
-      let events = claimed.events;
+      const fresh = claimed.events.filter((e) => !held.has(e.id));
+      for (const e of claimed.events) if (held.has(e.id)) held.set(e.id, e);
+      let events = fresh;
+      if (!busy && held.size > 0) {
+        events = [...held.values(), ...fresh].sort((a, b) => a.seq - b.seq);
+        held.clear();
+      }
       if (events.length === 0) return;
       // 飞书上的“模型”：查看或切换这个会话的模型（不交给模型）
       const models = events.filter((e) => e.type === 'kernel.session.model');
@@ -335,8 +350,9 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         const started: AoEvent[] = [];
         for (const e of mine) if (await spawnParallel(c, batchId, e)) started.push(e);
         if (started.length > 0) await c.call('events.ack', { ids: started.map((e) => e.id) });
-        events = events.filter((e) => !started.includes(e));
-        if (events.length === 0) return;
+        // 其余的不交给正忙的 pi（排队的消息要等这一轮做完才进会话），先留着
+        for (const e of events) if (!started.includes(e)) held.set(e.id, e);
+        return;
       }
       const wake = events.some((e) => wantsWake(e));
       // 你从飞书发来的话（不是群成员的留言）：这一轮结束后把 agent 的回复发回飞书
@@ -404,6 +420,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     if (pumpTimer !== undefined) clearInterval(pumpTimer);
     if (statusTimer !== undefined) clearInterval(statusTimer);
     awaitingReceipt.clear();
+    held.clear();
     task = undefined;
     const c = new HubClient(home);
     client = c;

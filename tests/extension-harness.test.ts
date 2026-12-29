@@ -855,6 +855,74 @@ test('reload from Feishu: a kernel.session.reload event is acked, not shown to t
   await h3.emit('session_shutdown', {}, fc3.ctx);
 });
 
+test('busy pi with pi-subagents: a timer reminder that arrives during a long turn is delivered exactly once (held while busy, not re-queued every 2 minutes)', async () => {
+  // 回归：以前忙时也会把定时器提醒交给 pi 排队；排队的消息不在会话里，2 分钟后扩展当作没送到，hub 也收回重发，于是每 2 分钟多排一份
+  const h5 = makeApi();
+  const listeners = new Map<string, ((d: unknown) => void)[]>();
+  const bus = {
+    on(ch: string, fn: (d: unknown) => void): () => void {
+      listeners.set(ch, [...(listeners.get(ch) ?? []), fn]);
+      return () => listeners.set(ch, (listeners.get(ch) ?? []).filter((x) => x !== fn));
+    },
+    emit(ch: string, d: unknown): void {
+      if (ch === 'subagents:rpc:ping') {
+        for (const fn of listeners.get(`subagents:rpc:ping:reply:${(d as { requestId: string }).requestId}`) ?? []) fn({ success: true });
+        return;
+      }
+      for (const fn of listeners.get(ch) ?? []) fn(d);
+    },
+  };
+  (h5.api as unknown as { events: typeof bus }).events = bus;
+  piAlwaysOn(h5.api);
+  const S5 = 'harness-long-turn';
+  const fc5 = makeCtx(cwd, S5);
+  fc5.idle = false;
+  const sent = (): Sent[] => h5.sent.filter((x) => x.message.customType === 'ao-events');
+  const pending = async (): Promise<number> => ((await observer.call('sessions.list', {})) as { id: string; pending: number }[]).find((x) => x.id === S5)?.pending ?? -1;
+  const attempts = (): number => (daemon.hub!.store.db.prepare("SELECT max(d.attempts) AS a FROM deliveries d JOIN events e ON e.id = d.event_id WHERE e.type = 'kernel.timer.due' AND e.owner = ?").get(S5) as { a: number | null }).a ?? 0;
+  // 时间快进（hub 与扩展同一进程，都读 Date.now）
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  try {
+    await h5.emit('session_start', {}, fc5.ctx);
+    await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S5)?.online === true || undefined, 10_000, 'session online');
+    daemon.hub!.emit({ type: 'kernel.timer.due', severity: 'info', dedupeKey: `timer:t_long:${Date.now()}`, subject: { timer: 't_long' }, payload: { text: '检查训练进度', kind: 'once' }, owner: S5, user: 'me' });
+    await waitFor(() => (attempts() >= 1 ? true : undefined), 10_000, 'claimed while busy');
+    // 忙 5 分钟以上：hub 每 2 分钟收回再给一次，扩展都只留着、不交给忙着的 pi
+    for (let i = 0; i < 3; i++) {
+      skew += 130_000;
+      const before = attempts();
+      await h5.emit('agent_settled', {}, fc5.ctx);
+      await waitFor(() => (attempts() > before ? true : undefined), 10_000, `reclaimed ${i + 1}`);
+    }
+    assert.equal(sent().length, 0, 'nothing queued behind the busy pi');
+    // 空闲：交一次
+    fc5.idle = true;
+    await h5.emit('agent_settled', {}, fc5.ctx);
+    const one = await waitFor(() => sent()[0], 10_000, 'delivered when idle');
+    assert.match(String(one.message.content), /kernel\.timer\.due/);
+    assert.equal((one.message.details as { events: AoEvent[] }).events.length, 1, 'one copy of the reminder');
+    // 交给 pi 后它马上又忙起来（排队中，还不在会话记录里）：再过几个 2 分钟也不重发
+    fc5.idle = false;
+    for (let i = 0; i < 3; i++) {
+      skew += 130_000;
+      await h5.emit('agent_settled', {}, fc5.ctx);
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    assert.equal(sent().length, 1, 'a queued batch is not resent while pi is busy');
+    // 进了会话：确认，hub 上没有待投递的
+    fc5.entries.push({ type: 'custom_message', customType: 'ao-events', details: { batchId: (one.message.details as { batchId: string }).batchId } });
+    fc5.idle = true;
+    await h5.emit('agent_settled', {}, fc5.ctx);
+    await waitFor(async () => ((await pending()) === 0 ? true : undefined), 10_000, 'acked');
+    assert.equal(sent().length, 1);
+  } finally {
+    Date.now = realNow;
+    await h5.emit('session_shutdown', {}, fc5.ctx);
+  }
+});
+
 test('session_shutdown closes the client', async () => {
   await h.emit('session_shutdown', {}, fc.ctx);
   await waitFor(async () => {
