@@ -469,3 +469,26 @@ test('guest ask (shared-group Q&A member): own conversation per task, tools lock
   assert.doesNotMatch(guestContext, /训练怎么样了|张三/, "the owner's chat does not see the guest conversation");
   await host.close();
 });
+
+test('ao_read falls back to the task registration (folder + exec) when no duty run recorded them', async () => {
+  const { faux, hub, host } = setup();
+  await host.start();
+  const reads: { exec: string; project: string; path: string }[] = [];
+  hub.fileRead = async (p) => (reads.push({ exec: p.exec, project: p.project, path: p.path }), { text: 'h ∈ {0,1}', size: 9, truncated: false });
+  hub.wsInfo = async (task) => ({ task, title: '论文', project: '/work/paper', exec: 'local-pc', present: false, grants: [], duties: [], requestWindowMinutes: 30, outputDirs: [] });
+  let readResult = '';
+  faux.setResponses([
+    // 主人的问答对话：模型按提问头部给出任务 ID
+    fauxAssistantMessage(fauxToolCall('ao_read', { path: 'idea.md', owner: 't_paper' }), toolUse),
+    (context) => {
+      readResult = JSON.stringify(context.messages.at(-1));
+      return fauxAssistantMessage('h 只取 0 和 1。');
+    },
+  ]);
+  // 只问过问题、从没值过班的任务（对话里没有项目根记录；以前报“没有已知的项目根”）
+  assert.equal(await host.ask('t_paper', 'h 取值？'), 'h 只取 0 和 1。');
+  assert.deepEqual(reads, [{ exec: 'local-pc', project: '/work/paper', path: 'idea.md' }]);
+  assert.match(readResult, /h ∈ \{0,1\}/);
+  assert.doesNotMatch(readResult, /没有已知的项目根/);
+  await host.close();
+});

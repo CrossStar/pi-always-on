@@ -20,6 +20,8 @@ export interface HelloParams {
   name?: string | undefined;
   /** 助手会话（pi 派出去的子 agent）：主会话的 ID，hub 把它挂在主会话的任务下。 */
   parentSession?: string | undefined;
+  /** 接替会话（/fork、/clone、搬到别的目录）：被接替的会话 ID，hub 把它的任务绑定交给本会话。 */
+  continues?: string | undefined;
   host?: string;
 }
 

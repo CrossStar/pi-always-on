@@ -1,9 +1,9 @@
 // pi 扩展：ao_* 工具、/ao 命令、事件投递、状态栏与小部件（design.md §11.3、§18）。
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync } from 'node:fs';
 import { hostname, userInfo } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Text } from '@earendil-works/pi-tui';
 import { Type, type TSchema } from 'typebox';
@@ -42,6 +42,23 @@ function sessionFiles(): Map<string, string> {
   const key = Symbol.for('pi-always-on:session-files');
   g[key] ??= new Map();
   return g[key]!;
+}
+
+/** 会话文件头部（第一行）的会话 ID；读不到时为 undefined。只读前 64 KiB。 */
+export function sessionIdOfFile(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(file, 'r');
+    const buf = Buffer.alloc(64 * 1024);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    const line = buf.subarray(0, n).toString('utf8').split('\n', 1)[0] ?? '';
+    const header = JSON.parse(line) as { type?: unknown; id?: unknown };
+    return header.type === 'session' && typeof header.id === 'string' ? header.id : undefined;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
 }
 
 /** 会话里最近一条 agent 回答的第一句（交接卡的“最近在做”）。 */
@@ -381,7 +398,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // ---------------------------------------------------------------------------
   // 生命周期
 
-  pi.on('session_start', async (_event, ctx) => {
+  pi.on('session_start', async (event, ctx) => {
     current = ctx;
     client?.close();
     if (pumpTimer !== undefined) clearInterval(pumpTimer);
@@ -437,7 +454,11 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     const parentSession = parentFile === undefined ? undefined : sessionFiles().get(parentFile);
     if (myFile !== undefined) sessionFiles().set(myFile, mine);
     isHelper = parentSession !== undefined && parentSession !== mine;
-    void c.connect({ sessionId: mine, user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname(), ...(isHelper ? { parentSession } : {}) });
+    // 接替会话：这个会话由上一个会话就地换来（/fork、/clone，或其他扩展把会话复制到别的目录后切过去），
+    // 会话文件头部的 parentSession 就是刚离开的会话文件。hub 据此把原会话的任务绑定交给它。
+    const previousFile = (event as { previousSessionFile?: string }).previousSessionFile;
+    const continues = !isHelper && parentFile !== undefined && previousFile !== undefined && resolve(previousFile) === resolve(parentFile) ? sessionIdOfFile(parentFile) : undefined;
+    void c.connect({ sessionId: mine, user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname(), ...(isHelper ? { parentSession } : {}), ...(continues === undefined || continues === mine ? {} : { continues }) });
     pumpTimer = setInterval(() => void pump(), 5_000);
     pumpTimer.unref();
     statusTimer = setInterval(() => void refreshStatus(), 10_000);

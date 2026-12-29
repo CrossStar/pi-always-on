@@ -4066,9 +4066,23 @@ export class HubService implements WorkspaceHub {
       }
       // 恢复上次的任务绑定（resume 同一会话）
       let task: Record<string, unknown> | undefined;
-      const boundId = info?.task;
+      let boundId = info?.task;
+      // 接替会话（pi 的 /fork、/clone，或把会话搬到别的目录：会话文件头部的 parentSession 指向原会话）：
+      // 自己还没有绑定时，接过同一用户原会话的任务。原会话是主驾驶就接管（它已被替换，通常已离线），否则按恢复绑定处理。
+      const continuesId = typeof (p as { continues?: unknown }).continues === 'string' ? String((p as { continues: string }).continues) : undefined;
+      if (boundId === undefined && continuesId !== undefined && continuesId !== sessionId) {
+        const prevInfo = this.store.session(continuesId);
+        const inherited = prevInfo?.user === u && prevInfo.task !== undefined ? this.store.task(prevInfo.task) : undefined;
+        if (inherited !== undefined && inherited.status === 'active') {
+          // 原会话仍在线（例如另一个 pi 里 fork 出来）时不抢主驾驶
+          const takeOver = inherited.driver === continuesId && !this.#sessions.has(continuesId);
+          task = this.#bind(sessionId, inherited, takeOver);
+          boundId = inherited.id;
+          if (takeOver) this.store.bindSession(continuesId, undefined);
+        }
+      }
       const bound = boundId === undefined ? undefined : this.store.task(boundId);
-      if (bound !== undefined && bound.status === 'active') task = this.#bind(sessionId, bound, false);
+      if (task === undefined && bound !== undefined && bound.status === 'active') task = this.#bind(sessionId, bound, false);
       const candidates = cwd === undefined ? [] : this.store.tasks('active').filter((t) => t.project === cwd && t.id !== bound?.id).map((t) => this.#taskView(t));
       return { digest, pending: this.store.pendingCount(`session:${sessionId}`), task, candidates, warnings };
     });

@@ -392,6 +392,22 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     return explicit ?? convOwner.get(Number(api.conversationId)) ?? wsConv.get(Number(api.conversationId));
   }
 
+  /**
+   * 文件工具的项目根与执行端：先用对话里记下的（值班唤醒时随事件更新），缺的向 hub 查任务登记
+   * （项目根是任务的文件夹，执行端是任务的 exec，没有时为 hub 的本机 exec）。
+   * 只问过问题、从没值过班的任务在对话里没有记录，以前因此读不了文件。
+   */
+  async function placeFor(owner: string | undefined, rec: { project?: string; exec?: string } | undefined, explicitExec: string | undefined): Promise<{ project: string; exec: string } | undefined> {
+    let project = rec?.project;
+    let exec = explicitExec ?? rec?.exec;
+    if ((project === undefined || exec === undefined) && owner !== undefined && isTaskOwner(owner)) {
+      const info = await hub.wsInfo(owner).catch(() => undefined);
+      project ??= info?.project;
+      exec ??= info?.exec;
+    }
+    return project === undefined || exec === undefined ? undefined : { project, exec };
+  }
+
   // -------------------------------------------------------------------------------------------
   // 工具（design.md §12.3）：没有 bash / write / edit。
 
@@ -444,10 +460,10 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
       const owner = ownerFor(api, args.owner);
       const locked = guestConv.get(Number(api.conversationId));
       const rec = owner === undefined ? undefined : locked !== undefined ? guestInfo.get(locked) : owners.get(owner);
-      const project = rec?.project;
       // 来宾对话不能指定别的 exec
-      const exec = locked !== undefined ? rec?.exec : (args.exec ?? rec?.exec);
-      if (project === undefined || exec === undefined) return text('本任务没有已知的项目根或执行端（exec），无法读文件。', true);
+      const place = await placeFor(owner, rec, locked !== undefined ? undefined : args.exec);
+      if (place === undefined) return text('本任务没有已知的项目根或执行端（exec），无法读文件。', true);
+      const { project, exec } = place;
       const path = projectRelativePath(args.path, project);
       const maxBytes = Math.min(args.maxBytes ?? FILE_BYTES_DEFAULT, FILE_BYTES_MAX);
       const r = await hub.fileRead({ exec, project, path, maxBytes });
@@ -466,10 +482,11 @@ export function createAgentHost(config: AgentHostConfig, hub: AgentHubApi, deps:
     async execute(args, api, context) {
       const owner = ownerFor(api, undefined);
       const rec = owner === undefined ? undefined : owners.get(owner);
-      if (rec?.project === undefined || rec.exec === undefined) return text('本任务没有已知的项目根或执行端，无法写实验记录。', true);
+      const place = await placeFor(owner, rec, undefined);
+      if (place === undefined) return text('本任务没有已知的项目根或执行端，无法写实验记录。', true);
       const model = await agentModel(api, context);
-      const file = args.file === undefined ? undefined : projectRelativePath(args.file, rec.project);
-      const r = await hub.ledgerAppend({ exec: rec.exec, project: rec.project, text: args.text, model, ...(file === undefined ? {} : { file }) });
+      const file = args.file === undefined ? undefined : projectRelativePath(args.file, place.project);
+      const r = await hub.ledgerAppend({ exec: place.exec, project: place.project, text: args.text, model, ...(file === undefined ? {} : { file }) });
       return text(`已追加到 ${r.path}（model ${model}）`);
     },
   });
