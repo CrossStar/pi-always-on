@@ -30,6 +30,7 @@ interface ToolLike {
 }
 interface CommandLike {
   handler(args: string, ctx: ExtensionContext): Promise<void>;
+  getArgumentCompletions?: (prefix: string) => Promise<{ value: string; label: string; description?: string }[] | null>;
 }
 type RendererLike = (message: { content: unknown; details?: unknown }, options: { expanded: boolean }, theme: unknown) => { render(width: number): readonly string[] };
 interface Sent {
@@ -321,6 +322,17 @@ test('ao_run submits; nothing is claimed while busy; one followUp batch when idl
   await waitFor(async () => ((await myPending()) === 0 ? true : undefined), 10_000, 'all acked');
   await new Promise((r3) => setTimeout(r3, 200));
   assert.equal(aoEvents().length, 2);
+});
+
+test('/ao argument completion: subcommands offline-safe; job ids come from the connected hub', async () => {
+  const complete = h.commands.get('ao')?.getArgumentCompletions;
+  assert.ok(complete);
+  assert.deepEqual((await complete('tas'))?.map((i) => i.value), ['task ']);
+  const jobs = (await complete('logs ')) ?? [];
+  const mine = jobs.find((i) => i.label === jobId);
+  assert.ok(mine, `job ${jobId} offered`);
+  assert.equal(mine.value, `logs ${jobId} `);
+  assert.match(mine.description ?? '', /harness-bad · failed/);
 });
 
 test('ao_inspect: list, summary with verdict/exit code, logs', async () => {

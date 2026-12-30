@@ -218,6 +218,8 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 ### pi 命令
 
+输入 `/ao ` 后会自动弹出补全（也可按 Tab）：子命令、下一级子命令、`--` 开关，以及作业、审批、任务、矩阵、机器的 ID（从 hub 实时取，可按作业名过滤）。
+
 ```
 /ao                                    面板（也可以按 shift+down；建 <home>/no-shortcut 可关掉快捷键）
 /ao list [all] · show <id> · logs <id> [源] · stop <id> · forget <id>

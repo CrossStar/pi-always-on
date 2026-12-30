@@ -19,6 +19,7 @@ import { packageRoot } from '../../runtime/paths.ts';
 import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 import { piSetupCommand } from './setup-command.ts';
+import { aoCompletions, type DynamicKind, type Lookup } from './completions.ts';
 import { localDaemon } from '../../runtime/setup/cli-setup.ts';
 
 const MESSAGE_TYPE = 'ao-events';
@@ -1171,8 +1172,37 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     }
   }
 
+  // /ao 参数补全的动态值：每打一个字都会问一次，所以短超时、按种类缓存 5 秒；连不上 hub 时只补静态部分
+  const completionCache = new Map<DynamicKind, { at: number; items: readonly (readonly [string, string])[] }>();
+  const lookup: Lookup = async (kind) => {
+    const hit = completionCache.get(kind);
+    if (hit !== undefined && Date.now() - hit.at < 5_000) return hit.items;
+    const c = client;
+    if (c === undefined || c.state !== 'connected') return [];
+    let items: (readonly [string, string])[] = [];
+    if (kind === 'job') {
+      const groups = await c.call<{ exec: string; jobs: JobSummary[] }[]>('jobs.list', { limit: 30, scope: 'task' }, 1_500);
+      items = groups.flatMap((g) => g.jobs.map((j) => [j.id, `${j.name} · ${j.state} · ${g.exec}`] as const));
+    } else if (kind === 'approval') {
+      const list = await c.call<{ id: string; title: string }[]>('approvals.list', { status: 'pending' }, 1_500);
+      items = list.map((a) => [a.id, a.title] as const);
+    } else if (kind === 'task') {
+      const list = await c.call<{ id: string; title: string }[]>('tasks.list', { scope: 'all' }, 1_500);
+      items = list.map((t) => [t.id, t.title] as const);
+    } else if (kind === 'matrix') {
+      const list = await c.call<{ id: string; name: string; status: string }[]>('research.matrix.list', {}, 1_500);
+      items = list.map((m) => [m.id, `${m.name} · ${m.status}`] as const);
+    } else {
+      const list = await c.call<{ name: string; connected: boolean }[]>('peers.list', {}, 1_500);
+      items = list.map((p) => [p.name, p.connected ? '已连接' : '未连接'] as const);
+    }
+    completionCache.set(kind, { at: Date.now(), items });
+    return items;
+  };
+
   pi.registerCommand('ao', {
     description: 'pi-always-on: panel, jobs, approvals, presence',
+    getArgumentCompletions: (prefix: string) => aoCompletions(prefix, lookup),
     handler: async (args, ctx) => {
       current = ctx;
       const [sub = '', ...rest] = args.trim().split(/\s+/).filter((x) => x.length > 0);
