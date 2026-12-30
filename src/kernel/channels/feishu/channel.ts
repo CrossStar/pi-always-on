@@ -861,7 +861,7 @@ export class FeishuChannel implements Channel {
   async handleCardAction(evt: CardActionEvent): Promise<CardActionResponse> {
     const started = Date.now();
     const v = evt.value;
-    const kind = typeof v['cmd'] === 'string' ? 'command' : v['approval'] !== undefined ? 'approval' : v['question'] !== undefined ? 'question' : v['review'] !== undefined ? 'review' : 'other';
+    const kind = typeof v['ao'] === 'string' ? 'ao' : typeof v['cmd'] === 'string' ? 'command' : v['approval'] !== undefined ? 'approval' : v['question'] !== undefined ? 'question' : v['review'] !== undefined ? 'review' : 'other';
     try {
       return await this.#cardAction(evt);
     } finally {
@@ -871,6 +871,16 @@ export class FeishuChannel implements Channel {
 
   async #cardAction(evt: CardActionEvent): Promise<CardActionResponse> {
     const owner = this.#allowed.has(evt.operatorOpenId);
+    // 控制台按钮（ao 命令）：只有主人能点；等于主人在这张卡所在的地方发“ao <命令>”（任务卡限在这个任务）
+    if (typeof evt.value['ao'] === 'string') {
+      if (!owner) return { toast: { type: 'error', content: '只有任务主人可以用' } };
+      const args = evt.value['ao'].trim();
+      const meta = evt.messageId === undefined ? undefined : this.#meta(evt.messageId);
+      const context: MessageContext = {};
+      if (meta?.taskKey !== undefined) context.task = meta.taskKey;
+      void this.#messageCb?.(evt.operatorOpenId, `ao ${args}`, context).catch((error: unknown) => this.#log(`[feishu] ao button failed: ${errText(error)}`));
+      return { toast: { type: 'info', content: /--yes$/.test(args) ? '已确认，正在执行' : `ao ${args.replace(/\s+\S{12,}$/, '')}`.slice(0, 40) } };
+    }
     // 指令按钮（交接卡）：只有主人能点；按机器人菜单的方式执行，限在这张卡所属的任务
     if (typeof evt.value['cmd'] === 'string') {
       const text = MENU_TEXT[evt.value['cmd']];
@@ -1479,7 +1489,7 @@ export class FeishuChannel implements Channel {
   }
 
   /**
-   * 机器人自定义菜单（event_key）：status / report / mute2h / unmute / help，等同于在单聊里发对应的文字指令。
+   * 机器人自定义菜单（event_key）：console / status / report / mute2h / unmute / help，等同于在单聊里发对应的文字指令（console = ao，控制台卡片）。
    * 只有你（白名单）能静音；群成员的“status / report”只针对他所在的绑定群的任务，结果发在那个群里。
    */
   async handleMenu(evt: MenuEvent): Promise<void> {
@@ -1504,7 +1514,7 @@ export class FeishuChannel implements Channel {
       return;
     }
     if (key !== 'status' && key !== 'report') {
-      await dm('只有主人可以用', 'mute / unmute 只有任务主人能用。');
+      await dm('只有主人可以用', '控制台和静音只有任务主人能用。');
       return;
     }
     const tasks = this.memberTasks(evt.operatorOpenId);
@@ -1668,7 +1678,7 @@ function resolvedStage(card: Card): number {
 }
 
 /** 机器人菜单的 event_key → 等价的文字指令（docs/feishu.md）。 */
-export const MENU_TEXT: Record<string, string> = { status: 'status', report: 'report', mute2h: 'mute 2h', unmute: 'unmute', help: 'help' };
+export const MENU_TEXT: Record<string, string> = { console: 'ao', status: 'status', report: 'report', mute2h: 'mute 2h', unmute: 'unmute', help: 'help' };
 
 /** 子 agent 状态板的卡片：运行中的在前，每个一行（状态、描述、类型、用时、工具调用次数、token；失败的附原因）。 */
 export function subagentCard(task: string, items: readonly SubagentItem[], now: number): Card {

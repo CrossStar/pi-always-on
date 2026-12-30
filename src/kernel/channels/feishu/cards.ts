@@ -1,7 +1,7 @@
 // 飞书卡片 JSON 2.0（design.md §14.4、§14.7）。纯函数，不做 IO。
 // 统一 schema 2.0 + update_multi（共享卡片，才能原地更新）；每张卡最多 200 个组件、请求体不超过 30KB。
 
-import type { Card, CardChart, CardKind } from '../../hub/interfaces.ts';
+import type { Card, CardChart, CardKind, ControlRow } from '../../hub/interfaces.ts';
 import { downsample, roundSig } from '../../common/series.ts';
 
 export const MAX_ELEMENTS = 200;
@@ -292,11 +292,11 @@ function reviewElements(r: NonNullable<Card['review']>, token: string | undefine
   return out;
 }
 
-function button(label: string, value: Record<string, unknown>, primary: boolean): Record<string, unknown> {
+function button(label: string, value: Record<string, unknown>, primary: boolean, danger = false): Record<string, unknown> {
   return {
     tag: 'button',
     text: { tag: 'plain_text', content: label },
-    type: primary ? 'primary' : 'default',
+    type: danger ? 'danger' : primary ? 'primary' : 'default',
     width: 'default',
     behaviors: [{ type: 'callback', value }],
   };
@@ -416,6 +416,8 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
   if (card.approval?.status === 'pending' && card.approval.expiresAt !== undefined) elements.push(md(`过期时间 ${formatTime(card.approval.expiresAt)}（过期视为拒绝）`));
   if (card.hint !== undefined) elements.push(md(`在 pi 中处理：\n\`\`\`\n${card.hint}\n\`\`\``));
   if (card.review !== undefined) elements.push(...reviewElements(card.review, opts.migrated === true ? undefined : opts.token));
+  // 控制台的行（ao 命令）：左边文字，右边按钮；按钮点了以主人身份执行“ao <ao>”
+  if (card.controls !== undefined) elements.push(...controlElements(card.controls, opts.migrated === true));
   // 指令按钮（交接卡等）：点了以主人身份执行文字指令
   if (opts.migrated !== true && card.commands !== undefined && card.commands.length > 0) {
     elements.push({
@@ -439,6 +441,33 @@ export function buildCard(card: Card, opts: BuildOptions = {}): FeishuCardJson {
     });
   }
   return finish(card, elements);
+}
+
+/** 控制台行 → 元素：有文字时一行两栏（文字占满、按钮靠右），只有按钮时一排按钮；过期（migrated）的卡不放按钮。 */
+function controlElements(rows: readonly ControlRow[], migrated: boolean): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const r of rows) {
+    const buttons = migrated ? [] : (r.buttons ?? []).slice(0, 4).map((b) => button(b.label, { ao: b.ao }, b.primary === true, b.danger === true));
+    if (r.text === undefined || r.text.length === 0) {
+      if (buttons.length > 0) out.push({ tag: 'column_set', flex_mode: 'flow', horizontal_spacing: 'small', columns: buttons.map((b) => ({ tag: 'column', width: 'auto', elements: [b] })) });
+      continue;
+    }
+    const text = md(escapeMd(r.text));
+    if (buttons.length === 0) {
+      out.push(text);
+      continue;
+    }
+    out.push({
+      tag: 'column_set',
+      flex_mode: 'none',
+      horizontal_spacing: 'small',
+      columns: [
+        { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [text] },
+        ...buttons.map((b) => ({ tag: 'column', width: 'auto', vertical_align: 'center', elements: [b] })),
+      ],
+    });
+  }
+  return out;
 }
 
 function finish(card: Card, elements: Record<string, unknown>[]): FeishuCardJson {

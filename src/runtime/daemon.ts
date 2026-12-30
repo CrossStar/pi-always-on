@@ -549,6 +549,8 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
         writeFileAtomic(file, `${JSON.stringify(raw, null, 2)}\n`, { mode: 0o600 });
         return hubForPeers.settings();
       };
+      // 飞书上的 ao notify / ao idle 用同一个实现（立即生效并写回 config.json）
+      hubConfig.applySettings = (patch) => void settingsSet(patch, undefined as never);
       const hubHandlers = new Map([...common('hub'), ...hub.handlers(), ...agentRpcHandlers(hub), ...relay.handlers(), ['peers.add', peersAdd] as const, ['settings.set', settingsSet] as const, ['setup.proxy.get', proxyGet] as const, ['agent.model.get', agentModelGet] as const, ['agent.model.set', agentModelSet] as const, ['setup.proxy.set', proxySet] as const, ['setup.proxy.test', proxyTest] as const]);
       for (const [m, h] of modelHandlers(models)) hubHandlers.set(m, h);
       // 没加载的包：schema 里属于它的方法（以及外部包声明的 methods）返回 -32004，api.describe 不列出

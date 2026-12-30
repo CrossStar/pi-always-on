@@ -70,12 +70,14 @@ export const EVENTS = ['im.message.receive_v1', 'application.bot.menu_v6'] as co
 export const CALLBACKS = ['card.action.trigger'] as const;
 /** 机器人菜单（docs/feishu.md §10）：一级菜单最多 5 项。 */
 export const MENU_ITEMS = [
+  { name: '控制台', eventKey: 'console' },
   { name: '状态', eventKey: 'status' },
   { name: '今天的日报', eventKey: 'report' },
   { name: '静音 2 小时', eventKey: 'mute2h' },
-  { name: '取消静音', eventKey: 'unmute' },
   { name: '帮助', eventKey: 'help' },
 ] as const;
+/** 菜单内容的签名：改了菜单项后再运行 ao setup 会重新设置（旧版本设过的菜单也会更新）。 */
+const MENU_SIGNATURE = MENU_ITEMS.map((m) => m.eventKey).join(',');
 
 // ---------------------------------------------------------------------------
 // 注入的依赖
@@ -723,15 +725,15 @@ class SetupRun {
   }
 
   async #menu(admin: FeishuAdmin, appId: string, owner: string): Promise<void> {
-    const st = this.#state()['menu'] as { appId?: string; openId?: string } | undefined;
-    if (st?.appId === appId && st.openId === owner) {
-      this.#check('菜单', 'ok', '机器人菜单已设置（状态、日报、静音、帮助）');
+    const st = this.#state()['menu'] as { appId?: string; openId?: string; items?: string } | undefined;
+    if (st?.appId === appId && st.openId === owner && st.items === MENU_SIGNATURE) {
+      this.#check('菜单', 'ok', `机器人菜单已设置（${MENU_ITEMS.map((m) => m.name).join('、')}）`);
       return;
     }
     try {
       await admin.setOwnerMenu(owner, [...MENU_ITEMS]);
-      this.#saveState({ menu: { appId, openId: owner } });
-      this.#check('菜单', 'ok', '已给你设好机器人菜单：状态、今天的日报、静音 2 小时、取消静音、帮助');
+      this.#saveState({ menu: { appId, openId: owner, items: MENU_SIGNATURE } });
+      this.#check('菜单', 'ok', `已给你设好机器人菜单：${MENU_ITEMS.map((m) => m.name).join('、')}`);
     } catch (error) {
       this.#check('菜单', 'warn', `没能用接口设菜单（${errText(error)}）；不影响其他功能`, `需要菜单时在 ${consoleUrl.bot(appId)} 按 docs/feishu.md §10 手动添加`);
     }

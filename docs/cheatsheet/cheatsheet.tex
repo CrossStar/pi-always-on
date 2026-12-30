@@ -35,12 +35,12 @@
 \row{report}{马上要一份日报}
 \row{mute 2h / mute 30m / unmute}{暂停远程推送（错误、审批照发）}
 \row{btw <问题>}{旁问：只读子 agent 带着主会话上下文回答，不打断、不进主会话}
-\row{reload [all]}{让驱动任务的 pi（或所有在线 pi）重新加载扩展，忙时等这一轮做完}
+\row{reload [all]}{重新加载驱动任务的 pi（all：所有在线 pi）}
 \row{model [名字] [effort 级别]}{查看 / 切换驱动任务的 pi 的模型（名字写一部分）}
 \row{effort high}{只改思考级别：off / minimal / low / medium / high / xhigh / max}
-\row{names}{马上重新拉成员名字（平时每 30 分钟）}
-\row{alias @某人 新名字}{机器人用的名字；unalias @某人 恢复}
+\row{alias @某人 新名字}{机器人用的名字；unalias 恢复；names 马上重拉名字}
 \row{cheatsheet}{发这份 PDF}
+\row{ao}{控制台卡片（= /ao 常用操作）}
 \note{其他话交给驱动这个任务的 pi，回答发回原处（忙时子 agent 并行处理）；引用回复会带上那张卡；图片、文件、语音也能发。}
 
 \grp{飞书 · 项目群管理（主人）}
@@ -79,7 +79,7 @@
 \row{提问卡（选项 / 表单）}{回答 pi 的 ask\_user\_question}
 \row{审阅卡【合并】【退回】}{只有主人能按；退回意见交给成员 agent}
 \row{交接卡【状态】【日报】【静音】}{/ao feishu 发出，只看这个任务（= status / report / mute 2h）}
-\row{单聊菜单}{event\_key：status、report、mute2h、unmute、help}
+\row{单聊菜单}{event\_key：console、status、report、mute2h、help}
 
 \grp{pi 里 · /ao}
 \row{/ao}{打开作业面板（←/→ 切范围，回车看日志，d 详情）}

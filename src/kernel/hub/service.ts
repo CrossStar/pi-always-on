@@ -45,6 +45,7 @@ import { MemberControls, type MemberControlsConfig } from './member-controls.ts'
 import { parseDuration } from './member-grants.ts';
 import { approvalLines, approvalTextProblem, jobCostText, outcomeText } from './approval-text.ts';
 import { notesMarkdown, statusMarkdown } from './task-docs.ts';
+import { aoCommandArgs, OwnerConsole, type ConsoleJob, type ConsoleSend } from './owner-console.ts';
 import { recentDecisions } from './member-context.ts';
 
 export interface HubConfig {
@@ -118,6 +119,8 @@ export interface HubConfig {
   memberControls?: () => MemberControlsConfig | undefined;
   /** 运维审批的自动批准规则（hub.autoApprove）；每次读取。 */
   autoApprove?: () => readonly string[] | undefined;
+  /** 修改并保存通知设置（daemon 接上 settings.set 的实现）；没有时飞书上的 ao notify / ao idle 只能看不能改。 */
+  applySettings?: (patch: { notifyLevel?: NotifyLevel; notifyWhenPresent?: boolean; idleAwayMinutes?: number }) => void;
 }
 
 interface SessionState {
@@ -175,6 +178,8 @@ export class HubService implements WorkspaceHub {
   readonly memberCollab: MemberCollab;
   /** 群成员 agent 的共享上下文、主线同步、分享、额度、路径范围与审计（member-controls.ts）。 */
   readonly memberControls: MemberControls;
+  /** 飞书上的 ao 命令与控制台卡片（owner-console.ts）。 */
+  readonly ownerConsole: OwnerConsole;
   /** 常设授权（W2）。 */
   readonly grants: Grants;
   /** 任务的 agent 对话记录（W2）。 */
@@ -261,6 +266,35 @@ export class HubService implements WorkspaceHub {
       { config: () => this.config.memberControls?.() },
     );
     this.memberControls.autoMergeOf = (task, member) => autoMergeLabel(this.memberCollab.autoMergeMode(task, member));
+    this.ownerConsole = new OwnerConsole({
+      activeTasks: () => this.store.tasks('active'),
+      task: (id) => this.store.task(id),
+      label: (owner) => this.label(owner),
+      presenceOf: (task) => this.presenceOf(task),
+      settings: () => this.settings(),
+      get applySettings() {
+        return config.applySettings;
+      },
+      mutedUntil: () => this.mutedUntil(),
+      jobs: (task) => this.#consoleJobs(task),
+      locateJob: (id) => this.locateJob(id),
+      jobDetail: async (exec, id) => ({ ...(await this.callExec<{ job: ConsoleJob }>(exec, 'exec.job', { id })).job, exec }),
+      readLog: async (exec, id, source) => {
+        const r = await this.callExec<{ source?: string; text?: string }>(exec, 'exec.logs', { id, maxBytes: 16_384, ...(source === undefined ? {} : { source }) });
+        return { source: r.source ?? source ?? 'stdout', text: String(r.text ?? '') };
+      },
+      stopJob: async (exec, id) => {
+        this.#log(`[job] ${id} stopped by the owner from Feishu`);
+        await this.callExec(exec, 'exec.stop', { id, approved: true });
+      },
+      timers: (task) => this.timers.list(task),
+      cancelTimer: (id) => this.timers.setStatus(id, 'done'),
+      pendingApprovals: (task) => this.store.approvals('pending').filter((a) => task === undefined || a.owner === task).map((a) => ({ id: a.id, title: a.title, owner: a.owner, kind: a.kind })),
+      answerApproval: (verb, id, send) => this.#textApproval(undefined, verb, id, (severity, title, body) => send({ severity, title, body })),
+      setPresence: (task, presence) => this.#setPresenceFromChannel(task, presence),
+      closeTask: (id) => this.closeTask(id),
+      sessions: () => [...this.#sessions.entries()].filter(([, s]) => !s.ui && s.helper !== true).map(([sid, s]) => ({ label: this.label(sid), online: true, presence: s.presence, ...(s.task === undefined ? {} : { task: s.task }), observer: s.observer })),
+    });
     this.execQueue = new ExecQueue(this.store.db);
     this.grants = new Grants(this.store.db);
     this.conversation = new Conversation(this.store.db);
@@ -1175,6 +1209,7 @@ export class HubService implements WorkspaceHub {
     if (m.attachment !== undefined) extra.attachment = m.attachment;
     if (m.privateToOwner === true) extra.privateToOwner = true;
     if (m.commands !== undefined && m.commands.length > 0) extra.commands = m.commands;
+    if (m.controls !== undefined && m.controls.length > 0) extra.controls = m.controls;
     if (m.answers !== undefined && m.answers.length > 0) extra.answers = m.answers;
     if (m.charts !== undefined && m.charts.length > 0) extra.charts = m.charts;
     if (m.images !== undefined && m.images.length > 0) extra.images = m.images;
@@ -1412,6 +1447,7 @@ export class HubService implements WorkspaceHub {
     const att = m.extra?.attachment;
     if (att !== undefined && (att.data !== undefined || att.text.length > 0 || att.images !== undefined)) card.attachment = att;
     if (m.extra?.commands !== undefined) card.commands = m.extra.commands;
+    if (m.extra?.controls !== undefined) card.controls = m.extra.controls;
     if (m.extra?.answers !== undefined) card.answers = m.extra.answers;
     if (m.extra?.charts !== undefined) card.charts = m.extra.charts;
     if (m.extra?.images !== undefined) {
@@ -2663,6 +2699,52 @@ export class HubService implements WorkspaceHub {
     return r.approval.status;
   }
 
+  /** 关闭任务：标为已关闭，渠道收尾（解散自动建的群），绑定它的会话全部解除绑定。pi 的 tasks.close 与飞书的 ao task close 共用。 */
+  closeTask(tid: string): void {
+    this.store.setTaskStatus(tid, 'closed');
+    this.feed.changed('task', tid);
+    for (const c of this.#channels) void c.taskClosed?.(tid).catch((error: unknown) => this.#log(`[channel] ${c.name} taskClosed failed: ${error instanceof Error ? error.message : String(error)}`));
+    for (const [sid, st] of this.#sessions) {
+      if (st.task === tid) {
+        st.task = undefined;
+        st.observer = false;
+        this.store.bindSession(sid, undefined);
+      }
+    }
+  }
+
+  /** 飞书上的 ao away / back：任务给出时只改驱动它的 pi 会话，否则改你所有的 pi 会话（不含图形客户端、观察者、助手）；返回改了几个。 */
+  #setPresenceFromChannel(task: string | undefined, presence: Presence): number {
+    const driver = task === undefined ? undefined : this.store.task(task)?.driver;
+    let n = 0;
+    for (const [sid, s] of this.#sessions) {
+      if (s.ui || s.observer || s.helper === true) continue;
+      if (task !== undefined && sid !== driver) continue;
+      s.presence = presence;
+      s.manualAway = presence === 'away';
+      if (presence === 'present') s.lastInputAt = Date.now();
+      s.peer.notify('session.presence', { presence, reason: 'feishu' });
+      this.#notePresence(s.task, presence === 'away' ? '飞书' : undefined);
+      n += 1;
+    }
+    return n;
+  }
+
+  /** 控制台的作业：所有机器上的（task 给出时只要这个任务的）。 */
+  async #consoleJobs(task: string | undefined): Promise<ConsoleJob[]> {
+    if (task !== undefined) return (await this.#taskJobs(task)).map((j) => ({ ...j, owner: task }));
+    const out: ConsoleJob[] = [];
+    for (const exec of this.links.keys()) {
+      try {
+        const jobs = await this.callExec<Omit<ConsoleJob, 'exec'>[]>(exec, 'exec.jobs', { limit: 100 });
+        for (const j of jobs) out.push({ ...j, exec });
+      } catch {
+        // 机器离线：跳过
+      }
+    }
+    return out;
+  }
+
   /** 给任务补建专属群：交给第一个支持的渠道（飞书）。 */
   async #taskChat(raw: string): Promise<{ task: string; title: string; chat: string; created: boolean }> {
     const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? this.store.tasks().find((t) => t.title === raw)?.id;
@@ -2680,6 +2762,26 @@ export class HubService implements WorkspaceHub {
   async #onChannelMessage(user: string, text: string, context?: MessageContext, ch?: Channel): Promise<void> {
     const t = text.trim();
     if (context?.member === true) return this.#onMemberMessage(user, t, context, ch);
+    // ao 命令（和 pi 里的 /ao 一样，只有主人）：控制台卡片、作业、定时器、审批、在场、通知、关闭任务（owner-console.ts）
+    const args = aoCommandArgs(t);
+    if (args !== undefined) {
+      // ao mute / unmute / report / status：和不带 ao 的写法一样
+      if (/^(mute|unmute|report|status)(\s|$)/i.test(args)) return this.#onChannelMessage(user, args, context, ch);
+      const where = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
+      const send: ConsoleSend = (m) =>
+        this.notify({
+          severity: m.severity ?? 'info',
+          title: m.title,
+          ...longText(m.body),
+          dedupeKey: `status:ao:${Date.now()}:${Math.random()}`,
+          owner: where ?? 'system',
+          ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }),
+          ...(m.controls === undefined ? {} : { controls: m.controls }),
+          ...(m.details === undefined ? {} : { details: m.details }),
+        });
+      await this.ownerConsole.run(args, where, send);
+      return;
+    }
     // 你在一个群里说“bind <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“unbind”撤销
     const bindM = /^bind\s+(.+)$/i.exec(t);
     if (bindM !== null && context?.chat !== undefined && ch?.bindChat !== undefined) {
@@ -2800,6 +2902,7 @@ export class HubService implements WorkspaceHub {
           'model [名字] [effort 级别] / effort 级别 / reload [all]：查看或切换驱动任务的 pi 的模型、思考级别，重新加载 pi',
           'btw <问题>：旁问驱动任务的 pi（不打断它手上的事）',
           'chat：在任务话题里发送，给这个任务建一个专属群（之后消息都发到那里，任务关闭时解散）',
+          'ao：控制台卡片（作业日志 / 停止、定时器、审批、在场、通知、关闭任务，点按钮操作）；ao help 看全部 ao 命令（和 pi 里的 /ao 一样）',
           '项目群（主人）：bind / unbind、grant / revoke、members、digest、board、assign / done、review、automerge、scope、quota、net、data、perms、audit',
           '其他文字：启用后台 agent 时由它回答；否则留言给 pi（任务话题里的留言进该任务的收件箱）',
           'cheatsheet：所有命令的速查表（PDF）',
@@ -3160,6 +3263,11 @@ export class HubService implements WorkspaceHub {
     // 管理这个群（绑定、授权……）只属于主人
     if (/^(bind|unbind|grant|revoke|members)(\s|$)/i.test(t)) {
       reply('只有主人可以管理', '绑定、解绑和授权只有任务主人能做。');
+      return;
+    }
+    // ao 命令（控制台、停止作业、关闭任务……）：只属于主人（完全权限的成员也不行），不转给 pi
+    if (aoCommandArgs(t) !== undefined) {
+      reply('只有主人可以用', 'ao 命令只有任务主人能用。可以发 status、logs 查看这个任务。');
       return;
     }
     // 切换 pi 的模型 / 思考级别、重新加载 pi：只属于主人（完全权限的成员也不行），不转给 pi
@@ -4340,17 +4448,7 @@ export class HubService implements WorkspaceHub {
       const { state } = this.#session(peer);
       const raw = (p as { task?: string } | undefined)?.task ?? state.task;
       if (raw === undefined) throw new RpcError(RpcErrorCode.invalidParams, 'no task given and none bound');
-      const tid = resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw;
-      this.store.setTaskStatus(tid, 'closed');
-      this.feed.changed('task', tid);
-      for (const c of this.#channels) void c.taskClosed?.(tid).catch((error: unknown) => this.#log(`[channel] ${c.name} taskClosed failed: ${error instanceof Error ? error.message : String(error)}`));
-      for (const [sid, st] of this.#sessions) {
-        if (st.task === tid) {
-          st.task = undefined;
-          st.observer = false;
-          this.store.bindSession(sid, undefined);
-        }
-      }
+      this.closeTask(resolveId(raw, this.store.tasks().map((t) => t.id)) ?? raw);
       return { ok: true };
     });
 

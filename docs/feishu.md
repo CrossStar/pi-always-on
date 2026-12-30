@@ -28,7 +28,7 @@ ao setup
 4. **私有话题群（默认）**：建一个只有你和机器人的群“pi 任务”（消息形式为话题），写入 `groupChatId` 和 `topics: "group"`；之后每个任务一个话题（第 6 节）。建群失败时退回单聊里的话题（`topics: "thread"`），会直接告诉你原因和怎么补。
 5. **重启 daemon**，等日志里出现 `[feishu] connected`。
 6. **长连接**：一键创建的应用默认就用长连接接收事件和回调；复用的旧应用会尝试用接口切换。
-7. **机器人菜单**：给你设好“状态 / 今天的日报 / 静音 2 小时 / 取消静音 / 帮助”（第 10 节）。
+7. **机器人菜单**：给你设好“控制台 / 状态 / 今天的日报 / 静音 2 小时 / 帮助”（第 10 节）。
 8. **验证**：机器人给你发一条“已接通”（建了话题群时群里也发一条），然后请你**在和机器人的单聊里回复一句 `status`**；收到就说明双向都通了。
 
 最后打印一张结果表，每项 ✓ / ✗ / !，没通过的一项一行修复办法；全部通过时退出码 0，否则 1（Ctrl+C 取消为 130）。
@@ -352,7 +352,7 @@ ao asr install --model medium   # 想更准时（更慢）
 
 ## 8. 飞书上能做什么，不能做什么
 
-**文字指令只认英文**（大小写都行，整条消息就是指令；群里先 @机器人）：help、status、logs、report、mute 2h / mute 30m / unmute、approve / deny、model / effort / reload、btw、chat、bind / unbind、grant / revoke、members、digest、board、daily on / off、summarize、submit、review、assign / done、automerge、scope、quota、audit、net、data、perms、names、alias / unalias、cheatsheet。有效期写 `3d`、`12h`、`30m`。以前的中文写法（“状态”“批准”“授权 @某人 开发”等）不再是指令，按普通消息处理（交给 pi 或 agent）。完整列表见 `@机器人 cheatsheet`。
+**文字指令只认英文**（大小写都行，整条消息就是指令；群里先 @机器人）：help、ao …（第 8.1 节）、status、logs、report、mute 2h / mute 30m / unmute、approve / deny、model / effort / reload、btw、chat、bind / unbind、grant / revoke、members、digest、board、daily on / off、summarize、submit、review、assign / done、automerge、scope、quota、audit、net、data、perms、names、alias / unalias、cheatsheet。有效期写 `3d`、`12h`、`30m`。以前的中文写法（“状态”“批准”“授权 @某人 开发”等）不再是指令，按普通消息处理（交给 pi 或 agent）。完整列表见 `@机器人 cheatsheet`。
 
 - **能做**：
   - 收到通知、早报（默认 08:30）和周报（默认周五 17:00）；
@@ -360,6 +360,7 @@ ao asr install --model medium   # 想更准时（更慢）
   - 发 `status` 查看概况（在任务话题里发则只看该任务），发 `help` 查看指令；
   - 发 `report` 马上要一份日报；`mute 2h` / `mute 30m` / `unmute`（第 10 节）；在群里发 `summarize`、`daily on`（第 9 节）；
   - 发 `approve` / `deny` 用文字处理审批；`model` / `effort` / `reload` 管理驱动任务的 pi；
+  - 发 `ao` 打开控制台卡片，或 `ao list`、`ao stop …`、`ao task close` 等，做 pi 里 `/ao` 的常用操作（第 8.1 节）；
   - 发其他文字：
     - hub 配置启用了后台 agent 时，由 agent 回答（在任务话题里问，就带着该任务的上下文，答案回在同一话题）；
     - 没有启用时作为留言：任务话题里的留言进该任务的收件箱，其他进摘要，下次打开 pi 时能看到。
@@ -369,6 +370,36 @@ ao asr install --model medium   # 想更准时（更慢）
 
   这样设计是为了防止飞书账号或手机被他人使用时，有人越权放宽权限。审批按钮只认你的飞书账号。
 - 卡片按钮必须在 3 秒内得到响应。hub 只记下你的选择就回复（1 秒内），动作在后台执行，执行完成后更新卡片；每次按钮回调在日志里记一行 `[feishu] card action <种类> answered in <毫秒>ms`。
+
+### 8.1 `ao` 命令与控制台卡片
+
+在单聊、任务话题或任务群里发 `ao`（群里先 @机器人），或点菜单里的“控制台”，会收到一张控制台卡片。在任务话题或任务群里发，只看这个任务；在单聊里发，看全部，每个任务一行，点【控制台】进入它的卡片。
+
+- **卡片顶部**：pi 会话在不在场、通知层级、是否静音，以及【设为离开 / 设为在场】【静音 2 小时 / 取消静音】【通知 critical / important / all】三组按钮。
+- **作业区**：运行中的作业排在前面，最近结束的排在后面。每个作业都有【日志】按钮，运行中的还有【停止】按钮。
+- **其他区域**：定时器（带【取消】）、待审批（点【查看】出现【同意】【拒绝】）。
+- **卡片底部**：【刷新】【全部作业】；任务卡片还有【关闭任务】。
+
+按钮等于用文字发对应的 `ao` 命令。也可以直接发文字：
+
+| 命令 | 作用 |
+|---|---|
+| `ao` / `ao console [任务]` | 控制台卡片 |
+| `ao list [all]` · `ao show <作业>` · `ao logs <作业> [stdout\|stderr]` | 作业列表、详情、日志末尾 40 行（去掉颜色码，进度条只留最后一帧） |
+| `ao stop <作业>` | 停止作业。先回一张确认卡，点【确认停止】才执行；你本人确认的，Slurm 作业也不再另走审批 |
+| `ao timers [all]` · `ao timers cancel <定时器>` | 看、取消定时器（早报和周报在配置里改） |
+| `ao approvals` · `ao approve <审批>` · `ao deny <审批>` | 待审批列表，带按钮 |
+| `ao away` · `ao back` | 把 pi 会话设为离开或在场。在任务里发，只改驱动这个任务的会话；在单聊里发，改你所有的 pi 会话。pi 的状态栏会同步变化 |
+| `ao notify [critical\|important\|all] [--present on\|off]` · `ao idle <分钟>` | 通知设置，立即生效并写回 `config.json`（和 pi 里 `/ao notify` 相同） |
+| `ao task list` · `ao task close [任务]` | 关闭任务（见下文） |
+| `ao sessions` · `ao help` | 在线的 pi 会话；全部 `ao` 命令 |
+| `ao mute 2h` · `ao unmute` · `ao report` · `ao status` | 和不带 `ao` 的写法一样 |
+
+ID 只写开头一段就行，任务也可以写标题的一部分。只有 `ao` 后面跟着上表里的子命令才算命令，其他以 ao 开头的话（例如“AO 的设计怎么样”）按普通消息处理。
+
+**关闭任务**：`ao task close` 先回一张确认卡，写明三件事：关闭后不能重新打开；绑定它的 pi 会话会解除绑定，自动建的任务群会解散；还有几个作业在跑、几个定时器没到点（这些都不会被停掉或取消）。点【确认关闭】才会关闭。只是暂时放下的话，在 pi 里用 `/ao task leave`。
+
+**只有你能用**：群成员发 `ao …` 会收到“只有任务主人能用”，即使是“完全”权限也一样，消息不会转给 pi。卡片上的按钮也只认你的账号。新建、绑定任务，确认自主模式，放宽权限，这些仍然只能在 pi 里做。
 
 ## 9. 卡片里的曲线与图片、云文档、summarize 与群日报
 
@@ -425,17 +456,18 @@ ao asr install --model medium   # 想更准时（更慢）
 
 ## 10. 机器人菜单
 
-在与机器人的单聊输入框上放几个快捷按钮。`ao setup` 用“个性化菜单”接口（`bot/v3/bot_menu`，需要 `application:bot.menu:write`）给你一个人设好下表的 5 项，并订阅 `application.bot.menu_v6`。接口失败、或想让其他人也看到菜单时，在后台配：
+在与机器人的单聊输入框上放几个快捷按钮。`ao setup` 用“个性化菜单”接口（`bot/v3/bot_menu`，需要 `application:bot.menu:write`）给你一个人设好下表的 5 项（一级菜单最多 5 项；旧版本设的菜单在再次运行 `ao setup` 时更新），并订阅 `application.bot.menu_v6`。接口失败、或想让其他人也看到菜单时，在后台配：
 
 1. 开放平台 → 应用 → **应用能力 → 机器人** → **机器人自定义菜单**，点编辑，把菜单状态切到**开启**，展示形式选悬浮菜单或可切换菜单；
 2. 添加菜单项，响应动作选 **推送事件**，填 `event_key`：
 
    | 菜单名（随意） | event_key | 等同于发 | 谁能用 |
    |---|---|---|---|
+   | 控制台 | `console` | `ao` | 只有你（第 8.1 节） |
    | 状态 | `status` | `status` | 你；成员只看他所在的绑定群的任务，结果发在那个群里 |
    | 今天的日报 | `report` | `report` | 你（发到单聊）；成员同上（发到群里） |
    | 静音 2 小时 | `mute2h` | `mute 2h` | 只有你 |
-   | 取消静音 | `unmute` | `unmute` | 只有你 |
+   | （可选）取消静音 | `unmute` | `unmute` | 只有你；默认菜单里没有，静音后控制台卡片上有【取消静音】，也可以发 `unmute` |
    | 帮助 | `help` | `help` | 所有人（成员收到一张简短说明） |
 
 3. **事件与回调 → 事件配置**（长连接）里添加 **机器人自定义菜单**（`application.bot.menu_v6`）；

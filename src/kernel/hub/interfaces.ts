@@ -213,6 +213,15 @@ export type PackHandler = (params: unknown, caller: CallerInfo) => unknown;
 /** 卡片类型（决定飞书卡片颜色与是否带按钮，design.md §14.4）。 */
 export type CardKind = 'ops-approval' | 'research-approval' | 'error' | 'warn' | 'info' | 'report' | 'progress' | 'status' | 'question';
 
+/**
+ * 控制台卡片的一行（owner-console.ts）：一段文字，右边几个按钮。按钮点了以主人身份执行“ao <ao>”（只有主人能点）。
+ * 渠道不支持按钮时只显示文字。
+ */
+export interface ControlRow {
+  text?: string;
+  buttons?: { label: string; ao: string; primary?: boolean; danger?: boolean }[];
+}
+
 /** 通知的结构化附加内容：并排显示的字段、可折叠的详情（例如日志末尾）。 */
 export interface NoticeExtra {
   fields?: { label: string; value: string }[];
@@ -225,6 +234,8 @@ export interface NoticeExtra {
   privateToOwner?: boolean;
   /** 指令按钮：点了以任务主人的身份执行这条文字指令（状态、日报、静音…）；只有主人能点。 */
   commands?: { label: string; cmd: string }[];
+  /** 控制台的行（文字 + 按钮，见 ControlRow）。 */
+  controls?: ControlRow[];
   /** 这张卡回答了渠道里的哪些消息（渠道自己的消息 ID）：渠道据此把“处理中”标记换成“已完成”，或把进度卡更新成这张卡。 */
   answers?: string[];
   /** 折线图（例如训练曲线）：渠道能画图时放进卡片，否则忽略。 */
@@ -327,6 +338,8 @@ export interface Card {
   attachment?: Attachment;
   /** 指令按钮（见 NoticeExtra.commands）。 */
   commands?: { label: string; cmd: string }[];
+  /** 控制台的行（见 NoticeExtra.controls）。 */
+  controls?: ControlRow[];
   /** 这张卡回答的渠道消息（见 NoticeExtra.answers）。 */
   answers?: string[];
   /** 折线图（训练曲线等）；不支持的渠道忽略。 */
