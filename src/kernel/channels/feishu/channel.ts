@@ -877,7 +877,12 @@ export class FeishuChannel implements Channel {
       const args = evt.value['ao'].trim();
       const meta = evt.messageId === undefined ? undefined : this.#meta(evt.messageId);
       const context: MessageContext = {};
-      if (meta?.taskKey !== undefined) context.task = meta.taskKey;
+      // 卡片所在群绑定了任务：就是这个任务（群里只有这一个任务）；否则看卡片自己属于哪个任务
+      const bound = evt.chatId === undefined ? undefined : this.store.get(`chattask:${evt.chatId}`);
+      const task = bound ?? meta?.taskKey;
+      if (task !== undefined) context.task = task;
+      // 卡片在有别人的群里（共享项目群）：结果同样按“只贴这个任务的内容”处理
+      if (evt.chatId !== undefined && bound !== undefined && !this.#privateTaskChat(evt.chatId, bound)) context.sharedChat = true;
       void this.#messageCb?.(evt.operatorOpenId, `ao ${args}`, context).catch((error: unknown) => this.#log(`[feishu] ao button failed: ${errText(error)}`));
       return { toast: { type: 'info', content: /--yes$/.test(args) ? '已确认，正在执行' : `ao ${args.replace(/\s+\S{12,}$/, '')}`.slice(0, 40) } };
     }
@@ -1052,6 +1057,7 @@ export class FeishuChannel implements Channel {
       context.member = true;
       context.role = task === undefined ? 'viewer' : this.#role(task, evt.senderOpenId);
     }
+    if (evt.chatType === 'group' && !privateGroup) context.sharedChat = true;
     // 消息 ID：交给 pi / agent 时加表情标记、进度卡发到同一个地方
     context.messageId = evt.messageId;
     this.#incoming.set(evt.messageId, { ...(task === undefined ? {} : { task }), ...(context.replyTo === undefined ? {} : { replyTo: context.replyTo }) });

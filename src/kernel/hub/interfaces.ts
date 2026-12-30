@@ -384,6 +384,9 @@ export interface MessageContext {
   mentions?: { id: string; name: string }[];
   /** 消息里 @所有人。 */
   mentionAll?: boolean;
+  /** 消息（或按钮所在的卡片）在有别人的群里：共享的项目群、没绑定任务的普通群。只有你和机器人的群、单聊里没有这一项。
+   *  飞书上的 ao 命令据此决定回复贴在群里还是私信给你（owner-console.ts）。 */
+  sharedChat?: boolean;
   /** 上一次 @ 机器人之后群里的讨论（开通“获取群组中所有消息”后才有）。 */
   history?: { name: string; text: string; at: number }[];
   /** 话题群里消息所在话题的根消息（讨论按话题取）。 */

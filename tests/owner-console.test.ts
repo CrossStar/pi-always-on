@@ -105,13 +105,20 @@ async function setup() {
     await handlers!.onMessage({ senderOpenId: who, messageId: `in_${++n}`, chatId: 'oc_dm', chatType: 'p2p', messageType: 'text', text, rootId: undefined, threadId: undefined, mentionedIds: [], senderType: 'user' });
     await flush();
   };
-  const click = async (card: { id: string }, ao: string, who = ME): Promise<Rec> => {
-    const r = await handlers!.onCardAction({ operatorOpenId: who, messageId: card.id, chatId: undefined, value: { ao } });
+  /** 在群里发（已 @ 机器人）；返回这条消息的 ID（群里的回复都回到它下面）。 */
+  const sayIn = async (chat: string, text: string, who = ME): Promise<string> => {
+    const id = `in_${++n}`;
+    await handlers!.onMessage({ senderOpenId: who, messageId: id, chatId: chat, chatType: 'group', messageType: 'text', text, rootId: undefined, threadId: undefined, senderType: 'user' });
+    await flush();
+    return id;
+  };
+  const click = async (card: { id: string }, ao: string, who = ME, chatId?: string): Promise<Rec> => {
+    const r = await handlers!.onCardAction({ operatorOpenId: who, messageId: card.id, chatId, value: { ao } });
     await flush();
     return r;
   };
   const last = (re: RegExp) => [...sent].reverse().find((s) => re.test(s.content));
-  return { hub, ch, sent, say, click, last, task, pi, stops, settingsCalls, jobs, handlers: () => handlers!, flush };
+  return { hub, ch, sent, say, sayIn, click, last, task, pi, stops, settingsCalls, jobs, handlers: () => handlers!, flush };
 }
 
 test('aoCommandArgs: only "ao" or "ao <known subcommand>" is a command; other text starting with ao is an ordinary message', () => {
@@ -269,6 +276,63 @@ test('feishu ao is owner-only: a full-rights member gets a refusal (message and 
     assert.match(String((r['toast'] as Rec)['content']), /只有任务主人/);
     assert.equal(s.hub.store.task(s.task.id)?.status, 'active');
     assert.equal(s.stops.length, 0);
+  } finally {
+    await s.hub.close();
+  }
+});
+
+test('feishu ao in a group with other people: only this group\'s task is shown there; other tasks, overviews and settings go to your DM', async () => {
+  const s = await setup();
+  try {
+    const p2 = fakePeer();
+    await s.hub.handlers().get('session.hello')!({ sessionId: 's_pi2', user: 'u', presence: 'present', cwd: '/secret' }, { peer: p2 });
+    const other = (await s.hub.handlers().get('tasks.create')!({ title: '私人任务', project: '/secret' }, { peer: p2 })) as { id: string };
+    s.ch.bindChat(s.task.id, 'oc_team');
+    // 发到群里：直接发到群（绑定了任务的卡片），或回复群里的那条消息
+    const inGroup = (msg: string) => s.sent.filter((x) => x.to === msg || x.to === 'oc_team' || x.to === 'oc_random');
+    const inDm = () => s.sent.filter((x) => x.to === ME);
+    // 这个群的任务：贴在群里
+    let m = await s.sayIn('oc_team', 'ao');
+    assert.ok(inGroup(m).some((x) => /ao 控制台 · GRPO 消融/.test(x.content)));
+    assert.ok(!s.sent.some((x) => x.content.includes('私人任务')), 'the group card never names other tasks');
+    m = await s.sayIn('oc_team', 'ao logs j_01train');
+    assert.ok(inGroup(m).some((x) => /日志 · j_01train/.test(x.content)));
+    m = await s.sayIn('oc_team', 'ao task close');
+    assert.ok(inGroup(m).some((x) => /关闭任务「GRPO 消融」？/.test(x.content)));
+    // 别的任务、全部：私信，群里只回一句
+    s.sent.length = 0;
+    m = await s.sayIn('oc_team', 'ao task close 私人');
+    assert.ok(inGroup(m).some((x) => /已私信给你/.test(x.content)));
+    assert.ok(!inGroup(m).some((x) => x.content.includes('私人任务')), 'not even the title leaks into the group');
+    assert.ok(inDm().some((x) => /关闭任务「私人任务」？/.test(x.content)));
+    for (const cmd of ['ao task list', 'ao list all', 'ao timers all', 'ao notify', 'ao sessions', `ao console ${other.id}`, 'ao task close 没有这个任务']) {
+      s.sent.length = 0;
+      m = await s.sayIn('oc_team', cmd);
+      assert.ok(inGroup(m).length === 1 && /已私信给你/.test(inGroup(m)[0]!.content), `${cmd}: only a pointer in the group`);
+      assert.ok(inDm().length >= 1, `${cmd}: the result is in the DM`);
+    }
+    // 群里卡片上的按钮：同样的规则（这个任务的作业 → 群里）
+    s.sent.length = 0;
+    const card = { id: 'om_x' };
+    await s.click(card, `list ${s.task.id}`, ME, 'oc_team');
+    // 按钮没有 replyTo，结果发到任务绑定的群
+    assert.ok(s.sent.some((x) => x.to === 'oc_team' && /作业 · GRPO 消融/.test(x.content)));
+    s.sent.length = 0;
+    await s.click(card, 'list all', ME, 'oc_team');
+    assert.ok(s.sent.some((x) => x.to === ME && /所有作业/.test(x.content)));
+    assert.ok(!s.sent.some((x) => x.to === 'oc_team' && /所有作业/.test(x.content)));
+    // 没绑定任务的普通群：除了帮助都私信
+    s.sent.length = 0;
+    m = await s.sayIn('oc_random', 'ao');
+    assert.ok(inGroup(m).some((x) => /已私信给你/.test(x.content)));
+    assert.ok(inDm().some((x) => /ao 控制台/.test(x.content)));
+    s.sent.length = 0;
+    m = await s.sayIn('oc_random', 'ao status');
+    assert.ok(inGroup(m).some((x) => /已私信给你/.test(x.content)));
+    assert.ok(!inGroup(m).some((x) => /待审批/.test(x.content)));
+    s.sent.length = 0;
+    m = await s.sayIn('oc_random', 'ao help');
+    assert.ok(inGroup(m).some((x) => /ao 命令/.test(x.content)), 'help has no task content and stays in the group');
   } finally {
     await s.hub.close();
   }

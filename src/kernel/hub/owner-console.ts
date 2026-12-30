@@ -1,11 +1,13 @@
 // 飞书上的 ao 命令（主人专用）：在单聊、任务话题或任务群里发“ao …”，或点控制台卡片上的按钮，做 pi 里 /ao 的常用操作。
 //   ao / ao console [任务]    控制台卡片：在场、通知、静音、作业（日志 / 停止）、定时器（取消）、待审批、关闭任务
-//   ao list [all] · ao show <作业> · ao logs <作业> [源] · ao stop <作业>
-//   ao timers [all] · ao timers cancel <定时器>
-//   ao approvals · ao approve <审批> · ao deny <审批>
-//   ao away · ao back · ao notify [critical|important|all] [--present on|off] · ao idle <分钟>
+//   ao list [all|任务] · ao show <作业> · ao logs <作业> [源] · ao stop <作业>
+//   ao timers [all|任务] · ao timers cancel <定时器>
+//   ao approvals [任务] · ao approve <审批> · ao deny <审批>
+//   ao away [任务] · ao back [任务] · ao notify [critical|important|all] [--present on|off] · ao idle <分钟>
 //   ao task [list [all] | close [任务]] · ao sessions · ao help
 // 停止作业、关闭任务先回一张确认卡（列出影响），点【确认】（等于带 --yes 再发一次）才执行。
+// 在有别人的群里（共享项目群、没绑定任务的普通群）：只有只涉及这个群的任务的结果贴在群里；涉及别的任务或全部任务的
+// （总览、ao list all、ao task list、ao task close <别的任务>、通知设置……）私信给你，群里只回一句“已私信给你”（#concerns）。
 // 只有主人能用：成员（包括“完全”权限）发 ao 会被拒绝（service.ts #onMemberMessage），卡片按钮由渠道只认主人（channel.ts）。
 // 渲染与解析都在这里；service.ts 只提供 OwnerConsoleHub 里的几项能力。
 
@@ -31,6 +33,12 @@ export interface ConsoleJob {
 
 /** 回复一张卡（service 负责发到原处：任务话题 / 群 / 单聊）。 */
 export type ConsoleSend = (m: { severity?: Severity; title: string; body: string; controls?: ControlRow[]; details?: { title: string; text: string } }) => void;
+
+/** 在群里执行时的去向：shared = 群里有别人；sendPrivate = 私信给你。 */
+export interface ConsoleWhere {
+  shared?: boolean;
+  sendPrivate?: ConsoleSend;
+}
 
 /** service.ts 提供的能力。 */
 export interface OwnerConsoleHub {
@@ -82,13 +90,14 @@ export function aoCommandArgs(text: string): string | undefined {
 export const CONSOLE_HELP = [
   '在飞书里发 ao 加参数，和 pi 里的 /ao 一样（只有你能用）：',
   'ao：控制台卡片（作业、定时器、审批、在场、通知，点按钮操作）',
-  'ao list [all] · ao show <作业> · ao logs <作业> [stdout|stderr] · ao stop <作业>',
-  'ao timers [all] · ao timers cancel <定时器>',
-  'ao approvals · ao approve <审批> · ao deny <审批>',
-  'ao away · ao back · ao notify [critical|important|all] [--present on|off] · ao idle <分钟>',
+  'ao list [all|任务] · ao show <作业> · ao logs <作业> [stdout|stderr] · ao stop <作业>',
+  'ao timers [all|任务] · ao timers cancel <定时器>',
+  'ao approvals [任务] · ao approve <审批> · ao deny <审批>',
+  'ao away [任务] · ao back [任务] · ao notify [critical|important|all] [--present on|off] · ao idle <分钟>',
   'ao task · ao task list [all] · ao task close [任务]',
   'ao sessions · ao mute 2h · ao unmute · ao report',
   'ID 写开头一段就行。在任务话题或任务群里发，默认就是这个任务；停止作业、关闭任务会先让你确认。',
+  '在有别人的群里发：只涉及这个群的任务的结果贴在群里，其他（总览、全部作业、别的任务）私信给你。',
 ].join('\n');
 
 function ago(ms: number): string {
@@ -137,11 +146,29 @@ export class OwnerConsole {
   }
 
   /** 执行“ao”之后的参数文字。task：消息所在的任务（任务话题 / 任务群），没有时是单聊或总群。 */
-  async run(args: string, task: string | undefined, send: ConsoleSend): Promise<void> {
+  async run(args: string, task: string | undefined, sendHere: ConsoleSend, where: ConsoleWhere = {}): Promise<void> {
     const words = args.trim().split(/\s+/).filter((w) => w.length > 0);
     const yes = words.includes('--yes');
     const plain = words.filter((w) => w !== '--yes');
     const [sub = '', ...rest] = plain;
+    // 群里有别人：结果只涉及这个群的任务（或是帮助）才贴在群里，否则私信给你
+    let send = sendHere;
+    if (where.shared === true) {
+      let about: string;
+      try {
+        about = await this.#concerns(sub.toLowerCase(), rest, task);
+      } catch {
+        about = 'all';
+      }
+      if (about !== 'public' && (task === undefined || about !== task)) {
+        if (where.sendPrivate === undefined) {
+          sendHere({ title: '请在单聊里发', body: '这个命令涉及别的任务或全部任务，不在有别人的群里显示。请在和机器人的单聊里发。' });
+          return;
+        }
+        send = where.sendPrivate;
+        sendHere({ title: '已私信给你', body: `“ao ${plain.join(' ')}”涉及${task === undefined ? '你的任务' : '别的任务或全部任务'}，结果发在和机器人的单聊里，不贴在这个群。` });
+      }
+    }
     const fail = (title: string, body: string): void => send({ severity: 'warn', title, body });
     try {
       switch (sub.toLowerCase()) {
@@ -150,7 +177,7 @@ export class OwnerConsole {
         case 'panel':
           return await this.console(rest.length > 0 ? this.#task(rest.join(' ')) : task, send);
         case 'list':
-          return await this.#list(rest[0] === 'all' ? undefined : task, send);
+          return await this.#list(rest[0] === 'all' ? undefined : rest.length > 0 ? this.#task(rest.join(' ')) : task, send);
         case 'show':
           return await this.#show(this.#need(rest[0], 'ao show <作业>'), send);
         case 'logs':
@@ -159,15 +186,15 @@ export class OwnerConsole {
           return await this.#stop(this.#need(rest[0], 'ao stop <作业>'), yes, send);
         case 'timers':
           if (rest[0] === 'cancel') return this.#cancelTimer(this.#need(rest[1], 'ao timers cancel <定时器>'), send);
-          return this.#timers(rest[0] === 'all' ? undefined : task, send);
+          return this.#timers(rest[0] === 'all' ? undefined : rest.length > 0 ? this.#task(rest.join(' ')) : task, send);
         case 'approvals':
-          return this.#approvals(task, send);
+          return this.#approvals(rest.length > 0 ? this.#task(rest.join(' ')) : task, send);
         case 'approve':
         case 'deny':
           return await this.#hub.answerApproval(sub.toLowerCase() as 'approve' | 'deny', this.#need(rest[0], `ao ${sub} <审批>`), send);
         case 'away':
         case 'back':
-          return this.#presence(task, sub.toLowerCase() === 'away' ? 'away' : 'present', send);
+          return this.#presence(rest.length > 0 ? this.#task(rest.join(' ')) : task, sub.toLowerCase() === 'away' ? 'away' : 'present', send);
         case 'notify':
           return this.#notify(rest, send);
         case 'idle':
@@ -183,6 +210,55 @@ export class OwnerConsole {
       }
     } catch (error) {
       fail('没能执行', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * 这条命令的结果涉及哪个任务：任务 ID；'all' = 全部或别的（总览、设置、会话）；'public' = 不含任何任务的内容（帮助）。
+   * 在有别人的群里，只有等于这个群的任务的才贴在群里。解析失败（找不到、不唯一）时抛错，调用方按 'all' 处理（错误信息里可能列出别的任务）。
+   */
+  async #concerns(sub: string, rest: string[], task: string | undefined): Promise<string> {
+    const taskArg = (fallback: string | undefined): string => (rest.length > 0 ? this.#task(rest.join(' ')) : (fallback ?? 'all'));
+    switch (sub) {
+      case '':
+      case 'console':
+      case 'panel':
+      case 'away':
+      case 'back':
+      case 'approvals':
+        return taskArg(task);
+      case 'list':
+        return rest[0] === 'all' ? 'all' : taskArg(task);
+      case 'timers': {
+        if (rest[0] === 'all') return 'all';
+        if (rest[0] !== 'cancel') return taskArg(task);
+        const all = this.#hub.timers();
+        const id = rest[1] === undefined ? undefined : resolveId(rest[1], all.map((x) => x.id));
+        return all.find((x) => x.id === id)?.owner ?? 'all';
+      }
+      case 'show':
+      case 'logs':
+      case 'stop': {
+        if (rest[0] === undefined) return 'public';
+        const { exec, id } = await this.#hub.locateJob(rest[0]);
+        return (await this.#hub.jobDetail(exec, id)).owner;
+      }
+      case 'approve':
+      case 'deny': {
+        const arg = rest[0] ?? '';
+        const hit = /^\d+$/.test(arg) || arg === '' ? [] : this.#hub.pendingApprovals().filter((a) => a.id.startsWith(arg));
+        return hit.length === 1 ? hit[0]!.owner : 'all';
+      }
+      case 'task': {
+        const [op = '', ...args] = rest;
+        if (op === '') return task ?? 'public';
+        if (op === 'close') return args.length > 0 ? this.#task(args.join(' ')) : (task ?? 'all');
+        return 'all';
+      }
+      case 'help':
+        return 'public';
+      default:
+        return CONSOLE_SUBCOMMANDS.has(sub) ? 'all' : 'public';
     }
   }
 
@@ -206,7 +282,7 @@ export class OwnerConsole {
     const presenceTarget = t === undefined ? undefined : this.#hub.presenceOf(t.id);
     controls.push({
       buttons: [
-        presenceTarget === 'present' || (t === undefined && this.#hub.sessions().some((s) => s.online && s.presence === 'present')) ? { label: '设为离开', ao: 'away' } : { label: '设为在场', ao: 'back' },
+        presenceTarget === 'present' || (t === undefined && this.#hub.sessions().some((s) => s.online && s.presence === 'present')) ? { label: '设为离开', ao: t === undefined ? 'away' : `away ${t.id}` } : { label: '设为在场', ao: t === undefined ? 'back' : `back ${t.id}` },
         muted === undefined ? { label: '静音 2 小时', ao: 'mute 2h' } : { label: '取消静音', ao: 'unmute' },
         ...LEVELS.filter((l) => l !== st.notifyLevel).map((l) => ({ label: `通知 ${l}`, ao: `notify ${l}` })),
       ],
@@ -225,7 +301,7 @@ export class OwnerConsole {
     }
     // 待审批
     const approvals = this.#hub.pendingApprovals(t?.id);
-    if (approvals.length > 0) controls.push({ text: `**待审批 ${approvals.length} 项**\n${approvals.slice(0, 3).map((a) => `· ${a.title}`).join('\n')}`, buttons: [{ label: '查看', ao: 'approvals' }] });
+    if (approvals.length > 0) controls.push({ text: `**待审批 ${approvals.length} 项**\n${approvals.slice(0, 3).map((a) => `· ${a.title}`).join('\n')}`, buttons: [{ label: '查看', ao: t === undefined ? 'approvals' : `approvals ${t.id}` }] });
     // 总览：每个任务一行，点开看它的控制台
     if (t === undefined) {
       const tasks = this.#hub.activeTasks().slice(0, 8);
@@ -235,7 +311,7 @@ export class OwnerConsole {
         controls.push({ text: `${x.title} · ${p === 'offline' ? '离线' : p === 'present' ? '在场' : '离开'}`, buttons: [{ label: '控制台', ao: `console ${x.id}` }] });
       }
     }
-    controls.push({ buttons: [{ label: '刷新', ao: t === undefined ? 'console' : `console ${t.id}`, primary: true }, { label: '全部作业', ao: t === undefined ? 'list all' : 'list' }, ...(t === undefined ? [] : [{ label: '关闭任务', ao: `task close ${t.id}`, danger: true }])] });
+    controls.push({ buttons: [{ label: '刷新', ao: t === undefined ? 'console' : `console ${t.id}`, primary: true }, { label: t === undefined ? '全部作业' : '这个任务的作业', ao: t === undefined ? 'list all' : `list ${t.id}` }, ...(t === undefined ? [] : [{ label: '关闭任务', ao: `task close ${t.id}`, danger: true }])] });
     send({ title: t === undefined ? 'ao 控制台' : `ao 控制台 · ${t.title}`, body: head.join('\n'), controls });
   }
 
@@ -350,7 +426,7 @@ export class OwnerConsole {
     send({
       title: presence === 'away' ? '已设为离开' : '已设为在场',
       body: `${task === undefined ? `你的 ${n} 个 pi 会话` : `「${this.#hub.label(task)}」的 pi 会话`}${presence === 'away' ? '：提交按无人值守处理，重要的事推到飞书' : '：通知按在场处理'}。`,
-      controls: [{ buttons: [presence === 'away' ? { label: '设为在场', ao: 'back' } : { label: '设为离开', ao: 'away' }] }],
+      controls: [{ buttons: [presence === 'away' ? { label: '设为在场', ao: task === undefined ? 'back' : `back ${task}` } : { label: '设为离开', ao: task === undefined ? 'away' : `away ${task}` }] }],
     });
   }
 

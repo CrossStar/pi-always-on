@@ -2765,21 +2765,31 @@ export class HubService implements WorkspaceHub {
     // ao 命令（和 pi 里的 /ao 一样，只有主人）：控制台卡片、作业、定时器、审批、在场、通知、关闭任务（owner-console.ts）
     const args = aoCommandArgs(t);
     if (args !== undefined) {
-      // ao mute / unmute / report / status：和不带 ao 的写法一样
-      if (/^(mute|unmute|report|status)(\s|$)/i.test(args)) return this.#onChannelMessage(user, args, context, ch);
       const where = context?.task !== undefined && this.store.task(context.task) !== undefined ? context.task : undefined;
-      const send: ConsoleSend = (m) =>
+      const card = (m: Parameters<ConsoleSend>[0], extra: { replyTo?: string; privateToOwner?: true }): void =>
         this.notify({
           severity: m.severity ?? 'info',
           title: m.title,
           ...longText(m.body),
           dedupeKey: `status:ao:${Date.now()}:${Math.random()}`,
           owner: where ?? 'system',
-          ...(context?.replyTo === undefined ? {} : { replyTo: context.replyTo }),
+          ...extra,
           ...(m.controls === undefined ? {} : { controls: m.controls }),
           ...(m.details === undefined ? {} : { details: m.details }),
         });
-      await this.ownerConsole.run(args, where, send);
+      const send: ConsoleSend = (m) => card(m, context?.replyTo === undefined ? {} : { replyTo: context.replyTo });
+      // 私信给你：不带 replyTo、不带任务的群（privateToOwner 去掉卡片的任务，发到单聊）
+      const sendPrivate: ConsoleSend = (m) => card(m, { privateToOwner: true });
+      const shared = context?.sharedChat === true;
+      // ao mute / unmute / report / status：和不带 ao 的写法一样；在没绑定任务的普通群里，结果私信给你（总览里有所有任务）
+      if (/^(mute|unmute|report|status)(\s|$)/i.test(args)) {
+        if (shared && where === undefined) {
+          send({ title: '已私信给你', body: `“ao ${args}”的结果发在和机器人的单聊里，不贴在这个群。` });
+          return this.#onChannelMessage(user, args, {}, ch);
+        }
+        return this.#onChannelMessage(user, args, context, ch);
+      }
+      await this.ownerConsole.run(args, where, send, { shared, sendPrivate });
       return;
     }
     // 你在一个群里说“bind <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“unbind”撤销
