@@ -553,7 +553,7 @@ launcher 就是一个命令前缀：exec 执行“前缀 + ao-exec 包装后的�
 
 - **分配（slot）**：例如 resource_session 起的 Slurm 作业，用来占住节点。不包装、不建运行目录、不收 holder 日志，只记作业号，用于判断存活和闲置提醒（§10.3）。
 - **任务（run）**：放进分配里执行的命令，用 ao-exec 包装，遵守 §7.1。
-- resource_session 只需提供一次性 CLI `rs-run <jobId> [--cwd D] -- argv`。这项改动在 tools 目录中进行，需要另行授权。可行性已只读核查（§23.4）：
+- resource_session 提供一次性 CLI `rs-run <jobId> [--cwd D] -- argv`（已在 moon 的 tools 目录实现，以那里的文件为准）。实现要点（§23.4）：
   - 可以实现为 `srun --jobid=$J --overlap -N1 -n1 python3 session.py --dir /tmp/resource-session-$UID-$J run --cwd D -- argv`。
   - 任务由分配内的 serve 进程启动，srun 客户端 step 退出不会带走任务；serve 启动任务前会结束 holder，任务结束后再重新拉起 holder。
   - 一个会话一次只跑一个任务；已有任务时 launch 失败，直接记为 failed，exec 不会为了让路而发 stop-task。
@@ -1469,7 +1469,7 @@ M1–M3 不依赖 pi-durable，可以先做先用。
 | 1 | BeeGFS 上的 SQLite | **通过**：DELETE+EXCLUSIVE 单事务 p50 16ms、p95 28ms；5 轮 kill -9 后完整性检查通过，事务原子；第二个进程被正确挡住，持有者被杀后锁会释放 | 写入批量化（§5.1）；按 magic 识别 BeeGFS（显示名为 `fhgfs`） |
 | 2 | pi session 文件并发 | **确认没有任何锁**：两个进程同时写会导致会话树分叉 | 不再启动 headless pi；后台 agent 用 pi-durable 自己的存储（D21） |
 | 3 | 后台运行成本 | 无法提前验证 | 预算护栏（§12.5）；在实际使用中调整默认值 |
-| 4 | `rs-run` 可行性 | **可行**（只读核查 `session.py`、`serve.sh`、`submit.sh`） | 需要授权后在 tools 目录实现；在此之前可以用 `srun --overlap` 模板，或 attach |
+| 4 | `rs-run` 可行性 | **已实现**（moon 的 tools 目录） | 没有时可以用 `srun --overlap` 模板，或 attach |
 | 5 | 共享家目录下的锁 | **BeeGFS 关闭了全局文件锁和全局 append 锁**（home 和 data 两个挂载点都是） | 锁用 O_EXCL 加 mtime 心跳（§3.3）；日志读端只消费完整行；一个文件只允许一个节点写入 |
 | 6 | pi-durable 是实验性 API | 已知 | 隔离在 `agent-host/`、锁定版本、只暴露自定义接口（§12.1） |
 | 7 | 飞书长连接接收按钮回调 | **已由文档确认支持**（§14.7）；单聊话题回复未能确认 | 使用专用的企业自建应用，只由 hub 建立一条长连接；M1 前做冒烟测试，覆盖按钮回调、卡片更新、单聊话题；单聊话题不可用时改用私有话题群 |

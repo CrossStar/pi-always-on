@@ -31,5 +31,5 @@
 | Windows 本机模式（[engine.md §14](engine.md)）：Windows 原生 daemon（无 WSL）、PowerShell / Git Bash shell 与分级、UTF-8 输出、uv 固定 Python、运行时打包 | ✅ 真实 Windows 11 + Node 22.23.5（win-x64 zip）：`scripts/windows-smoke.mjs` 8 个阶段全过（PowerShell 与 Git Bash 各一遍，修剪后的运行时目录也跑过）；测试套件在 Windows 上 362 过 / 34 跳过 / 0 失败 |
 
 依赖的仓库外能力：
-- moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明；记录在 `design/patches/rs-run`）。
+- moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明；以 moon 上的文件为准）。
 - research-experiment-code skill：`tools/matrix.py --retry-failed`（单格补跑，skill 自带，在 skill 里维护）。
