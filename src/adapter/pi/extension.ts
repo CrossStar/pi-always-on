@@ -21,6 +21,7 @@ import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 import { piSetupCommand } from './setup-command.ts';
 import { aoCompletions, type DynamicKind, type Lookup } from './completions.ts';
 import { localDaemon } from '../../runtime/setup/cli-setup.ts';
+import { ensureWorktree, repoTop } from './worktree.ts';
 
 const MESSAGE_TYPE = 'ao-events';
 const DIGEST_TYPE = 'ao-digest';
@@ -1096,16 +1097,19 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
         if (title.length === 0) throw new Error('用法：/ao task new <标题> [--worktree]');
         let project = ctx.cwd;
         let branch: string | undefined;
+        let reused = false;
         if (flags.has('--worktree')) {
-          const top = execFileSync('git', ['-C', ctx.cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+          const top = repoTop(ctx.cwd);
           const slug = title.replace(/[^\w\u4e00-\u9fff-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'task';
-          branch = `task/${slug}`;
-          project = join(dirname(top), `${basename(top)}-${slug}`);
-          execFileSync('git', ['-C', top, 'worktree', 'add', '-b', branch, project], { encoding: 'utf8', stdio: 'pipe' });
+          // 先建好 worktree（或确认可以复用）再建任务：失败时不留下一个指向不存在目录的任务
+          const wt = ensureWorktree(top, `task/${slug}`, join(dirname(top), `${basename(top)}-${slug}`));
+          branch = wt.branch;
+          project = wt.folder;
+          reused = wt.reused;
         }
         const t = await c.call<{ id: string; title: string; observer: boolean; warnings?: string[] }>('tasks.create', { title, project, worktree: flags.has('--worktree'), branch });
         show(t);
-        if (project !== ctx.cwd) ctx.ui.notify(`ao: 已创建 worktree ${project}（分支 ${branch ?? ''}）。请在该目录打开新的 pi 并执行 /ao task use ${t.id}`, 'info');
+        if (project !== ctx.cwd) ctx.ui.notify(`ao: ${reused ? '复用已有的' : '已创建'} worktree ${project}（分支 ${branch ?? ''}）。请在该目录打开新的 pi 并执行 /ao task use ${t.id}`, 'info');
         return;
       }
       case 'use': {
@@ -1447,12 +1451,12 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
                 branch = '';
               }
               if (!branch.startsWith('agent/')) {
-                const top = execFileSync('git', ['-C', ctx.cwd, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+                const top = repoTop(ctx.cwd);
                 const date = new Date().toISOString().slice(0, 10);
-                const wtBranch = `agent/${date}-${basename(top)}`;
-                const wt = join(dirname(top), `${basename(top)}-agent-${date}`);
-                execFileSync('git', ['-C', top, 'worktree', 'add', '-b', wtBranch, wt], { encoding: 'utf8', stdio: 'pipe' });
-                ctx.ui.notify(`ao: 已为夜间自主改代码创建 worktree ${wt}（分支 ${wtBranch}）。请让本会话只在该目录修改代码；基于该分支的运行一律是探索实验，合并由你早上审阅决定。`, 'warning');
+                const r = ensureWorktree(top, `agent/${date}-${basename(top)}`, join(dirname(top), `${basename(top)}-agent-${date}`));
+                const wt = r.folder;
+                const wtBranch = r.branch;
+                ctx.ui.notify(`ao: 已为夜间自主改代码${r.reused ? '复用' : '创建'} worktree ${wt}（分支 ${wtBranch}）。请让本会话只在该目录修改代码；基于该分支的运行一律是探索实验，合并由你早上审阅决定。`, 'warning');
               } else {
                 ctx.ui.notify(`ao: 当前在 ${branch} 分支，自主改代码只影响该分支；基于它的运行一律是探索实验。`, 'info');
               }

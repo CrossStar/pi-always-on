@@ -160,6 +160,8 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 /ao task close                      收工
 ```
 
+`--worktree` 要求仓库至少有一次提交（否则 worktree 是空的，会直接拒绝）。同名任务再建一次时复用已有的 worktree；目录被别的东西占了会拒绝并说明。
+
 在笔记本上用、hub 在实验室台式机上：笔记本的 config 写 `{"client": {"hub": {"ssh": "lab-desktop"}}}`，笔记本上的 pi 会经 ssh 连到台式机的 hub，看到的是同一套作业和任务。
 
 ### 4.5 飞书
