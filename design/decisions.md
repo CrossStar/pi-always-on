@@ -28,7 +28,7 @@
 | D22（Q11） | daemon 按角色拆分为 exec（执行与确定性规则）、hub（事件枢纽、通知、审批、会话入口）、agent（pi-durable 宿主）；同一份代码按配置启用；hub 常驻常开机器，agent 可配置到任意机器并可迁移 | agent 离线时 hub 照常收事件、发飞书；agent 上线后按 seq 补拉。同一时刻只有持有最新值班令牌的 agent 宿主能写 |
 | D23 | 采纳 research-needs.md §9 的 5 项改动：作业类别、结构化交代单（目标数字、偏差、阶段、监控预设）、项目能力声明（gate / results / reportCheck / retryCell）、动作与审批细化、时限预警 | 插件核心只新增通用概念，科研知识放在适配器和预设里 |
 | D24 | 在场状态：`/ao away`、`/ao back` 手动切换，外加闲置自动切换（默认 30 分钟无输入视为离开，可配置）；离开时提交按无人值守策略，通知改发飞书 | 会话仍然接收事件并工作 |
-| D25 | external 矩阵的单格补跑：在 research-experiment-code 模板的 `tools/matrix.py` 中加入“只补跑失败或未完成格子”的能力，插件经适配器的 `retryCell` 调用 | 模板改动在本仓库之外，需另行执行；补跑仍受 `retry.infra` 约束 |
+| D25 | external 矩阵的单格补跑：由 research-experiment-code skill 的 `tools/matrix.py --retry-failed` 提供（skill 自带，在 skill 里维护），插件经适配器的 `retryCell` 调用 | 项目的 `matrix.py` 不含 `--retry-failed` 时只通知、不自动补跑；补跑仍受 `retry.infra` 约束 |
 | D26 | 从 checkpoint 续跑是独立动作，默认审批；即使 `retry.infra = auto` 也不自动，除非交代单显式允许；报告中标出续跑得到的格子 | 前提是项目声明支持续跑 |
 | D27 | 作业类别（prep / check / smoke / formal / analysis）由适配器按命令推断，提交时可以显式覆盖；推断不出时拒绝提交，并要求指明 | |
 | D28 | 自主等级 L0–L3（值守 / 自动运维 / 自主调度 / 自主探索），系统最高支持 L3；自主权只在批准的时间窗口内生效，带 GPU 小时与模型花费预算，到点自动回到 L0 | L3 只能在批准的探索范围内生成实验，标记为 `explore`，不进入正式结果；底线不因等级放宽 |

@@ -638,7 +638,7 @@ A 出现后，再等一个落盘窗口（默认 10 秒）读完最终日志，�
 - 适用于 research-experiment-code 的 `tools/matrix.py <名称> --jobs N`：它在一个分配或作业里自己并行跑各格，写 manifest。
 - 插件把整个 matrix.py 进程当作一个 run 提交（或 attach 到已有 manifest），由 `matrix` 适配器读取 manifest，把每格状态映射为 cells。
 - 插件不替 matrix.py 调度，也不改它的参数；补位由 matrix.py 自己负责。
-- 单格失败的补跑走 `retryCell`（D25）。依赖：在 research-experiment-code 模板的 `tools/matrix.py` 中加入“只补跑失败或未完成格子”的入口。补跑仍然要求同一 commit、工作树干净，并且不覆盖已完成的格子。
+- 单格失败的补跑走 `retryCell`（D25），调用 research-experiment-code skill 自带的 `tools/matrix.py --retry-failed`（只补跑失败或未完成的格子）。补跑仍然要求同一 commit、工作树干净，并且不覆盖已完成的格子。
 
 ### 9.3 完成与汇总
 
@@ -1473,4 +1473,4 @@ M1–M3 不依赖 pi-durable，可以先做先用。
 | 5 | 共享家目录下的锁 | **BeeGFS 关闭了全局文件锁和全局 append 锁**（home 和 data 两个挂载点都是） | 锁用 O_EXCL 加 mtime 心跳（§3.3）；日志读端只消费完整行；一个文件只允许一个节点写入 |
 | 6 | pi-durable 是实验性 API | 已知 | 隔离在 `agent-host/`、锁定版本、只暴露自定义接口（§12.1） |
 | 7 | 飞书长连接接收按钮回调 | **已由文档确认支持**（§14.7）；单聊话题回复未能确认 | 使用专用的企业自建应用，只由 hub 建立一条长连接；M1 前做冒烟测试，覆盖按钮回调、卡片更新、单聊话题；单聊话题不可用时改用私有话题群 |
-| 8 | 仓库之外的依赖 | 待执行 | resource_session 的 `rs-run`（tools 目录）；research-experiment-code 模板 `tools/matrix.py` 的单格补跑（D25）。两者都在本仓库之外，分别在 M1、M2 前另行实施；完成前对应能力不可用，改为报告给你 |
+| 8 | 仓库之外的依赖 | 已具备 | resource_session 的 `rs-run`（tools 目录）；research-experiment-code skill 的 `tools/matrix.py --retry-failed`（D25，skill 自带）。没有时对应能力不可用，改为报告给你 |

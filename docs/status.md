@@ -30,6 +30,6 @@
 | Windows / macOS | ✅ 三平台 CI（Ubuntu / macOS / Windows × Node 22 / 24）全绿；Windows 上跳过只适用于 POSIX 的用例（sbatch、进程组信号、bash 日志库等） |
 | Windows 本机模式（[engine.md §14](engine.md)）：Windows 原生 daemon（无 WSL）、PowerShell / Git Bash shell 与分级、UTF-8 输出、uv 固定 Python、运行时打包 | ✅ 真实 Windows 11 + Node 22.23.5（win-x64 zip）：`scripts/windows-smoke.mjs` 8 个阶段全过（PowerShell 与 Git Bash 各一遍，修剪后的运行时目录也跑过）；测试套件在 Windows 上 362 过 / 34 跳过 / 0 失败 |
 
-仓库外的改动（已执行，记录在 `design/patches/`）：
-- moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明）。
-- research-experiment-code 模板：`tools/matrix.py --retry-failed`（单格补跑）。
+依赖的仓库外能力：
+- moon：`~/Workspace/tools/resource_session/rs-run`（模板 launcher 用的一次性入口，权限 700；README 已补说明；记录在 `design/patches/rs-run`）。
+- research-experiment-code skill：`tools/matrix.py --retry-failed`（单格补跑，skill 自带，在 skill 里维护）。
