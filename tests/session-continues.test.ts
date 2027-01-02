@@ -1,4 +1,4 @@
-// 接替会话（session.hello 的 continues）：/fork、/clone 或把会话搬到别的目录后，新会话接过原会话的任务绑定。
+// 分出来的会话（session.hello 的 continues）：/fork、/clone 或把会话搬到别的目录后，hub 把原会话的任务作为 continuable 提供，不自动绑定。
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,7 +25,7 @@ function makeHub(): HubService {
   return new HubService({ dbPath: join(mkdtempSync(join(tmpdir(), 'ao-cont-')), 'hub.db'), execs: {}, defaultExec: 'none', channels: [], packs: [], reports: { daily: null, weekly: null } });
 }
 
-test('continues: a replacement session takes over the task of the session it replaced', async () => {
+test('continues: a forked session is offered the original task, not bound to it; the original keeps its binding', async () => {
   const hub = makeHub();
   const h = hub.handlers();
   try {
@@ -35,26 +35,31 @@ test('continues: a replacement session takes over the task of the session it rep
     a.close(); // pi 换会话时旧会话先断开
 
     const b = makePeer();
-    const r = (await h.get('session.hello')!({ sessionId: 'new', user: 'u', cwd: '/w/b', continues: 'old' }, { peer: b })) as { task?: { id: string; observer: boolean } };
-    assert.equal(r.task?.id, t.id);
-    assert.equal(r.task?.observer, false, 'new session drives');
-    assert.equal(hub.store.task(t.id)?.driver, 'new');
-    assert.equal(hub.store.session('new')?.task, t.id);
-    assert.equal(hub.store.session('old')?.task, undefined, 'the replaced session no longer resumes the task');
-    assert.equal(hub.ownerFor('new'), t.id, 'jobs submitted now belong to the task');
-    assert.equal(hub.store.task(t.id)?.project, '/w/a', 'the task folder is unchanged');
+    const r = (await h.get('session.hello')!({ sessionId: 'new', user: 'u', cwd: '/w/a', continues: 'old' }, { peer: b })) as { task?: unknown; continuable?: { id: string }; candidates: { id: string }[] };
+    assert.equal(r.task, undefined, 'not bound automatically');
+    assert.equal(r.continuable?.id, t.id, 'the original task is offered');
+    assert.equal(r.candidates.some((c) => c.id === t.id), false, 'not listed twice');
+    assert.equal(hub.store.session('old')?.task, t.id, 'the original session keeps its binding');
+    assert.equal(hub.store.task(t.id)?.driver, 'old');
 
-    // 重连（同一会话再 hello）：仍是同一绑定
+    // 选了“接着原任务”：扩展调 tasks.use（接管）
+    const used = (await h.get('tasks.use')!({ task: t.id, takeover: true }, { peer: b })) as { id: string; observer: boolean };
+    assert.equal(used.id, t.id);
+    assert.equal(hub.store.task(t.id)?.driver, 'new');
+    assert.equal(hub.ownerFor('new'), t.id);
+    // /resume 回到原会话（新会话已离线）：原会话恢复绑定并重新成为主驾驶
     b.close();
-    const b2 = makePeer();
-    const r2 = (await h.get('session.hello')!({ sessionId: 'new', user: 'u', cwd: '/w/b', continues: 'old' }, { peer: b2 })) as { task?: { id: string } };
-    assert.equal(r2.task?.id, t.id);
+    const a2 = makePeer();
+    const ra = (await h.get('session.hello')!({ sessionId: 'old', user: 'u', cwd: '/w/a' }, { peer: a2 })) as { task?: { id: string; observer: boolean } };
+    assert.equal(ra.task?.id, t.id);
+    assert.equal(ra.task?.observer, false);
+    assert.equal(hub.store.task(t.id)?.driver, 'old');
   } finally {
     hub.close();
   }
 });
 
-test('continues: ignored for another user or a session that already has a task', async () => {
+test('continues: choosing a new task leaves the original task with the original session', async () => {
   const hub = makeHub();
   const h = hub.handlers();
   try {
@@ -62,38 +67,39 @@ test('continues: ignored for another user or a session that already has a task',
     await h.get('session.hello')!({ sessionId: 'old', user: 'u', cwd: '/w' }, { peer: a });
     const t = (await h.get('tasks.create')!({ title: '甲', project: '/w' }, { peer: a })) as { id: string };
     a.close();
-    // 别的用户
-    const x = makePeer();
-    const rx = (await h.get('session.hello')!({ sessionId: 'other', user: 'v', cwd: '/w', continues: 'old' }, { peer: x })) as { task?: unknown };
-    assert.equal(rx.task, undefined);
+    const b = makePeer();
+    await h.get('session.hello')!({ sessionId: 'clone', user: 'u', cwd: '/w', continues: 'old' }, { peer: b });
+    const t2 = (await h.get('tasks.create')!({ title: '乙', project: '/w' }, { peer: b })) as { id: string };
+    assert.equal(hub.ownerFor('clone'), t2.id);
     assert.equal(hub.store.task(t.id)?.driver, 'old');
-    // 已有自己的任务：不被覆盖
-    const c = makePeer();
-    await h.get('session.hello')!({ sessionId: 'own', user: 'u', cwd: '/w2' }, { peer: c });
-    const t2 = (await h.get('tasks.create')!({ title: '乙', project: '/w2' }, { peer: c })) as { id: string };
-    c.close();
-    const c2 = makePeer();
-    const rc = (await h.get('session.hello')!({ sessionId: 'own', user: 'u', cwd: '/w2', continues: 'old' }, { peer: c2 })) as { task?: { id: string } };
-    assert.equal(rc.task?.id, t2.id);
-    assert.equal(hub.store.task(t.id)?.driver, 'old');
+    assert.equal(hub.store.session('old')?.task, t.id);
+    // 重连（同一会话再 hello）：是它自己的新任务，不再提供原任务
+    b.close();
+    const b2 = makePeer();
+    const r2 = (await h.get('session.hello')!({ sessionId: 'clone', user: 'u', cwd: '/w', continues: 'old' }, { peer: b2 })) as { task?: { id: string }; continuable?: unknown };
+    assert.equal(r2.task?.id, t2.id);
+    assert.equal(r2.continuable, undefined);
   } finally {
     hub.close();
   }
 });
 
-test('continues: the replaced session is still online and driving -> the new session observes', async () => {
+test('continues: nothing offered for another user or a closed task', async () => {
   const hub = makeHub();
   const h = hub.handlers();
   try {
     const a = makePeer();
     await h.get('session.hello')!({ sessionId: 'old', user: 'u', cwd: '/w' }, { peer: a });
     const t = (await h.get('tasks.create')!({ title: '甲', project: '/w' }, { peer: a })) as { id: string };
-    // 另一个 pi 里 /fork 出来的会话（原会话仍在线）：不抢主驾驶
-    const b = makePeer();
-    const r = (await h.get('session.hello')!({ sessionId: 'fork', user: 'u', cwd: '/w', continues: 'old' }, { peer: b })) as { task?: { id: string; observer: boolean } };
-    assert.equal(r.task?.id, t.id);
-    assert.equal(r.task?.observer, true);
-    assert.equal(hub.store.task(t.id)?.driver, 'old');
+    a.close();
+    const x = makePeer();
+    const rx = (await h.get('session.hello')!({ sessionId: 'other', user: 'v', cwd: '/w', continues: 'old' }, { peer: x })) as { task?: unknown; continuable?: unknown };
+    assert.equal(rx.task, undefined);
+    assert.equal(rx.continuable, undefined);
+    hub.store.setTaskStatus(t.id, 'closed');
+    const y = makePeer();
+    const ry = (await h.get('session.hello')!({ sessionId: 'y', user: 'u', cwd: '/w', continues: 'old' }, { peer: y })) as { continuable?: unknown };
+    assert.equal(ry.continuable, undefined);
   } finally {
     hub.close();
   }

@@ -151,6 +151,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   /** 这个扩展实例跑在助手会话（子 agent）里。 */
   let isHelper = false;
   let myFile: string | undefined;
+  /** 这个会话由 /fork、/clone 分出来，已经问过你怎么绑定任务（重连时不再问）。 */
+  let forkAsked = false;
   const awaitingReceipt = new Map<string, { ids: string[]; sentAt: number }>();
   /**
    * pi 正忙时领下来、但不交给 pi 的事件（定时器、作业事件等；按事件 ID）：等空闲时一次交给 pi。
@@ -424,6 +426,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     awaitingReceipt.clear();
     held.clear();
     task = undefined;
+    forkAsked = false;
     const c = new HubClient(home);
     client = c;
     c.on('events', () => void pump());
@@ -431,9 +434,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       presence = p.presence;
       void refreshStatus();
     });
-    c.on('hello', (result: { digest?: Record<string, unknown>; task?: { id: string; title: string; observer: boolean; warnings?: string[] }; candidates?: { id: string; title: string; driverLabel?: string; driverOnline: boolean }[]; warnings?: string[] }) => {
+    c.on('hello', (result: { digest?: Record<string, unknown>; task?: { id: string; title: string; observer: boolean; warnings?: string[] }; candidates?: { id: string; title: string; driverLabel?: string; driverOnline: boolean }[]; continuable?: { id: string; title: string }; warnings?: string[] }) => {
       task = result.task === undefined ? undefined : { id: result.task.id, title: result.task.title, observer: result.task.observer };
       for (const w of [...(result.warnings ?? []), ...(result.task?.warnings ?? [])]) ctx.ui.notify(`ao: ${w}`, 'warning');
+      // /fork、/clone 分出来的会话：问你接着原任务、新建任务，还是先不绑定（只问一次）
+      if (task === undefined && result.continuable !== undefined && !forkAsked) {
+        forkAsked = true;
+        void chooseForkTask(ctx, c, result.continuable);
+      }
       if (task === undefined && (result.candidates?.length ?? 0) > 0) {
         const list = (result.candidates ?? []).map((t) => `  ${t.id}  ${t.title}${t.driverOnline ? `（${t.driverLabel ?? '另一会话'} 正在驱动）` : ''}`).join('\n');
         ctx.ui.notify(`ao: 此目录有进行中的任务，可用 /ao task use <id> 绑定：\n${list}`, 'info');
@@ -473,8 +481,8 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     const parentSession = parentFile === undefined ? undefined : sessionFiles().get(parentFile);
     if (myFile !== undefined) sessionFiles().set(myFile, mine);
     isHelper = parentSession !== undefined && parentSession !== mine;
-    // 接替会话：这个会话由上一个会话就地换来（/fork、/clone，或其他扩展把会话复制到别的目录后切过去），
-    // 会话文件头部的 parentSession 就是刚离开的会话文件。hub 据此把原会话的任务绑定交给它。
+    // 分出来的会话：这个会话由上一个会话就地换来（/fork、/clone，或其他扩展把会话复制到别的目录后切过去），
+    // 会话文件头部的 parentSession 就是刚离开的会话文件。hub 据此告诉我们原会话的任务，由你选怎么绑定（chooseForkTask）。
     const previousFile = (event as { previousSessionFile?: string }).previousSessionFile;
     const continues = !isHelper && parentFile !== undefined && previousFile !== undefined && resolve(previousFile) === resolve(parentFile) ? sessionIdOfFile(parentFile) : undefined;
     void c.connect({ sessionId: mine, user: user(), presence, cwd: ctx.cwd, name: pi.getSessionName() ?? basename(ctx.cwd), host: hostname(), ...(isHelper ? { parentSession } : {}), ...(continues === undefined || continues === mine ? {} : { continues }) });
@@ -483,6 +491,43 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
     statusTimer = setInterval(() => void refreshStatus(), 10_000);
     statusTimer.unref();
   });
+
+  /**
+   * /fork、/clone 分出来的会话怎么绑定任务（D50 修订）：接着原任务（接管主驾驶；原会话的绑定保留，/resume 回去时再接回）、
+   * 新建任务（输入标题）、先不绑定。没有界面时不绑定，只提示。
+   */
+  async function chooseForkTask(ctx: ExtensionContext, c: HubClient, from: { id: string; title: string }): Promise<void> {
+    const later = `ao: 这个会话是从任务「${from.title}」分出来的，还没有绑定任务。接着原任务：/ao task use ${from.id}；另开一个：/ao task new <标题>`;
+    if (!ctx.hasUI) {
+      ctx.ui.notify(later, 'info');
+      return;
+    }
+    const CONTINUE = `接着原任务「${from.title}」（本会话接管主驾驶）`;
+    const NEW = '新建一个任务（输入标题）';
+    const NONE = '先不绑定';
+    try {
+      const picked = await ctx.ui.select(`这个会话是从任务「${from.title}」分出来的（/fork 或 /clone）。它算哪个任务？`, [CONTINUE, NEW, NONE]);
+      if (client !== c) return; // 期间又换了会话
+      if (picked === CONTINUE) {
+        const t = await c.call<{ id: string; title: string; observer: boolean }>('tasks.use', { task: from.id, takeover: true });
+        task = { id: t.id, title: t.title, observer: t.observer === true };
+        ctx.ui.notify(`ao: 本会话接着任务「${t.title}」，为主驾驶`, 'info');
+        void refreshStatus();
+        return;
+      }
+      if (picked === NEW) {
+        const title = (await ctx.ui.input('新任务的标题', `从「${from.title}」分出来的…`))?.trim();
+        if (client !== c) return;
+        if (title !== undefined && title.length > 0) {
+          await taskCommand(['new', ...title.split(/\s+/)], ctx, c);
+          return;
+        }
+      }
+      ctx.ui.notify(later, 'info');
+    } catch (error) {
+      ctx.ui.notify(`ao: ${error instanceof Error ? error.message : String(error)}\n${later}`, 'warning');
+    }
+  }
 
   // agent 的提问（@juicesharp/rpiv-ask-user-question 的公开事件）：转给 hub，你离开时推到飞书等渠道。
   // 旧版 pi 没有事件总线时跳过

@@ -4185,24 +4185,20 @@ export class HubService implements WorkspaceHub {
       // 恢复上次的任务绑定（resume 同一会话）
       let task: Record<string, unknown> | undefined;
       let boundId = info?.task;
-      // 接替会话（pi 的 /fork、/clone，或把会话搬到别的目录：会话文件头部的 parentSession 指向原会话）：
-      // 自己还没有绑定时，接过同一用户原会话的任务。原会话是主驾驶就接管（它已被替换，通常已离线），否则按恢复绑定处理。
+      // 分出来的会话（pi 的 /fork、/clone，或把会话搬到别的目录：会话文件头部的 parentSession 指向原会话）：
+      // 不自动绑定（D50 修订）——分出来可能是同一件事换个做法，也可能是另一件事。把原会话的任务作为 continuable 交给扩展，
+      // 由你选：接着原任务（扩展调 tasks.use 接管）、新建任务、先不绑定。原会话的绑定不动，以后 /resume 回去还是原任务。
       const continuesId = typeof (p as { continues?: unknown }).continues === 'string' ? String((p as { continues: string }).continues) : undefined;
+      let continuable: Record<string, unknown> | undefined;
       if (boundId === undefined && continuesId !== undefined && continuesId !== sessionId) {
         const prevInfo = this.store.session(continuesId);
         const inherited = prevInfo?.user === u && prevInfo.task !== undefined ? this.store.task(prevInfo.task) : undefined;
-        if (inherited !== undefined && inherited.status === 'active') {
-          // 原会话仍在线（例如另一个 pi 里 fork 出来）时不抢主驾驶
-          const takeOver = inherited.driver === continuesId && !this.#sessions.has(continuesId);
-          task = this.#bind(sessionId, inherited, takeOver);
-          boundId = inherited.id;
-          if (takeOver) this.store.bindSession(continuesId, undefined);
-        }
+        if (inherited !== undefined && inherited.status === 'active') continuable = this.#taskView(inherited);
       }
       const bound = boundId === undefined ? undefined : this.store.task(boundId);
-      if (task === undefined && bound !== undefined && bound.status === 'active') task = this.#bind(sessionId, bound, false);
-      const candidates = cwd === undefined ? [] : this.store.tasks('active').filter((t) => t.project === cwd && t.id !== bound?.id).map((t) => this.#taskView(t));
-      return { digest, pending: this.store.pendingCount(`session:${sessionId}`), task, candidates, warnings };
+      if (bound !== undefined && bound.status === 'active') task = this.#bind(sessionId, bound, false);
+      const candidates = cwd === undefined ? [] : this.store.tasks('active').filter((t) => t.project === cwd && t.id !== bound?.id && t.id !== continuable?.['id']).map((t) => this.#taskView(t));
+      return { digest, pending: this.store.pendingCount(`session:${sessionId}`), task, candidates, warnings, ...(continuable === undefined ? {} : { continuable }) };
     });
     h.set('session.update', (p, { peer }) => {
       const { id, state } = this.#session(peer);

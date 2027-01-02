@@ -114,12 +114,14 @@ interface FakeCtx {
   selects: { title: string; options: string[] }[];
   /** ui.select 依次返回的答案（选项文字的一部分；没有时返回 undefined）。 */
   pick: string[];
+  /** ui.input 依次返回的文字。 */
+  inputs: string[];
 }
 
 const plainTheme = { fg: (_c: string, t: string): string => t, bold: (t: string): string => t };
 
 function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => Promise<unknown>, parentFile?: string): FakeCtx {
-  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false, selects: [], pick: [], parentFile };
+  const state: FakeCtx = { ctx: undefined as unknown as ExtensionContext, notes: [], statuses: [], entries: [], idle: false, pendingMessages: false, selects: [], pick: [], inputs: [], parentFile };
   const ctx = {
     cwd,
     mode: 'tui',
@@ -139,6 +141,7 @@ function makeCtx(cwd: string, sessionId: string, custom?: (factory: unknown) => 
         const want = state.pick.shift();
         return want === undefined ? undefined : options.find((o) => o.includes(want));
       },
+      input: async () => state.inputs.shift(),
       custom: custom ?? (async () => undefined),
       theme: plainTheme,
     },
@@ -926,6 +929,58 @@ test('a subagent session (session header parentSession = a live session in this 
   assert.equal(daemon.hub!.ownerFor('harness-other'), 'harness-other');
   assert.equal(daemon.hub!.store.task(task.id)?.driver, 'harness-parent', 'the parent stays the driver');
   for (const [h, f] of [[hs, fs], [ho, fo], [hm, fm]] as const) await h.emit('session_shutdown', {}, f.ctx);
+});
+
+test('/fork and /clone: the new session asks which task it belongs to (continue / new / none); the original session keeps its task', async () => {
+  const online = (id: string) => waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === id)?.online === true || undefined, 10_000, `${id} online`);
+  const offline = (id: string) => waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === id)?.online === false || undefined, 10_000, `${id} offline`);
+  const store = daemon.hub!.store;
+  const ho = makeApi();
+  piAlwaysOn(ho.api);
+  const fo = makeCtx(cwd, 'harness-fork-orig');
+  await ho.emit('session_start', {}, fo.ctx);
+  await online('harness-fork-orig');
+  await ho.commands.get('ao')!.handler('task new 分叉原任务', fo.ctx);
+  const orig = (store.tasks('active') as { id: string; title: string }[]).find((t) => t.title === '分叉原任务')!;
+  assert.ok(orig);
+  // pi 换会话：旧实例先 session_shutdown，新实例 session_start（reason fork，previousSessionFile = 新会话头部的 parentSession）
+  await ho.emit('session_shutdown', {}, fo.ctx);
+  await offline('harness-fork-orig');
+  const origFile = join(cwd, 'orig-session.jsonl');
+  writeFileSync(origFile, `${JSON.stringify({ type: 'session', version: 3, id: 'harness-fork-orig', cwd })}\n`);
+
+  const fork = async (id: string, pick: string[], inputs: string[] = []): Promise<FakeCtx> => {
+    const hf = makeApi();
+    piAlwaysOn(hf.api);
+    const ff = makeCtx(cwd, id, undefined, origFile);
+    ff.pick.push(...pick);
+    ff.inputs.push(...inputs);
+    await hf.emit('session_start', { reason: 'fork', previousSessionFile: origFile }, ff.ctx);
+    await online(id);
+    await waitFor(() => (ff.selects.length > 0 ? true : undefined), 10_000, `${id} asked`);
+    await new Promise((r) => setTimeout(r, 300));
+    await hf.emit('session_shutdown', {}, ff.ctx);
+    return ff;
+  };
+
+  // 1. 新建任务
+  const f1 = await fork('harness-fork-new', ['新建'], ['分叉出来的新任务']);
+  assert.match(f1.selects[0]!.title, /从任务「分叉原任务」分出来的/);
+  assert.deepEqual(f1.selects[0]!.options.length, 3);
+  const created = (store.tasks('active') as { id: string; title: string; driver?: string }[]).find((t) => t.title === '分叉出来的新任务');
+  assert.equal(created?.driver, 'harness-fork-new');
+  assert.equal(store.task(orig.id)?.driver, 'harness-fork-orig', 'the original task keeps its driver');
+  assert.equal(store.session('harness-fork-orig')?.task, orig.id, 'the original session keeps its binding');
+
+  // 2. 先不绑定（没有选择）：只提示怎么绑定
+  const f2 = await fork('harness-fork-none', []);
+  assert.equal(store.session('harness-fork-none')?.task, undefined);
+  assert.ok(f2.notes.some((n) => n.msg.includes(`/ao task use ${orig.id}`)));
+
+  // 3. 接着原任务：接管主驾驶
+  await fork('harness-fork-cont', ['接着']);
+  assert.equal(store.task(orig.id)?.driver, 'harness-fork-cont');
+  assert.equal(store.session('harness-fork-cont')?.task, orig.id);
 });
 
 test('reload from Feishu: a kernel.session.reload event is acked, not shown to the model, and runs /ao-reload once the session is idle', async () => {
