@@ -33,7 +33,7 @@ import { PluginRuntime } from '../kernel/plugins/runtime.ts';
 import { ModelSettings, type ModelChoice } from '../kernel/models/settings.ts';
 import { modelHandlers } from '../kernel/models/handlers.ts';
 import { notEnabledHandler } from '../kernel/hub/packs.ts';
-import { feishuChannelFromConfig } from '../kernel/channels/feishu/channel.ts';
+import { channelsFromConfig } from '../kernel/channels/registry.ts';
 import { currentBundleSha, packageRoot, runtimePaths } from './paths.ts';
 import { loadSecrets, saveSecret } from './secrets.ts';
 import { agentRpcHandlers } from './agent-rpc.ts';
@@ -211,29 +211,21 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
           new RelayChannel({ notifyDevices: (n, o) => relayRef?.notifyDevices(n, o) ?? 0 }, () => hubRef?.store.approvals('pending').length ?? 0),
         );
       }
-      // 飞书（D18、D33）：状态持久化在 hub 数据库，daemon 重启后旧卡片的按钮仍可用
-      if (config.hub.channels.feishu !== undefined) {
-        try {
-          channels.push(
-            feishuChannelFromConfig(config.hub.channels.feishu, {
-              log,
-              // 飞书发来的图片、文件：存在 hub 数据目录下（只保存，不执行）
-              mediaDir: join(home, 'inbox-media'),
-              // 本地语音识别（默认 asr = local）：hub.channels.feishu.asrCommand；没写时用 `ao asr install` 装好的 faster-whisper。
-              // 每条语音检查一次装好没有，装好后不用重启；没装时第一次收到语音提示安装命令
-              ...localAsrOptions(config.hub.channels.feishu['asrCommand'], home),
-              ...(cheatsheetPath() === undefined ? {} : { cheatsheet: cheatsheetPath()! }),
-              store: {
-                get: (key) => hubRef?.store.kvGet('feishu', key),
-                set: (key, value) => hubRef?.store.kvSet('feishu', key, value),
-                entries: (prefix) => hubRef?.store.kvEntries('feishu', prefix) ?? [],
-              },
-            }),
-          );
-        } catch (error) {
-          log(`[hub] feishu channel disabled: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
+      // 可选的远程渠道（hub.channels 下除 console 外的每个键，见 kernel/channels/registry.ts）：状态持久化在 hub 数据库，
+      // daemon 重启后旧卡片的按钮仍可用。本地语音识别：渠道配置里的 asrCommand；没写时用 `ao asr install` 装好的 faster-whisper
+      channels.push(
+        ...channelsFromConfig(config.hub.channels, {
+          home,
+          log,
+          kv: (name) => ({
+            get: (key) => hubRef?.store.kvGet(name, key),
+            set: (key, value) => hubRef?.store.kvSet(name, key, value),
+            entries: (prefix) => hubRef?.store.kvEntries(name, prefix) ?? [],
+          }),
+          ...(cheatsheetPath() === undefined ? {} : { cheatsheet: cheatsheetPath()! }),
+          localAsr: (raw) => localAsrOptions(raw, home),
+        }),
+      );
       // 写 config.json（原子替换）：先按 mutate 改原始 JSON；配置里还没有 extensions 时一并写入当前开关（V4 迁移的结果在这时落盘）
       const writeConfig = (mutate: (raw: Record<string, unknown>) => void): void => {
         const file = join(home, 'config.json');
@@ -655,7 +647,7 @@ export async function startDaemon(home: string, log: (line: string) => void = ma
 }
 
 /** 包里的命令速查表 PDF（docs/cheatsheet/cheatsheet.pdf）；远端只装了 bundle、没有包目录时为 undefined。 */
-/** 飞书渠道的本地语音识别选项：配置里的 asrCommand，或 `ao asr install` 装好的默认命令。 */
+/** 渠道的本地语音识别选项：配置里的 asrCommand，或 `ao asr install` 装好的默认命令。 */
 function localAsrOptions(raw: unknown, home: string): { localAsr: (pcm: Buffer) => Promise<string>; localAsrReady: () => boolean; asrInstallHint: string } {
   const custom = Array.isArray(raw) && raw.length > 0 && raw.every((x) => typeof x === 'string') ? (raw as string[]) : undefined;
   if (custom !== undefined) return { localAsr: localAsrFromCommand(custom), localAsrReady: () => true, asrInstallHint: ASR_INSTALL_COMMAND };

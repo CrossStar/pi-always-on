@@ -167,8 +167,13 @@ async function main(argv: string[]): Promise<number> {
       return 0;
     }
     case 'setup': {
-      // 扫一次码接好飞书（docs/feishu.md 开头）
-      const { setupCommand } = await import('./setup/cli-setup.ts');
+      // 接好一个可选渠道：ao setup feishu（扫一次码，docs/feishu.md 开头）
+      const { setupCommand, setupChannelError } = await import('./setup/cli-setup.ts');
+      const err = setupChannelError(positional[1]);
+      if (err !== undefined) {
+        process.stdout.write(`${err}\n`);
+        return positional[1] === undefined && flags['help'] === 'true' ? 0 : 2;
+      }
       return setupCommand(home, flags);
     }
     case 'exec':
@@ -213,7 +218,7 @@ async function main(argv: string[]): Promise<number> {
       process.stdout.write(
         [
           'usage: pi-always-on <command> [--home DIR]',
-          '  setup [--check | --add-scopes]  connect Feishu with one QR scan (creates the app, writes secrets.env and config, private topic group); --check only checks; --help for options',
+          '  setup feishu [--check | --add-scopes]  connect Feishu (an optional channel) with one QR scan (creates the app, writes secrets.env and config, private topic group); --check only checks; --help for options',
           '  daemon [--log [FILE]]  run roles in the foreground; --log appends output to FILE (default <home>/logs/daemon.log)',
           '  start    start the daemon in the background if needed',
           '  stop     ask the daemon to stop',

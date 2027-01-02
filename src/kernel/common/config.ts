@@ -70,7 +70,8 @@ export interface AoConfig {
     /** 通知层级（critical / important / all）与在场时是否也推送飞书和手机。 */
     notify?: { level?: 'critical' | 'important' | 'all'; whenPresent?: boolean };
     handoffGraceMinutes: number;
-    channels: { console?: boolean; feishu?: Record<string, unknown> };
+    /** 渠道：console 是本机日志；其他键是可选的远程渠道（如 feishu），见 kernel/channels/registry.ts。 */
+    channels: { console?: boolean } & Record<string, unknown>;
     /**
      * 群成员“开发”权限的沙箱（bwrap）：额外只读挂进去的目录（工具链、venv、uv 缓存；绝对路径，默认没有）；
      * packageMirror：包镜像出口（默认开）；allowHosts：出口白名单（默认 PyPI / npm 与国内镜像）；pipIndexUrl：沙箱里的 PIP_INDEX_URL。

@@ -9,18 +9,18 @@ hub 通过**长连接**接收消息和按钮回调，只要能访问公网就行
 
 先说明几个前提：
 - 接入只在**运行 hub 的那台常开机器**上做，moon 这样的执行节点不需要改。
-- 需要一个**专用的企业自建应用**（`ao setup` 会帮你建）。飞书会把回调随机投给同一应用的某一条长连接，所以这个应用不要和其他程序共用。
+- 需要一个**专用的企业自建应用**（`ao setup feishu` 会帮你建）。飞书会把回调随机投给同一应用的某一条长连接，所以这个应用不要和其他程序共用。
 - 没有企业管理员权限时，可以在飞书客户端新建一个只有自己的团队（“创建团队”），这样你就是管理员，需要审批的权限由你自己通过。
 
 ---
 
-## 最快：运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书扫一次码
+## 最快：运行 `ao setup feishu`（或在 pi 里 `/ao setup feishu`），用飞书扫一次码
 
 ```bash
-ao setup
+ao setup feishu
 ```
 
-在 pi 里输入 `/ao setup` 也一样（二维码显示在输入框上方，按 Esc 取消等待）。终端里会出现一个二维码和一条链接：**用飞书 App 扫码**（或在飞书里打开链接），在确认页点“创建”。剩下的它自己做，每一步一行进度：
+在 pi 里输入 `/ao setup feishu` 也一样（二维码显示在输入框上方，按 Esc 取消等待）。终端里会出现一个二维码和一条链接：**用飞书 App 扫码**（或在飞书里打开链接），在确认页点“创建”。剩下的它自己做，每一步一行进度：
 
 1. **准备**：没有 `~/.pi/always-on/config.json` 就建一个（`roles: ["hub", "exec"]`）；这台机器不是 hub 时直接说明、不改任何东西。
 2. **凭据**：`secrets.env` 里已有能用的凭据就沿用；否则用飞书官方 SDK 的“一键创建应用”（扫码）新建一个专用应用，名字是“你的名字 的 pi 助手”，机器人能力、权限、事件和回调都在确认页上预先勾好。装了官方飞书 CLI（`lark-cli`）并且已经配置过应用时，会问你要不要**复用那个应用**：复用的话同样扫一次码，给它补上需要的权限和事件。
@@ -36,18 +36,18 @@ ao setup
 **重复运行是安全的**：已经做好的步骤只检查、不重做（不再扫码、不再建群、配置没变就不重写也不重启）。换了电脑、凭据失效、群被解散时再跑一次就行。
 
 ```bash
-ao setup --check          # 只检查，不改任何东西：配置、凭据、机器人、权限、话题群、daemon、有没有收到过你的消息
-ao setup --add-scopes     # 缺权限时：扫一次码，只为缺的那几个权限确认（应用不变）
-ao setup --yes --no-wait  # 不提问（复用 lark-cli 的应用、不申请读群消息），不等你回复，适合脚本
-ao setup --topics thread  # 不建话题群，用单聊里的话题
-ao setup --help           # 全部选项（--lark-cli use|skip、--group-msg、--no-menu、--qr-invert……）
+ao setup feishu --check          # 只检查，不改任何东西：配置、凭据、机器人、权限、话题群、daemon、有没有收到过你的消息
+ao setup feishu --add-scopes     # 缺权限时：扫一次码，只为缺的那几个权限确认（应用不变）
+ao setup feishu --yes --no-wait  # 不提问（复用 lark-cli 的应用、不申请读群消息），不等你回复，适合脚本
+ao setup feishu --topics thread  # 不建话题群，用单聊里的话题
+ao setup feishu --help           # 全部选项（--lark-cli use|skip、--group-msg、--no-menu、--qr-invert……）
 ```
 
 **仍然需要你动手的地方**（以及原因）：
 
 - **扫码确认**：创建应用、给应用加权限都必须由你本人在飞书里确认，这是飞书的规定。
 - **需要管理员审批的权限**：`im:message.group_msg`（读群里所有消息，敏感权限）会先问你要不要，默认不申请；`im:message.urgent`（应用内加急，高级权限）不自动申请，需要时到开放平台开。你所在的企业要求审批时，等管理员通过（或像上面说的，自己建一个团队当管理员）。
-- **复用手工建的旧应用**：飞书的“更新应用开发配置”接口要应用有 `application:application:patch` 权限，而且只能改在开发者后台建的应用；切不了长连接时，`ao setup` 会给出那个应用的事件配置页链接，让你把事件和回调的订阅方式都选“长连接”（只这一步）。
+- **复用手工建的旧应用**：飞书的“更新应用开发配置”接口要应用有 `application:application:patch` 权限，而且只能改在开发者后台建的应用；切不了长连接时，`ao setup feishu` 会给出那个应用的事件配置页链接，让你把事件和回调的订阅方式都选“长连接”（只这一步）。
 - **菜单接口失败**时（例如没有 `application:bot.menu:write`），菜单按第 10 节在后台手动加；不影响其他功能。
 - 终端背景是浅色时，加 `--qr-invert`；终端太窄放不下二维码时，直接打开打印出来的链接。
 
@@ -57,7 +57,7 @@ ao setup --help           # 全部选项（--lark-cli use|skip、--group-msg、-
 alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cli.mjs'
 ```
 
-`ao setup` 用不了（例如这台机器上不了飞书的开放平台、你想用自己手工建的应用）时，按文末的 [附录 A：手动配置](#附录-a手动配置) 一步步来。
+`ao setup feishu` 用不了（例如这台机器上不了飞书的开放平台、你想用自己手工建的应用）时，按文末的 [附录 A：手动配置](#附录-a手动配置) 一步步来。
 
 ---
 
@@ -76,7 +76,7 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 
 不写 `topics` 时：配了 `groupChatId` 就是 `group`（默认，推荐），否则是 `thread`。
 
-**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup --add-scopes --topics group`。切换前已有的任务不会自动建群：在驱动它的 pi 里运行 `/ao task chat`（或在它的话题里 `@机器人 chat`）补建，原来的话题留一句“已搬到专属群”后不再更新。专属群里只有你和机器人时，你说的话**不用 @** 就交给 pi；拉别人进群、有别人发过言后，按共享群处理，要 @ 机器人才触发（没 @ 的话只记作讨论）。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
+**每个任务一个普通群**（`"topics": "chat"`）：`/ao task new` 时自动建一个普通群（你 + 机器人，群名是任务名）并绑定，这个任务的消息都发到那里；`/ao task close` 时自动解散这个群（**群里的聊天记录会一起删掉**）。手动 `bind` 的群不受影响。没有任务的消息仍按 `topics` 发。需要权限 `im:chat:create`、`im:chat:delete`、`im:chat:operate_as_owner`。在 pi 里一条命令切换：`/ao setup feishu --add-scopes --topics chat`（扫一次码补权限、写配置、重启 daemon）；改回话题群：`/ao setup feishu --add-scopes --topics group`。切换前已有的任务不会自动建群：在驱动它的 pi 里运行 `/ao task chat`（或在它的话题里 `@机器人 chat`）补建，原来的话题留一句“已搬到专属群”后不再更新。专属群里只有你和机器人时，你说的话**不用 @** 就交给 pi；拉别人进群、有别人发过言后，按共享群处理，要 @ 机器人才触发（没 @ 的话只记作讨论）。建群失败时退回话题；解散失败时把群名改成“〔已结束〕任务名”。
 
 **群顶部的标签页**（普通群才有，话题群不支持）：专属群顶部有两个文档标签。
 - **任务状态**：正在运行的作业、待审批、最近结束的作业（含失败原因）、成员的工作树、最近的结论。hub 每分钟检查一次，内容变了才重写，不在群里刷屏。
@@ -90,11 +90,11 @@ alias ao='node ~/.pi/agent/git/github.com/CrossStar/pi-always-on/dist/runtime/cl
 | 不属于任务的作业通知 | 单聊 | 单聊 | 单聊 |
 | 早报、周报、`status` 的回答、免打扰汇总 | 单聊 | 单聊 | 单聊 |
 
-默认（`ao setup`）用话题群：群聊里的话题回复已有多方验证。单聊话题能不能用取决于飞书客户端版本，不支持时 hub 会自动降级为普通消息，并在日志里提示。
+默认（`ao setup feishu`）用话题群：群聊里的话题回复已有多方验证。单聊话题能不能用取决于飞书客户端版本，不支持时 hub 会自动降级为普通消息，并在日志里提示。
 
 ### 6.3 设置话题群
 
-`ao setup` 默认就会建好这个群（只有你和机器人，消息形式为话题）并写好配置；建群失败时退回 `topics: "thread"`，并告诉你原因。下面是手工的做法：
+`ao setup feishu` 默认就会建好这个群（只有你和机器人，消息形式为话题）并写好配置；建群失败时退回 `topics: "thread"`，并告诉你原因。下面是手工的做法：
 
 1. 在飞书客户端新建群，**群模式选“话题”**；只拉你自己和机器人。
 2. 在群里发一条 **@机器人** 的消息（任意内容）。
@@ -458,7 +458,7 @@ ID 只写开头一段就行，任务也可以写标题的一部分。只有 `ao`
 
 ## 10. 机器人菜单
 
-在与机器人的单聊输入框上放几个快捷按钮。`ao setup` 用“个性化菜单”接口（`bot/v3/bot_menu`，需要 `application:bot.menu:write`）给你一个人设好下表的 5 项（一级菜单最多 5 项；旧版本设的菜单在再次运行 `ao setup` 时更新），并订阅 `application.bot.menu_v6`。接口失败、或想让其他人也看到菜单时，在后台配：
+在与机器人的单聊输入框上放几个快捷按钮。`ao setup feishu` 用“个性化菜单”接口（`bot/v3/bot_menu`，需要 `application:bot.menu:write`）给你一个人设好下表的 5 项（一级菜单最多 5 项；旧版本设的菜单在再次运行 `ao setup feishu` 时更新），并订阅 `application.bot.menu_v6`。接口失败、或想让其他人也看到菜单时，在后台配：
 
 1. 开放平台 → 应用 → **应用能力 → 机器人** → **机器人自定义菜单**，点编辑，把菜单状态切到**开启**，展示形式选悬浮菜单或可切换菜单；
 2. 添加菜单项，响应动作选 **推送事件**，填 `event_key`：
@@ -482,7 +482,7 @@ ID 只写开头一段就行，任务也可以写标题的一部分。只有 `ao`
 
 | 现象 | 检查 |
 |---|---|
-| `ao setup` 某一步没通过 | 结果表里每项都有一行修复办法；改好后再运行 `ao setup`（只补缺的），或 `ao setup --check` 只看不改 |
+| `ao setup feishu` 某一步没通过 | 结果表里每项都有一行修复办法；改好后再运行 `ao setup feishu`（只补缺的），或 `ao setup feishu --check` 只看不改 |
 | 日志里没有 `connected` | 确认 `secrets.env` 里的变量名和值正确、文件权限是 600，并且应用已添加机器人能力；日志里出现 `secrets.env ignored` 说明权限太宽 |
 | 保存长连接订阅失败 | 先完成附录 A.3，确认 daemon 已连上再保存 |
 | 发消息没反应 | 应用是否已发布、你是否在可用范围内；看日志里是否出现 `non-whitelisted` |
@@ -501,7 +501,7 @@ ID 只写开头一段就行，任务也可以写标题的一部分。只有 `ao`
 
 ## 附录 A：手动配置
 
-`ao setup` 做的事，手工一步步来就是下面这样。手工配完后可以运行 `ao setup --check` 核对，或者直接运行 `ao setup` 让它补上缺的部分（例如建话题群、设菜单；`userOpenId` 还是占位值时它会请你给机器人发一句话来拿到 open_id）。
+`ao setup feishu` 做的事，手工一步步来就是下面这样。手工配完后可以运行 `ao setup feishu --check` 核对，或者直接运行 `ao setup feishu` 让它补上缺的部分（例如建话题群、设菜单；`userOpenId` 还是占位值时它会请你给机器人发一句话来拿到 open_id）。
 
 ### A.1 创建应用
 
@@ -530,11 +530,11 @@ ID 只写开头一段就行，任务也可以写标题的一部分。只有 `ao`
 | `docs:permission.member:create` 添加云文档协作者（或 `drive:drive`） | 同上，把文档共享给你和绑定群 | 可选 |
 | `drive:drive.metadata:readonly` 查看云空间文件元数据（或 `drive:drive:readonly`） | 同上，取文档的正式链接；没有时用 `https://feishu.cn/docx/<ID>` | 可选 |
 
-机器人自定义菜单可以在后台配（第 10 节，不需要权限，只要订阅事件）；`ao setup` 用接口给你单独设菜单，需要 `application:bot.menu:write`。
+机器人自定义菜单可以在后台配（第 10 节，不需要权限，只要订阅事件）；`ao setup feishu` 用接口给你单独设菜单，需要 `application:bot.menu:write`。
 
-`ao setup` 默认还申请 `im:chat:create`、`im:chat:read`、`im:chat:update`、`im:message.pins:write_only`（建话题群、群置顶、Pin）、`docs:document.media:upload`（云文档里的图片，第 9.2 节）和 `application:bot.menu:write`（菜单）；上表里只有 `im:message.urgent` 不自动申请、`im:message.group_msg` 先问你。
+`ao setup feishu` 默认还申请 `im:chat:create`、`im:chat:read`、`im:chat:update`、`im:message.pins:write_only`（建话题群、群置顶、Pin）、`docs:document.media:upload`（云文档里的图片，第 9.2 节）和 `application:bot.menu:write`（菜单）；上表里只有 `im:message.urgent` 不自动申请、`im:message.group_msg` 先问你。
 
-如果之后日志里出现权限错误（飞书错误码 99991672 等），报错信息会写出缺少哪个权限，补开后**重新发布版本**即可（或运行 `ao setup --add-scopes` 扫码补上）。
+如果之后日志里出现权限错误（飞书错误码 99991672 等），报错信息会写出缺少哪个权限，补开后**重新发布版本**即可（或运行 `ao setup feishu --add-scopes` 扫码补上）。
 
 ### A.3 填写凭据和配置
 

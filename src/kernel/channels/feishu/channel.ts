@@ -161,6 +161,7 @@ function resourceLabel(r: MessageResource): string {
 export class FeishuChannel implements Channel {
   readonly remote = true;
   readonly name: string;
+  readonly label = '飞书';
   readonly config: FeishuConfig;
   readonly api: FeishuApi;
   readonly store: FeishuStore;
@@ -583,7 +584,7 @@ export class FeishuChannel implements Channel {
     try {
       chat = await this.#call(() => this.api.createChat!({ name: title.slice(0, 60), description: `pi-always-on 任务「${title}」：在这个群里说话就是和驱动这个任务的 pi 对话（只有你和我时不用 @；有别人发言后要 @我）；任务关闭时群会自动解散。`, ownerOpenId: this.config.userOpenId, uuid: task.slice(-50) }));
     } catch (error) {
-      throw new Error(`${isPermissionError(error) ? '缺建群权限 im:chat:create（在 pi 里运行 /ao setup --add-scopes 补上）：' : ''}${errText(error)}`);
+      throw new Error(`${isPermissionError(error) ? '缺建群权限 im:chat:create（在 pi 里运行 /ao setup feishu --add-scopes 补上）：' : ''}${errText(error)}`);
     }
     if (movedFromTopic) {
       // 先在原话题里留一句，再绑定（绑定后这个任务的消息就都去新群了）
@@ -678,7 +679,7 @@ export class FeishuChannel implements Channel {
       await this.#call(() => this.api.deleteChat!(chat));
       this.#log(`[feishu] task ${task} closed: chat ${chat} disbanded`);
     } catch (error) {
-      this.#log(`[feishu] task ${task} closed but its chat ${chat} could not be disbanded${isPermissionError(error) ? ' (needs im:chat:delete and im:chat:operate_as_owner: ao setup --add-scopes)' : ''}: ${errText(error)}`);
+      this.#log(`[feishu] task ${task} closed but its chat ${chat} could not be disbanded${isPermissionError(error) ? ' (needs im:chat:delete and im:chat:operate_as_owner: ao setup feishu --add-scopes)' : ''}: ${errText(error)}`);
       // 解散不了：至少改名标记已结束
       try {
         await this.#call(() => this.api.renameChat?.(chat, `〔已结束〕${this.store.get(`chatname:${chat}`) ?? ''}`.slice(0, 60)) ?? Promise.resolve());

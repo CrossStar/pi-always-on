@@ -38,6 +38,8 @@ export type ConsoleSend = (m: { severity?: Severity; title: string; body: string
 export interface ConsoleWhere {
   shared?: boolean;
   sendPrivate?: ConsoleSend;
+  /** 命令来自哪个渠道（渠道名）：审批的回答来源、在场切换的原因。 */
+  via?: string;
 }
 
 /** service.ts 提供的能力。 */
@@ -63,9 +65,9 @@ export interface OwnerConsoleHub {
   cancelTimer(id: string): void;
   pendingApprovals(task?: string): { id: string; title: string; owner: string; kind: string }[];
   /** 文字审批（approve / deny <审批 ID>），结果用 send 回复。 */
-  answerApproval(verb: 'approve' | 'deny', id: string, send: ConsoleSend): Promise<void>;
+  answerApproval(verb: 'approve' | 'deny', id: string, send: ConsoleSend, via?: string): Promise<void>;
   /** 把这个任务（省略时：你所有的 pi 会话）设为在场 / 离开；返回改了几个会话。 */
-  setPresence(task: string | undefined, presence: Presence): number;
+  setPresence(task: string | undefined, presence: Presence, via?: string): number;
   closeTask(id: string): void;
   sessions(): { label: string; online: boolean; presence: Presence; task?: string; observer: boolean }[];
 }
@@ -191,10 +193,10 @@ export class OwnerConsole {
           return this.#approvals(rest.length > 0 ? this.#task(rest.join(' ')) : task, send);
         case 'approve':
         case 'deny':
-          return await this.#hub.answerApproval(sub.toLowerCase() as 'approve' | 'deny', this.#need(rest[0], `ao ${sub} <审批>`), send);
+          return await this.#hub.answerApproval(sub.toLowerCase() as 'approve' | 'deny', this.#need(rest[0], `ao ${sub} <审批>`), send, where.via);
         case 'away':
         case 'back':
-          return this.#presence(rest.length > 0 ? this.#task(rest.join(' ')) : task, sub.toLowerCase() === 'away' ? 'away' : 'present', send);
+          return this.#presence(rest.length > 0 ? this.#task(rest.join(' ')) : task, sub.toLowerCase() === 'away' ? 'away' : 'present', send, where.via);
         case 'notify':
           return this.#notify(rest, send);
         case 'idle':
@@ -417,15 +419,15 @@ export class OwnerConsole {
     });
   }
 
-  #presence(task: string | undefined, presence: Presence, send: ConsoleSend): void {
-    const n = this.#hub.setPresence(task, presence);
+  #presence(task: string | undefined, presence: Presence, send: ConsoleSend, via?: string): void {
+    const n = this.#hub.setPresence(task, presence, via);
     if (n === 0) {
       send({ title: '没有在线的 pi 会话', body: task === undefined ? '现在没有在线的 pi 会话。' : '驱动这个任务的 pi 会话不在线。' });
       return;
     }
     send({
       title: presence === 'away' ? '已设为离开' : '已设为在场',
-      body: `${task === undefined ? `你的 ${n} 个 pi 会话` : `「${this.#hub.label(task)}」的 pi 会话`}${presence === 'away' ? '：提交按无人值守处理，重要的事推到飞书' : '：通知按在场处理'}。`,
+      body: `${task === undefined ? `你的 ${n} 个 pi 会话` : `「${this.#hub.label(task)}」的 pi 会话`}${presence === 'away' ? '：提交按无人值守处理，重要的事推到这里' : '：通知按在场处理'}。`,
       controls: [{ buttons: [presence === 'away' ? { label: '设为在场', ao: task === undefined ? 'back' : `back ${task}` } : { label: '设为离开', ao: task === undefined ? 'away' : `away ${task}` }] }],
     });
   }

@@ -284,14 +284,14 @@ export class HubService implements WorkspaceHub {
         return { source: r.source ?? source ?? 'stdout', text: String(r.text ?? '') };
       },
       stopJob: async (exec, id) => {
-        this.#log(`[job] ${id} stopped by the owner from Feishu`);
+        this.#log(`[job] ${id} stopped by the owner from a channel`);
         await this.callExec(exec, 'exec.stop', { id, approved: true });
       },
       timers: (task) => this.timers.list(task),
       cancelTimer: (id) => this.timers.setStatus(id, 'done'),
       pendingApprovals: (task) => this.store.approvals('pending').filter((a) => task === undefined || a.owner === task).map((a) => ({ id: a.id, title: a.title, owner: a.owner, kind: a.kind })),
-      answerApproval: (verb, id, send) => this.#textApproval(undefined, verb, id, (severity, title, body) => send({ severity, title, body })),
-      setPresence: (task, presence) => this.#setPresenceFromChannel(task, presence),
+      answerApproval: (verb, id, send, via) => this.#textApproval(undefined, verb, id, (severity, title, body) => send({ severity, title, body }), via),
+      setPresence: (task, presence, via) => this.#setPresenceFromChannel(task, presence, via),
       closeTask: (id) => this.closeTask(id),
       sessions: () => [...this.#sessions.entries()].filter(([, s]) => !s.ui && s.helper !== true).map(([sid, s]) => ({ label: this.label(sid), online: true, presence: s.presence, ...(s.task === undefined ? {} : { task: s.task }), observer: s.observer })),
     });
@@ -404,7 +404,7 @@ export class HubService implements WorkspaceHub {
     });
     for (const [name, open] of Object.entries(config.execs)) this.#makeLink(name, open, config.execKinds?.[name] ?? (name === config.localExec ? 'local' : 'ssh'));
     for (const ch of this.#channels) {
-      ch.onAction?.(async (value, user) => this.#onChannelAction(value, user));
+      ch.onAction?.(async (value, user) => this.#onChannelAction(value, user, ch));
       ch.onMessage?.(async (user, text, context) => this.#onChannelMessage(user, text, context, ch));
       // 有人在渠道里改了名字：成员工作区记录里的名字跟着改，状态板刷新
       ch.onNamesChanged?.((changes) => {
@@ -1712,7 +1712,7 @@ export class HubService implements WorkspaceHub {
    * 你在飞书上用文字审批：“approve / deny [编号或 resume / restart]”。任务话题或项目群里只看这个任务的待审批，单聊里看全部。
    * 只有一条时直接处理；多条时列出来，回复“approve 2”处理第 2 条。批准后动作在后台执行，先回复“已同意，正在执行”。
    */
-  async #textApproval(task: string | undefined, verb: string, arg: string, reply: (severity: Severity, title: string, body: string, key: string) => void): Promise<void> {
+  async #textApproval(task: string | undefined, verb: string, arg: string, reply: (severity: Severity, title: string, body: string, key: string) => void, via = 'channel'): Promise<void> {
     const approve = !/^deny$/i.test(verb);
     const pending = this.store.approvals('pending').filter((a) => task === undefined || a.owner === task).sort((x, y) => x.createdAt - y.createdAt);
     if (pending.length === 0) {
@@ -1730,7 +1730,7 @@ export class HubService implements WorkspaceHub {
     const choice = /^resume$/i.test(arg) ? 'resume' : /^restart$/i.test(arg) ? 'restart' : undefined;
     const decision = !approve ? 'denied' : choice !== undefined && approvalChoices(target.action).some((c) => c.value === choice) ? (`approved:${choice}` as const) : 'approved';
     try {
-      const r = this.#decide(target.id, decision, 'feishu', { owner: true });
+      const r = this.#decide(target.id, decision, via, { owner: true });
       void r.done.catch((error: unknown) => this.#log(`[approval] ${target.id} execution failed: ${error instanceof Error ? error.message : String(error)}`));
       const status = r.approval.status;
       reply('info', status === 'approved' ? '已同意，正在执行' : status === 'denied' ? '已拒绝' : `已处理（${status}）`, `${target.title}${choice === undefined ? '' : `（${choice === 'resume' ? '续跑' : '从头重跑'}）`}`, 'status');
@@ -2246,8 +2246,8 @@ export class HubService implements WorkspaceHub {
   #decide(id: string, decisionIn: 'approved' | 'denied' | `approved:${string}`, via: string, options: { owner?: boolean } = {}): { approval: Approval; done: Promise<Approval> } {
     const a = this.store.approval(id);
     if (a === undefined) throw new RpcError(RpcErrorCode.invalidParams, `unknown approval ${id}`);
-    if (a.kind === 'research' && via !== 'pi' && via !== 'feishu' && !via.startsWith('feishu:') && options.owner !== true) {
-      throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi or Feishu by the owner');
+    if (a.kind === 'research' && via !== 'pi' && !this.#isChannelVia(via) && options.owner !== true) {
+      throw new RpcError(RpcErrorCode.denied, 'research decisions can only be answered in pi or a configured channel by the owner');
     }
     const choice = decisionIn.startsWith('approved:') ? decisionIn.slice('approved:'.length) : undefined;
     const decision: 'approved' | 'denied' = decisionIn === 'denied' ? 'denied' : 'approved';
@@ -2686,17 +2686,34 @@ export class HubService implements WorkspaceHub {
     throw new RpcError(RpcErrorCode.invalidParams, `unknown job ${rawId}`);
   }
 
-  async #onChannelAction(value: Record<string, unknown>, _user: string): Promise<string | undefined> {
-    if (typeof value['question'] === 'string') return this.answerQuestion(value['question'], value, String(value['via'] ?? 'feishu'));
-    if (typeof value['review'] === 'string') return this.memberCollab.onAction(value);
+  async #onChannelAction(value: Record<string, unknown>, _user: string, ch: Channel): Promise<string | undefined> {
+    // 回答来源：渠道的名字；别人（群成员）按的按钮由渠道写成 <渠道>:<名字>
+    const via = typeof value['via'] === 'string' && (value['via'] === ch.name || value['via'].startsWith(`${ch.name}:`)) ? value['via'] : ch.name;
+    if (typeof value['question'] === 'string') return this.answerQuestion(value['question'], { ...value, via }, via);
+    if (typeof value['review'] === 'string') return this.memberCollab.onAction({ ...value, via }, ch.name);
     const id = value['approval'];
     const decision = value['decision'];
     if (typeof id !== 'string' || typeof decision !== 'string' || (decision !== 'approved' && decision !== 'denied' && !decision.startsWith('approved:'))) return undefined;
-    // 飞书要求 3 秒内回应按钮：只记下决定就返回，动作在后台执行，执行完卡片再更新一次
-    const via = typeof value['via'] === 'string' && value['via'].startsWith('feishu') ? value['via'] : 'feishu';
+    // 渠道可能要求很快回应按钮（飞书 3 秒）：只记下决定就返回，动作在后台执行，执行完卡片再更新一次
     const r = this.#decide(id, decision as 'approved' | 'denied' | `approved:${string}`, via, { owner: true });
     void r.done.catch((error: unknown) => this.#log(`[approval] ${id} after-answer failed: ${error instanceof Error ? error.message : String(error)}`));
     return r.approval.status;
+  }
+
+  /** via 是不是某个已配置渠道（渠道名，或渠道替群成员写的 <渠道>:<名字>）。 */
+  #isChannelVia(via: string): boolean {
+    return this.#channels.some((c) => c.remote === true && (via === c.name || via.startsWith(`${c.name}:`)));
+  }
+
+  /** 渠道发来的消息的来源字段：via = 渠道名，viaLabel = 给人看的名字，remote = 来自远程渠道（pi 扩展据此把回复发回去）。 */
+  #viaChannel(ch: Channel | undefined): { via: string; viaLabel?: string; remote?: true } {
+    if (ch === undefined) return { via: 'channel' };
+    return { via: ch.name, ...(ch.label === undefined ? {} : { viaLabel: ch.label }), ...(ch.remote === true ? { remote: true as const } : {}) };
+  }
+
+  /** 渠道给人看的名字（渠道没提供时用它的名字）。 */
+  #channelLabel(name: string): string {
+    return this.#channels.find((c) => c.name === name)?.label ?? name;
   }
 
   /** 关闭任务：标为已关闭，渠道收尾（解散自动建的群），绑定它的会话全部解除绑定。pi 的 tasks.close 与飞书的 ao task close 共用。 */
@@ -2713,8 +2730,8 @@ export class HubService implements WorkspaceHub {
     }
   }
 
-  /** 飞书上的 ao away / back：任务给出时只改驱动它的 pi 会话，否则改你所有的 pi 会话（不含图形客户端、观察者、助手）；返回改了几个。 */
-  #setPresenceFromChannel(task: string | undefined, presence: Presence): number {
+  /** 渠道里的 ao away / back：任务给出时只改驱动它的 pi 会话，否则改你所有的 pi 会话（不含图形客户端、观察者、助手）；返回改了几个。 */
+  #setPresenceFromChannel(task: string | undefined, presence: Presence, via = 'channel'): number {
     const driver = task === undefined ? undefined : this.store.task(task)?.driver;
     let n = 0;
     for (const [sid, s] of this.#sessions) {
@@ -2723,8 +2740,8 @@ export class HubService implements WorkspaceHub {
       s.presence = presence;
       s.manualAway = presence === 'away';
       if (presence === 'present') s.lastInputAt = Date.now();
-      s.peer.notify('session.presence', { presence, reason: 'feishu' });
-      this.#notePresence(s.task, presence === 'away' ? '飞书' : undefined);
+      s.peer.notify('session.presence', { presence, reason: via });
+      this.#notePresence(s.task, presence === 'away' ? this.#channelLabel(via) : undefined);
       n += 1;
     }
     return n;
@@ -2789,7 +2806,7 @@ export class HubService implements WorkspaceHub {
         }
         return this.#onChannelMessage(user, args, context, ch);
       }
-      await this.ownerConsole.run(args, where, send, { shared, sendPrivate });
+      await this.ownerConsole.run(args, where, send, { shared, sendPrivate, ...(ch === undefined ? {} : { via: ch.name }) });
       return;
     }
     // 你在一个群里说“bind <任务>”：把任务共享给这个群（群成员可以查看这个任务）；“unbind”撤销
@@ -2969,7 +2986,7 @@ export class HubService implements WorkspaceHub {
     // 文字审批：approve / deny [编号 | resume | restart]
     const ta = /^(approve|deny)(?:\s+(\S+))?$/i.exec(t);
     if (ta !== null) {
-      await this.#textApproval(task, ta[1]!, (ta[2] ?? '').trim(), reply);
+      await this.#textApproval(task, ta[1]!, (ta[2] ?? '').trim(), reply, ch?.name);
       return;
     }
     // 在飞书上查看 / 切换驱动这个任务的 pi 的模型：hub 转给它的扩展（kernel.session.model），结果由扩展回复
@@ -2982,7 +2999,7 @@ export class HubService implements WorkspaceHub {
         reply('info', '切换哪个 pi 的模型？', task === undefined ? '在任务的话题或项目群里发：@我 model（查看）；@我 model opus（切换，名字写一部分就行）；@我 model opus effort high；@我 effort high。' : '驱动这个任务的 pi 会话现在不在线。', 'status');
         return;
       }
-      this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: 'feishu', query: (mdl[1] ?? '').trim() }, owner: task, user });
+      this.emit({ type: 'kernel.session.model', severity: 'info', dedupeKey: `model:${driver}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: ch?.name ?? 'channel', query: (mdl[1] ?? '').trim() }, owner: task, user });
       return;
     }
     // 在飞书上让 pi 会话重新加载扩展（相当于在 pi 里 /reload）：任务话题 / 项目群里只管驱动这个任务的 pi；“reload all”是所有在线的 pi 会话。
@@ -2997,7 +3014,7 @@ export class HubService implements WorkspaceHub {
       }
       for (const sid of targets) {
         const owner = this.ownerFor(sid);
-        this.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${sid}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: 'feishu' }, owner, user });
+        this.emit({ type: 'kernel.session.reload', severity: 'info', dedupeKey: `reload:${sid}:${Date.now()}:${Math.random()}`, subject: {}, payload: { via: ch?.name ?? 'channel' }, owner, user });
       }
       reply('info', '已通知重新加载', `${targets.map((sid) => this.label(sid)).join('、')}：正在干活的会等这一轮做完再重新加载。`, 'status');
       return;
@@ -3194,7 +3211,7 @@ export class HubService implements WorkspaceHub {
           this.#replyTargets.set(inbound.messageId, { owner: task, channel: inbound.channel.name });
           if (this.#replyTargets.size > 500) this.#replyTargets.delete(this.#replyTargets.keys().next().value as string);
         }
-        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }), ...extra, ...this.#audience(task) }, owner: task, user });
+        this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, ...this.#viaChannel(inbound.channel), ...(from === undefined ? {} : { from }), ...(history === undefined || history.length === 0 ? {} : { discussion: history }), ...extra, ...this.#audience(task) }, owner: task, user });
         // 不发“已送到”的确认卡：只加表情；这一轮结束后 pi 会把回复直接发回来（session.reply）
         ack();
         return;
@@ -3213,7 +3230,7 @@ export class HubService implements WorkspaceHub {
       }
       return;
     }
-    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'channel', ...(from === undefined ? {} : { from }), ...(inbound.media === undefined ? {} : { media: this.#registerMedia(task ?? user, inbound.media) }), ...(inbound.quoted === undefined ? {} : { quoted: inbound.quoted }) }, owner: task ?? user, user });
+    this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, ...this.#viaChannel(inbound.channel), ...(from === undefined ? {} : { from }), ...(inbound.media === undefined ? {} : { media: this.#registerMedia(task ?? user, inbound.media) }), ...(inbound.quoted === undefined ? {} : { quoted: inbound.quoted }) }, owner: task ?? user, user });
     if (task !== undefined) reply('info', '已留言', '这个任务的 pi 会话不在线：已放进它的收件箱，下次在 pi 里打开这个任务时会看到。', 'status');
   }
 
@@ -3268,7 +3285,7 @@ export class HubService implements WorkspaceHub {
     if (await this.memberCollab.onGroupMessage({ task, user, owner: false, ...(context.role === undefined ? {} : { role: context.role }), name, text: t, mentions: context.mentions ?? [] })) return;
     // 转告主人（问答、开发、只读成员的消息）：连同上一次 @ 之后的群聊讨论一起，否则主人的 pi 只看到孤零零一句“上面对话……”
     const forward = (): void => {
-      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, via: 'feishu', from: who, member: true, ...(context.history === undefined || context.history.length === 0 ? {} : { discussion: context.history }) }, owner: task, user });
+      this.emit({ type: EventTypes.userMessage, severity: 'info', dedupeKey: `msg:${Date.now()}:${Math.random()}`, subject: {}, payload: { text: t, ...this.#viaChannel(ch), from: who, member: true, ...(context.history === undefined || context.history.length === 0 ? {} : { discussion: context.history }) }, owner: task, user });
     };
     // 管理这个群（绑定、授权……）只属于主人
     if (/^(bind|unbind|grant|revoke|members)(\s|$)/i.test(t)) {
@@ -3894,7 +3911,7 @@ export class HubService implements WorkspaceHub {
       const size = Math.floor((data.length * 3) / 4);
       if (size > SHARE_MAX) throw new RpcError(RpcErrorCode.invalidParams, `file is about ${size} bytes; at most ${SHARE_MAX} can be shared`);
       const owner = this.ownerFor(id);
-      if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel (Feishu) is configured; nothing to share to');
+      if (!this.#channels.some((c) => c.remote === true)) throw new RpcError(RpcErrorCode.invalidParams, 'no remote channel is configured (for example Feishu: /ao setup feishu); nothing to share to');
       const asDoc = q.as === 'doc';
       // as=doc 时 Markdown 引用的本地图片（扩展已按路径规则筛过）：最多 SHARE_IMAGES_MAX 张、合计不超过 SHARE_MAX
       const images = asDoc && Array.isArray(q.images) ? shareImages(q.images) : [];
@@ -3902,7 +3919,7 @@ export class HubService implements WorkspaceHub {
       const caption = typeof q.caption === 'string' ? q.caption.trim().slice(0, 2_000) : '';
       this.notify({ severity: 'info', title: `pi 分享了${asDoc ? '文档' : '文件'}：${name}`, body: caption, dedupeKey: `answer:share:${Date.now()}:${Math.random()}`, owner, attachment });
       const aud = isTaskId(owner) ? this.#audience(owner).audience : undefined;
-      return { ok: true, place: aud ?? "the user's own Feishu chat / task topic" };
+      return { ok: true, place: aud ?? `the user's own ${this.#channels.filter((c) => c.remote === true).map((c) => this.#channelLabel(c.name)).join(' / ')} chat / task topic` };
     });
     // pi 正在处理渠道消息时的最新一步（扩展按工具调用上报，至少隔 3 秒）：渠道配置了进度卡时显示
     // pi 会话里子 agent 的状态（扩展监听 pi-subagents 的事件后上报）：在任务的话题或绑定群里显示一张原地更新的卡片

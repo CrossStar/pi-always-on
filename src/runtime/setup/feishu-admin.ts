@@ -1,4 +1,4 @@
-// ao setup 用的飞书开放平台接口（直接 HTTP，凭据只在本进程内存里）。daemon 的渠道走 FeishuApi；
+// ao setup feishu 用的飞书开放平台接口（直接 HTTP，凭据只在本进程内存里）。daemon 的渠道走 FeishuApi；
 // 这里是配置时一次性的检查与设置：取 tenant token、查机器人、查已开通权限、发欢迎消息、建话题群、设机器人菜单、切长连接。
 // 全部经注入的 fetch，测试用假实现。
 

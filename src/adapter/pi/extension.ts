@@ -20,7 +20,7 @@ import { formatAgentStatus, formatMoveResult } from './agent-view.ts';
 import { membersCommand, MEMBERS_USAGE } from './members-command.ts';
 import { piSetupCommand } from './setup-command.ts';
 import { aoCompletions, type DynamicKind, type Lookup } from './completions.ts';
-import { localDaemon } from '../../runtime/setup/cli-setup.ts';
+import { localDaemon, setupChannelError } from '../../runtime/setup/cli-setup.ts';
 import { ensureWorktree, repoTop } from './worktree.ts';
 
 const MESSAGE_TYPE = 'ao-events';
@@ -80,9 +80,9 @@ function lastAssistantLine(ctx: ExtensionContext): string | undefined {
 /** 飞书上的旁问（像 pi 的 /btw）：btw <问题>。 */
 const BTW_RE = /^btw(?:\s+|$)/i;
 
-/** 你（任务主人）从飞书发来的消息（不是群成员的留言、不是自动审阅）。 */
+/** 你（任务主人）从远程渠道（飞书等）发来的消息（不是群成员的留言、不是自动审阅）。 */
 function isOwnerFeishuMessage(e: AoEvent): boolean {
-  return e.type === 'kernel.user.message' && e.payload['via'] === 'feishu' && e.payload['member'] !== true && e.payload['from'] !== '自动审阅';
+  return e.type === 'kernel.user.message' && e.payload['remote'] === true && e.payload['member'] !== true && e.payload['from'] !== '自动审阅';
 }
 
 /** 这批事件里你从飞书发来的消息在飞书里的 ID（hub 放在 payload.reply.message）。 */
@@ -1125,7 +1125,7 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
   // 命令
 
   const commandHelp =
-    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | cheatsheet | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）\n/ao setup [--check | --add-scopes]（扫一次码接好飞书）`;
+    `/ao [list [all] | show <id> | logs <id> [source] | stop <id> | forget <id> | matrix [<id> [pause|resume]] | timers [all] | agent [status | ask <问题> | move <机器> [--fresh]] | autonomy [status | confirm | off] | approvals | approve <id> [选项] | deny <id> | briefs | away [--autonomy] | back | feishu [附言] | cheatsheet | peers [add <名字> --ssh <主机> [--default]] | notify [critical|important|all] [--present on|off] | idle <分钟> | restart | status | member log [名字]]\n/ao task [new <标题> [--worktree] | use <id> [--takeover] | set [id] [--title …] [--exec …] [--project …] | leave | list [all] | close [id]]\n/ao sessions\n${MEMBERS_USAGE}（群成员：工作树、成员动态、审阅、分工）\n/ao setup feishu [--check | --add-scopes]（扫一次码接好飞书）`;
   async function taskCommand(args: string[], ctx: ExtensionContext, c: HubClient): Promise<void> {
     const [op = '', ...rest] = args;
     const flags = new Set(rest.filter((a) => a.startsWith('--')));
@@ -1256,9 +1256,14 @@ export default function piAlwaysOn(pi: ExtensionAPI): void {
       current = ctx;
       const [sub = '', ...rest] = args.trim().split(/\s+/).filter((x) => x.length > 0);
       try {
-        // 飞书配置：不需要已连上 hub（第一次配置时 daemon 可能还没跑）
+        // 接好一个可选渠道（/ao setup feishu）：不需要已连上 hub（第一次配置时 daemon 可能还没跑）
         if (sub === 'setup') {
-          await piSetupCommand(ctx, home, rest);
+          const err = setupChannelError(rest[0], '/ao');
+          if (err !== undefined) {
+            ctx.ui.notify(err, rest[0] === undefined ? 'info' : 'error');
+            return;
+          }
+          await piSetupCommand(ctx, home, rest.slice(1));
           return;
         }
         // 重启 daemon：连不上 hub 时也能用（本机 hub：停掉再拉起，等它回来）

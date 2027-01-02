@@ -35,8 +35,9 @@ test('/ao completion: second-level subcommands, flags, flag values', async () =>
   assert.deepEqual(await values('task new 我的标题 '), ['task new 我的标题 --worktree '], 'flags offered after free text');
   assert.deepEqual(await values('notify '), ['notify critical ', 'notify important ', 'notify all ']);
   assert.deepEqual(await values('notify all --present '), ['notify all --present on ', 'notify all --present off ']);
-  assert.deepEqual(await values('setup --'), ['setup --check ', 'setup --add-scopes ']);
-  assert.deepEqual(await values('setup --check --'), ['setup --check --add-scopes '], 'used flags are not offered again');
+  assert.deepEqual(await values('setup '), ['setup feishu ']);
+  assert.deepEqual(await values('setup feishu --'), ['setup feishu --check ', 'setup feishu --add-scopes ']);
+  assert.deepEqual(await values('setup feishu --check --'), ['setup feishu --check --add-scopes '], 'used flags are not offered again');
   assert.deepEqual(await values('autonomy c'), ['autonomy confirm ']);
   assert.equal(await aoCompletions('task bogus '), null);
 });

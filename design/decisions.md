@@ -55,6 +55,7 @@
 | D49 | 作业默认目录：`ao_run`、`ao_request_approval` 的 submit、矩阵、command 定时器没给 `cwd` 时由 hub 决定，不再由 pi 扩展填入会话目录。本机 exec 用 pi 会话的目录；远端 exec 用 `hub.peers.<名字>.cwd`，没配置就拒绝并提示 | pi 会话的目录在 hub 那台机器上，拿到远端会指向错误的位置；智能体在本地、只在远端执行时，这个默认值总是错的 |
 | D50 | 接替会话继承任务：pi 就地换会话（`session_start` 的 `previousSessionFile` 等于新会话文件头部的 `parentSession`，如 `/fork`、`/clone`、把会话复制到别的目录后切换）时，扩展在 `session.hello` 里带 `continues`=原会话 ID；hub 在新会话尚无绑定、原会话属于同一用户且其任务进行中时绑定该任务：原会话是主驾驶且已离线则接管并解除原会话的绑定，否则只读观察。后台 agent 的 `ao_read` / `ao_ledger_append` 在对话没有记下项目根或执行端时，按任务登记（`wsInfo` 的文件夹与执行端）补齐 | 只在同一 pi 进程里的就地替换时成立；子 agent（D34 的 helper）不走这条路；任务的文件夹不随会话目录改变，需要时用 `/ao task set --project` |
 | D50 修订 | 分出来的会话不再自动继承任务：`/fork`、`/clone` 常常是为了分出另一件事。hub 在 `session.hello` 的结果里把原会话的进行中任务作为 `continuable` 返回，不绑定；扩展弹出选择：接着原任务（`tasks.use` 接管）、新建任务、先不绑定（无界面时只提示）。原会话的绑定保留 | 同时去掉了接管时判断原会话是否在线的时序依赖；选“接着原任务”后 `/resume` 回原会话，原会话以恢复绑定处理（新会话在线时只读观察） |
+| D51 | 渠道可选、不写死飞书：`hub.channels` 下除 console 外每个键由渠道注册表（`kernel/channels/registry.ts`）构造；消息来源 `via` 用渠道名，`remote` 标明来自远程渠道（pi 扩展据此把回复发回去），审批与群成员按钮的来源按“渠道名或 渠道名:成员”判断；配置命令改成 `ao setup <渠道>`（现在只有 feishu） | 加 Zulip / Matrix 只需写一个 Channel 实现并登记工厂；hub 与扩展里不再出现 `'feishu'` 字面值（飞书自己的渠道代码和 setup 除外） |
 
 ## 待定
 

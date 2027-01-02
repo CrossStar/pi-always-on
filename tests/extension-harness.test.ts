@@ -764,7 +764,7 @@ test('busy pi: a Feishu message from the owner is handed to a parallel subagent 
   fc2.idle = false; // pi 正在忙
   await h2.emit('session_start', {}, fc2.ctx);
   await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S2)?.online === true || undefined, 10_000, 'busy session online');
-  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:busy:${Date.now()}`, subject: {}, payload: { text: '把 README 的错别字改了', via: 'feishu', reply: { channel: 'feishu', message: 'om_busy' } }, owner: S2, user: 'me' });
+  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:busy:${Date.now()}`, subject: {}, payload: { text: '把 README 的错别字改了', via: 'feishu', remote: true, reply: { channel: 'feishu', message: 'om_busy' } }, owner: S2, user: 'me' });
   await waitFor(() => (spawns.length > 0 ? true : undefined), 10_000, 'subagent spawned');
   assert.match(spawns[0]!.prompt, /把 README 的错别字改了[\s\S]*主 pi 这时正忙/);
   assert.equal(spawns[0]!.options['isBackground'], true);
@@ -809,7 +809,7 @@ test('btw from Feishu: a side question goes to a read-only Explore subagent that
   fc4.idle = true; // 主 pi 空闲也走旁问
   await h4.emit('session_start', {}, fc4.ctx);
   await waitFor(async () => ((await observer.call('sessions.list', {})) as { id: string; online: boolean }[]).find((x) => x.id === S4)?.online === true || undefined, 10_000, 'btw session online');
-  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:btw:${Date.now()}`, subject: {}, payload: { text: 'btw 现在训练到哪一步了？', via: 'feishu', reply: { channel: 'feishu', message: 'om_btw' } }, owner: S4, user: 'me' });
+  daemon.hub!.emit({ type: 'kernel.user.message', severity: 'info', dedupeKey: `msg:btw:${Date.now()}`, subject: {}, payload: { text: 'btw 现在训练到哪一步了？', via: 'feishu', remote: true, reply: { channel: 'feishu', message: 'om_btw' } }, owner: S4, user: 'me' });
   await waitFor(() => (spawns.length > 0 ? true : undefined), 10_000, 'btw subagent spawned');
   assert.equal(spawns[0]!.type, 'Explore');
   assert.equal(spawns[0]!.options['inheritContext'], true);
@@ -888,7 +888,7 @@ test('follow-ups in Feishu mode: after a Feishu-triggered turn, a turn woken by 
     const last = h6.sent.at(-1)!;
     fc6.entries.push({ type: 'custom_message', customType: 'ao-events', details: last.message.details });
   };
-  await deliver({ type: 'kernel.user.message', payload: { text: '训练怎么样了', via: 'feishu' } });
+  await deliver({ type: 'kernel.user.message', payload: { text: '训练怎么样了', via: 'feishu', remote: true } });
   await turn('在跑，第 42 步。');
   await waitFor(() => (replies().some((b) => b.includes('第 42 步')) ? true : undefined), 5_000, 'feishu reply');
   // 作业事件叫醒的一轮：补充也发回飞书

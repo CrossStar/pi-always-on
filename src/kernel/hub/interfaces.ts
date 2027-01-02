@@ -448,7 +448,10 @@ export interface TaskMember {
 }
 
 export interface Channel {
+  /** 渠道名：config.json 的 hub.channels.<名字>；也是消息来源（payload.via）、审批回答来源的值。 */
   readonly name: string;
+  /** 给人看的名字（如“飞书”）；省略时用 name。 */
+  readonly label?: string;
   /** 远程渠道（飞书、手机推送）。目前仅作标记：在场时所有渠道（控制台日志除外）都不推送。 */
   readonly remote?: boolean;
   send(card: Card, message: Outgoing): Promise<string | undefined>;

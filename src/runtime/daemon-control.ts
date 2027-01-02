@@ -1,4 +1,4 @@
-// 本机 daemon 的启动、停止（cli.ts 与 ao setup 共用）。
+// 本机 daemon 的启动、停止（cli.ts 与 ao setup feishu 共用）。
 
 import { spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';

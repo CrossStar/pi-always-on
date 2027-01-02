@@ -68,7 +68,7 @@ pi install git:github.com/CrossStar/pi-always-on    # 然后在 pi 里 /reload
 3. **等它结束。** 结果会作为一条消息送回对话：成功就汇报指标，失败就带着退出码、失败类别和日志末尾分析原因。
 4. **离开。** `/ao away`（或 30 分钟不打字）。失败和审批推到飞书，其余等你回来（`/ao back`）一次送到。
 
-接飞书只要一分钟：在运行 hub 的机器上执行 `/ao setup`，用飞书 App 扫一次码，见 [docs/feishu.md](docs/feishu.md)。
+接飞书只要一分钟：在运行 hub 的机器上执行 `/ao setup feishu`，用飞书 App 扫一次码，见 [docs/feishu.md](docs/feishu.md)。
 
 ## 文档
 

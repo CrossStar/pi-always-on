@@ -38,7 +38,7 @@ ao status      # 看 daemon 是否在跑
 
 这两个插件改动对应接口时，pi-always-on 可能需要同步更新。
 
-**接飞书（可选，一分钟）**：在运行 hub 的那台常开机器上运行 `ao setup`（或在 pi 里 `/ao setup`），用飞书 App 扫一次码。它会新建一个专用的机器人应用（装了官方 `lark-cli` 时也可以复用它配置的应用），写好凭据和配置，建一个只有你和机器人的私有话题群，重启 daemon，最后发一条消息、等你回一句来验证收发。之后 `ao setup --check` 只检查不改，缺权限时 `ao setup --add-scopes` 再扫一次码补上。细节和手动配置见 [feishu.md](feishu.md)。
+**接飞书（可选，一分钟）**：在运行 hub 的那台常开机器上运行 `ao setup feishu`（或在 pi 里 `/ao setup feishu`），用飞书 App 扫一次码。它会新建一个专用的机器人应用（装了官方 `lark-cli` 时也可以复用它配置的应用），写好凭据和配置，建一个只有你和机器人的私有话题群，重启 daemon，最后发一条消息、等你回一句来验证收发。之后 `ao setup feishu --check` 只检查不改，缺权限时 `ao setup feishu --add-scopes` 再扫一次码补上。细节和手动配置见 [feishu.md](feishu.md)。
 
 > 和旧插件 pi-background-tasks 的工具名不冲突（`ao_*` 与 `bg_*`）。两者都绑定 shift+down，如果同时装，在 `~/.pi/always-on/` 下建一个空文件 `no-shortcut` 关掉本插件的快捷键，改用 `/ao` 打开面板。
 
@@ -166,7 +166,7 @@ moon 上同时最多 8 个作业：exec 的 `maxActiveSchedulerJobs` 会挡住�
 
 ### 4.5 飞书
 
-失败、审批、早报发到飞书；在飞书里能点按钮处理审批（只有你能批）、发 `status` 查进度、在任务话题里留言。配置：`ao setup`（或 pi 里 `/ao setup`）扫一次码；默认建一个私有话题群，每个任务一个话题。话题模式的用法和手动配置见 **[feishu.md](feishu.md)**。
+失败、审批、早报发到飞书；在飞书里能点按钮处理审批（只有你能批）、发 `status` 查进度、在任务话题里留言。配置：`ao setup feishu`（或 pi 里 `/ao setup feishu`）扫一次码；默认建一个私有话题群，每个任务一个话题。话题模式的用法和手动配置见 **[feishu.md](feishu.md)**。
 
 ### 4.5.1 agent 的提问也能在飞书上回答
 
@@ -256,7 +256,7 @@ pi 关着的时候，事件只能等你回来。启用后台 agent 后，hub 会
 
 ```bash
 ao status                 # 各角色是否在跑、连接了哪些 exec
-ao setup [--check | --add-scopes]   # 扫一次码接好飞书；--check 只检查不改；--add-scopes 补缺的权限
+ao setup feishu [--check | --add-scopes]   # 扫一次码接好飞书；--check 只检查不改；--add-scopes 补缺的权限
 ao start | stop           # 后台启动 / 停止（stop 会等进程退出）
 ao daemon                 # 前台运行（调试用）
 ao notify-test [文字] [--topic]   # 给所有通知渠道发一条测试消息
@@ -306,7 +306,7 @@ ao exec status
     "idleAwayMinutes": 30,                                     // 多久没输入视为离开（0 = 不自动离开）
     "workspaceDirName": "ao-desk",                             // 产品设置：没给文件夹的工作区建在 <用户目录>/<这个名字>/<标题>（默认 ao-desk）
     "notify": { "level": "important", "whenPresent": true }, // 通知层级 critical / important / all；在场时是否也推送（默认 true）
-    "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },
+    "channels": { "console": true, "feishu": { "userOpenId": "ou_…", "topics": "group", "groupChatId": "oc_…" } },  // console 以外都是可选渠道（现在有 feishu，用 ao setup feishu 写好）；认不出的键只记日志
     "agent": {
       "enabled": false,
       "tools": "pi",                                           // 工作区 agent 的工具集（[engine.md §4](engine.md)，D46）："pi"（默认）或 "classic"

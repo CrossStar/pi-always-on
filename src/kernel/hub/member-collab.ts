@@ -205,7 +205,8 @@ export class MemberCollab {
         return;
       }
       const base = d.ownerBranch ?? '当前分支';
-      const audience = this.#d.channels().map((c) => c.audience?.(mw.task)).find((x) => x !== undefined);
+      const shared = this.#d.channels().find((c) => c.audience?.(mw.task) !== undefined);
+      const audience = shared?.audience?.(mw.task);
       // 交给 pi：它合并，并在主线上直接把问题修好（不打回给成员）；状态板显示“pi 审阅中”直到 pi 回复
       this.#pendingAutoReview.set(mw.task, { mw, round: 1, at: Date.now() });
       this.#autoRounds.set(mw.id, 1);
@@ -224,7 +225,8 @@ export class MemberCollab {
         severity: 'info',
         dedupeKey: `member-autoreview:${mw.id}:${d.head}`,
         subject: {},
-        payload: { text, via: 'feishu', from: '自动审阅', branch: mw.branch, ...(audience === undefined ? {} : { audience }) },
+        // 回复发回成员所在的群（remote：pi 扩展把这一轮的回复发回渠道）
+        payload: { text, via: shared?.name ?? 'channel', remote: true, from: '自动审阅', branch: mw.branch, ...(audience === undefined ? {} : { audience }) },
         owner: mw.task,
         user: mw.member,
       });
@@ -509,12 +511,12 @@ export class MemberCollab {
   }
 
   /** 审阅卡的按钮（渠道回调）。返回给渠道的提示以 review: 开头。 */
-  async onAction(value: Record<string, unknown>): Promise<string> {
+  async onAction(value: Record<string, unknown>, channel: string): Promise<string> {
     const id = String(value['review'] ?? '');
     const r = this.reviews.get(id);
     if (r === undefined) return 'review:这个审阅不存在';
-    // 渠道对非主人的操作会带上 via = feishu:<名字>：审阅卡只发给主人，这里再挡一次
-    if (typeof value['via'] === 'string' && value['via'].startsWith('feishu:')) return 'review:只有任务主人可以合并或退回';
+    // 渠道对非主人的操作会带上 via = <渠道>:<名字>：审阅卡只发给主人，这里再挡一次
+    if (typeof value['via'] === 'string' && value['via'].startsWith(`${channel}:`)) return 'review:只有任务主人可以合并或退回';
     if (r.status !== 'open') return `review:${reviewStatusLine(r) ?? '这个审阅已经处理过了'}`;
     if (value['decision'] === 'merge') return this.merge(r);
     if (value['decision'] === 'return') {

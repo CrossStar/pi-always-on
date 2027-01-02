@@ -1,4 +1,4 @@
-// `ao setup` 命令行：把 setup.ts 接到终端（二维码、提问、Ctrl+C 取消）和真实依赖（飞书 SDK、HTTP、daemon、lark-cli）。
+// `ao setup feishu` 命令行：把 setup.ts 接到终端（二维码、提问、Ctrl+C 取消）和真实依赖（飞书 SDK、HTTP、daemon、lark-cli）。
 
 import { execFile } from 'node:child_process';
 import { createInterface } from 'node:readline/promises';
@@ -12,7 +12,7 @@ import { runSetup, type Check, type DaemonControl, type LarkCli, type RegisterAp
 const hhmmss = (d = new Date()): string => d.toTimeString().slice(0, 8);
 
 export const SETUP_USAGE = [
-  'usage: ao setup [--check | --add-scopes] [options]',
+  'usage: ao setup feishu [--check | --add-scopes] [options]',
   '  (无参数)      扫一次码接好飞书：建应用（或复用 lark-cli 的应用）、写凭据和配置、建私有话题群、重启 daemon、验证收发',
   '  --check       只检查，不改任何东西（凭据、权限、话题群、daemon、长连接）',
   '  --add-scopes  扫一次码，只补缺的权限',
@@ -104,7 +104,7 @@ export function summaryLines(result: SetupResult, mode: string, elapsedMs: numbe
   const n = (s: Check['status']): number => result.checks.filter((c) => c.status === s).length;
   const secs = Math.round(elapsedMs / 1000);
   const dur = secs >= 60 ? `${Math.floor(secs / 60)}m${String(secs % 60).padStart(2, '0')}s` : `${secs}s`;
-  out.push(`=== ao setup${mode === 'setup' ? '' : ` ${mode}`} ${result.ok ? 'SUCCEEDED' : 'FAILED'} | ✓${n('ok')} ✗${n('fail')} !${n('warn')} | ${dur}${result.reason === undefined ? '' : ` | ${result.reason}`} ===`);
+  out.push(`=== ao setup feishu${mode === 'setup' ? '' : ` ${mode}`} ${result.ok ? 'SUCCEEDED' : 'FAILED'} | ✓${n('ok')} ✗${n('fail')} !${n('warn')} | ${dur}${result.reason === undefined ? '' : ` | ${result.reason}`} ===`);
   return out;
 }
 
@@ -129,7 +129,17 @@ export function setupOptionsFromFlags(flags: Record<string, string>): SetupOptio
   return opts;
 }
 
-/** `ao setup …` 的入口：返回退出码。 */
+/** 可以用 ao setup <渠道> 接好的渠道（渠道本身是可选的，见 kernel/channels/registry.ts）。 */
+export const SETUP_CHANNELS: Readonly<Record<string, string>> = { feishu: '扫一次码接好飞书' };
+
+/** `ao setup` 不带渠道或渠道不认识时的提示；undefined 表示可以继续。 */
+export function setupChannelError(channel: string | undefined, prefix = 'ao'): string | undefined {
+  if (channel !== undefined && SETUP_CHANNELS[channel] !== undefined) return undefined;
+  const list = Object.entries(SETUP_CHANNELS).map(([k, v]) => `  ${prefix} setup ${k}   ${v}`).join('\n');
+  return `${channel === undefined ? '要接哪个渠道？' : `不认识的渠道“${channel}”。`}渠道都是可选的；现在支持：\n${list}`;
+}
+
+/** `ao setup feishu …` 的入口：返回退出码。 */
 export async function setupCommand(home: string, flags: Record<string, string>): Promise<number> {
   if (flags['help'] === 'true') {
     process.stdout.write(`${SETUP_USAGE}\n`);
@@ -147,7 +157,7 @@ export async function setupCommand(home: string, flags: Record<string, string>):
     return `${m >= 0 ? '+' : '-'}${String(Math.floor(Math.abs(m) / 60)).padStart(2, '0')}:${String(Math.abs(m) % 60).padStart(2, '0')}`;
   })();
   const now = new Date();
-  out(`=== ao setup start ${now.toISOString().slice(0, 10)} ${hhmmss(now)} ${tz} | mode=${opts.mode} | home=${home} ===`);
+  out(`=== ao setup feishu start ${now.toISOString().slice(0, 10)} ${hhmmss(now)} ${tz} | mode=${opts.mode} | home=${home} ===`);
   const interactive = process.stdin.isTTY === true && opts.yes !== true;
   const larkCli = larkCliRunner();
   const ctl = new AbortController();

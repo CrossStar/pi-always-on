@@ -267,7 +267,7 @@ export function eventDetailText(events: readonly AoEvent[]): string {
   for (const e of events) {
     const p = e.payload as Record<string, unknown>;
     if (e.type === 'kernel.user.message') {
-      const who = p['from'] !== undefined ? String(p['from']) : p['via'] === 'feishu' ? '你（飞书）' : '你';
+      const who = p['from'] !== undefined ? String(p['from']) : p['remote'] === true ? `你（${String(p['viaLabel'] ?? p['via'])}）` : '你';
       if (Array.isArray(p['discussion']) && p['discussion'].length > 0) {
         out.push('群里之前的讨论：');
         for (const d of p['discussion'] as { name?: unknown; text?: unknown; at?: unknown }[]) out.push(`  ${hhmm(d.at)} ${String(d.name ?? '')}：${String(d.text ?? '')}`);

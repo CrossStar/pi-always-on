@@ -563,7 +563,8 @@ test('session.requestApproval (ao_request_approval): plain fields are required a
     assert.equal(s.hub.store.approval(d.pendingApproval)?.kind, 'research');
     const req = s.events(EventTypes.approvalRequest).find((e) => e.subject.approval === d.pendingApproval)!;
     assert.equal(req.payload['what'], '把评测从 5 次平均改成 10 次');
-    const ok = await s.hub.answerApproval(d.pendingApproval, 'denied', 'feishu');
+    // 这个 hub 没配渠道：渠道来源的回答要由渠道标明是主人（这里直接给 owner）
+    const ok = await s.hub.answerApproval(d.pendingApproval, 'denied', 'feishu', { owner: true });
     assert.equal(ok.status, 'denied');
   } finally {
     await s.hub.close();

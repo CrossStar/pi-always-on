@@ -50,7 +50,7 @@ const TREE: Record<string, Sub> = {
   briefs: { desc: '交代单' },
   away: { desc: '切换为离开', flags: { '--autonomy': '顺便开夜间 worktree' } },
   back: { desc: '切换为在场' },
-  feishu: { desc: '把当前进展发到飞书', args: [{ hint: '[附言]' }] },
+  feishu: { desc: '把当前进展发到飞书（交接）', args: [{ hint: '[附言]' }] },
   cheatsheet: { desc: '速查表 PDF' },
   peers: { desc: '机器列表', subs: { add: { desc: '添加远端机器', args: [{ hint: '<名字>' }], flags: { '--ssh': '主机或 ssh 别名', '--home': '远端目录', '--cwd': '远端默认工作目录', '--default': '设为默认' } } } },
   notify: { desc: '通知层级', args: [{ words: { critical: '只推审批、失败', important: '再加正式实验成功等（默认）', all: '再加所有开始和结束' } }], flags: { '--present': 'on | off：在场时也推送' } },
@@ -77,11 +77,11 @@ const TREE: Record<string, Sub> = {
       set: { desc: '改标题、机器、文件夹', args: [{ dynamic: 'task' }], flags: { '--title': '新标题', '--exec': '机器', '--project': '文件夹绝对路径' } },
       leave: { desc: '解除绑定' },
       list: { desc: '本目录的任务', args: [{ words: { all: '全部目录' } }] },
-      chat: { desc: '建任务专属飞书群', args: [{ dynamic: 'task' }] },
+      chat: { desc: '建任务专属群（飞书）', args: [{ dynamic: 'task' }] },
       close: { desc: '收工', args: [{ dynamic: 'task' }] },
     },
   },
-  setup: { desc: '扫码接好飞书', flags: { '--check': '只检查不改', '--add-scopes': '补缺的权限' } },
+  setup: { desc: '接好一个可选渠道', subs: { feishu: { desc: '扫码接好飞书', flags: { '--check': '只检查不改', '--add-scopes': '补缺的权限' } } } },
 };
 
 /** 一个参数的取值的开关（下一个词是它的值，不当位置参数数）。 */

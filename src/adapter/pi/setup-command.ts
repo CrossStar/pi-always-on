@@ -1,4 +1,4 @@
-// `/ao setup`：在 pi 里跑和 `ao setup` 相同的流程。二维码和进度显示在编辑框上方的小部件里，Esc 取消等待。
+// `/ao setup feishu`：在 pi 里跑和 `ao setup feishu` 相同的流程。二维码和进度显示在编辑框上方的小部件里，Esc 取消等待。
 
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { truncateToWidth } from '@earendil-works/pi-tui';
@@ -27,7 +27,7 @@ export function parseSetupArgs(args: string[]): Record<string, string> {
 export const SETUP_LOG_LINES = 6;
 
 /**
- * /ao setup 的小部件：标题、二维码（整块，不截断）、最近几行日志。组件形式的 widget 不受字符串数组的 10 行限制。
+ * /ao setup feishu 的小部件：标题、二维码（整块，不截断）、最近几行日志。组件形式的 widget 不受字符串数组的 10 行限制。
  * 行宽超过窗口时截断（二维码放不下时 showQr 已经换成提示和链接）。
  */
 export function setupWidget(title: string, qr: readonly string[], log: readonly string[]): (tui: unknown, theme: unknown) => { render(width: number): string[]; invalidate(): void } {
@@ -41,12 +41,12 @@ export function setupWidget(title: string, qr: readonly string[], log: readonly 
 export async function piSetupCommand(ctx: ExtensionContext, home: string, args: string[]): Promise<void> {
   const flags = parseSetupArgs(args);
   if (flags['help'] === 'true') {
-    ctx.ui.notify(SETUP_USAGE.replace(/ao setup/g, '/ao setup'), 'info');
+    ctx.ui.notify(SETUP_USAGE.replace(/ao setup feishu/g, '/ao setup feishu'), 'info');
     return;
   }
   const remote = loadClientConfig(home).hub;
   if (remote !== undefined) {
-    ctx.ui.notify(`这台电脑连的是远程 hub（${remote.ssh}）。飞书在运行 hub 的那台机器上配置：在那台机器上运行 ao setup。`, 'error');
+    ctx.ui.notify(`这台电脑连的是远程 hub（${remote.ssh}）。飞书在运行 hub 的那台机器上配置：在那台机器上运行 ao setup feishu。`, 'error');
     return;
   }
   const parsed = setupOptionsFromFlags(flags);
@@ -62,7 +62,7 @@ export async function piSetupCommand(ctx: ExtensionContext, home: string, args: 
   const ctl = new AbortController();
   const render = (): void => {
     if (!ctx.hasUI) return;
-    ctx.ui.setWidget('ao-setup', setupWidget(`ao setup${opts.mode === 'setup' ? '' : ` --${opts.mode}`}（Esc 取消等待）`, qr, log));
+    ctx.ui.setWidget('ao-setup', setupWidget(`ao setup feishu${opts.mode === 'setup' ? '' : ` --${opts.mode}`}（Esc 取消等待）`, qr, log));
   };
   const stopInput = ctx.hasUI
     ? ctx.ui.onTerminalInput((data) => {
@@ -91,7 +91,7 @@ export async function piSetupCommand(ctx: ExtensionContext, home: string, args: 
       if (!ctx.hasUI) return def;
       dialog = true;
       try {
-        return await ctx.ui.confirm('ao setup', q);
+        return await ctx.ui.confirm('ao setup feishu', q);
       } finally {
         dialog = false;
       }

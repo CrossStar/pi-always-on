@@ -1,5 +1,5 @@
-// ao setup：扫一次码把飞书接好（docs/feishu.md 开头）。所有外部依赖都经参数注入（扫码建应用、飞书接口、daemon、lark-cli、界面、时钟），
-// 命令行（cli-setup.ts）和 pi 扩展（/ao setup）各自接上真实实现；测试用假实现。
+// ao setup feishu：扫一次码把飞书接好（docs/feishu.md 开头）。所有外部依赖都经参数注入（扫码建应用、飞书接口、daemon、lark-cli、界面、时钟），
+// 命令行（cli-setup.ts）和 pi 扩展（/ao setup feishu）各自接上真实实现；测试用假实现。
 //
 // 三种模式：
 //   setup       缺什么补什么：凭据（扫码新建应用，或复用 lark-cli 的应用）→ 主人 open_id → 私有话题群 → 写配置 → 重启 daemon
@@ -76,7 +76,7 @@ export const MENU_ITEMS = [
   { name: '静音 2 小时', eventKey: 'mute2h' },
   { name: '帮助', eventKey: 'help' },
 ] as const;
-/** 菜单内容的签名：改了菜单项后再运行 ao setup 会重新设置（旧版本设过的菜单也会更新）。 */
+/** 菜单内容的签名：改了菜单项后再运行 ao setup feishu 会重新设置（旧版本设过的菜单也会更新）。 */
 const MENU_SIGNATURE = MENU_ITEMS.map((m) => m.eventKey).join(',');
 
 // ---------------------------------------------------------------------------
@@ -285,8 +285,8 @@ function errText(error: unknown): string {
 /** registerApp 的错误 → 一行中文原因。 */
 export function registerErrorText(error: unknown): string {
   const code = (error as { code?: unknown } | null)?.code;
-  if (code === 'access_denied') return '你在飞书里点了“拒绝”，没有创建或更新应用。重新运行 ao setup 再扫一次。';
-  if (code === 'expired_token') return '二维码过期了（10 分钟内没有完成扫码确认）。重新运行 ao setup。';
+  if (code === 'access_denied') return '你在飞书里点了“拒绝”，没有创建或更新应用。重新运行 ao setup feishu 再扫一次。';
+  if (code === 'expired_token') return '二维码过期了（10 分钟内没有完成扫码确认）。重新运行 ao setup feishu。';
   if (code === 'abort') return '已取消扫码。';
   const desc = (error as { description?: unknown } | null)?.description;
   return `扫码建应用失败：${typeof desc === 'string' && desc.length > 0 ? desc : errText(error)}`;
@@ -370,7 +370,7 @@ class SetupRun {
       if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new Error('不是 JSON 对象');
       return raw as RawConfig;
     } catch (error) {
-      throw new SetupStop(`${this.configPath} 不是合法的 JSON（${errText(error)}）。先修好它再运行 ao setup（不会覆盖你的文件）。`);
+      throw new SetupStop(`${this.configPath} 不是合法的 JSON（${errText(error)}）。先修好它再运行 ao setup feishu（不会覆盖你的文件）。`);
     }
   }
 
@@ -545,7 +545,7 @@ class SetupRun {
       if (reuse !== undefined && appId !== reuse) this.#log('凭据', `扫码时选的是另一个应用 ${appId}（不是 lark-cli 的 ${reuse}），就用它`);
       if (appSecret === undefined || appSecret.length === 0) {
         const pasted = await this.#d.ui.input(`没拿到 App Secret。打开 ${consoleUrl.base(appId)} 复制 App Secret，粘贴到这里：`);
-        if (pasted === undefined || pasted.trim().length === 0) throw new SetupStop(`没有 App Secret。在 ${consoleUrl.base(appId)} 复制后重新运行 ao setup。`);
+        if (pasted === undefined || pasted.trim().length === 0) throw new SetupStop(`没有 App Secret。在 ${consoleUrl.base(appId)} 复制后重新运行 ao setup feishu。`);
         appSecret = pasted.trim();
       }
       scannedOpenId = res.user_info?.open_id;
@@ -571,7 +571,7 @@ class SetupRun {
       const bot = await admin.botInfo();
       this.#check('机器人', 'ok', `机器人可用${bot.name === undefined ? '' : `：${bot.name}`}`);
     } catch (error) {
-      this.#check('机器人', 'fail', `应用没有可用的机器人：${errText(error)}`, `在 ${consoleUrl.app(appId)} 添加“机器人”能力并发布版本，再运行 ao setup`);
+      this.#check('机器人', 'fail', `应用没有可用的机器人：${errText(error)}`, `在 ${consoleUrl.app(appId)} 添加“机器人”能力并发布版本，再运行 ao setup feishu`);
       return;
     }
     // 沿用的应用：顺便看看权限齐不齐（刚扫码的应用在确认页上已经勾好了）
@@ -592,7 +592,7 @@ class SetupRun {
       this.#log('主人', '还不知道你的飞书 open_id。在飞书里搜索机器人、打开和它的单聊，随便发一句话（等 5 分钟）…');
       const r = await this.#waitLog(offset, /non-whitelisted (ou_[A-Za-z0-9_-]+)/, undefined, 300_000);
       if (r.kind !== 'ok') {
-        this.#check('主人', 'fail', '5 分钟内没有收到你的消息，拿不到 open_id', `确认事件订阅是长连接、已添加 im.message.receive_v1（${consoleUrl.event(appId)}），再运行 ao setup`);
+        this.#check('主人', 'fail', '5 分钟内没有收到你的消息，拿不到 open_id', `确认事件订阅是长连接、已添加 im.message.receive_v1（${consoleUrl.event(appId)}），再运行 ao setup feishu`);
         return;
       }
       ownerOpenId = r.match![1]!;
@@ -651,7 +651,7 @@ class SetupRun {
     const roles = Array.isArray(raw.roles) ? (raw.roles as unknown[]) : ['hub', 'exec'];
     if (!roles.includes('hub')) {
       const remote = typeof raw.client?.hub?.ssh === 'string' ? `这台机器连的是远程 hub（${raw.client.hub.ssh}），` : '';
-      throw new SetupStop(`${remote}这台机器的 roles 里没有 hub。飞书只在运行 hub 的那台常开机器上配置：去那台机器运行 ao setup。`);
+      throw new SetupStop(`${remote}这台机器的 roles 里没有 hub。飞书只在运行 hub 的那台常开机器上配置：去那台机器运行 ao setup feishu。`);
     }
     this.#check('配置文件', 'ok', `${this.configPath}（roles: ${roles.join(', ')}）`);
   }
@@ -719,7 +719,7 @@ class SetupRun {
       return { mode: 'group', groupChatId: chatId };
     } catch (error) {
       const perm = error instanceof FeishuSetupError && [99991672, 99991679, 99991663].includes(error.code);
-      this.#check('话题群', 'warn', `没能建私有话题群（${errText(error)}），先改用单聊里的话题（topics=thread）`, perm ? `开通 im:chat:create（ao setup --add-scopes）后重新运行 ao setup，会自动建群` : '重新运行 ao setup 会再试一次建群');
+      this.#check('话题群', 'warn', `没能建私有话题群（${errText(error)}），先改用单聊里的话题（topics=thread）`, perm ? `开通 im:chat:create（ao setup feishu --add-scopes）后重新运行 ao setup feishu，会自动建群` : '重新运行 ao setup feishu 会再试一次建群');
       return { mode: 'thread' };
     }
   }
@@ -747,7 +747,7 @@ class SetupRun {
       if (topics.groupChatId !== undefined) await admin.sendCard('chat_id', topics.groupChatId, '这是你的任务话题群', '每个任务一个话题：失败、审批、进度都回复在对应的话题里。\n只有你和机器人，在这里说话不用 @ 机器人（需要 im:message.group_msg；没开时请 @ 它）。');
       this.#check('发送', 'ok', `已给你发欢迎消息${topics.groupChatId === undefined ? '' : '（单聊和话题群各一条）'}`);
     } catch (error) {
-      this.#check('发送', 'fail', `发不出消息：${errText(error)}`, `确认应用已发布且你在可用范围内（${consoleUrl.version(appId)}），缺权限时运行 ao setup --add-scopes`);
+      this.#check('发送', 'fail', `发不出消息：${errText(error)}`, `确认应用已发布且你在可用范围内（${consoleUrl.version(appId)}），缺权限时运行 ao setup feishu --add-scopes`);
       return;
     }
     if (this.#o.waitReply === false) {
@@ -771,9 +771,9 @@ class SetupRun {
       this.#check('接收', 'ok', '收到你在飞书里发的消息，双向都通了');
       if (longConn === 'unknown') this.#check('长连接', 'ok', '事件已经通过长连接收到');
     } else if (r.kind === 'bad') {
-      this.#check('接收', 'fail', `收到的消息来自 ${r.match![1]}，不是配置的主人 ${owner}`, '用扫码的那个飞书账号发消息；要换主人就重新运行 ao setup 并用那个账号扫码');
+      this.#check('接收', 'fail', `收到的消息来自 ${r.match![1]}，不是配置的主人 ${owner}`, '用扫码的那个飞书账号发消息；要换主人就重新运行 ao setup feishu 并用那个账号扫码');
     } else {
-      this.#check('接收', 'warn', `${Math.round(timeout / 60_000)} 分钟内没收到你的消息`, `确认事件订阅方式是“长连接”并添加了 im.message.receive_v1（${consoleUrl.event(appId)}），然后运行 ao setup --check`);
+      this.#check('接收', 'warn', `${Math.round(timeout / 60_000)} 分钟内没收到你的消息`, `确认事件订阅方式是“长连接”并添加了 im.message.receive_v1（${consoleUrl.event(appId)}），然后运行 ao setup feishu --check`);
     }
   }
 
@@ -782,7 +782,7 @@ class SetupRun {
   async check(): Promise<void> {
     const raw = this.#readConfig();
     if (raw === undefined) {
-      this.#check('配置文件', 'fail', `没有 ${this.configPath}`, '运行 ao setup');
+      this.#check('配置文件', 'fail', `没有 ${this.configPath}`, '运行 ao setup feishu');
       return;
     }
     const roles = Array.isArray(raw.roles) ? (raw.roles as unknown[]) : ['hub', 'exec'];
@@ -793,42 +793,42 @@ class SetupRun {
     this.#check('配置文件', 'ok', `${this.configPath}`);
     const feishu = this.#feishuOf(raw);
     const hasFeishu = raw.hub?.channels?.['feishu'] !== undefined;
-    if (!hasFeishu) this.#check('配置', 'fail', '没有 hub.channels.feishu', '运行 ao setup');
+    if (!hasFeishu) this.#check('配置', 'fail', '没有 hub.channels.feishu', '运行 ao setup feishu');
     else {
       try {
         validateFeishu(feishu);
         this.#check('配置', 'ok', `hub.channels.feishu 合法（topics=${String(feishu['topics'] ?? 'thread')}）`);
       } catch (error) {
-        this.#check('配置', 'fail', errText(error), '运行 ao setup');
+        this.#check('配置', 'fail', errText(error), '运行 ao setup feishu');
       }
     }
     const owner = feishu['userOpenId'];
     if (hasFeishu) {
       if (isOpenId(owner)) this.#check('主人', 'ok', `userOpenId ${owner}`);
-      else this.#check('主人', 'fail', `userOpenId 是占位值或格式不对（${String(owner)}）`, '运行 ao setup（会请你给机器人发一句话来拿 open_id）');
+      else this.#check('主人', 'fail', `userOpenId 是占位值或格式不对（${String(owner)}）`, '运行 ao setup feishu（会请你给机器人发一句话来拿 open_id）');
     }
     const topics = feishu['topics'];
     const groupChatId = typeof feishu['groupChatId'] === 'string' ? feishu['groupChatId'] : undefined;
-    if (hasFeishu && topics !== 'group') this.#check('话题群', 'warn', `topics=${String(topics ?? 'thread')}，没有私有话题群`, topics === 'off' ? '需要时运行 ao setup --topics group' : '运行 ao setup 建私有话题群（默认方式）');
+    if (hasFeishu && topics !== 'group') this.#check('话题群', 'warn', `topics=${String(topics ?? 'thread')}，没有私有话题群`, topics === 'off' ? '需要时运行 ao setup feishu --topics group' : '运行 ao setup feishu 建私有话题群（默认方式）');
     const notifyRaw = raw.hub?.notify;
-    if (typeof notifyRaw !== 'object' || notifyRaw === null || (notifyRaw as Record<string, unknown>)['whenPresent'] === undefined) this.#log('配置', '提示：hub.notify.whenPresent 未设置（ao setup 会设成 true：你在电脑前时也推飞书）');
+    if (typeof notifyRaw !== 'object' || notifyRaw === null || (notifyRaw as Record<string, unknown>)['whenPresent'] === undefined) this.#log('配置', '提示：hub.notify.whenPresent 未设置（ao setup feishu 会设成 true：你在电脑前时也推飞书）');
 
     // 凭据
     const { idVar, secretVar } = this.#envNames(feishu);
     const secrets = readSecretsFile(this.secretsPath);
     const appId = secrets?.values[idVar];
     const appSecret = secrets?.values[secretVar];
-    if (secrets === undefined) this.#check('凭据', 'fail', `没有 ${this.secretsPath}`, '运行 ao setup');
-    else if (secrets.tooOpen) this.#check('凭据', 'fail', `${this.secretsPath} 权限比 600 宽，daemon 会拒绝读取`, `chmod 600 ${this.secretsPath}（或运行 ao setup）`);
+    if (secrets === undefined) this.#check('凭据', 'fail', `没有 ${this.secretsPath}`, '运行 ao setup feishu');
+    else if (secrets.tooOpen) this.#check('凭据', 'fail', `${this.secretsPath} 权限比 600 宽，daemon 会拒绝读取`, `chmod 600 ${this.secretsPath}（或运行 ao setup feishu）`);
     let admin: FeishuAdmin | undefined;
-    if (secrets !== undefined && (appId === undefined || appSecret === undefined || appId === '' || appSecret === '')) this.#check('凭据', 'fail', `secrets.env 里没有 ${idVar} / ${secretVar}`, '运行 ao setup');
+    if (secrets !== undefined && (appId === undefined || appSecret === undefined || appId === '' || appSecret === '')) this.#check('凭据', 'fail', `secrets.env 里没有 ${idVar} / ${secretVar}`, '运行 ao setup feishu');
     else if (appId !== undefined && appSecret !== undefined) {
       admin = this.#d.admin(appId, appSecret);
       try {
         await admin.tenantToken();
         if (secrets?.tooOpen !== true) this.#check('凭据', 'ok', `应用 ${appId} 的凭据可用`);
       } catch (error) {
-        this.#check('凭据', 'fail', `应用 ${appId} 取不到 tenant token：${errText(error)}`, '运行 ao setup 重新扫码');
+        this.#check('凭据', 'fail', `应用 ${appId} 取不到 tenant token：${errText(error)}`, '运行 ao setup feishu 重新扫码');
         admin = undefined;
       }
     }
@@ -843,7 +843,7 @@ class SetupRun {
       if (topics === 'group' && groupChatId !== undefined) {
         try {
           if (await admin.chatAlive(groupChatId)) this.#check('话题群', 'ok', `私有话题群 ${groupChatId} 可用`);
-          else this.#check('话题群', 'fail', `群 ${groupChatId} 不可用（解散了或机器人不在群里）`, '运行 ao setup 重新建群');
+          else this.#check('话题群', 'fail', `群 ${groupChatId} 不可用（解散了或机器人不在群里）`, '运行 ao setup feishu 重新建群');
         } catch (error) {
           this.#check('话题群', 'warn', `查不到群信息：${errText(error)}`);
         }
@@ -852,7 +852,7 @@ class SetupRun {
 
     // daemon 与日志
     const running = await this.#d.daemon.running();
-    if (!running) this.#check('daemon', 'fail', 'daemon 没有运行', '运行 ao start（或 ao setup）');
+    if (!running) this.#check('daemon', 'fail', 'daemon 没有运行', '运行 ao start（或 ao setup feishu）');
     else if (this.#recentlyConnected()) this.#check('daemon', 'ok', 'daemon 在运行，飞书长连接已建立');
     else {
       const { text } = readLogFrom(this.logPath, Math.max(0, logSize(this.logPath) - LOG_TAIL_BYTES));
@@ -888,8 +888,8 @@ class SetupRun {
     const req = r.missing.filter((s) => (REQUIRED_SCOPES as readonly string[]).includes(s));
     const how = r.source === 'log' ? '（从日志里的权限错误推断）' : '';
     const opt = r.missing.filter((s) => !req.includes(s));
-    if (req.length > 0) this.#check('权限', 'fail', `缺必需权限${how}：${req.join(', ')}${opt.length === 0 ? '' : `；可选：${opt.join(', ')}`}`, '运行 ao setup --add-scopes（扫一次码补上）');
-    else if (r.missing.length > 0) this.#check('权限', 'warn', `缺可选权限${how}：${r.missing.join(', ')}`, '运行 ao setup --add-scopes（扫一次码补上）');
+    if (req.length > 0) this.#check('权限', 'fail', `缺必需权限${how}：${req.join(', ')}${opt.length === 0 ? '' : `；可选：${opt.join(', ')}`}`, '运行 ao setup feishu --add-scopes（扫一次码补上）');
+    else if (r.missing.length > 0) this.#check('权限', 'warn', `缺可选权限${how}：${r.missing.join(', ')}`, '运行 ao setup feishu --add-scopes（扫一次码补上）');
     else this.#check('权限', 'ok', '需要的权限都已开通');
     if (r.pending.length > 0) this.#check('待审批', 'warn', `已申请、等管理员审批：${r.pending.join(', ')}`, `请管理员在飞书管理后台通过，或看 ${consoleUrl.version(appId)}`);
   }
@@ -903,12 +903,12 @@ class SetupRun {
     const secrets = readSecretsFile(this.secretsPath);
     const appId = secrets?.values[idVar];
     const appSecret = secrets?.values[secretVar];
-    if (appId === undefined || appSecret === undefined || appId === '' || appSecret === '') throw new SetupStop(`${this.secretsPath} 里没有 ${idVar} / ${secretVar}。先运行 ao setup。`);
+    if (appId === undefined || appSecret === undefined || appId === '' || appSecret === '') throw new SetupStop(`${this.secretsPath} 里没有 ${idVar} / ${secretVar}。先运行 ao setup feishu。`);
     const admin = this.#d.admin(appId, appSecret);
     try {
       await admin.tenantToken();
     } catch (error) {
-      throw new SetupStop(`应用 ${appId} 的凭据不可用：${errText(error)}。运行 ao setup 重新配置。`);
+      throw new SetupStop(`应用 ${appId} 的凭据不可用：${errText(error)}。运行 ao setup feishu 重新配置。`);
     }
     const r = await this.#missingScopes(admin, appId);
     let missing = r?.missing ?? [...REQUIRED_SCOPES, ...OPTIONAL_SCOPES];
@@ -937,7 +937,7 @@ class SetupRun {
 
   /**
    * --add-scopes 之后：给了 --topics 就写进配置；配置改了或刚开通了权限（daemon 拿到的旧令牌没有新权限）就重启 daemon，等飞书重新连上。
-   * chat 需要私有话题群放不属于任务的消息：没有 groupChatId 时提示运行一次 ao setup。
+   * chat 需要私有话题群放不属于任务的消息：没有 groupChatId 时提示运行一次 ao setup feishu。
    */
   async #applyTopicsAndRestart(raw: RawConfig, granted: boolean): Promise<void> {
     let changed = false;
@@ -946,7 +946,7 @@ class SetupRun {
       const feishu = this.#feishuOf(raw);
       if (feishu['topics'] !== want) {
         if (want === 'group' && (typeof feishu['groupChatId'] !== 'string' || feishu['groupChatId'] === '')) {
-          this.#check('配置', 'warn', 'topics=group 需要私有话题群，还没有建', '运行 ao setup（不加 --add-scopes）会自动建群');
+          this.#check('配置', 'warn', 'topics=group 需要私有话题群，还没有建', '运行 ao setup feishu（不加 --add-scopes）会自动建群');
         } else {
           const before = existsSync(this.configPath) ? readFileSync(this.configPath, 'utf8') : undefined;
           changed = this.#writeConfig(this.#withFeishu(raw, { ...feishu, topics: want }), before);

@@ -121,7 +121,7 @@ function world(opts: {
 const setupOpts = (o: Partial<SetupOptions> = {}): SetupOptions => ({ mode: 'setup', groupMsg: false, ...o });
 const readJson = (p: string): Record<string, any> => JSON.parse(readFileSync(p, 'utf8')) as Record<string, any>;
 
-test('ao setup: fresh setup writes secrets (600) and config with the scanned open_id, creates the topic group, keeps other config', async () => {
+test('ao setup feishu: fresh setup writes secrets (600) and config with the scanned open_id, creates the topic group, keeps other config', async () => {
   const { w, deps } = world();
   writeFileSync(join(w.home, 'config.json'), JSON.stringify({ roles: ['hub', 'exec'], packs: ['research'], hub: { quietHours: { start: '23:30', end: '08:00' }, channels: { console: true } }, custom: { keep: 1 } }), { mode: 0o600 });
   writeFileSync(join(w.home, 'secrets.env'), '# mine\nOTHER_KEY=1\n', { mode: 0o600 });
@@ -168,7 +168,7 @@ test('ao setup: fresh setup writes secrets (600) and config with the scanned ope
   assert.equal(w.qr.length, 1);
 });
 
-test('ao setup: re-running is idempotent (no scan, no rewrite, no restart, no new group or menu)', async () => {
+test('ao setup feishu: re-running is idempotent (no scan, no rewrite, no restart, no new group or menu)', async () => {
   const { w, deps } = world();
   assert.equal((await runSetup(deps, setupOpts())).exitCode, 0);
   const cfgBefore = readFileSync(join(w.home, 'config.json'), 'utf8');
@@ -185,7 +185,7 @@ test('ao setup: re-running is idempotent (no scan, no rewrite, no restart, no ne
   assert.deepEqual(r.changed, []);
 });
 
-test('ao setup: an existing notify.whenPresent is kept; group creation failure falls back to topics=thread', async () => {
+test('ao setup feishu: an existing notify.whenPresent is kept; group creation failure falls back to topics=thread', async () => {
   const { w, deps } = world({ createGroup: async () => Promise.reject(new FeishuSetupError(99991672, 'scope im:chat:create required')) });
   writeFileSync(join(w.home, 'config.json'), JSON.stringify({ hub: { notify: { whenPresent: false, level: 'critical' } } }));
   const r = await runSetup(deps, setupOpts());
@@ -200,7 +200,7 @@ test('ao setup: an existing notify.whenPresent is kept; group creation failure f
   assert.match(g.fix ?? '', /--add-scopes/);
 });
 
-test('ao setup: reuses the app lark-cli is configured with (scan once to add scopes, no createOnly)', async () => {
+test('ao setup feishu: reuses the app lark-cli is configured with (scan once to add scopes, no createOnly)', async () => {
   const { w, deps } = world({
     larkCli: { show: async () => ({ appId: 'cli_lark', brand: 'feishu' }) },
     register: async () => ({ client_id: 'cli_lark', client_secret: 'sec_lark', user_info: { open_id: OWNER } }),
@@ -216,7 +216,7 @@ test('ao setup: reuses the app lark-cli is configured with (scan once to add sco
   assert.equal(r.checks.find((c) => c.name === '长连接')!.status, 'ok');
 });
 
-test('ao setup --check reports missing pieces and writes nothing', async () => {
+test('ao setup feishu --check reports missing pieces and writes nothing', async () => {
   const { w, deps } = world({ scopes: () => ({ granted: ALL.filter((s) => s !== 'im:message' && s !== 'im:resource'), pending: ['im:message.group_msg'] }) });
   const cfgText = JSON.stringify({ roles: ['hub', 'exec'], hub: { channels: { feishu: { userOpenId: 'ou_placeholder', topics: 'thread' } } } });
   writeFileSync(join(w.home, 'config.json'), cfgText);
@@ -230,7 +230,7 @@ test('ao setup --check reports missing pieces and writes nothing', async () => {
   assert.equal(by['权限']!.status, 'fail');
   assert.match(by['权限']!.detail, /im:message\b/);
   assert.match(by['权限']!.detail, /im:resource/);
-  assert.match(by['权限']!.fix ?? '', /ao setup --add-scopes/);
+  assert.match(by['权限']!.fix ?? '', /ao setup feishu --add-scopes/);
   assert.equal(by['待审批']!.status, 'warn');
   assert.equal(by['话题群']!.status, 'warn');
   assert.equal(by['daemon']!.status, 'fail');
@@ -240,7 +240,7 @@ test('ao setup --check reports missing pieces and writes nothing', async () => {
   assert.equal(w.restarts, 0);
 });
 
-test('ao setup --check infers missing scopes from permission errors in the daemon log when the scope API is unavailable', async () => {
+test('ao setup feishu --check infers missing scopes from permission errors in the daemon log when the scope API is unavailable', async () => {
   const { w, deps } = world({ scopes: () => Promise.reject(new FeishuSetupError(99991672, 'no')) as never });
   writeFileSync(join(w.home, 'config.json'), JSON.stringify({ hub: { channels: { feishu: { userOpenId: OWNER, topics: 'thread' } } } }));
   writeFileSync(join(w.home, 'secrets.env'), 'FEISHU_APP_ID=cli_old\nFEISHU_APP_SECRET=sec_old\n', { mode: 0o600 });
@@ -253,7 +253,7 @@ test('ao setup --check infers missing scopes from permission errors in the daemo
   assert.deepEqual(scopesFromLog('x [feishu] reaction failed (needs im:message or im:message.reactions:write_only): 99991672'), ['im:message', 'im:message.reactions:write_only']);
 });
 
-test('ao setup --add-scopes scans with the app id and only the missing scopes', async () => {
+test('ao setup feishu --add-scopes scans with the app id and only the missing scopes', async () => {
   let granted = ALL.filter((s) => s !== 'im:resource' && s !== 'speech_to_text:speech');
   const { w, deps } = world({
     scopes: () => ({ granted, pending: [] }),
@@ -276,7 +276,7 @@ test('ao setup --add-scopes scans with the app id and only the missing scopes', 
   assert.equal(w.registerOpts.length, 1);
 });
 
-test('ao setup: access_denied / expired_token give a clear reason and a non-zero exit, nothing written', async () => {
+test('ao setup feishu: access_denied / expired_token give a clear reason and a non-zero exit, nothing written', async () => {
   for (const [code, re] of [
     ['access_denied', /拒绝/],
     ['expired_token', /过期/],
@@ -290,7 +290,7 @@ test('ao setup: access_denied / expired_token give a clear reason and a non-zero
   }
 });
 
-test('ao setup: invalid existing credentials with --yes rescan; cancel during the scan exits 130', async () => {
+test('ao setup feishu: invalid existing credentials with --yes rescan; cancel during the scan exits 130', async () => {
   const ctl = new AbortController();
   const { w, deps } = world({
     register: async () => {
@@ -305,7 +305,7 @@ test('ao setup: invalid existing credentials with --yes rescan; cancel during th
   assert.match(readFileSync(join(w.home, 'secrets.env'), 'utf8'), /wrong/, 'cancelled before anything was replaced');
 });
 
-test('ao setup: no reply within the wait is a warning with a fix, not a failure', async () => {
+test('ao setup feishu: no reply within the wait is a warning with a fix, not a failure', async () => {
   const { deps } = world({ reply: false });
   const r = await runSetup(deps, setupOpts({ replyTimeoutMs: 5_000 }));
   assert.equal(r.exitCode, 0);
@@ -314,7 +314,7 @@ test('ao setup: no reply within the wait is a warning with a fix, not a failure'
   assert.match(c.fix ?? '', /长连接/);
 });
 
-test('ao setup: refuses on a machine whose roles have no hub', async () => {
+test('ao setup feishu: refuses on a machine whose roles have no hub', async () => {
   const { w, deps } = world();
   writeFileSync(join(w.home, 'config.json'), JSON.stringify({ roles: ['exec'], client: { hub: { ssh: 'box' } } }));
   const r = await runSetup(deps, setupOpts());
@@ -323,7 +323,7 @@ test('ao setup: refuses on a machine whose roles have no hub', async () => {
   assert.equal(w.registerOpts.length, 0);
 });
 
-test('setup flags: CLI and /ao setup parse the same options', () => {
+test('setup flags: CLI and /ao setup feishu parse the same options', () => {
   assert.deepEqual(setupOptionsFromFlags(parseSetupArgs(['--check'])), { mode: 'check' });
   assert.deepEqual(setupOptionsFromFlags(parseSetupArgs(['--topics', 'thread', '--no-wait', '--lark-cli', 'skip'])), { mode: 'setup', larkCli: 'skip', topics: 'thread', waitReply: false });
   assert.equal(typeof setupOptionsFromFlags({ topics: 'bogus' }), 'string');
@@ -458,7 +458,7 @@ test('qr: the create-app link (built the way the SDK builds it) fits an 80-colum
   assert.ok(qrLines(u.toString(), 80) !== undefined, `QR for a ${u.toString().length}-byte link is wider than 80 columns`);
 });
 
-test('ao setup --check: an optional scope covered by a broader granted scope (reactions by im:message) is not reported missing', async () => {
+test('ao setup feishu --check: an optional scope covered by a broader granted scope (reactions by im:message) is not reported missing', async () => {
   const { w, deps } = world({ scopes: () => ({ granted: ALL.filter((s) => s !== 'im:message.reactions:write_only'), pending: [] }) });
   writeFileSync(join(w.home, 'secrets.env'), 'FEISHU_APP_ID=cli_old\nFEISHU_APP_SECRET=sec_old\n', { mode: 0o600 });
   const r = await runSetup(deps, { mode: 'add-scopes' });
@@ -466,7 +466,7 @@ test('ao setup --check: an optional scope covered by a broader granted scope (re
   assert.equal(w.registerOpts.length, 0, 'nothing missing: no scan');
 });
 
-test('ao setup --add-scopes --topics chat: writes topics=chat, and after granting new scopes restarts the daemon so they take effect; topics only (nothing missing) still applies and restarts', async () => {
+test('ao setup feishu --add-scopes --topics chat: writes topics=chat, and after granting new scopes restarts the daemon so they take effect; topics only (nothing missing) still applies and restarts', async () => {
   let granted = ALL.filter((s) => s !== 'im:chat:create');
   const { w, deps } = world({
     scopes: () => ({ granted, pending: [] }),
@@ -496,11 +496,11 @@ test('ao setup --add-scopes --topics chat: writes topics=chat, and after grantin
   assert.equal(w.restarts, before + 2);
 });
 
-test('/ao setup widget is a component, so a QR code taller than pi\'s 10-line string widget limit is shown whole; lines are clipped to the terminal width', async () => {
+test('/ao setup feishu widget is a component, so a QR code taller than pi\'s 10-line string widget limit is shown whole; lines are clipped to the terminal width', async () => {
   const { setupWidget, SETUP_LOG_LINES } = await import('../src/adapter/pi/setup-command.ts');
   const qr = Array.from({ length: 30 }, (_, i) => `${'█'.repeat(20)}${i}`);
   const log = Array.from({ length: 20 }, (_, i) => `12:00:0${i} [权限] 第 ${i} 行`);
-  const lines = setupWidget('ao setup', qr, log)(undefined, undefined).render(200);
+  const lines = setupWidget('ao setup feishu', qr, log)(undefined, undefined).render(200);
   assert.equal(lines.length, 1 + 30 + SETUP_LOG_LINES);
   assert.equal(lines[1], qr[0]);
   assert.equal(lines.at(-1), log.at(-1));

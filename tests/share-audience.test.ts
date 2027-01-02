@@ -148,7 +148,7 @@ test('@ rules: the owner needs no @ in the private topic group or single chat; s
 
 test('expanded event view is readable text, not the XML the model gets', async () => {
   const { eventDetailText } = await import('../src/adapter/pi/format.ts');
-  const ev = { id: 'e1', type: 'kernel.user.message', severity: 'info', payload: { text: '把 metrics 画成一张图', via: 'feishu', discussion: [{ name: '小王', text: '看下 reward', at: Date.parse('2026-12-08T03:00:00Z') }] } } as never;
+  const ev = { id: 'e1', type: 'kernel.user.message', severity: 'info', payload: { text: '把 metrics 画成一张图', via: 'feishu', viaLabel: '飞书', remote: true, discussion: [{ name: '小王', text: '看下 reward', at: Date.parse('2026-12-08T03:00:00Z') }] } } as never;
   const t = eventDetailText([ev]);
   assert.doesNotMatch(t, /<ao-events|<message/);
   assert.match(t, /群里之前的讨论：\n {2}\d\d:\d\d 小王：看下 reward\n你（飞书）：把 metrics 画成一张图/);
@@ -546,7 +546,7 @@ test('a helper session (subagent, hello with parentSession) belongs to the paren
     assert.equal(cards.find((c) => c.title.includes('flow.png'))?.taskKey, t.id, "the subagent's file goes to the task's place");
     assert.equal(cards.find((c) => c.title.includes('other.png'))?.taskKey, undefined, 'unbound session: private');
     // 任务的事件只给主会话领
-    hub.emit({ type: 'kernel.user.message', severity: 'info', subject: {}, owner: t.id, user: 'u', dedupeKey: 'x1', payload: { text: 'hi', via: 'feishu' } } as never);
+    hub.emit({ type: 'kernel.user.message', severity: 'info', subject: {}, owner: t.id, user: 'u', dedupeKey: 'x1', payload: { text: 'hi', via: 'feishu', remote: true } } as never);
     const n = (r: unknown): number => JSON.stringify(r).split('"kernel.user.message"').length - 1;
     assert.equal(n(await h.get('events.claim')!({}, { peer: sub })), 0);
     assert.equal(n(await h.get('events.claim')!({}, { peer: main })), 1);
