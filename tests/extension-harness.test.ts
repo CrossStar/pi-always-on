@@ -647,6 +647,89 @@ test('panel: render width, scope cycling, detail, logs, debug, close clears its 
   assert.match(rpc.notes[0]?.msg ?? '', /requires interactive mode/);
 });
 
+test('panel: about half the terminal tall; long lists, details and logs scroll with the mouse wheel and PgUp/PgDn', async () => {
+  const many = Array.from({ length: 60 }, (_, i) => ({
+    id: `j_${String(i).padStart(16, '0')}`,
+    name: `job-${i}`,
+    category: 'analysis',
+    state: 'succeeded',
+    verdict: 'succeeded',
+    attempt: 1,
+    createdAt: Date.now() - 10_000 - i,
+    startedAt: Date.now() - 9_000 - i,
+    endedAt: Date.now() - 1_000 - i,
+    spec: { launcher: 'local', command: ['true'] },
+    kind: 'run',
+  }));
+  const log = Array.from({ length: 200 }, (_, i) => `log line ${i}`).join('\n');
+  const fakeClient = {
+    async call(method: string): Promise<unknown> {
+      if (method === 'jobs.list') return [{ exec: 'local', jobs: many }];
+      if (method === 'approvals.list') return [];
+      if (method === 'jobs.get') return { exec: 'local', job: many[0], sources: [{ source: 'stdout', path: '/x' }] };
+      if (method === 'logs.read') return { source: 'stdout', text: log };
+      throw new Error(`unexpected ${method}`);
+    },
+  } as unknown as HubClient;
+  type Comp = {
+    render(width: number): readonly string[];
+    handleInput(data: string): void;
+    handleMouse?(e: Record<string, unknown>): { handled: boolean } | undefined;
+    dispose?(): void;
+  };
+  let comp: Comp | undefined;
+  const keys: Record<string, string> = { '\u001b': 'tui.select.cancel', '\r': 'tui.select.confirm', '\u001b[5~': 'tui.select.pageUp', '\u001b[6~': 'tui.select.pageDown' };
+  const keybindings = { matches: (data: string, id: string): boolean => keys[data] === id };
+  const tui = { requestRender: (): void => undefined, terminal: { rows: 40 } };
+  let closed!: Promise<unknown>;
+  const pc = makeCtx(cwd, 'panel-scroll', (factory) => {
+    closed = new Promise((resolve) => {
+      comp = (factory as (t: unknown, th: unknown, kb: unknown, done: (r: unknown) => void) => Comp)(tui, plainTheme, keybindings, resolve);
+    });
+    return closed;
+  });
+  const opened = openPanel(pc.ctx, fakeClient);
+  const c = comp!;
+  const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
+  await tick();
+  const wheel = (delta: number): { handled: boolean } | undefined => c.handleMouse?.({ type: 'wheel', button: 'none', x: 0, y: 0, screenX: 0, screenY: 0, width: 80, height: 20, shift: false, alt: false, ctrl: false, wheelDelta: delta });
+
+  // 40 行的终端：面板 20 行，不再占满
+  let lines = [...c.render(80)];
+  assert.equal(lines.length, 20, lines.join('\n'));
+  assert.ok(lines.some((l) => /共 60 个/.test(l)));
+  // 滚轮向下：选中行跟着移动，列表窗口随之滚动
+  assert.deepEqual(wheel(30), { handled: true });
+  lines = [...c.render(80)];
+  assert.ok(lines.some((l) => l.startsWith('›') && l.includes('job-30')), lines.join('\n'));
+  assert.equal(lines.length, 20);
+  // PgDn 翻一页，滚到底不越界
+  for (let i = 0; i < 10; i += 1) c.handleInput('\u001b[6~');
+  lines = [...c.render(80)];
+  assert.ok(lines.some((l) => l.startsWith('›') && l.includes('job-59')));
+  // 非滚轮的鼠标事件不处理
+  assert.equal(c.handleMouse?.({ type: 'click', button: 'left', x: 0, y: 0, screenX: 0, screenY: 0, width: 80, height: 20, shift: false, alt: false, ctrl: false }), undefined);
+
+  // 日志：默认跟随最新，滚轮向上看旧内容，向下回到最新
+  c.handleInput('\r');
+  await tick();
+  await tick();
+  lines = [...c.render(80)];
+  assert.equal(lines.length, 20);
+  assert.ok(lines.includes('log line 199'));
+  wheel(-50);
+  lines = [...c.render(80)];
+  assert.ok(!lines.includes('log line 199') && lines.some((l) => /向上 50 行/.test(l)), lines.join('\n'));
+  wheel(-1000);
+  lines = [...c.render(80)];
+  assert.ok(lines.includes('log line 0'), 'clamped at the oldest line');
+  wheel(1000);
+  assert.ok([...c.render(80)].includes('log line 199'), 'back to following');
+  c.handleInput('\u001b');
+  c.handleInput('\u001b');
+  await opened;
+});
+
 test('busy pi: a Feishu message from the owner is handed to a parallel subagent right away (pi-subagents RPC); its result goes back to Feishu', async () => {
   // 第二个扩展实例：带事件总线（模拟 pi-subagents 的 spawn 回应），会话正忙
   const h2 = makeApi();

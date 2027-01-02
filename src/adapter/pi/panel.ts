@@ -1,12 +1,12 @@
 // `/ao` 面板（design.md §18.3）：列表 → 详情 → 原始日志；审批页。键盘操作，按 ? 显示调试信息。
 
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { truncateToWidth } from '@earendil-works/pi-tui';
+import { matchesKey, truncateToWidth, type TuiMouseEvent } from '@earendil-works/pi-tui';
 import type { HubClient } from '../../client/hub-client.ts';
 import { compareJobs, duration, shortJob, type JobSummary } from './format.ts';
 import { renderTerminalText } from './term-render.ts';
 import { approvalLines } from '../../kernel/hub/approval-text.ts';
-import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, renderListView, rule, titleBar, type KeyHint } from './panel-view.ts';
+import { CATEGORY_LABEL, STATE_VIEW, cell, footer, jobNote, panelHeight, renderListView, rule, scrollWindow, titleBar, type KeyHint } from './panel-view.ts';
 
 type View = 'list' | 'detail' | 'logs' | 'approvals';
 
@@ -61,6 +61,17 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     let logSource: string | undefined;
     let logSources: string[] = [];
     let logScroll = 0;
+    /** 详情、审批页的正文滚动位置（行）。 */
+    let bodyScroll = 0;
+    /** 审批页换了选中项：下次渲染时滚到它。 */
+    let snapToSelection = false;
+    /** 按视图滚动 n 行（正数向下）：列表移动选中行，详情与审批滚正文，日志向上翻看旧内容。 */
+    const scrollBy = (n: number): void => {
+      if (view === 'list') selected = Math.max(0, Math.min(jobs.length - 1, selected + n));
+      else if (view === 'logs') logScroll = Math.max(0, logScroll - n);
+      else bodyScroll = Math.max(0, bodyScroll + n);
+    };
+    const page = (): number => Math.max(1, height() - 6);
     let debug = false;
     const scopes = ['task', 'project', 'all'] as const;
     let scopeIndex = 0;
@@ -124,16 +135,27 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
     }, 2_000);
     timer.unref();
 
-    const rows = (): number => Math.max(8, (tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ?? 30);
+    /** 面板总高度：约半屏（panelHeight），不再占满终端。 */
+    const height = (): number => panelHeight((tui as unknown as { terminal?: { rows?: number } }).terminal?.rows ?? 30);
     const field = (label: string, value: string): string => `${theme.fg('muted', cell(label, 6))}${value}`;
-    const frame = (width: number, title: string, right: string, body: string[], keys: (readonly KeyHint[])[]): string[] =>
-      [titleBar(theme, title, right, width), rule(theme, width), ...body, ...(message.length > 0 ? [theme.fg('error', message)] : []), rule(theme, width), footer(theme, keys)].map((l) =>
+    /** 标题、分隔线 ×2、底部按键、可能的错误行之外，剩下的都给正文；正文超出时按 bodyScroll 滚动。 */
+    const frame = (width: number, title: string, right: string, body: string[], keys: (readonly KeyHint[])[], scrollable = true): string[] => {
+      const room = height() - 4 - (message.length > 0 ? 1 : 0);
+      let shown = body.slice(0, Math.max(1, room));
+      if (scrollable) {
+        const w = scrollWindow(body, room, bodyScroll, theme);
+        bodyScroll = w.scroll;
+        shown = w.lines;
+      }
+      return [titleBar(theme, title, right, width), rule(theme, width), ...shown, ...(message.length > 0 ? [theme.fg('error', message)] : []), rule(theme, width), footer(theme, keys)].map((l) =>
         truncateToWidth(l, width),
       );
+    };
 
     const renderList = (width: number): string[] =>
       renderListView(
-        { jobs, approvals, selected, scope: scopes[scopeIndex] ?? 'task', debug, message, now: Date.now(), maxRows: rows() - 10 },
+        // 列表外的固定行：标题、范围、分隔线 ×2、表头、位置提示、底部按键，需要决定的事再占 2 行
+        { jobs, approvals, selected, scope: scopes[scopeIndex] ?? 'task', debug, message, now: Date.now(), maxRows: height() - 7 - (approvals.length > 0 ? 2 : 0) - (message.length > 0 ? 1 : 0) },
         theme,
         width,
       );
@@ -171,27 +193,30 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         body.push(theme.fg('dim', `command ${typeof j.spec.command === 'string' ? j.spec.command : (j.spec.command ?? []).join(' ')}`));
         body.push(theme.fg('dim', `adapters ${JSON.stringify(d['adapters'] ?? [])}`));
       }
-      return frame(width, '作业详情', theme.fg('muted', shortJob(j.id)), body, [[['Enter', '看日志']], [['?', debug ? '隐藏调试' : '调试'], ['Esc', '返回列表']]]);
+      return frame(width, '作业详情', theme.fg('muted', shortJob(j.id)), body, [[['Enter', '看日志'], ['滚轮 PgUp PgDn', '滚动']], [['?', debug ? '隐藏调试' : '调试'], ['Esc', '返回列表']]]);
     };
 
     const renderLogs = (width: number): string[] => {
-      const height = rows() - 6;
+      const room = Math.max(1, height() - 5 - (message.length > 0 ? 1 : 0));
       const all = logLines;
+      logScroll = Math.max(0, Math.min(logScroll, all.length - room));
       const end = Math.max(0, all.length - logScroll);
-      const slice = all.slice(Math.max(0, end - height), end);
+      const slice = all.slice(Math.max(0, end - room), end);
       const sources = logSources.map((x) => (x === logSource ? theme.bold(theme.fg('accent', `[${x}]`)) : theme.fg('muted', x))).join(' ');
       const follow = logScroll > 0 ? theme.fg('warning', `已暂停跟随（向上 ${logScroll} 行）`) : theme.fg('success', '● 跟随最新');
       return frame(width, '日志', follow, [`${theme.fg('muted', '来源')} ${sources || theme.fg('muted', '—')}`, ...slice], [
-        [['↑↓', '滚动'], ['←→', '切换来源']],
+        [['↑↓ 滚轮', '滚动'], ['PgUp PgDn', '翻页'], ['←→', '切换来源']],
         [['d', '详情'], ['Esc', logsFrom === 'detail' ? '返回详情' : '返回列表']],
-      ]);
+      ], false);
     };
 
     const renderApprovals = (width: number): string[] => {
       const body: string[] = [];
       if (approvals.length === 0) body.push(theme.fg('muted', '  没有待审批的事项。'));
+      let selLine = 0;
       approvals.forEach((a, i) => {
         const sel = i === approvalSel;
+        if (sel) selLine = body.length;
         const kind = a.kind === 'research' ? theme.fg('accent', '研究') : theme.fg('warning', '运维');
         body.push(`${sel ? theme.fg('accent', '›') : ' '} ${kind}  ${sel ? theme.bold(a.title) : a.title}  ${theme.fg('dim', debug ? a.id : shortJob(a.id))}`);
         if (sel) {
@@ -203,10 +228,15 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           if (a.kind === 'research') body.push(`      ${theme.fg('muted', '研究类决定会改变实验结论或目标，请看清再批（手机上不能批研究类决定）')}`);
         }
       });
+      // 换了选中项：滚到它的标题行（之后滚轮、翻页可以自由移动）
+      if (snapToSelection) {
+        bodyScroll = Math.max(0, selLine - 1);
+        snapToSelection = false;
+      }
       const sel = approvals[approvalSel];
       const hasChoices = ((sel as unknown as { action?: { choices?: unknown[] } } | undefined)?.action?.choices?.length ?? 0) > 0;
       return frame(width, '待审批', approvals.length > 0 ? theme.fg('warning', `${approvals.length} 项`) : '', body, [
-        approvals.length > 0 ? [['↑↓', '选择'], ...(hasChoices ? ([['1-9', '选择选项']] as KeyHint[]) : ([['y', '同意']] as KeyHint[])), ['n', '拒绝']] : [],
+        approvals.length > 0 ? [['↑↓', '选择'], ['滚轮', '滚动'], ...(hasChoices ? ([['1-9', '选择选项']] as KeyHint[]) : ([['y', '同意']] as KeyHint[])), ['n', '拒绝']] : [],
         [['Esc', '返回列表']],
       ]);
     };
@@ -233,10 +263,14 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           }
           view = view === 'logs' ? logsFrom : 'list';
           logScroll = 0;
+          bodyScroll = 0;
           rerender();
           return;
         }
+        const pageUp = keybindings.matches(data, 'tui.select.pageUp') || matchesKey(data, 'pageUp');
+        const pageDown = keybindings.matches(data, 'tui.select.pageDown') || matchesKey(data, 'pageDown');
         if (data === '?') debug = !debug;
+        else if (pageUp || pageDown) scrollBy(pageDown ? page() : -page());
         else if (view === 'list') {
           if (up) selected = Math.max(0, selected - 1);
           else if (down) selected = Math.min(jobs.length - 1, selected + 1);
@@ -245,8 +279,13 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           else if (data === 'd' && jobs.length > 0) {
             view = 'detail';
             detail = undefined;
+            bodyScroll = 0;
             void loadDetail();
-          } else if (data === 'a') view = 'approvals';
+          } else if (data === 'a') {
+            view = 'approvals';
+            bodyScroll = 0;
+            snapToSelection = true;
+          }
           else if (data === 'r') void loadList();
           else if (left || right) {
             scopeIndex = (scopeIndex + (right ? 1 : scopes.length - 1)) % scopes.length;
@@ -258,6 +297,7 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
         } else if (view === 'logs') {
           if (data === 'd') {
             view = 'detail';
+            bodyScroll = 0;
             void loadDetail();
           } else if (up) logScroll += 1;
           else if (down) logScroll = Math.max(0, logScroll - 1);
@@ -269,8 +309,10 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           }
         } else if (view === 'approvals') {
           const a = approvals[approvalSel];
-          if (up) approvalSel = Math.max(0, approvalSel - 1);
-          else if (down) approvalSel = Math.min(approvals.length - 1, approvalSel + 1);
+          if (up || down) {
+            approvalSel = up ? Math.max(0, approvalSel - 1) : Math.min(approvals.length - 1, approvalSel + 1);
+            snapToSelection = true;
+          }
           else if ((data === 'y' || data === 'n' || /^[1-9]$/.test(data)) && a !== undefined) {
             // 数字键选择带选项审批的第 N 个选项（如 1 续跑、2 从头重跑）
             const choices = ((a as unknown as { action?: { choices?: { value: string }[] } }).action?.choices ?? []).map((c) => c.value);
@@ -286,6 +328,14 @@ export async function openPanel(ctx: ExtensionContext, client: HubClient): Promi
           }
         }
         rerender();
+      },
+      /** 全屏模式下的鼠标滚轮（pi 把滚轮事件交给指针下的组件）：和 ↑↓ 一样按视图滚动；其他鼠标事件不处理。 */
+      handleMouse(event: TuiMouseEvent): { handled: boolean } | undefined {
+        if (event.type !== 'wheel' || event.wheelDelta === undefined || event.wheelDelta === 0) return undefined;
+        message = '';
+        scrollBy(event.wheelDelta);
+        rerender();
+        return { handled: true };
       },
       invalidate,
       dispose(): void {

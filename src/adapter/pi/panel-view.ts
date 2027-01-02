@@ -41,6 +41,26 @@ export function titleBar(theme: PanelTheme, title: string, right: string, width:
   return gap >= 2 ? `${left}${' '.repeat(gap)}${right}` : truncateToWidth(`${left}  ${right}`, width);
 }
 
+/**
+ * 面板的总高度（行）：约半屏，至少 12 行，且给终端留 4 行。面板不再占满整个终端，超出的内容在各视图里滚动。
+ */
+export function panelHeight(terminalRows: number): number {
+  const rows = Math.max(8, terminalRows);
+  return Math.max(Math.min(12, rows - 4), Math.min(rows - 4, Math.round(rows * 0.5)));
+}
+
+/**
+ * 把正文裁成最多 rows 行的窗口，从第 scroll 行开始（会夹到有效范围）。超出时最后一行换成位置提示，
+ * 返回实际使用的 scroll，调用方据此保存，滚过头时不会越积越多。
+ */
+export function scrollWindow(body: readonly string[], rows: number, scroll: number, theme: PanelTheme): { lines: string[]; scroll: number } {
+  const room = Math.max(1, rows);
+  if (body.length <= room) return { lines: [...body], scroll: 0 };
+  const visible = Math.max(1, room - 1);
+  const top = Math.max(0, Math.min(scroll, body.length - visible));
+  return { lines: [...body.slice(top, top + visible), theme.fg('dim', `  第 ${top + 1}–${top + visible} 行，共 ${body.length} 行 · 滚轮 / PgUp PgDn 翻页`)], scroll: top };
+}
+
 export function rule(theme: PanelTheme, width: number): string {
   return theme.fg('dim', '─'.repeat(Math.max(0, width)));
 }

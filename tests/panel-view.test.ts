@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { visibleWidth } from '@earendil-works/pi-tui';
-import { jobNote, renderListView } from '../src/adapter/pi/panel-view.ts';
+import { jobNote, panelHeight, renderListView, scrollWindow } from '../src/adapter/pi/panel-view.ts';
 
 const theme = { fg: (_c: string, t: string): string => t, bold: (t: string): string => t };
 const now = 10_000_000;
@@ -48,4 +48,21 @@ test('job order: running first, then failures, stopped, completed; newest first 
     [...js].sort(compareJobs).map((j: { id: string }) => j.id),
     ['queued', 'run-new', 'run-old', 'failed', 'killed', 'done-new', 'done-old'],
   );
+});
+
+test('panelHeight: about half the terminal, at least 12 rows, always leaves 4 rows; scrollWindow clamps and marks the position', () => {
+  assert.equal(panelHeight(40), 20);
+  assert.equal(panelHeight(60), 30);
+  assert.equal(panelHeight(20), 12);
+  assert.equal(panelHeight(10), 6);
+  const body = Array.from({ length: 30 }, (_, i) => `row ${i}`);
+  const fits = scrollWindow(body.slice(0, 5), 10, 7, theme);
+  assert.deepEqual(fits, { lines: body.slice(0, 5), scroll: 0 });
+  const mid = scrollWindow(body, 10, 4, theme);
+  assert.equal(mid.lines.length, 10);
+  assert.equal(mid.lines[0], 'row 4');
+  assert.match(mid.lines[9] ?? '', /第 5–13 行，共 30 行/);
+  const over = scrollWindow(body, 10, 999, theme);
+  assert.equal(over.scroll, 21);
+  assert.equal(over.lines[8], 'row 29');
 });
